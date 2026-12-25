@@ -83,10 +83,10 @@ Windows (packaged zip):
 
 | | ytdlp.cpp | yt-dlp | vs yt-dlp |
 |---|---|---|---|
-| startup | | | 54x faster |
-| `-F` (format list) | | | 19x faster |
-| m4a | | | 12x faster |
-| mp4 | | | 4.9x faster |
+| startup | 0.027s | 1.44s | 54x faster |
+| `-F` (format list) | 0.28s | 5.32s | 19x faster |
+| m4a | 0.87s | 10.81s | 12x faster |
+| mp4 | 2.37s | 11.52s | 4.9x faster |
 | mp3 (`-x --audio-format mp3`) | 2.61s | 12.66s | 4.9x faster |
 | wav (`-x --audio-format wav`) | 1.00s | 11.10s | 11x faster |
 
