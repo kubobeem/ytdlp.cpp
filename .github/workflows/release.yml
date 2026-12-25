@@ -21,7 +21,7 @@ jobs:
       - name: Build
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(nproc)"
+          cmake --build build -j"$(nproc)" -- -k 0
 
       - name: Test
         run: ctest --test-dir build --output-on-failure -j"$(nproc)"
@@ -62,7 +62,7 @@ jobs:
       - name: Build
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(nproc)"
+          cmake --build build -j"$(nproc)" -- -k 0
 
       - name: Test
         run: ctest --test-dir build --output-on-failure -j"$(nproc)"

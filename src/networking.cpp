@@ -600,7 +600,7 @@ void RequestDirector::add_handler(std::shared_ptr<RequestHandler> handler) {
 }
 
 void RequestDirector::print_verbose(const std::string& msg) const {
-    if (verbose_) logger_.stdout("director: " + msg);
+    if (verbose_) logger_.out("director: " + msg);
 }
 
 std::vector<std::shared_ptr<RequestHandler>> RequestDirector::sorted_handlers(
@@ -694,7 +694,7 @@ std::optional<ImpersonateTarget> ImpersonateRequestHandler::resolve_target(
     for (const auto& supported : supported_targets()) {
         if (supported.contains(*target)) {
             if (verbose_)
-                logger_.stdout(rh_name() + ": resolved impersonate target " + target->str() +
+                logger_.out(rh_name() + ": resolved impersonate target " + target->str() +
                                " to " + supported.str());
             return supported;
         }

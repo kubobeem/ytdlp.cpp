@@ -278,7 +278,7 @@ enum class Feature { AllProxy, NoProxy };
 // Logger callbacks. Python passes a YoutubeDL logger object; here the
 // handler only needs stdout (verbose/debug) and error sinks.
 struct HandlerLogger {
-    std::function<void(const std::string&)> stdout = [](const std::string&) {};
+    std::function<void(const std::string&)> out = [](const std::string&) {};
     std::function<void(const std::string&)> error = [](const std::string&) {};
 };
 
