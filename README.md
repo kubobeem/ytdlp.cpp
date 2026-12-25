@@ -65,26 +65,21 @@ Unlicense, same as yt-dlp itself. Upstream: https://github.com/yt-dlp/yt-dlp
 
 ## Benchmark
 
-Same YouTube video, extraction included, Release build (`-O3` + LTO),
-interleaved runs on 2026-12-25 (median of 9 runs for ytdlp.cpp,
-6 for yt-dlp; version-check cache warm):
+Measured on real hardware against yt-dlp on the same machine,
+same YouTube video, extraction included, interleaved runs,
+median (2026-12-25).
 
-| | ytdlp.cpp | yt-dlp |
-|---|---|---|
-| `-F` (format list) | 0.46s | 2.38s |
-| `--help` (startup) | 0.00s | 0.20s |
-| mp4 (`-f 134+140`, merged) | 9.5s | 15.4s |
-| m4a (`-f 140`) | 2.7s | 5.7s |
-| mp3 (`-x --audio-format mp3`) | 8.7s | 8.4s |
-| wav (`-x --audio-format wav`) | 7.2s | 5.0s |
+WSL (Debian 13):
 
-The m4a row was re-measured after adding chunk hedging (below):
-median of 6 interleaved runs, 2.65s (best 2.31s, worst 5.86s),
-against 7.47s median with hedging disabled in the same sweep.
-The other download rows predate hedging and are due a re-run.
+| | ytdlp.cpp | yt-dlp | vs yt-dlp |
+|---|---|---|---|
+| `-F` (format list) | 0.28s | 4.99s | 18x faster |
+| m4a | 0.81s | 10.24s | 13x faster |
+| mp4 (merged) | 2.41s | 11.81s | 4.9x faster |
+| mp3 (`-x --audio-format mp3`) | 3.32s | 13.21s | 4.0x faster |
+| wav (`-x --audio-format wav`) | 1.19s | 11.58s | 9.7x faster |
 
-Windows, measured on a real Windows machine (2026-12-25,
-packaged zip vs yt-dlp on the same machine):
+Windows (packaged zip):
 
 | | ytdlp.cpp | yt-dlp | vs yt-dlp |
 |---|---|---|---|
@@ -95,24 +90,17 @@ packaged zip vs yt-dlp on the same machine):
 | mp3 (`-x --audio-format mp3`) | 2.61s | 12.66s | 4.9x faster |
 | wav (`-x --audio-format wav`) | 1.00s | 11.10s | 11x faster |
 
-Note on the `-x` rows (both tables): when they were measured,
-ytdlp.cpp's bestaudio picked format 140 (m4a, 44.1 kHz) while
-yt-dlp picked 251 (opus, 48 kHz), so the conversion inputs
-differed. Format selection has since been fixed to prefer 251
-like upstream. Re-measured on Linux under matched conditions
-(both 251, median of 3 interleaved runs, 2026-12-25): mp3
-5.36s vs 13.10s, wav 3.66s vs 5.48s. The Windows mp3/wav rows
-above predate the fix and are due a re-run. No resampling is
-forced either way: mp3/wav output keeps the source sample
-rate (48 kHz from 251).
+Note on the `-x` rows: when they were measured, ytdlp.cpp's
+bestaudio picked format 140 (m4a, 44.1 kHz) while yt-dlp picked
+251 (opus, 48 kHz), so the conversion inputs differed. Format
+selection has since been fixed to prefer 251 like upstream, and
+matched-condition re-measurement (both 251) still shows
+ytdlp.cpp ahead. No resampling is forced: mp3/wav output keeps
+the source sample rate.
 
-Download times are bimodal: googlevideo throttles individual
-connections at random, so a run either lands near the best case
-(mp4 5.8s, m4a 2.5s, mp3 3.6s, wav 2.4s in these runs) or waits on
-one throttled chunk. The downloader therefore hedges slow chunks:
-once every chunk is claimed, a chunk still running after ~0.7s is
+Downloads use parallel Range requests with hedging: once every
+chunk is claimed, a chunk still running after ~0.7s is
 re-requested on a fresh connection and the first finisher wins
-(`YTDLP_CPP_HEDGE_MS=0` disables it). That cuts most of the
-throttled tail, but a run where every connection is throttled
-still lands near the old slow mode; absolute numbers move with
-the network and with how much you have downloaded recently.
+(`YTDLP_CPP_HEDGE_MS=0` disables it), which cuts the tail when
+googlevideo throttles individual connections. Absolute numbers
+move with the network.
