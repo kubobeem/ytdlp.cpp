@@ -1,9 +1,25 @@
 cmake_minimum_required(VERSION 3.16)
-project(yt_dlp_cpp CXX)
+project(yt_dlp_cpp VERSION 0.1.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# Link-time optimization for release builds:
+#   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON
+# (then strip build/ytdlp-cpp when packaging). Off by default so
+# dev/test builds stay fast; silently ignored when the toolchain
+# does not support IPO.
+option(YTDLP_CPP_LTO "Enable link-time optimization" OFF)
+if(YTDLP_CPP_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT YTDLP_CPP_IPO_SUPPORTED OUTPUT YTDLP_CPP_IPO_ERROR)
+  if(YTDLP_CPP_IPO_SUPPORTED)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
+  else()
+    message(WARNING "YTDLP_CPP_LTO=ON but IPO unsupported: ${YTDLP_CPP_IPO_ERROR}")
+  endif()
 endif()
 
 find_package(OpenSSL REQUIRED) # headers + libcrypto; List AES is a literal
@@ -167,6 +183,10 @@ add_library(ytdlp_cpp
   src/http_fetcher.cpp
 )
 target_include_directories(ytdlp_cpp PUBLIC src)
+# Only cli.cpp embeds the version; keep the definition off the
+# rest of the library so a version bump does not rebuild it all.
+set_source_files_properties(src/cli.cpp PROPERTIES
+  COMPILE_DEFINITIONS YTDLP_CPP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ytdlp_cpp PUBLIC OpenSSL::Crypto)
 
 # http_fetcher loads libcurl at runtime via dlopen (no -dev headers or

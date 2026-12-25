@@ -25,6 +25,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "cookies.hpp"
 #include "extractor_net.hpp"
@@ -36,6 +37,12 @@ struct HttpOptions {
     long timeout_sec = 30;   // whole request; 0 = no limit (downloads)
     long connect_timeout_sec = 15;
     long max_redirects = 10;
+    int retries = 3;  // transient-failure attempts (non-file requests)
+    // HTTP/2 for API/extraction requests; media downloads turn
+    // this off (measured 2026-12-25: googlevideo Range chunks over
+    // HTTP/2 were consistently slower and far more variable than
+    // HTTP/1.1, m4a median 8.4s vs 3.8s interleaved).
+    bool allow_http2 = true;
     // Initial cookie jar (--cookies / --cookies-from-browser). Shared:
     // Set-Cookie responses update this same jar, so the caller can
     // save it back after the run. Null = fresh empty session jar.
@@ -65,12 +72,71 @@ WebpageFetcher make_http_fetcher(const HttpOptions& opts = {});
 // is called as data arrives; total is -1 when unknown. Returns the
 // number of bytes written, or nullopt on failure (partial file is
 // removed). Follows redirects; HTTP >= 400 fails.
+//
+// Downloads use parallel Range chunks (see parallel_download_plan).
+// expected_size, when > 0, is the exact size from format metadata
+// (e.g. YouTube contentLength): it sizes the chunk plan and the
+// output file up front, so no 1-byte probe round-trip is needed
+// before the first chunks start. A wrong hint is detected from the
+// Content-Range total and reconciled (missing tail fetched, extra
+// bytes truncated); servers that ignore Range fall back to a plain
+// single GET.
 using DownloadProgress =
     std::function<void(std::int64_t downloaded, std::int64_t total)>;
 std::optional<std::int64_t> http_download_file(
     const std::string& url, const std::map<std::string, std::string>& headers,
     const std::string& path, const HttpOptions& opts = {},
-    const DownloadProgress& progress = nullptr);
+    const DownloadProgress& progress = nullptr,
+    std::int64_t expected_size = -1);
+
+// Chunking for the parallel Range downloader. total <= 0 means the
+// size is unknown yet. Overrides <= 0 mean "auto" (the
+// YTDLP_CPP_CHUNK_SIZE / YTDLP_CPP_PARALLEL environment variables
+// feed these in the downloader; YTDLP_CPP_CHUNK_SIZE=0 disables
+// chunking entirely and is handled by the caller).
+//
+// Slow chunks are hedged: once every chunk is claimed, a chunk
+// still running after a delay (adaptive: 2x the median chunk
+// time, clamped 0.7-1.5s) is re-requested on a fresh connection
+// and the first finisher wins; the loser is aborted. This cuts
+// the tail when googlevideo throttles one connection at random.
+// YTDLP_CPP_HEDGE_MS sets a fixed delay (0 disables hedging),
+// YTDLP_CPP_HEDGE_MAX caps concurrent hedge connections
+// (default 8), YTDLP_CPP_HEDGE_RACERS caps attempts per chunk
+// (default 5).
+// Small files get 512 KiB chunks instead of 1 MiB: googlevideo
+// throttles per connection, and a 3 MiB file split into 1 MiB
+// chunks only ever keeps ~4 connections busy with a long tail.
+struct ParallelDownloadPlan {
+    std::int64_t chunk_size;
+    int parallel;
+};
+ParallelDownloadPlan parallel_download_plan(std::int64_t total,
+                                            std::int64_t chunk_override = 0,
+                                            int parallel_override = 0);
+
+// Reassembles out-of-order parallel chunks into an in-order byte
+// stream (for piping a download into ffmpeg while it is still
+// running). push() returns the pieces that became deliverable, in
+// order; complete() once every byte up to total was delivered.
+// total may be set late (learned from Content-Range) via set_total.
+class OrderedChunkAssembler {
+public:
+    OrderedChunkAssembler(std::int64_t chunk_size, std::int64_t total);
+    void set_total(std::int64_t total);
+    std::vector<std::string> push(std::int64_t offset, std::string data);
+    bool complete() const;
+    std::int64_t delivered() const { return next_; }
+    std::int64_t total() const { return total_; }
+
+private:
+    std::int64_t total_;  // -1 = unknown
+    std::int64_t next_ = 0;
+    std::map<std::int64_t, std::string> pending_;
+};
+
+// Sink for http_download_stream: return false to abort.
+using DownloadSink = std::function<bool(const char* data, size_t size)>;
 
 // Fetch a URL fully into memory as bytes (HLS segments / keys).
 // Returns nullopt on failure or HTTP >= 400.
@@ -87,7 +153,18 @@ public:
     std::optional<std::int64_t> download_file(
         const std::string& url,
         const std::map<std::string, std::string>& headers,
-        const std::string& path, const DownloadProgress& progress = nullptr);
+        const std::string& path, const DownloadProgress& progress = nullptr,
+        std::int64_t expected_size = -1);
+    // Parallel Range download delivered to sink strictly in order,
+    // as soon as each prefix is complete (chunks still in flight
+    // buffer in memory, bounded by chunk_size * parallel). Lets a
+    // consumer such as ffmpeg start converting before the download
+    // finishes. Returns total bytes delivered, or nullopt.
+    std::optional<std::int64_t> download_stream(
+        const std::string& url,
+        const std::map<std::string, std::string>& headers,
+        const DownloadSink& sink, const DownloadProgress& progress = nullptr,
+        std::int64_t expected_size = -1);
     std::optional<std::string> get_bytes(
         const std::string& url,
         const std::map<std::string, std::string>& headers);

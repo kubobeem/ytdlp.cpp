@@ -37,6 +37,14 @@ ctest --test-dir build --output-on-failure
 ./build/ytdlp-cpp -o '%(title)s [%(id)s].%(ext)s' URL
 ```
 
+## Update check
+
+1日1回まで、GitHub Releases APIで新しいバージョンがないか確認し、
+あればstderrに警告を出す（結果は`~/.cache/ytdlp-cpp/version-check`に
+キャッシュ、失敗時は無言）。`--no-update-check`か
+`YTDLP_CPP_NO_UPDATE_CHECK=1`で無効化できる。`--version`は埋め込み
+バージョンを表示する。
+
 ## Status
 
 - 抽出器 1,769 件登録（upstream のほぼ全クラス）
@@ -55,12 +63,29 @@ yt-dlp 本体と同じく Unlicense。原本は https://github.com/yt-dlp/yt-dlp
 
 ## Benchmark
 
-`ytdlp-cpp -F` vs `yt-dlp -F` on the same YouTube video (median of 3):
+同じYouTube動画、抽出込み、Releaseビルド（`-O3`+LTO）、
+2026-12-25に交互実行（ytdlp.cppは9回、yt-dlpは6回の中央値、
+バージョン確認キャッシュ有効時）:
 
 | | ytdlp.cpp | yt-dlp |
 |---|---|---|
-| `-F` (format list) | 1.12s | 3.89s |
-| `--help` (startup) | 0.01s | 0.59s |
+| `-F`（フォーマット一覧） | 0.46s | 2.38s |
+| `--help`（起動） | 0.00s | 0.20s |
+| mp4（`-f 134+140`、マージ） | 9.5s | 15.4s |
+| m4a（`-f 140`） | 2.7s | 5.7s |
+| mp3（`-x --audio-format mp3`） | 8.7s | 8.4s |
+| wav（`-x --audio-format wav`） | 7.2s | 5.0s |
 
-Measured with an -O0 build, so a Release build should be faster still.
-Past this point the bottleneck is the network either way.
+m4aの行はチャンクhedging（下記）追加後に再実測した値で、
+交互実行6回の中央値2.65s（最速2.31s、最遅5.86s）。同じスイープで
+hedging無効時は中央値7.47sだった。他のダウンロード行は
+hedging追加前の値で、再実測待ち。
+
+ダウンロード時間は二峰性になる。googlevideoが接続ごとにランダムに
+スロットルするため、最速ケース（今回の実測でmp4 5.8s、m4a 2.5s、
+mp3 3.6s、wav 2.4s）に寄るか、スロットルされた1チャンク待ちに
+なる。そこで遅いチャンクをhedgingする。全チャンクが割り当て済みの
+状態で約0.7sを超えたチャンクを別接続で再要求し、先に終わった方を
+採用する（`YTDLP_CPP_HEDGE_MS=0`で無効化）。スロットルされた尾の
+大半はこれで切れるが、全接続がスロットルされる実行は従来の遅い
+モードに寄る。絶対値はネットワーク状況や直近のダウンロード量で動く。

@@ -53,6 +53,7 @@ struct CliOptions {
     std::string audio_format;    // --audio-format (mp3/wav/...; empty=best)
     bool help = false;
     bool version = false;
+    bool no_update_check = false;  // --no-update-check
     std::string format_spec;  // empty = best
     std::string output_template = "%(title)s [%(id)s].%(ext)s";
     std::string user_agent;
@@ -65,6 +66,19 @@ struct CliParseResult {
     std::string error;
 };
 CliParseResult parse_cli_args(const std::vector<std::string>& args);
+// ---- update check ----
+// Embedded version (CMake PROJECT_VERSION via YTDLP_CPP_VERSION).
+std::string cli_version();
+// Dotted-numeric compare ("v0.1.1" == "0.1.1" < "0.2" < "1.0");
+// suffixes after '-' are ignored. Returns <0, 0, >0.
+int compare_versions(const std::string& a, const std::string& b);
+struct LatestRelease {
+    std::string version;  // tag_name without leading 'v'
+    std::string url;      // html_url
+};
+// Parse a GitHub releases/latest JSON body; nullopt when the
+// fields are missing/unparseable.
+std::optional<LatestRelease> parse_latest_release(const std::string& json);
 std::string cli_help_text();
 std::string cli_version_text();
 
@@ -127,6 +141,29 @@ struct CliDeps {
         const std::string& path,
         const std::function<void(std::int64_t, std::int64_t)>& progress)>
         download_file;
+    // Optional fast paths (real-HTTP deps provide both; fixture
+    // deps may leave them empty and the CLI falls back):
+    // download_file with the format's exact filesize as a hint
+    // (skips the size-probe round-trip), and an in-order streaming
+    // download whose sink receives bytes while later chunks are
+    // still in flight (used to pipe into ffmpeg for -x).
+    std::function<std::optional<std::int64_t>(
+        const std::string& url,
+        const std::map<std::string, std::string>& headers,
+        const std::string& path,
+        const std::function<void(std::int64_t, std::int64_t)>& progress,
+        std::int64_t expected_size)>
+        download_file_sized;
+    std::function<std::optional<std::int64_t>(
+        const std::string& url,
+        const std::map<std::string, std::string>& headers,
+        const std::function<bool(const char*, size_t)>& sink,
+        const std::function<void(std::int64_t, std::int64_t)>& progress,
+        std::int64_t expected_size)>
+        download_stream;
+    // Optional: fetch the GitHub releases/latest JSON body for
+    // the update check (short timeout; empty = never check).
+    std::function<std::optional<std::string>()> fetch_latest_release;
     // Fetch bytes (HLS playlists/segments/keys).
     std::function<std::optional<std::string>(
         const std::string& url,

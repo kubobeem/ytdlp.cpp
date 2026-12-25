@@ -10,8 +10,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <cerrno>
+#include <chrono>
+#include <ctime>
+#include <csignal>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -100,7 +105,136 @@ std::string human_duration(double sec) {
 
 }  // namespace
 
-std::string cli_version_text() { return "ytdlp-cpp 0.1.0 (yt-dlp C++ port)"; }
+std::string cli_version() {
+#ifdef YTDLP_CPP_VERSION
+    return YTDLP_CPP_VERSION;
+#else
+    return "0.1.1";
+#endif
+}
+
+std::string cli_version_text() {
+    return "ytdlp-cpp " + cli_version() + " (yt-dlp C++ port)";
+}
+
+int compare_versions(const std::string& a, const std::string& b) {
+    auto parts = [](const std::string& v) {
+        std::string t = trim(v);
+        if (!t.empty() && (t[0] == 'v' || t[0] == 'V')) t = t.substr(1);
+        size_t dash = t.find('-');
+        if (dash != std::string::npos) t = t.substr(0, dash);
+        std::vector<long long> out;
+        size_t pos = 0;
+        while (pos <= t.size()) {
+            size_t dot = t.find('.', pos);
+            std::string part = t.substr(pos, dot - pos);
+            long long n = 0;
+            for (char c : part) {
+                if (c < '0' || c > '9') break;
+                n = n * 10 + (c - '0');
+            }
+            out.push_back(n);
+            if (dot == std::string::npos) break;
+            pos = dot + 1;
+        }
+        return out;
+    };
+    std::vector<long long> pa = parts(a), pb = parts(b);
+    size_t n = std::max(pa.size(), pb.size());
+    for (size_t i = 0; i < n; ++i) {
+        long long x = i < pa.size() ? pa[i] : 0;
+        long long y = i < pb.size() ? pb[i] : 0;
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+}
+
+std::optional<LatestRelease> parse_latest_release(const std::string& json) {
+    try {
+        Value v = parse_json(json);
+        std::string tag = fstr(v, "tag_name");
+        std::string url = fstr(v, "html_url");
+        if (tag.empty()) return std::nullopt;
+        if (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V'))
+            tag = tag.substr(1);
+        if (url.empty())
+            url = "https://github.com/kubobeem/ytdlp.cpp/releases/latest";
+        return LatestRelease{tag, url};
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+namespace {
+
+// Warn on stderr when a newer release exists. At most one network
+// fetch per 24h (cache file ~/.cache/ytdlp-cpp/version-check,
+// XDG_CACHE_HOME honoured, YTDLP_CPP_VERSION_CHECK_CACHE overrides
+// the path for tests); every failure is silent. The fetch itself
+// has a ~2s timeout in the default deps, and a failed fetch still
+// writes the cache so offline runs do not retry every time.
+void maybe_warn_outdated(const CliOptions& opts, const CliDeps& deps,
+                         std::ostream& err) {
+    if (opts.no_update_check || !deps.fetch_latest_release) return;
+    if (const char* env = std::getenv("YTDLP_CPP_NO_UPDATE_CHECK");
+        env && *env && std::string(env) != "0")
+        return;
+    std::string cache_path;
+    if (const char* env = std::getenv("YTDLP_CPP_VERSION_CHECK_CACHE");
+        env && *env) {
+        cache_path = env;
+    } else if (const char* xdg = std::getenv("XDG_CACHE_HOME");
+               xdg && *xdg) {
+        cache_path = std::string(xdg) + "/ytdlp-cpp/version-check";
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+        cache_path = std::string(home) + "/.cache/ytdlp-cpp/version-check";
+    } else if (const char* profile = std::getenv("USERPROFILE");
+               profile && *profile) {
+        // Native Windows has no HOME; keep the same layout.
+        cache_path =
+            std::string(profile) + "/.cache/ytdlp-cpp/version-check";
+    } else {
+        return;
+    }
+    std::int64_t now = static_cast<std::int64_t>(std::time(nullptr));
+    std::optional<LatestRelease> latest;
+    bool fresh = false;
+    {
+        std::ifstream in(cache_path);
+        std::int64_t stamp = 0;
+        std::string version, url;
+        if (in && (in >> stamp) && std::getline(in, version) &&
+            std::getline(in, version) && std::getline(in, url)) {
+            fresh = now - stamp >= 0 && now - stamp < 24 * 3600;
+            if (fresh && !version.empty())
+                latest = LatestRelease{version, url};
+        }
+    }
+    if (!fresh) {
+        std::optional<std::string> body;
+        try {
+            body = deps.fetch_latest_release();
+        } catch (...) {
+        }
+        if (body) latest = parse_latest_release(*body);
+        std::error_code ec;
+        std::filesystem::path cp(cache_path);
+        if (cp.has_parent_path())
+            std::filesystem::create_directories(cp.parent_path(), ec);
+        if (std::ofstream out{cache_path, std::ios::trunc}; out) {
+            out << now << "\n"
+                << (latest ? latest->version : "") << "\n"
+                << (latest ? latest->url : "") << "\n";
+        }
+    }
+    if (latest && compare_versions(latest->version, cli_version()) > 0) {
+        err << "WARNING: ytdlp-cpp " << cli_version()
+            << " is outdated; latest version is " << latest->version
+            << " (" << latest->url << ")\n";
+    }
+}
+
+}  // namespace
 
 std::string cli_help_text() {
     return
@@ -134,6 +268,7 @@ std::string cli_help_text() {
         "      --audio-format FMT  mp3, wav, m4a, opus, flac, best\n"
         "  -h, --help              Show this help\n"
         "      --version           Show version\n"
+        "      --no-update-check   Do not check for a newer release\n"
         "\n"
         "Direct HTTP(S) files and HLS (VOD, incl. AES-128) are downloaded\n"
         "natively. DASH/RTMP and live streams are not supported yet and\n"
@@ -168,6 +303,7 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             }
             if (name == "--help") o.help = true;
             else if (name == "--version") o.version = true;
+            else if (name == "--no-update-check") o.no_update_check = true;
             else if (name == "--list-formats") o.list_formats = true;
             else if (name == "--dump-json") o.dump_json = true;
             else if (name == "--simulate") o.simulate = true;
@@ -1087,7 +1223,12 @@ std::optional<std::int64_t> download_format_to(
             }
             err << "   " << std::flush;
         };
-        bytes = deps.download_file(url, headers, path, progress);
+        std::int64_t expected =
+            static_cast<std::int64_t>(fnum(fmt, "filesize"));
+        bytes = deps.download_file_sized
+                    ? deps.download_file_sized(url, headers, path, progress,
+                                               expected > 0 ? expected : -1)
+                    : deps.download_file(url, headers, path, progress);
         err << "\n";
         if (!bytes) dl_error = "download failed: " + url;
     } else {
@@ -1139,32 +1280,41 @@ bool mux_with_ffmpeg(const std::string& video_path,
 }
 
 
-// Convert a downloaded file to an audio format with ffmpeg.
-// Returns the output path, or empty on failure.
-std::string convert_audio_with_ffmpeg(const std::string& in_path,
-                                      const std::string& format) {
-#if defined(__unix__) || defined(__APPLE__)
+// ffmpeg audio encoder arguments per target format. mp3 keeps
+// yt-dlp's default -q:a 5 (libmp3lame VBR); there is no faster
+// preset at the same quality, so speed comes from overlapping
+// the encode with the download (below), not from settings.
+std::vector<std::string> audio_codec_args(const std::string& format) {
+    if (format == "mp3") return {"-codec:a", "libmp3lame", "-q:a", "5"};
+    if (format == "wav") return {"-codec:a", "pcm_s16le"};
+    if (format == "m4a") return {"-codec:a", "aac", "-b:a", "192k"};
+    if (format == "opus") return {"-codec:a", "libopus", "-b:a", "160k"};
+    if (format == "flac") return {"-codec:a", "flac"};
+    return {};
+}
+
+std::string audio_out_path(const std::string& in_path,
+                           const std::string& format) {
     std::string out_path = in_path;
     size_t dot = out_path.rfind('.');
     size_t slash = out_path.rfind('/');
     if (dot != std::string::npos &&
         (slash == std::string::npos || dot > slash))
         out_path = out_path.substr(0, dot);
-    out_path += "." + format;
+    return out_path + "." + format;
+}
+
+// Convert a downloaded file to an audio format with ffmpeg.
+// Returns the output path, or empty on failure.
+std::string convert_audio_with_ffmpeg(const std::string& in_path,
+                                      const std::string& format) {
+#if defined(__unix__) || defined(__APPLE__)
+    std::string out_path = audio_out_path(in_path, format);
     if (out_path == in_path) return out_path;
     std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
                                      "-i", in_path, "-vn"};
-    if (format == "mp3") {
-        args.insert(args.end(), {"-codec:a", "libmp3lame", "-q:a", "5"});
-    } else if (format == "wav") {
-        args.insert(args.end(), {"-codec:a", "pcm_s16le"});
-    } else if (format == "m4a") {
-        args.insert(args.end(), {"-codec:a", "aac", "-b:a", "192k"});
-    } else if (format == "opus") {
-        args.insert(args.end(), {"-codec:a", "libopus", "-b:a", "160k"});
-    } else if (format == "flac") {
-        args.insert(args.end(), {"-codec:a", "flac"});
-    }
+    auto codec = audio_codec_args(format);
+    args.insert(args.end(), codec.begin(), codec.end());
     args.push_back(out_path);
     pid_t pid = fork();
     if (pid < 0) return "";
@@ -1186,6 +1336,108 @@ std::string convert_audio_with_ffmpeg(const std::string& in_path,
     return "";
 #else
     (void)in_path; (void)format;
+    return "";
+#endif
+}
+
+// Download one format straight into ffmpeg's stdin, converting
+// while later chunks are still in flight (-x). mp3 encoding of a
+// 3:33 track takes ~2.3s here, most of which used to run after
+// the download finished. Returns the output path, or empty on
+// any failure (caller falls back to download-then-convert; that
+// also covers containers ffmpeg cannot probe from a pipe, e.g.
+// mp4 with the moov atom at the end).
+std::string download_and_convert_audio(const Value& info, const Value& fmt,
+                                       const std::string& path,
+                                       const std::string& format,
+                                       const CliDeps& deps,
+                                       std::ostream& err) {
+#if defined(__unix__) || defined(__APPLE__)
+    std::string protocol = format_protocol(fmt);
+    const Value* fragments = fmt.find("fragments");
+    if (!deps.download_stream ||
+        (protocol != "https" && protocol != "http" && !protocol.empty()) ||
+        (fragments && fragments->is_array() &&
+         !fragments->as_array().empty()))
+        return "";
+    std::string out_path = audio_out_path(path, format);
+    if (out_path == path) return "";
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return "";
+    // A dead ffmpeg must not kill us with SIGPIPE mid-download.
+    static std::once_flag sigpipe_once;
+    std::call_once(sigpipe_once,
+                   [] { std::signal(SIGPIPE, SIG_IGN); });
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return "";
+    }
+    if (pid == 0) {
+        dup2(pipefd[0], STDIN_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel",
+                                         "error", "-i", "pipe:0", "-vn"};
+        auto codec = audio_codec_args(format);
+        args.insert(args.end(), codec.begin(), codec.end());
+        args.push_back(out_path);
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        execvp("ffmpeg", argv.data());
+        _exit(127);
+    }
+    close(pipefd[0]);
+    auto sink = [&](const char* data, size_t size) {
+        while (size > 0) {
+            ssize_t w = write(pipefd[1], data, size);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) return false;
+            data += w;
+            size -= static_cast<size_t>(w);
+        }
+        return true;
+    };
+    std::int64_t last_shown = -1;
+    auto progress = [&](std::int64_t done, std::int64_t total) {
+        if (done != total && last_shown >= 0 &&
+            done - last_shown < 256 * 1024)
+            return;
+        last_shown = done;
+        err << "\r[download] "
+            << (done == 0 ? std::string("0B")
+                          : human_bytes(static_cast<double>(done)));
+        if (total > 0) {
+            char pct[32];
+            std::snprintf(pct, sizeof(pct), "%.1f",
+                          100.0 * static_cast<double>(done) /
+                              static_cast<double>(total));
+            err << " / " << human_bytes(static_cast<double>(total))
+                << " (" << pct << "%)";
+        }
+        err << "   " << std::flush;
+    };
+    std::int64_t expected = static_cast<std::int64_t>(fnum(fmt, "filesize"));
+    auto bytes = deps.download_stream(fstr(fmt, "url"),
+                                      merge_headers(info, fmt), sink,
+                                      progress,
+                                      expected > 0 ? expected : -1);
+    err << "\n";
+    close(pipefd[1]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    std::error_code ec;
+    if (bytes && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        std::filesystem::exists(out_path) &&
+        std::filesystem::file_size(out_path, ec) > 0)
+        return out_path;
+    std::filesystem::remove(out_path, ec);
+    return "";
+#else
+    (void)info; (void)fmt; (void)path; (void)format; (void)deps;
+    (void)err;
     return "";
 #endif
 }
@@ -1311,6 +1563,20 @@ int process_video(const Value& info_in, const std::string& extractor,
     }
     err << "[download] Destination: " << path << "\n";
     if (!merging) {
+        if (opts.extract_audio) {
+            std::string want = lower(opts.audio_format);
+            if (!want.empty() && want != "best" &&
+                want != lower(fstr(fmt, "ext"))) {
+                // Convert while downloading; fall through to the
+                // plain path on any failure.
+                std::string converted = download_and_convert_audio(
+                    info, selected[0], path, want, deps, err);
+                if (!converted.empty()) {
+                    out << "[ExtractAudio] " << converted << "\n";
+                    return 0;
+                }
+            }
+        }
         std::string dl_error;
         auto bytes = download_format_to(info, selected[0], path, deps, err,
                                         &dl_error);
@@ -1537,6 +1803,43 @@ CliDeps make_default_cli_deps(
                                                       std::int64_t)>& progress) {
         return session->download_file(url, headers, path, progress);
     };
+    deps.download_file_sized = [session](
+                                   const std::string& url,
+                                   const std::map<std::string, std::string>&
+                                       headers,
+                                   const std::string& path,
+                                   const std::function<void(std::int64_t,
+                                                            std::int64_t)>&
+                                       progress,
+                                   std::int64_t expected_size) {
+        return session->download_file(url, headers, path, progress,
+                                      expected_size);
+    };
+    deps.download_stream = [session](
+                               const std::string& url,
+                               const std::map<std::string, std::string>&
+                                   headers,
+                               const std::function<bool(const char*, size_t)>&
+                                   sink,
+                               const std::function<void(std::int64_t,
+                                                        std::int64_t)>&
+                                   progress,
+                               std::int64_t expected_size) {
+        return session->download_stream(url, headers, sink, progress,
+                                        expected_size);
+    };
+    deps.fetch_latest_release = []() -> std::optional<std::string> {
+        HttpOptions o;
+        o.timeout_sec = 2;
+        o.connect_timeout_sec = 2;
+        o.retries = 1;
+        HttpSession check_session(o);
+        return check_session.get_bytes(
+            "https://api.github.com/repos/kubobeem/ytdlp.cpp/"
+            "releases/latest",
+            {{"Accept", "application/vnd.github+json"},
+             {"User-Agent", "ytdlp-cpp/" + cli_version()}});
+    };
     deps.get_bytes = [session](
                          const std::string& url,
                          const std::map<std::string, std::string>& headers) {
@@ -1614,6 +1917,7 @@ int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
         err << "ERROR: no URL given\n\n" << cli_help_text();
         return 2;
     }
+    maybe_warn_outdated(opts, deps, err);
     int rc = 0;
     for (const std::string& raw_url : opts.urls) {
         std::string url_error;

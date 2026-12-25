@@ -2,9 +2,26 @@
 // Fixture fetchers only; no real site is contacted.
 #include "cli.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <sstream>
+#include <thread>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <arpa/inet.h>
+#include <csignal>
+#include <netinet/in.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "http_fetcher.hpp"
 #include "test_common.hpp"
@@ -311,6 +328,181 @@ int main() {
         CHECK_EQ(rc, 1);
         CHECK(err.str().find("ERROR") != std::string::npos);
     }
+    // ---- parallel download plan / ordered assembly (speed) ----
+    {
+        // Small file: 512 KiB chunks (measured plan); workers
+        // clamp to the 7 chunks this file splits into.
+        auto small = parallel_download_plan(3449447);
+        CHECK_EQ(small.chunk_size, 512 << 10);
+        CHECK_EQ(small.parallel, 7);
+        // Larger / unknown: 1 MiB chunks, 8 workers.
+        auto big = parallel_download_plan(8390921);
+        CHECK_EQ(big.chunk_size, 1 << 20);
+        CHECK_EQ(big.parallel, 8);
+        auto unknown = parallel_download_plan(-1);
+        CHECK_EQ(unknown.chunk_size, 1 << 20);
+        CHECK_EQ(unknown.parallel, 8);
+        // Overrides win; workers never exceed the chunk count.
+        auto ov = parallel_download_plan(100000, 65536, 32);
+        CHECK_EQ(ov.chunk_size, 65536);
+        CHECK_EQ(ov.parallel, 2);
+        auto clamped = parallel_download_plan(1000, 1, 99);
+        CHECK(clamped.chunk_size >= (16 << 10));
+        CHECK(clamped.parallel <= 32);
+    }
+    {
+        // Out-of-order chunks are delivered strictly in order.
+        OrderedChunkAssembler a(4, 10);
+        CHECK(a.push(4, "EFGH").empty());
+        auto ready = a.push(0, "ABCD");
+        CHECK_EQ(ready.size(), 2u);
+        CHECK_EQ(ready[0], "ABCD");
+        CHECK_EQ(ready[1], "EFGH");
+        CHECK(!a.complete());
+        ready = a.push(8, "IJ");
+        CHECK_EQ(ready.size(), 1u);
+        CHECK(a.complete());
+        CHECK_EQ(a.delivered(), 10);
+        // Late total (learned from Content-Range).
+        OrderedChunkAssembler b(4, -1);
+        b.push(0, "ABCD");
+        CHECK(!b.complete());
+        b.set_total(4);
+        CHECK(b.complete());
+        // Duplicate/old chunks are dropped.
+        CHECK(b.push(0, "ABCD").empty());
+    }
+    {
+        // -x streams into ffmpeg while downloading: the fake
+        // stream feeds a real WAV, download_file must not run.
+        bool have_ffmpeg =
+            std::system("ffmpeg -version >/dev/null 2>&1") == 0;
+        if (have_ffmpeg) {
+            CliDeps deps = fixture_deps();
+            bool file_called = false;
+            bool stream_called = false;
+            deps.download_file = [&](const std::string&,
+                                     const std::map<std::string,
+                                                    std::string>&,
+                                     const std::string&,
+                                     const std::function<void(
+                                         std::int64_t, std::int64_t)>&) {
+                file_called = true;
+                return std::optional<std::int64_t>(0);
+            };
+            deps.download_stream = [&](
+                const std::string&,
+                const std::map<std::string, std::string>&,
+                const std::function<bool(const char*, size_t)>& sink,
+                const std::function<void(std::int64_t, std::int64_t)>&,
+                std::int64_t) -> std::optional<std::int64_t> {
+                stream_called = true;
+                // 0.25s of 44.1kHz stereo s16 silence as WAV.
+                std::string wav;
+                auto put32 = [&](std::uint32_t v) {
+                    for (int i = 0; i < 4; ++i)
+                        wav += static_cast<char>((v >> (8 * i)) & 0xff);
+                };
+                auto put16 = [&](std::uint16_t v) {
+                    wav += static_cast<char>(v & 0xff);
+                    wav += static_cast<char>((v >> 8) & 0xff);
+                };
+                std::uint32_t data = 44100 / 4 * 4;
+                wav += "RIFF"; put32(36 + data); wav += "WAVEfmt ";
+                put32(16); put16(1); put16(2); put32(44100);
+                put32(44100 * 4); put16(4); put16(16);
+                wav += "data"; put32(data);
+                wav.append(data, '\0');
+                // Feed in two pieces to exercise the sink.
+                if (!sink(wav.data(), wav.size() / 2)) return std::nullopt;
+                if (!sink(wav.data() + wav.size() / 2,
+                          wav.size() - wav.size() / 2))
+                    return std::nullopt;
+                return static_cast<std::int64_t>(wav.size());
+            };
+            std::string tmpl = (tmp / "stream-%(id)s.%(ext)s").string();
+            std::ostringstream out, err;
+            int rc = run_cli({"-x", "--audio-format", "mp3", "-o", tmpl,
+                              "https://example.com/video.mp4"},
+                             deps, out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(stream_called);
+            CHECK(!file_called);
+            bool found_mp3 = false;
+            for (const auto& e : fs::directory_iterator(tmp))
+                if (e.path().extension() == ".mp3" &&
+                    e.path().filename().string().rfind("stream-", 0) == 0)
+                    found_mp3 = fs::file_size(e.path()) > 0;
+            CHECK(found_mp3);
+        }
+    }
+
+    // ---- update check ----
+    {
+        CHECK_EQ(cli_version(), "0.1.1");
+        CHECK(compare_versions("0.1.1", "0.1.1") == 0);
+        CHECK(compare_versions("v0.1.1", "0.1.1") == 0);
+        CHECK(compare_versions("0.1.2", "0.1.1") > 0);
+        CHECK(compare_versions("0.2", "0.1.9") > 0);
+        CHECK(compare_versions("1.0", "0.9.9") > 0);
+        CHECK(compare_versions("0.1.0", "0.1.1") < 0);
+        CHECK(compare_versions("0.1.1-rc1", "0.1.1") == 0);
+        auto rel = parse_latest_release(
+            "{\"tag_name\":\"v0.2.0\",\"html_url\":"
+            "\"https://github.com/kubobeem/ytdlp.cpp/releases/tag/v0.2.0\"}");
+        CHECK(rel && rel->version == "0.2.0");
+        CHECK(rel && rel->url.find("v0.2.0") != std::string::npos);
+        CHECK(!parse_latest_release("{}"));
+        CHECK(!parse_latest_release("not json"));
+        auto r = parse_cli_args({"--no-update-check", "https://a.example/"});
+        CHECK(r.options && r.options->no_update_check);
+    }
+    {
+        // Warns once, then serves from the 24h cache; the flag and
+        // the env var both suppress the check entirely.
+        fs::path cache = tmp / "version-check";
+        setenv("YTDLP_CPP_VERSION_CHECK_CACHE", cache.string().c_str(), 1);
+        unsetenv("YTDLP_CPP_NO_UPDATE_CHECK");
+        int fetches = 0;
+        CliDeps deps = fixture_deps();
+        deps.fetch_latest_release = [&]() -> std::optional<std::string> {
+            ++fetches;
+            return std::string(
+                "{\"tag_name\":\"v9.9.9\",\"html_url\":"
+                "\"https://example.com/releases/v9.9.9\"}");
+        };
+        std::ostringstream out, err;
+        CHECK_EQ(run_cli({"-F", "https://example.com/video.mp4"}, deps,
+                         out, err),
+                 0);
+        CHECK_EQ(fetches, 1);
+        CHECK(err.str().find("outdated") != std::string::npos);
+        CHECK(err.str().find("9.9.9") != std::string::npos);
+        std::ostringstream out2, err2;
+        CHECK_EQ(run_cli({"-F", "https://example.com/video.mp4"}, deps,
+                         out2, err2),
+                 0);
+        CHECK_EQ(fetches, 1);  // cache hit, no second fetch
+        CHECK(err2.str().find("outdated") != std::string::npos);
+        fs::remove(cache);
+        std::ostringstream out3, err3;
+        CHECK_EQ(run_cli({"--no-update-check", "-F",
+                          "https://example.com/video.mp4"},
+                         deps, out3, err3),
+                 0);
+        CHECK_EQ(fetches, 1);
+        CHECK(err3.str().find("outdated") == std::string::npos);
+        setenv("YTDLP_CPP_NO_UPDATE_CHECK", "1", 1);
+        std::ostringstream out4, err4;
+        CHECK_EQ(run_cli({"-F", "https://example.com/video.mp4"}, deps,
+                         out4, err4),
+                 0);
+        CHECK_EQ(fetches, 1);
+        CHECK(err4.str().find("outdated") == std::string::npos);
+        unsetenv("YTDLP_CPP_NO_UPDATE_CHECK");
+        unsetenv("YTDLP_CPP_VERSION_CHECK_CACHE");
+    }
+
     // ---- cookies ----
     {
         auto r = parse_cli_args({"--cookies", "c.txt",
@@ -419,6 +611,214 @@ int main() {
         h = jar.get_cookie_header("http://example.com/");
         CHECK(!h || h->find("D=") == std::string::npos);
     }
+    // ---- hedging: slow chunk re-requested on a new connection ----
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Local Range server: the first request for one chunk
+        // stalls mid-body (throttled-connection simulation); a
+        // duplicate request for the same Range is fast. With
+        // hedging the download must finish well before the stall
+        // ends, byte-identical, with the Range asked twice.
+        struct HedgeServer {
+            std::string data;
+            std::atomic<bool> stop{false};
+            std::atomic<bool> delayed_once{false};
+            std::atomic<int> delay_ms{3000};
+            std::mutex mu;
+            std::map<std::int64_t, int> requests;  // range start -> count
+            int listen_fd = -1;
+            int port = 0;
+        };
+        auto srv = std::make_shared<HedgeServer>();
+        const std::int64_t total = 1 << 20;
+        const std::int64_t slow_offset = 512 << 10;
+        srv->data.resize(static_cast<size_t>(total));
+        for (std::int64_t i = 0; i < total; ++i)
+            srv->data[static_cast<size_t>(i)] =
+                static_cast<char>((i * 31 + 7) & 0xff);
+        srv->listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(srv->listen_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(::bind(srv->listen_fd,
+                     reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(::listen(srv->listen_fd, 32) == 0);
+        socklen_t alen = sizeof(addr);
+        ::getsockname(srv->listen_fd,
+                      reinterpret_cast<sockaddr*>(&addr), &alen);
+        srv->port = ntohs(addr.sin_port);
+        std::signal(SIGPIPE, SIG_IGN);
+        std::thread accept_thread([srv, slow_offset]() {
+            while (!srv->stop.load()) {
+                fd_set rf;
+                FD_ZERO(&rf);
+                FD_SET(srv->listen_fd, &rf);
+                timeval tv{0, 100000};
+                if (::select(srv->listen_fd + 1, &rf, nullptr, nullptr,
+                             &tv) <= 0)
+                    continue;
+                int fd = ::accept(srv->listen_fd, nullptr, nullptr);
+                if (fd < 0) continue;
+                std::thread([srv, fd, slow_offset]() {
+                    std::string req;
+                    char buf[4096];
+                    while (req.find("\r\n\r\n") == std::string::npos) {
+                        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                        if (n <= 0) { ::close(fd); return; }
+                        req.append(buf, static_cast<size_t>(n));
+                    }
+                    std::int64_t begin = 0;
+                    std::int64_t end =
+                        static_cast<std::int64_t>(srv->data.size()) - 1;
+                    bool has_range = false;
+                    size_t rp = req.find("bytes=");
+                    if (rp != std::string::npos) {
+                        has_range = true;
+                        begin = std::atoll(req.c_str() + rp + 6);
+                        size_t dash = req.find('-', rp);
+                        if (dash != std::string::npos)
+                            end = std::atoll(req.c_str() + dash + 1);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(srv->mu);
+                        srv->requests[begin]++;
+                    }
+                    if (end >= static_cast<std::int64_t>(srv->data.size()))
+                        end = static_cast<std::int64_t>(srv->data.size()) - 1;
+                    std::string body = srv->data.substr(
+                        static_cast<size_t>(begin),
+                        static_cast<size_t>(end - begin + 1));
+                    std::string head =
+                        std::string(has_range
+                                        ? "HTTP/1.1 206 Partial Content\r\n"
+                                        : "HTTP/1.1 200 OK\r\n") +
+                        "Content-Length: " + std::to_string(body.size()) +
+                        "\r\n";
+                    if (has_range)
+                        head += "Content-Range: bytes " +
+                                std::to_string(begin) + "-" +
+                                std::to_string(end) + "/" +
+                                std::to_string(srv->data.size()) + "\r\n";
+                    head += "Connection: close\r\n\r\n";
+                    auto send_all = [&](const std::string& s) {
+                        size_t sent = 0;
+                        while (sent < s.size()) {
+                            ssize_t n = ::send(fd, s.data() + sent,
+                                               s.size() - sent,
+                                               MSG_NOSIGNAL);
+                            if (n <= 0) return false;
+                            sent += static_cast<size_t>(n);
+                        }
+                        return true;
+                    };
+                    bool stall = begin == slow_offset &&
+                                 !srv->delayed_once.exchange(true);
+                    if (stall) {
+                        // Headers + a trickle, then stall: the
+                        // throttled-connection shape.
+                        send_all(head + body.substr(0, 1024));
+                        std::this_thread::sleep_for(
+                            std::chrono::milliseconds(
+                                srv->delay_ms.load()));
+                        send_all(body.substr(1024));
+                    } else {
+                        send_all(head + body);
+                    }
+                    ::close(fd);
+                }).detach();
+            }
+        });
+        std::string url = "http://127.0.0.1:" +
+                          std::to_string(srv->port) + "/file.bin";
+        setenv("YTDLP_CPP_CHUNK_SIZE", "262144", 1);
+        setenv("YTDLP_CPP_PARALLEL", "4", 1);
+        setenv("YTDLP_CPP_HEDGE_MS", "300", 1);
+        auto count_slow = [&]() {
+            std::lock_guard<std::mutex> lock(srv->mu);
+            auto it = srv->requests.find(slow_offset);
+            return it == srv->requests.end() ? 0 : it->second;
+        };
+        auto reset_server = [&]() {
+            std::lock_guard<std::mutex> lock(srv->mu);
+            srv->requests.clear();
+            srv->delayed_once = false;
+        };
+        // File mode.
+        {
+            reset_server();
+            std::int64_t last_progress = -1;
+            bool progress_ok = true;
+            auto t0 = std::chrono::steady_clock::now();
+            HttpSession session;
+            auto bytes = session.download_file(
+                url, {}, (tmp / "hedge.bin").string(),
+                [&](std::int64_t done, std::int64_t tot) {
+                    if (done < last_progress || done > total ||
+                        tot != total)
+                        progress_ok = false;
+                    last_progress = done;
+                },
+                total);
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(bytes && *bytes == total);
+            CHECK_EQ(read_file((tmp / "hedge.bin").string()), srv->data);
+            CHECK(count_slow() >= 2);   // duplicate Range was asked
+            CHECK(secs < 2.5);          // did not wait out the 3s stall
+            CHECK(progress_ok);         // no double counting
+            CHECK_EQ(last_progress, total);
+        }
+        // Stream mode (OrderedChunkAssembler path).
+        {
+            reset_server();
+            std::string got;
+            auto t0 = std::chrono::steady_clock::now();
+            HttpSession session;
+            auto bytes = session.download_stream(
+                url, {},
+                [&](const char* d, size_t n) {
+                    got.append(d, n);
+                    return true;
+                },
+                nullptr, total);
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(bytes && *bytes == total);
+            CHECK_EQ(got, srv->data);
+            CHECK(count_slow() >= 2);
+            CHECK(secs < 2.5);
+        }
+        // Hedging off: no duplicate, waits out the (short) stall.
+        {
+            reset_server();
+            srv->delay_ms = 1000;
+            setenv("YTDLP_CPP_HEDGE_MS", "0", 1);
+            auto t0 = std::chrono::steady_clock::now();
+            HttpSession session;
+            auto bytes = session.download_file(
+                url, {}, (tmp / "hedge-off.bin").string(), nullptr, total);
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(bytes && *bytes == total);
+            CHECK_EQ(read_file((tmp / "hedge-off.bin").string()),
+                     srv->data);
+            CHECK_EQ(count_slow(), 1);
+            CHECK(secs >= 0.9);
+        }
+        unsetenv("YTDLP_CPP_CHUNK_SIZE");
+        unsetenv("YTDLP_CPP_PARALLEL");
+        unsetenv("YTDLP_CPP_HEDGE_MS");
+        srv->stop = true;
+        accept_thread.join();
+        ::close(srv->listen_fd);
+    }
+#endif
+
     fs::remove_all(tmp);
     return test_finish("cli");
 }

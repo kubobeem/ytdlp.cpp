@@ -38,6 +38,14 @@ command when libcurl is absent).
 ./build/ytdlp-cpp -o '%(title)s [%(id)s].%(ext)s' URL
 ```
 
+## Update check
+
+Once a day at most, the CLI asks the GitHub Releases API whether a newer
+version exists and prints a warning to stderr if so (result cached in
+`~/.cache/ytdlp-cpp/version-check`; failures are silent). Disable it with
+`--no-update-check` or `YTDLP_CPP_NO_UPDATE_CHECK=1`. `--version` prints
+the embedded version.
+
 ## Status
 
 - 1,769 extractors registered (nearly every upstream class)
@@ -57,26 +65,31 @@ Unlicense, same as yt-dlp itself. Upstream: https://github.com/yt-dlp/yt-dlp
 
 ## Benchmark
 
-`ytdlp-cpp -F` vs `yt-dlp -F` on the same YouTube video (median of 3):
+Same YouTube video, extraction included, Release build (`-O3` + LTO),
+interleaved runs on 2026-12-25 (median of 9 runs for ytdlp.cpp,
+6 for yt-dlp; version-check cache warm):
 
 | | ytdlp.cpp | yt-dlp |
 |---|---|---|
-| `-F` (format list) | 1.12s | 3.89s |
-| `--help` (startup) | 0.01s | 0.59s |
+| `-F` (format list) | 0.46s | 2.38s |
+| `--help` (startup) | 0.00s | 0.20s |
+| mp4 (`-f 134+140`, merged) | 9.5s | 15.4s |
+| m4a (`-f 140`) | 2.7s | 5.7s |
+| mp3 (`-x --audio-format mp3`) | 8.7s | 8.4s |
+| wav (`-x --audio-format wav`) | 7.2s | 5.0s |
 
-Measured with an -O0 build, so a Release build should be faster still.
-Past this point the bottleneck is the network either way.
+The m4a row was re-measured after adding chunk hedging (below):
+median of 6 interleaved runs, 2.65s (best 2.31s, worst 5.86s),
+against 7.47s median with hedging disabled in the same sweep.
+The other download rows predate hedging and are due a re-run.
 
-Downloads of the same video, extraction included (median of 3, -O0 build;
-parallel Range chunks):
-
-| | ytdlp.cpp | yt-dlp |
-|---|---|---|
-| mp4 (`-f 134+140`, merged) | 8.2s | 13.1s |
-| m4a (`-f 140`) | 4.3s | 5.9s |
-| mp3 (`-x --audio-format mp3`) | 7.4s | 7.6s |
-| wav (`-x --audio-format wav`) | 4.8s | 5.9s |
-
-googlevideo throttles per connection, so absolute numbers move around
-with the network; the parallel downloader mainly removes the
-single-connection ceiling.
+Download times are bimodal: googlevideo throttles individual
+connections at random, so a run either lands near the best case
+(mp4 5.8s, m4a 2.5s, mp3 3.6s, wav 2.4s in these runs) or waits on
+one throttled chunk. The downloader therefore hedges slow chunks:
+once every chunk is claimed, a chunk still running after ~0.7s is
+re-requested on a fresh connection and the first finisher wins
+(`YTDLP_CPP_HEDGE_MS=0` disables it). That cuts most of the
+throttled tail, but a run where every connection is throttled
+still lands near the old slow mode; absolute numbers move with
+the network and with how much you have downloaded recently.
