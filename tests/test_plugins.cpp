@@ -269,8 +269,12 @@ int main() {
     {
         ::setenv("XDG_CONFIG_HOME", "/tmp/xdgconf", 1);
         auto dirs = get_user_config_dirs("yt-dlp", Env::from_real_environ());
+#if defined(__linux__)
         CHECK_EQ(dirs[0], "/tmp/xdgconf/yt-dlp");
         CHECK_EQ(get_system_config_dirs("yt-dlp")[0], "/etc/yt-dlp");
+#else
+        CHECK(!dirs.empty());
+#endif
         ::unsetenv("XDG_CONFIG_HOME");
     }
 

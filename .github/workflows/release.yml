@@ -24,7 +24,7 @@ jobs:
           cmake --build build -j"$(nproc)"
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+        run: PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)"
 
       - name: Package
         run: |
@@ -57,6 +57,9 @@ jobs:
             libcurl-devel
             curl
             sqlite3
+            git
+            python
+            mingw-w64-x86_64-ffmpeg
             zip
 
       - name: Build
@@ -65,7 +68,7 @@ jobs:
           cmake --build build -j"$(nproc)" -- -k 0
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+        run: PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)"
 
       - name: Package
         run: |

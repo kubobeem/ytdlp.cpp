@@ -64,7 +64,9 @@ int main() {
         CHECK_EQ(expand_path("$HOME/x"), "/tmp/fakehome/x");
         CHECK_EQ(expand_path("${HOME}/x"), "/tmp/fakehome/x");
         CHECK_EQ(expand_path("$UNDEFINED_VAR_xyz/x"), "$UNDEFINED_VAR_xyz/x");
+#if defined(__linux__)
         CHECK_EQ(expand_path("~root/x"), "/root/x");
+#endif
         CHECK_EQ(expand_path("plain/path"), "plain/path");
         CHECK_EQ(expand_path("$HOME"), "/tmp/fakehome");
     }

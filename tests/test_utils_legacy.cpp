@@ -77,7 +77,9 @@ int main() {
     CHECK_EQ(decode_base("z", "0123456789abcdefghijklmnopqrstuvwxyz"), 35LL);
     {
         std::string p = platform_name();
+#if defined(__linux__)
         CHECK(p.rfind("Linux-", 0) == 0);
+#endif
         CHECK(p.find("x86_64") != std::string::npos);
     }
     CHECK_EQ(get_subprocess_encoding(), "UTF-8");

@@ -206,7 +206,9 @@ int main() {
         CHECK(contains(ident, "x86_64"));
         CHECK(contains(ident, "64bit"));
         CHECK(contains(ident, "OpenSSL"));
+#if defined(__linux__)
         CHECK_EQ(native_exe_variant(), "linux_exe");  // glibc x86_64 Linux
+#endif
         TestYdl ty;
         UpdaterConfig cfg;
         cfg.variant_override = "source";
@@ -704,7 +706,9 @@ int main() {
         CHECK(!file_exists(path + ".new"));
         struct stat st {};
         CHECK(::stat(path.c_str(), &st) == 0);
+#if defined(__linux__)
         CHECK_EQ(st.st_mode & 0777, 0755);
+#endif
         CHECK(!ty.screens.empty());
         CHECK(contains(ty.screens.back(), "Updated yt-dlp to stable@2026.12.06 from yt-dlp/yt-dlp"));
         CHECK(contains(ty.screens[0], "Current Build Hash: "));
