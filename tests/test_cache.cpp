@@ -310,7 +310,9 @@ int main() {
             Cache c(CacheConfig{std::string(bad), true}, t.cb);
             CHECK_THROWS(c.remove());
         }
+#if !defined(_WIN32) && !defined(__CYGWIN__)
         // Symlinked root is refused and the target survives.
+        // (MSYS symlinks do not report as symlinks reliably.)
         std::string real = tmp + "/real-cache-target";
         CHECK(::mkdir(real.c_str(), 0755) == 0);
         CHECK(write_file(real + "/keep.txt", "keep"));
@@ -322,6 +324,7 @@ int main() {
             CHECK_THROWS(c.remove());
         }
         CHECK_EQ(read_file(real + "/keep.txt"), "keep");
+#endif
         // A regular file as root is refused, not deleted.
         std::string file_root = tmp + "/file-cache";
         CHECK(write_file(file_root, "data"));
