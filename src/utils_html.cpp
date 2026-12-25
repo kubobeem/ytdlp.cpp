@@ -1,5 +1,6 @@
 // HTML helpers from yt_dlp/utils/_utils.py.
 #include "utils_html.hpp"
+#include <algorithm>
 #include <cctype>
 #include <regex>
 #include <sstream>

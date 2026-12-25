@@ -3,6 +3,7 @@
 // own behaviour.  All ffmpeg/ffprobe execution goes through a fake
 // ProcessRunner; no real ffmpeg binary is ever invoked.
 #include "test_common.hpp"
+#include <algorithm>
 
 #include <filesystem>
 #include <fstream>

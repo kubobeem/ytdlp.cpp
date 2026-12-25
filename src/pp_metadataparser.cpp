@@ -1,5 +1,6 @@
 // Port of yt_dlp/postprocessor/metadataparser.py. See the header.
 #include "pp_metadataparser.hpp"
+#include <algorithm>
 
 #include <cctype>
 #include <exception>

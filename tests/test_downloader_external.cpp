@@ -3,6 +3,7 @@
 // + the module's own behaviour.  All external processes go through a
 // fake ProcessRunner; no real binary is ever invoked.
 #include "test_common.hpp"
+#include <algorithm>
 
 #include <filesystem>
 #include <fstream>
