@@ -352,7 +352,10 @@ int main() {
             CHECK(!cookie_file.empty());
             CHECK(fs::exists(cookie_file));
             auto perms = fs::status(cookie_file).permissions();
+#if !defined(_WIN32) && !defined(__CYGWIN__)
+            // POSIX mode bits; Windows/MSYS ACLs do not map to 0600.
             CHECK((perms & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none);
+#endif
             CHECK((perms & fs::perms::owner_read) != fs::perms::none);
             CHECK(read_file(cookie_file).find("session") != std::string::npos);
             CHECK_EQ(fd.write_cookies(), cookie_file);  // no second leak
