@@ -2,6 +2,7 @@
 #include "cookies.hpp"
 #include "test_common.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -657,6 +658,7 @@ static void test_sqlite_extraction() {
     }
 
     // --- browser dirs / cookie db discovery ---
+    std::fprintf(stderr, "stage: browser dirs / cookie db discovery\n"); std::fflush(stderr);
     {
         auto dirs = firefox_browser_dirs();
 #if defined(__linux__)
@@ -684,6 +686,7 @@ static void test_sqlite_extraction() {
     }
 
     // --- Firefox: plain DB (schema 15, seconds) ---
+    std::fprintf(stderr, "stage: Firefox: plain DB (schema 15, seconds)\n"); std::fflush(stderr);
     {
         YoutubeDLCookieJar jar = extract_firefox_cookies(ff_plain, std::nullopt, log);
         CHECK_EQ(jar.size(), 3u);
@@ -705,6 +708,7 @@ static void test_sqlite_extraction() {
         CHECK(!noexp->expires.has_value());
     }
     // --- Firefox: schema 16 ms expiry ---
+    std::fprintf(stderr, "stage: Firefox: schema 16 ms expiry\n"); std::fflush(stderr);
     {
         YoutubeDLCookieJar jar = extract_firefox_cookies(ff_ms, std::nullopt, log);
         CHECK_EQ(jar.size(), 1u);
@@ -712,12 +716,14 @@ static void test_sqlite_extraction() {
                  std::optional<int64_t>(1893456000LL));
     }
     // --- Firefox: schema 99 warns but still extracts ---
+    std::fprintf(stderr, "stage: Firefox: schema 99 warns but still extracts\n"); std::fflush(stderr);
     {
         YoutubeDLCookieJar jar = extract_firefox_cookies(ff_v99, std::nullopt, log);
         CHECK_EQ(jar.size(), 1u);
         CHECK_EQ(find_cookie(jar, "future")->value, std::optional<std::string>("f1"));
     }
     // --- Firefox: containers ---
+    std::fprintf(stderr, "stage: Firefox: containers\n"); std::fflush(stderr);
     {
         YoutubeDLCookieJar all = extract_firefox_cookies(ff_containers, std::nullopt, log);
         CHECK_EQ(all.size(), 4u);
@@ -744,6 +750,7 @@ static void test_sqlite_extraction() {
     CHECK_THROWS(extract_firefox_cookies("/nonexistent-dir-xyz", std::nullopt, log));
 
     // --- process_chrome_cookie directly ---
+    std::fprintf(stderr, "stage: process_chrome_cookie directly\n"); std::fflush(stderr);
     {
         LinuxKeyringPasswordProvider empty_pw =
             [](const std::string&, const std::string&) {
@@ -774,6 +781,7 @@ static void test_sqlite_extraction() {
     }
 
     // --- Chrome: default DB (meta 1, is_secure) ---
+    std::fprintf(stderr, "stage: Chrome: default DB (meta 1, is_secure)\n"); std::fflush(stderr);
     {
         LinuxKeyringPasswordProvider empty_pw =
             [](const std::string&, const std::string&) {
@@ -795,6 +803,7 @@ static void test_sqlite_extraction() {
         CHECK(!sess->expires.has_value());
     }
     // --- Chrome: meta 24 (hash prefix) ---
+    std::fprintf(stderr, "stage: Chrome: meta 24 (hash prefix)\n"); std::fflush(stderr);
     {
         LinuxKeyringPasswordProvider empty_pw =
             [](const std::string&, const std::string&) {
@@ -806,6 +815,7 @@ static void test_sqlite_extraction() {
         CHECK_EQ(find_cookie(jar, "de")->value, std::optional<std::string>("DE"));
     }
     // --- Chrome: legacy 'secure' column ---
+    std::fprintf(stderr, "stage: Chrome: legacy 'secure' column\n"); std::fflush(stderr);
     {
         YoutubeDLCookieJar jar =
             extract_chrome_cookies("chrome", chrome_secure, std::nullopt, log);
@@ -816,6 +826,7 @@ static void test_sqlite_extraction() {
     CHECK_THROWS(extract_chrome_cookies("chrome", "/nonexistent-dir-xyz", std::nullopt, log));
 
     // --- dispatch: extract_cookies_from_browser ---
+    std::fprintf(stderr, "stage: dispatch: extract_cookies_from_browser\n"); std::fflush(stderr);
     {
         YoutubeDLCookieJar jar =
             extract_cookies_from_browser("firefox", ff_plain, log);
