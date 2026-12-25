@@ -109,6 +109,16 @@ int main() {
         CHECK_EQ(r.options->format_spec, "137");
         CHECK_EQ(r.options->output_template, "out.mp4");
     }
+    {
+        auto r = parse_cli_args({"-x", "--audio-format", "mp3",
+                                 "https://a.example/"});
+        CHECK(r.options && r.options->extract_audio &&
+              r.options->audio_format == "mp3");
+        auto r2 = parse_cli_args({"--audio-format=wav",
+                                  "https://a.example/"});
+        CHECK(r2.options && r2.options->extract_audio &&
+              r2.options->audio_format == "wav");
+    }
     CHECK(!parse_cli_args({"--nope", "https://a.example/"}).options);
     CHECK(!parse_cli_args({"-Z", "https://a.example/"}).options);
     CHECK(!parse_cli_args({"-f"}).options);

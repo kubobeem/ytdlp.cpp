@@ -12,6 +12,8 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <thread>
 #include <utility>
 
 #include <openssl/evp.h>
@@ -128,6 +130,8 @@ std::string cli_help_text() {
         "                          (chrome, chromium, firefox, brave,\n"
         "                          edge, opera, vivaldi, whale, safari)\n"
         "      --force-overwrites  Re-download even if the file exists\n"
+        "  -x, --extract-audio     Extract audio (needs ffmpeg)\n"
+        "      --audio-format FMT  mp3, wav, m4a, opus, flac, best\n"
         "  -h, --help              Show this help\n"
         "      --version           Show version\n"
         "\n"
@@ -169,9 +173,11 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             else if (name == "--simulate") o.simulate = true;
             else if (name == "--get-url") o.get_url = true;
             else if (name == "--force-overwrites") o.force_overwrites = true;
+            else if (name == "--extract-audio") o.extract_audio = true;
             else if (name == "--format" || name == "--output" ||
                      name == "--user-agent" || name == "--cookies" ||
-                     name == "--cookies-from-browser") {
+                     name == "--cookies-from-browser" ||
+                     name == "--audio-format") {
                 auto v = take_value(name, inline_val);
                 if (!v) return {std::nullopt, "option " + name + " requires a value"};
                 if (name == "--format") o.format_spec = *v;
@@ -179,6 +185,10 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                 else if (name == "--cookies") o.cookies_file = *v;
                 else if (name == "--cookies-from-browser")
                     o.cookies_from_browser = *v;
+                else if (name == "--audio-format") {
+                    o.audio_format = *v;
+                    o.extract_audio = true;
+                }
                 else o.user_agent = *v;
             } else {
                 return {std::nullopt, "unknown option: " + name};
@@ -194,6 +204,7 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             else if (c == 'j') o.dump_json = true;
             else if (c == 's') o.simulate = true;
             else if (c == 'g') o.get_url = true;
+            else if (c == 'x') o.extract_audio = true;
             else if (c == 'f' || c == 'o') {
                 std::string inline_val = a.substr(j + 1);
                 auto v = take_value(std::string("-") + c, inline_val);
@@ -1127,6 +1138,58 @@ bool mux_with_ffmpeg(const std::string& video_path,
 #endif
 }
 
+
+// Convert a downloaded file to an audio format with ffmpeg.
+// Returns the output path, or empty on failure.
+std::string convert_audio_with_ffmpeg(const std::string& in_path,
+                                      const std::string& format) {
+#if defined(__unix__) || defined(__APPLE__)
+    std::string out_path = in_path;
+    size_t dot = out_path.rfind('.');
+    size_t slash = out_path.rfind('/');
+    if (dot != std::string::npos &&
+        (slash == std::string::npos || dot > slash))
+        out_path = out_path.substr(0, dot);
+    out_path += "." + format;
+    if (out_path == in_path) return out_path;
+    std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
+                                     "-i", in_path, "-vn"};
+    if (format == "mp3") {
+        args.insert(args.end(), {"-codec:a", "libmp3lame", "-q:a", "5"});
+    } else if (format == "wav") {
+        args.insert(args.end(), {"-codec:a", "pcm_s16le"});
+    } else if (format == "m4a") {
+        args.insert(args.end(), {"-codec:a", "aac", "-b:a", "192k"});
+    } else if (format == "opus") {
+        args.insert(args.end(), {"-codec:a", "libopus", "-b:a", "160k"});
+    } else if (format == "flac") {
+        args.insert(args.end(), {"-codec:a", "flac"});
+    }
+    args.push_back(out_path);
+    pid_t pid = fork();
+    if (pid < 0) return "";
+    if (pid == 0) {
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        execvp("ffmpeg", argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    std::error_code ec;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        std::filesystem::exists(out_path) &&
+        std::filesystem::file_size(out_path, ec) > 0)
+        return out_path;
+    std::filesystem::remove(out_path, ec);
+    return "";
+#else
+    (void)in_path; (void)format;
+    return "";
+#endif
+}
+
 int process_video(const Value& info_in, const std::string& extractor,
                   const CliOptions& opts, const CliDeps& deps,
                   std::ostream& out, std::ostream& err) {
@@ -1206,6 +1269,8 @@ int process_video(const Value& info_in, const std::string& extractor,
         out << "\n";
         return 0;
     }
+    if (opts.extract_audio && selected.size() > 1)
+        selected = {selected[1]};  // audio part only
     // Output path (ext adjusted for HLS concatenation / merging).
     Value fmt = selected[0];
     bool merging = selected.size() > 1;
@@ -1228,6 +1293,20 @@ int process_video(const Value& info_in, const std::string& extractor,
     if (std::filesystem::exists(fpath) && !opts.force_overwrites) {
         out << "[download] " << path
             << " has already been downloaded (use --force-overwrites)\n";
+        if (opts.extract_audio) {
+            std::string want = lower(opts.audio_format);
+            if (!want.empty() && want != "best" &&
+                want != lower(fstr(fmt, "ext"))) {
+                std::string converted =
+                    convert_audio_with_ffmpeg(path, want);
+                if (converted.empty()) {
+                    err << "ERROR: audio conversion failed "
+                           "(is ffmpeg installed?)\n";
+                    return 1;
+                }
+                out << "[ExtractAudio] " << converted << "\n";
+            }
+        }
         return 0;
     }
     err << "[download] Destination: " << path << "\n";
@@ -1242,6 +1321,22 @@ int process_video(const Value& info_in, const std::string& extractor,
         }
         out << "[download] 100% of " << human_bytes(static_cast<double>(*bytes))
             << " in " << path << "\n";
+        if (opts.extract_audio) {
+            std::string want = lower(opts.audio_format);
+            if (!want.empty() && want != "best" &&
+                want != lower(fstr(fmt, "ext"))) {
+                err << "[ExtractAudio] Destination: " << want << "\n";
+                std::string converted =
+                    convert_audio_with_ffmpeg(path, want);
+                if (converted.empty()) {
+                    err << "ERROR: audio conversion failed "
+                           "(is ffmpeg installed?)\n";
+                    return 1;
+                }
+                std::filesystem::remove(fpath, ec);
+                out << "[ExtractAudio] " << converted << "\n";
+            }
+        }
         return 0;
     }
     // Merge: download both parts, mux with ffmpeg.
@@ -1253,12 +1348,23 @@ int process_video(const Value& info_in, const std::string& extractor,
     };
     std::string video_part = path + ".part-video." + part_ext(selected[0]);
     std::string audio_part = path + ".part-audio." + part_ext(selected[1]);
-    std::string dl_error;
-    auto vbytes = download_format_to(info, selected[0], video_part, deps, err,
-                                     &dl_error);
-    auto abytes = vbytes ? download_format_to(info, selected[1], audio_part,
-                                              deps, err, &dl_error)
-                         : std::nullopt;
+    std::string dl_error, dl_error2;
+    std::optional<std::int64_t> vbytes, abytes;
+    {
+        std::ostringstream err_v, err_a;
+        std::thread tv([&] {
+            vbytes = download_format_to(info, selected[0], video_part, deps,
+                                        err_v, &dl_error);
+        });
+        std::thread ta([&] {
+            abytes = download_format_to(info, selected[1], audio_part, deps,
+                                        err_a, &dl_error2);
+        });
+        tv.join();
+        ta.join();
+        err << err_v.str() << err_a.str();
+        if (dl_error.empty()) dl_error = dl_error2;
+    }
     if (!vbytes || !abytes) {
         std::filesystem::remove(video_part, ec);
         std::filesystem::remove(audio_part, ec);

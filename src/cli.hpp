@@ -49,6 +49,8 @@ struct CliOptions {
     bool simulate = false;
     bool get_url = false;
     bool force_overwrites = false;
+    bool extract_audio = false;  // -x
+    std::string audio_format;    // --audio-format (mp3/wav/...; empty=best)
     bool help = false;
     bool version = false;
     std::string format_spec;  // empty = best

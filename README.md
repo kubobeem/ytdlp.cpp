@@ -66,3 +66,17 @@ Unlicense, same as yt-dlp itself. Upstream: https://github.com/yt-dlp/yt-dlp
 
 Measured with an -O0 build, so a Release build should be faster still.
 Past this point the bottleneck is the network either way.
+
+Downloads of the same video, extraction included (median of 3, -O0 build;
+parallel Range chunks):
+
+| | ytdlp.cpp | yt-dlp |
+|---|---|---|
+| mp4 (`-f 134+140`, merged) | 8.2s | 13.1s |
+| m4a (`-f 140`) | 4.3s | 5.9s |
+| mp3 (`-x --audio-format mp3`) | 7.4s | 7.6s |
+| wav (`-x --audio-format wav`) | 4.8s | 5.9s |
+
+googlevideo throttles per connection, so absolute numbers move around
+with the network; the parallel downloader mainly removes the
+single-connection ceiling.

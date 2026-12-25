@@ -3,6 +3,7 @@
 #include "http_fetcher.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -178,6 +179,7 @@ struct CurlApi {
     void* handle = nullptr;
     void* (*easy_init)() = nullptr;
     void (*easy_cleanup)(void*) = nullptr;
+    void (*easy_reset)(void*) = nullptr;
     int (*easy_setopt)(void*, int, ...) = nullptr;
     int (*easy_perform)(void*) = nullptr;
     int (*easy_getinfo)(void*, int, ...) = nullptr;
@@ -205,6 +207,7 @@ const CurlApi* load_curl() {
         auto sym = [&](const char* n) { return dlsym(a.handle, n); };
         a.easy_init = reinterpret_cast<decltype(a.easy_init)>(sym("curl_easy_init"));
         a.easy_cleanup = reinterpret_cast<decltype(a.easy_cleanup)>(sym("curl_easy_cleanup"));
+        a.easy_reset = reinterpret_cast<decltype(a.easy_reset)>(sym("curl_easy_reset"));
         a.easy_setopt = reinterpret_cast<decltype(a.easy_setopt)>(sym("curl_easy_setopt"));
         a.easy_perform = reinterpret_cast<decltype(a.easy_perform)>(sym("curl_easy_perform"));
         a.easy_getinfo = reinterpret_cast<decltype(a.easy_getinfo)>(sym("curl_easy_getinfo"));
@@ -241,6 +244,8 @@ constexpr int kOptNoSignal = 172;
 constexpr int kOptNoProgress = 43;
 constexpr int kOptXferInfoFunction = 20219;
 constexpr int kOptXferInfoData = 10057;
+constexpr int kOptBufferSize = 98;
+constexpr int kOptTcpNoDelay = 121;
 constexpr int kInfoResponseCode = 0x200002;   // CURLINFO_RESPONSE_CODE
 constexpr int kInfoEffectiveUrl = 0x100001;   // CURLINFO_EFFECTIVE_URL
 
@@ -287,12 +292,17 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
                                       const HttpOptions& opts,
                                       std::FILE* file_out,
                                       const DownloadProgress& progress) {
-    void* curl = api.easy_init();
+    // Reuse one easy handle per thread: keeps the connection (and
+    // TLS session) alive across chunks/requests to the same host.
+    thread_local void* tls_curl = nullptr;
+    if (!tls_curl) tls_curl = api.easy_init();
+    void* curl = tls_curl;
     if (!curl) return std::nullopt;
+    if (api.easy_reset) api.easy_reset(curl);
     struct Guard {
-        const CurlApi& api; void* curl; void* slist = nullptr;
-        ~Guard() { if (slist) api.slist_free_all(slist); api.easy_cleanup(curl); }
-    } guard{api, curl};
+        const CurlApi& api; void* slist = nullptr;
+        ~Guard() { if (slist) api.slist_free_all(slist); }
+    } guard{api};
 
     RawResponse resp;
     FileSink sink{file_out, false};
@@ -302,7 +312,10 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     api.easy_setopt(curl, kOptFollowLocation, 0L);  // manual: per-hop cookies
     api.easy_setopt(curl, kOptMaxRedirs, opts.max_redirects);
     api.easy_setopt(curl, kOptNoSignal, 1L);
-    api.easy_setopt(curl, kOptAcceptEncoding, "");  // all supported
+    api.easy_setopt(curl, kOptAcceptEncoding,
+                    file_out ? "identity" : "");  // media: no gzip
+    api.easy_setopt(curl, kOptBufferSize, 262144L);
+    api.easy_setopt(curl, kOptTcpNoDelay, 1L);
     if (opts.timeout_sec > 0) api.easy_setopt(curl, kOptTimeout, opts.timeout_sec);
     else {  // long download: abort when stalled, not on a fixed cap
         api.easy_setopt(curl, kOptLowSpeedLimit, 1024L);
@@ -499,6 +512,10 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
 }
 #endif  // YTDLP_POSIX
 
+// Set while fetching a Range chunk into a pre-sized file: redirect
+// handling must not truncate the file (sibling chunks live there).
+thread_local bool tls_chunk_download = false;
+
 bool http_debug() {
     static bool on = std::getenv("YTDLP_CPP_HTTP_DEBUG") != nullptr;
     return on;
@@ -549,13 +566,29 @@ std::optional<RawResponse> raw_fetch_redirects(
         // Discard the redirect body already written to the file.
         if (file_out && file_start >= 0) {
             std::fflush(file_out);
-            if (ftruncate(fileno(file_out), file_start) != 0) return std::nullopt;
+            // Only truncate at offset 0: parallel chunk downloads
+            // write at nonzero offsets into a pre-sized file, and
+            // truncating there would destroy sibling chunks. The
+            // next hop overwrites the redirect body in place.
+            if (file_start == 0 && !tls_chunk_download &&
+                ftruncate(fileno(file_out), 0) != 0)
+                return std::nullopt;
             std::fseek(file_out, file_start, SEEK_SET);
         } else if (!file_path.empty()) {
             if (std::FILE* fp = std::fopen(file_path.c_str(), "wb"))
                 std::fclose(fp);
         }
         auto base = cur.base_headers;
+        // Headers added after prepare() (e.g. Range for chunked
+        // downloads) live only in cur.headers; carry them across the
+        // redirect or googlevideo answers 200 with the whole file
+        // and throttles it. Cookie/UA are recomputed per hop.
+        for (const auto& [k, v] : cur.headers) {
+            std::string lk = lower(k);
+            if (lk != "cookie" && lk != "user-agent" &&
+                lk != "accept-language")
+                base[k] = v;
+        }
         std::optional<std::string> data = cur.data;
         if (resp->status == 303 ||
             ((resp->status == 301 || resp->status == 302) && data)) {
@@ -790,66 +823,160 @@ std::optional<std::int64_t> HttpSession::download_file(
             has_range |= lower(k) == "range";
         }
         if (chunk > 0 && !has_range) {
-            std::int64_t offset = 0, total = -1;
-            bool done = false, failed = false;
-            while (!done && !failed) {
-                bool chunk_ok = false;
-                for (int attempt = 0; attempt < 3 && !chunk_ok; ++attempt) {
-                    if (attempt > 0) {
-                        std::fflush(fp);
-                        if (ftruncate(fileno(fp), offset) != 0) break;
-                        std::fseek(fp, static_cast<long>(offset), SEEK_SET);
+            // Parallel Range download: googlevideo throttles each
+            // connection (~0.5 MiB/s measured), so fetch 1 MiB
+            // chunks on several connections at once. The first
+            // chunk probes total size via Content-Range; a 200
+            // answer means Range was ignored and the whole file
+            // already arrived. YTDLP_CPP_PARALLEL overrides the
+            // worker count (default 8, 1 = sequential).
+            int parallel = 8;
+            if (const char* env = std::getenv("YTDLP_CPP_PARALLEL"))
+                parallel = std::atoi(env);
+            if (parallel < 1) parallel = 1;
+            if (parallel > 32) parallel = 32;
+            std::atomic<std::int64_t> downloaded{0};
+            std::mutex progress_mu;
+            auto report = [&](std::int64_t total) {
+                if (!progress) return;
+                std::lock_guard<std::mutex> lock(progress_mu);
+                progress(downloaded.load(), total);
+            };
+            struct ChunkResult {
+                bool ok = false;
+                long status = 0;
+                std::int64_t written = 0;
+                std::int64_t total = -1;
+            };
+            auto fetch_chunk = [&](std::int64_t offset, std::int64_t size,
+                                   std::FILE* cfp) -> ChunkResult {
+                ChunkResult r;
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    if (attempt > 0)
                         std::this_thread::sleep_for(
-                            std::chrono::seconds(attempt));
-                    }
+                            std::chrono::milliseconds(300 * attempt));
+                    std::fflush(cfp);
+                    std::fseek(cfp, static_cast<long>(offset), SEEK_SET);
                     PreparedRequest pc = p;
                     pc.headers["Range"] =
                         "bytes=" + std::to_string(offset) + "-" +
-                        std::to_string(offset + chunk - 1);
+                        std::to_string(offset + size - 1);
+                    pc.base_headers["Range"] = pc.headers["Range"];
+                    std::int64_t seen = 0;
                     DownloadProgress wrapped;
                     if (progress) {
-                        wrapped = [progress, offset, &total](
-                                      std::int64_t now, std::int64_t) {
-                            progress(offset + now, total);
+                        wrapped = [&](std::int64_t now, std::int64_t) {
+                            if (now > seen) {
+                                downloaded += now - seen;
+                                seen = now;
+                                report(r.total);
+                            }
                         };
                     }
-                    resp = raw_fetch(pc, o, fp, path, wrapped, impl_->jar.get());
-                    std::fflush(fp);
+                    tls_chunk_download = true;
+                    auto resp = raw_fetch(pc, o, cfp, path, wrapped,
+                                          impl_->jar.get());
+                    tls_chunk_download = false;
+                    std::fflush(cfp);
                     std::int64_t written =
-                        static_cast<std::int64_t>(std::ftell(fp)) - offset;
+                        static_cast<std::int64_t>(std::ftell(cfp)) - offset;
+                    if (progress && written > seen) {
+                        downloaded += written - seen;
+                        seen = written;
+                    }
                     if (!resp || resp->status >= 400 || written < 0) {
-                        // 416 after some bytes = we already have it all
-                        // (total was unknown); anything else retries.
                         if (resp && resp->status == 416 && offset > 0) {
-                            total = offset;
-                            chunk_ok = done = true;
+                            r.ok = true;
+                            r.status = 416;
+                            r.total = offset;
+                            return r;
                         }
+                        downloaded -= seen;
                         continue;
                     }
+                    r.status = resp->status;
+                    r.written = written;
                     if (resp->status == 200) {
-                        // Range ignored: whole file in one response.
-                        if (offset != 0) break;  // would corrupt; fail
-                        total = written;
-                        chunk_ok = done = true;
-                    } else if (resp->status == 206) {
+                        if (offset != 0) { downloaded -= seen; continue; }
+                        r.total = written;
+                        r.ok = true;
+                        return r;
+                    }
+                    if (resp->status == 206) {
                         size_t slash = resp->content_range.rfind('/');
                         if (slash != std::string::npos) {
                             std::string t =
                                 resp->content_range.substr(slash + 1);
-                            if (t != "*") total = std::atoll(t.c_str());
+                            if (t != "*") r.total = std::atoll(t.c_str());
                         }
-                        offset += written;
-                        chunk_ok = true;
-                        if (written == 0 ||
-                            (total > 0 && offset >= total) ||
-                            (total < 0 && written < chunk))
-                            done = true;
+                        if (written == size ||
+                            (r.total > 0 && offset + written >= r.total) ||
+                            (r.total < 0 && written < size)) {
+                            r.ok = true;
+                            return r;
+                        }
                     }
+                    downloaded -= seen;
                 }
-                if (!chunk_ok) failed = true;
+                return r;
+            };
+            // Probe with 1 byte to learn the total, then fetch
+            // every chunk (including the first) in parallel.
+            ChunkResult first = fetch_chunk(0, 1, fp);
+            bool failed = !first.ok;
+            std::int64_t total = first.total;
+            if (!failed && first.status == 206 && total > 1) {
+                downloaded = 0;
+                std::fflush(fp);
+                if (ftruncate(fileno(fp), static_cast<off_t>(total)) != 0)
+                    failed = true;
+                std::vector<std::int64_t> offsets;
+                for (std::int64_t off = 0; off < total; off += chunk)
+                    offsets.push_back(off);
+                std::atomic<size_t> next{0};
+                std::atomic<bool> any_failed{false};
+                int workers = std::min<int>(
+                    parallel, static_cast<int>(offsets.size()));
+                auto worker = [&]() {
+                    std::FILE* cfp = std::fopen(path.c_str(), "r+b");
+                    if (!cfp) { any_failed = true; return; }
+                    for (;;) {
+                        size_t i = next.fetch_add(1);
+                        if (i >= offsets.size()) break;
+                        std::int64_t off = offsets[i];
+                        std::int64_t size = std::min(chunk, total - off);
+                        if (!fetch_chunk(off, size, cfp).ok)
+                            any_failed = true;
+                    }
+                    std::fclose(cfp);
+                };
+                if (workers <= 1) {
+                    worker();
+                } else {
+                    std::vector<std::thread> threads;
+                    for (int i = 0; i < workers; ++i)
+                        threads.emplace_back(worker);
+                    for (auto& t : threads) t.join();
+                }
+                failed = any_failed.load();
+            } else if (!failed && first.status == 206 && total < 0) {
+                // Unknown total: fall back to sequential chunks.
+                std::int64_t offset = 1;
+                while (!failed) {
+                    ChunkResult r = fetch_chunk(offset, chunk, fp);
+                    if (!r.ok) { failed = true; break; }
+                    total = r.total;
+                    offset += r.written;
+                    if (r.written < chunk || r.status == 416) break;
+                }
+                if (total < 0) total = offset;
             }
             if (failed) resp = std::nullopt;
-            else if (progress && total > 0) progress(total, total);
+            else {
+                resp = RawResponse{};
+                resp->status = 200;
+                if (progress && total > 0) progress(total, total);
+            }
         } else {
             resp = raw_fetch(p, o, fp, path, progress, impl_->jar.get());
         }
