@@ -55,6 +55,7 @@ jobs:
             python
             mingw-w64-x86_64-ffmpeg
             ccache
+            gdb
             zip
 
       - uses: actions/cache/restore@v4
@@ -81,6 +82,11 @@ jobs:
 
       - name: Test
         run: PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)"
+
+      - name: Diagnose cookies crash
+        if: failure()
+        run: |
+          PATH="/mingw64/bin:$PATH" gdb -batch -ex run -ex bt --args ./build/test_cookies.exe || true
 
       - name: Package
         run: |
