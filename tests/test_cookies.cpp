@@ -659,16 +659,22 @@ static void test_sqlite_extraction() {
     // --- browser dirs / cookie db discovery ---
     {
         auto dirs = firefox_browser_dirs();
+#if defined(__linux__)
         CHECK_EQ(dirs.size(), 5u);
         CHECK(ends_with_for_test(dirs[0], "mozilla/firefox"));
         CHECK(ends_with_for_test(dirs[1], ".mozilla/firefox"));
+#else
+        CHECK(!dirs.empty());
+#endif
         auto dbs = firefox_cookie_dbs({outdir.string()});
         CHECK_EQ(dbs.size(), 4u);  // ff_plain, ff_ms, ff_v99, ff_containers
         auto one = firefox_cookie_dbs({ff_containers});
         CHECK_EQ(one.size(), 1u);
         CHECK(ends_with_for_test(one[0], "cookies.sqlite"));
         auto settings = get_chromium_based_browser_settings("chrome");
+#if defined(__linux__)
         CHECK(ends_with_for_test(settings.browser_dir, "google-chrome"));
+#endif
         CHECK_EQ(settings.keyring_name, std::string("Chrome"));
         CHECK(settings.supports_profiles);
         CHECK(!get_chromium_based_browser_settings("opera").supports_profiles);
