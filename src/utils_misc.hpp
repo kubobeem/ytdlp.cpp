@@ -5,6 +5,7 @@
 // cli_option family, detect_exe_version / check_executable /
 // get_exe_version, LazyList, PagedList, RetryManager, shell_quote.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <functional>
