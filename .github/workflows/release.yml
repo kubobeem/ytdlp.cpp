@@ -63,7 +63,7 @@ jobs:
             ccache
             zip
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: D:\a\.ccache
           key: ccache-windows-${{ github.sha }}
@@ -72,8 +72,18 @@ jobs:
       - name: Build
         run: |
           export CCACHE_DIR=/d/a/.ccache
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBUILD_SHARED_LIBS=ON
           cmake --build build -j"$(nproc)" -- -k 0
+
+      - name: ccache stats
+        if: always()
+        run: CCACHE_DIR=/d/a/.ccache ccache -s
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: D:\a\.ccache
+          key: ccache-windows-${{ github.sha }}
 
       - name: Test
         run: PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)"
@@ -82,6 +92,7 @@ jobs:
         run: |
           mkdir -p dist
           cp build/ytdlp-cpp.exe README.md LICENSE dist/
+          cp build/*.dll dist/ 2>/dev/null || true
           # Bundle the MSYS2 runtime DLLs the exe (and dlopen'd libcurl /
           # libsqlite3) need, so the zip runs outside MSYS2.
           for dll in $(ldd build/ytdlp-cpp.exe | awk '/\/usr\/bin\// {print $3}'); do

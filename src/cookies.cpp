@@ -11,13 +11,11 @@
 #include <openssl/evp.h>
 #include <sstream>
 #include <sys/stat.h>
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__CYGWIN__)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif defined(__CYGWIN__)
-#include <dlfcn.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -176,7 +174,6 @@ Bytes decrypt_windows_dpapi(const Bytes& data, const Logger& logger) {
         uint32_t cbData;  // DWORD; MSYS unsigned long is 64-bit, Windows' is not
         unsigned char* pbData;
     };
-#if defined(_WIN32)
     using CryptUnprotectDataFn = int(YTDLP_WINAPI*)(DataBlob*, void**, DataBlob*, void*,
                                                  void*, unsigned long, DataBlob*);
     using LocalFreeFn = void*(YTDLP_WINAPI*)(void*);
@@ -187,19 +184,6 @@ Bytes decrypt_windows_dpapi(const Bytes& data, const Logger& logger) {
     static HMODULE kernel32 = LoadLibraryA("kernel32.dll");
     static auto local_free =
         kernel32 ? reinterpret_cast<LocalFreeFn>(GetProcAddress(kernel32, "LocalFree")) : nullptr;
-#else
-    using CryptUnprotectDataFn = int(YTDLP_WINAPI*)(DataBlob*, void**, DataBlob*, void*,
-                                                 void*, unsigned long, DataBlob*);
-    using LocalFreeFn = void*(YTDLP_WINAPI*)(void*);
-    static void* lib = dlopen("crypt32.dll", RTLD_NOW | RTLD_LOCAL);
-    static auto crypt_unprotect = lib ? reinterpret_cast<CryptUnprotectDataFn>(
-                                            dlsym(lib, "CryptUnprotectData"))
-                                      : nullptr;
-    static void* kernel32 = dlopen("kernel32.dll", RTLD_NOW | RTLD_LOCAL);
-    static auto local_free = kernel32
-                                 ? reinterpret_cast<LocalFreeFn>(dlsym(kernel32, "LocalFree"))
-                                 : nullptr;
-#endif
     if (crypt_unprotect) {
         DataBlob in{static_cast<uint32_t>(data.size()),
                     const_cast<unsigned char*>(data.data())};
