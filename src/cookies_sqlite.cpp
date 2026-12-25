@@ -71,7 +71,12 @@ struct SqliteApi {
     ErrmsgFn errmsg = nullptr;
 
     bool load() {
-        lib = dlopen("libsqlite3.so.0", RTLD_NOW | RTLD_LOCAL);
+        for (const char* name : {"libsqlite3.so.0", "libsqlite3.so",
+                                 "msys-sqlite3-0.dll", "sqlite3.dll",
+                                 "libsqlite3-0.dll"}) {
+            lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+            if (lib) break;
+        }
         if (!lib) return false;
         auto sym = [this](const char* name) { return dlsym(lib, name); };
         open_v2 = reinterpret_cast<OpenV2Fn>(sym("sqlite3_open_v2"));
@@ -97,7 +102,7 @@ struct SqliteApi {
 const SqliteApi& sqlite_api() {
     static SqliteApi api;
     static bool loaded = api.load();
-    if (!loaded) throw std::runtime_error("could not load libsqlite3.so.0");
+    if (!loaded) throw std::runtime_error("could not load libsqlite3");
     return api;
 }
 

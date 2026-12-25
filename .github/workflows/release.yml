@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,10 +32,82 @@ jobs:
           cp build/ytdlp-cpp README.md LICENSE dist/
           tar -czf "ytdlp-cpp-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" -C dist .
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: ytdlp-cpp-*-linux-x86_64.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: >-
+            gcc
+            cmake
+            ninja
+            openssl-devel
+            libcurl-devel
+            curl
+            sqlite3
+            ffmpeg
+            zip
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/ytdlp-cpp.exe README.md LICENSE dist/
+          # Bundle the MSYS2 runtime DLLs the exe (and dlopen'd libcurl /
+          # libsqlite3) need, so the zip runs outside MSYS2.
+          for dll in $(ldd build/ytdlp-cpp.exe | awk '/\/usr\/bin\// {print $3}'); do
+            cp "$dll" dist/
+          done
+          for dll in /usr/bin/msys-curl-4.dll /usr/bin/msys-sqlite3-0.dll; do
+            [ -f "$dll" ] && cp "$dll" dist/ || true
+          done
+          # Transitive deps of the bundled DLLs.
+          for f in dist/*.dll; do
+            for dll in $(ldd "$f" | awk '/\/usr\/bin\// {print $3}'); do
+              cp -n "$dll" dist/ || true
+            done
+          done
+          ls -la dist
+          (cd dist && zip -r "../ytdlp-cpp-${GITHUB_REF_NAME}-windows-x86_64.zip" .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: ytdlp-cpp-*-windows-x86_64.zip
+
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            "ytdlp-cpp-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
+          ls -la assets
+          gh release create "$GITHUB_REF_NAME" assets/* \
+            --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --generate-notes

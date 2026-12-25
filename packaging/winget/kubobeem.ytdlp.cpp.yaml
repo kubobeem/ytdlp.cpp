@@ -1,0 +1,11 @@
+# winget manifest (version file). Submit the three files in this
+# directory to microsoft/winget-pkgs under
+# manifests/k/kubobeem/ytdlp.cpp/<version>/ after each release,
+# updating PackageVersion, InstallerUrl and InstallerSha256
+# (sha256sum of the release zip). `wingetcreate update
+# kubobeem.ytdlp.cpp` can generate the update automatically.
+PackageIdentifier: kubobeem.ytdlp.cpp
+PackageVersion: 0.1.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

@@ -30,3 +30,62 @@ jobs:
         with:
           name: ytdlp-cpp-linux-x86_64
           path: build/ytdlp-cpp
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: >-
+            gcc
+            cmake
+            ninja
+            openssl-devel
+            libcurl-devel
+            curl
+            sqlite3
+            ffmpeg
+            zip
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/ytdlp-cpp.exe README.md LICENSE dist/
+          # Bundle the MSYS2 runtime DLLs the exe (and dlopen'd libcurl /
+          # libsqlite3) need, so the zip runs outside MSYS2.
+          for dll in $(ldd build/ytdlp-cpp.exe | awk '/\/usr\/bin\// {print $3}'); do
+            cp "$dll" dist/
+          done
+          for dll in /usr/bin/msys-curl-4.dll /usr/bin/msys-sqlite3-0.dll; do
+            [ -f "$dll" ] && cp "$dll" dist/ || true
+          done
+          # Transitive deps of the bundled DLLs.
+          for f in dist/*.dll; do
+            for dll in $(ldd "$f" | awk '/\/usr\/bin\// {print $3}'); do
+              cp -n "$dll" dist/ || true
+            done
+          done
+          ls -la dist
+          (cd dist && zip -r ../ytdlp-cpp-windows-x86_64.zip .)
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ytdlp-cpp-windows-x86_64
+          path: ytdlp-cpp-windows-x86_64.zip

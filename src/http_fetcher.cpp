@@ -199,7 +199,8 @@ const CurlApi* load_curl() {
         static CurlApi a;
         for (const char* name :
              {"libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4",
-              "libcurl.4.dylib", "libcurl.dylib"}) {
+              "libcurl.4.dylib", "libcurl.dylib", "msys-curl-4.dll",
+              "libcurl-4.dll", "curl.dll"}) {
             a.handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
             if (a.handle) break;
         }
