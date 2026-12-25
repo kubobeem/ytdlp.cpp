@@ -897,7 +897,9 @@ int main() {
         FFmpegPostProcessor pp(&ydl, fake.as_runner());
         pp.concat_files({a, a}, out);
         CHECK_EQ(read_file(victim), "keep-me");
+#if !defined(_WIN32) && !defined(__CYGWIN__)
         CHECK(fs::is_symlink(out + ".concat"));
+#endif
     }
     {
         // Failed concat: spec and symlinks are cleaned up (RAII).
