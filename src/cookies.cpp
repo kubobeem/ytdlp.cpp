@@ -11,6 +11,9 @@
 #include <openssl/evp.h>
 #include <sstream>
 #include <sys/stat.h>
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include <dlfcn.h>
+#endif
 
 namespace fs = std::filesystem;
 extern char** environ;
@@ -155,9 +158,36 @@ std::optional<std::string> decrypt_aes_gcm(
     return bytes_to_string(body);
 }
 
-Bytes decrypt_windows_dpapi(const Bytes&, const Logger& logger) {
-    // DEVIATION: Python uses ctypes CryptUnprotectData (Windows only).
-    // There is no DPAPI on Linux, so this always fails.
+Bytes decrypt_windows_dpapi(const Bytes& data, const Logger& logger) {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    // Python uses ctypes CryptUnprotectData; load crypt32 at runtime so
+    // there is no link-time dependency.
+    struct DataBlob {
+        unsigned long cbData;
+        unsigned char* pbData;
+    };
+    using CryptUnprotectDataFn = int (*)(DataBlob*, void**, DataBlob*, void*,
+                                         void*, unsigned long, DataBlob*);
+    using LocalFreeFn = void* (*)(void*);
+    static void* lib = dlopen("crypt32.dll", RTLD_NOW | RTLD_LOCAL);
+    static auto crypt_unprotect = lib ? reinterpret_cast<CryptUnprotectDataFn>(
+                                            dlsym(lib, "CryptUnprotectData"))
+                                      : nullptr;
+    static void* kernel32 = dlopen("kernel32.dll", RTLD_NOW | RTLD_LOCAL);
+    static auto local_free = kernel32
+                                 ? reinterpret_cast<LocalFreeFn>(dlsym(kernel32, "LocalFree"))
+                                 : nullptr;
+    if (crypt_unprotect) {
+        DataBlob in{static_cast<unsigned long>(data.size()),
+                    const_cast<unsigned char*>(data.data())};
+        DataBlob out{0, nullptr};
+        if (crypt_unprotect(&in, nullptr, nullptr, nullptr, nullptr, 0, &out)) {
+            Bytes plain(out.pbData, out.pbData + out.cbData);
+            if (local_free) local_free(out.pbData);
+            return plain;
+        }
+    }
+#endif
     logger.error("Failed to decrypt with DPAPI. See "
                  "https://github.com/yt-dlp/yt-dlp/issues/10927 for more info");
     throw std::runtime_error("DPAPI decryption is not available on this platform");

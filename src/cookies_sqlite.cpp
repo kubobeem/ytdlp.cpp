@@ -666,8 +666,15 @@ YoutubeDLCookieJar extract_chrome_cookies(
         std::string path = value_as_text(row[4]);
         int64_t expires_utc = value_as_int(row[5]).value_or(0);
         bool is_secure = value_as_int(row[6]).value_or(0) != 0;
-        auto [is_encrypted, cookie] = process_chrome_cookie(
-            decrypt_fn, host_key, name, value, encrypted_value, path, expires_utc, is_secure);
+        std::pair<bool, std::optional<Cookie>> processed;
+        try {
+            processed = process_chrome_cookie(decrypt_fn, host_key, name, value,
+                                              encrypted_value, path, expires_utc, is_secure);
+        } catch (const std::exception&) {
+            ++failed_cookies;
+            continue;
+        }
+        auto [is_encrypted, cookie] = processed;
         if (!cookie) {
             ++failed_cookies;
             continue;

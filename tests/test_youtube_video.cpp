@@ -2,6 +2,7 @@
 // (_video.py, run 2026-12-25). Cross-family forced variant: upstream
 // KeyErrors, C++ keeps original path (documented deviation).
 #include "youtube_video.hpp"
+#include <cstdio>
 #include <string>
 #include "test_common.hpp"
 using namespace ytdlp;
@@ -366,6 +367,7 @@ int main() {
         "hls", "web", std::string("https://player/base.js"), policy, false,
         false, cb2, missing);
     CHECK(hls.has_value());
+    if (hls) std::fprintf(stderr, "hls actual: %s\n", hls->c_str());
     CHECK_EQ(*hls, std::string("https://x/api/manifest/hls_variant/n/"
                                "SOLVED/itag/0/pot/POT2/file/index.m3u8?x=1"));
     CHECK(!missing);

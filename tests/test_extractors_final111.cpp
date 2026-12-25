@@ -442,6 +442,9 @@ int main() {
         CHECK_EQ(gs(info, "title"), "Live & Title");
         CHECK_EQ(gs(info, "display_id"), "alice");
         CHECK_EQ(arr_count(info, "formats"), 2u);
+        std::fprintf(stderr, "douyu formats: %s / %s\n",
+                     gs(at(info, "formats", 0), "format").c_str(),
+                     gs(at(info, "formats", 1), "format").c_str());
         CHECK_EQ(gs(at(info, "formats", 1), "format"), "HD");
         CHECK_EQ(gn(at(info, "formats", 1), "quality"), -9998);
         CHECK(contains(r.log[2].data.value_or(""), "sign=PLACEHOLDER"));
