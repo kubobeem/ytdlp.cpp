@@ -9,6 +9,7 @@
 // std::runtime_error / std::invalid_argument. Progress-bar output is omitted
 // (the C++ Logger has no progress bar); logging calls are kept.
 #include "cookies.hpp"
+#include "http_fetcher.hpp"  // executable_dir()
 
 #include <algorithm>
 #include <cstdio>
@@ -71,11 +72,31 @@ struct SqliteApi {
     ErrmsgFn errmsg = nullptr;
 
     bool load() {
-        for (const char* name : {"libsqlite3.so.0", "libsqlite3.so",
-                                 "msys-sqlite3-0.dll", "sqlite3.dll",
-                                 "libsqlite3-0.dll"}) {
-            lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-            if (lib) break;
+        static const char* const kNames[] = {
+            "libsqlite3.so.0", "libsqlite3.so", "msys-sqlite3-0.dll",
+            "sqlite3.dll", "libsqlite3-0.dll"};
+        // Bundled copy next to the exe first, by full path: the
+        // Windows zip ships msys-sqlite3-0.dll there, and the
+        // MSYS2 runtime's dlopen search (LD_LIBRARY_PATH, then
+        // /usr/bin:/usr/lib) never looks in the exe directory,
+        // so --cookies-from-browser could not find it outside
+        // MSYS2. See load_curl in http_fetcher.cpp.
+        std::string dir = executable_dir();
+        if (!dir.empty()) {
+            for (const char* name : kNames) {
+                std::string path = dir + "/" + name;
+                if (std::FILE* fp = std::fopen(path.c_str(), "rb")) {
+                    std::fclose(fp);
+                    lib = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+                    if (lib) break;
+                }
+            }
+        }
+        if (!lib) {
+            for (const char* name : kNames) {
+                lib = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+                if (lib) break;
+            }
         }
         if (!lib) return false;
         auto sym = [this](const char* name) { return dlsym(lib, name); };

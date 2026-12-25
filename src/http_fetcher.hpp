@@ -2,11 +2,20 @@
 // injected WebpageFetcher; see extractor_net.hpp).
 //
 // Backend: libcurl loaded at runtime with dlopen (libcurl.so.4 /
-// libcurl.so / libcurl-gnutls.so.4). The build machine has the libcurl
-// runtime but no -dev headers, and dlopen also keeps the library free
-// of a hard link-time dependency: systems without libcurl fall back to
-// running the `curl` command-line tool (no shell, argv + stdin).
+// libcurl.so / libcurl-gnutls.so.4 / msys-curl-4.dll). The build
+// machine has the libcurl runtime but no -dev headers, and dlopen
+// also keeps the library free of a hard link-time dependency:
+// systems without libcurl fall back to running the `curl`
+// command-line tool (no shell, argv + stdin).
 // Set YTDLP_CPP_FORCE_CURL_CLI=1 to force the subprocess backend.
+// A copy next to the executable is tried first, by full path:
+// the Windows zip bundles msys-curl-4.dll there, and the MSYS2
+// runtime's dlopen search (LD_LIBRARY_PATH, then /usr/bin and
+// /usr/lib) never looks in the executable's directory or PATH,
+// so a bare-name dlopen cannot find the bundled DLL outside
+// MSYS2 and every HTTPS request fell through to the curl-CLI
+// fallback (which also needs PATH). Same for libsqlite3 in
+// cookies_sqlite.cpp.
 //
 // TLS verification: an explicit CA bundle is passed to both
 // backends (CURLOPT_CAINFO / --cacert) when one is found, in
@@ -56,6 +65,12 @@ struct HttpOptions {
     // save it back after the run. Null = fresh empty session jar.
     std::shared_ptr<YoutubeDLCookieJar> cookie_jar;
 };
+
+// Directory containing the running executable ("" when unknown).
+// Bundled companions (ca-bundle.crt, msys-curl-4.dll,
+// msys-sqlite3-0.dll in the Windows zip) are looked up relative
+// to this, never relative to the cwd or PATH.
+std::string executable_dir();
 
 std::string default_user_agent();
 // "libcurl (dlopen)" or "curl command" — whichever will be used.

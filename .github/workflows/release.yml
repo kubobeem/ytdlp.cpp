@@ -119,11 +119,21 @@ jobs:
           (cd dist && zip -r "../ytdlp-cpp-${GITHUB_REF_NAME}-windows-x86_64.zip" .)
 
       # Unpack the zip somewhere else and run it the way a user
-      # would: no MSYS2 on PATH, no TMP/TEMP, no CA env vars.
-      # This is the regression test for "HTTPS dead in the
-      # Windows zip" (missing CA bundle); -F needs real HTTPS
-      # to YouTube, so retry a few times and show the output
-      # on failure instead of failing on one network hiccup.
+      # without MSYS2 would: launched from cmd.exe (a native
+      # parent, like Explorer/PowerShell/winget -- not from this
+      # MSYS2 bash, whose own msys-2.0.dll copy and /usr tree
+      # would mask exactly the bugs this test exists to catch),
+      # PATH reduced to the Windows system dirs, no TMP/TEMP,
+      # no HOME/MSYSTEM, no CA or LD_LIBRARY_PATH env vars.
+      # Regression test for "HTTPS dead in the Windows zip":
+      # the bundled msys-curl-4.dll and ca-bundle.crt sit next
+      # to the exe, and both must be found exe-relative (the
+      # MSYS2 dlopen search never looks there). -F needs real
+      # HTTPS to YouTube, so retry a few times and show the
+      # output (incl. exit codes and HTTP debug) on failure
+      # instead of failing on one network hiccup. The previous
+      # bash-launched version died in ~70ms with empty output
+      # and no exit code in the log, which was undiagnosable.
       - name: Smoke test packaged zip (HTTPS without MSYS2)
         run: |
           rm -rf smoke && mkdir smoke
@@ -131,17 +141,35 @@ jobs:
           ls -la smoke
           test -s smoke/ca-bundle.crt
           grep -q "BEGIN CERTIFICATE" smoke/ca-bundle.crt
+          test -s smoke/msys-curl-4.dll
+          cat > smoke-run.bat <<'BAT'
+          @echo off
+          set PATH=C:\Windows\System32;C:\Windows
+          set TMP=
+          set TEMP=
+          set TMPDIR=
+          set HOME=
+          set MSYSTEM=
+          set MSYS2_ARG_CONV_EXCL=
+          set MSYS2_PATH_TYPE=
+          set LD_LIBRARY_PATH=
+          set CURL_CA_BUNDLE=
+          set SSL_CERT_FILE=
+          set YTDLP_CPP_CA_BUNDLE=
+          set YTDLP_CPP_NO_UPDATE_CHECK=1
+          set YTDLP_CPP_HTTP_DEBUG=1
+          smoke\ytdlp-cpp.exe --version
+          echo version-rc=%ERRORLEVEL%
+          smoke\ytdlp-cpp.exe -F "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+          echo smoke-rc=%ERRORLEVEL%
+          BAT
+          cat smoke-run.bat
           ok=0
           for attempt in 1 2 3; do
             echo "--- smoke attempt $attempt"
-            if env -u TMP -u TEMP -u TMPDIR \
-                   -u CURL_CA_BUNDLE -u SSL_CERT_FILE \
-                   -u YTDLP_CPP_CA_BUNDLE \
-                   PATH="/c/Windows/System32:/c/Windows" \
-                   YTDLP_CPP_NO_UPDATE_CHECK=1 \
-                   ./smoke/ytdlp-cpp.exe -F \
-                     "https://www.youtube.com/watch?v=dQw4w9WgXcQ" \
-                     > smoke-out.txt 2>&1 \
+            MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c smoke-run.bat > smoke-out.txt 2>&1 || true
+            if grep -q "version-rc=0" smoke-out.txt \
+               && grep -q "smoke-rc=0" smoke-out.txt \
                && grep -q "Available formats for dQw4w9WgXcQ" smoke-out.txt; then
               ok=1
               break

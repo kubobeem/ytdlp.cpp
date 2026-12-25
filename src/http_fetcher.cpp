@@ -68,7 +68,7 @@ bool file_readable(const std::string& path) {
 // (/usr/ssl/certs/ca-bundle.crt, which does not exist outside
 // MSYS2), so HTTPS verification needs the bundle found relative
 // to the exe, not relative to the cwd or PATH.
-std::string executable_dir() {
+std::string executable_dir_impl() {
 #if defined(_WIN32) || defined(__CYGWIN__)
     std::vector<char> buf(1024);
     for (;;) {
@@ -131,7 +131,7 @@ const std::string& ca_bundle_path() {
             }
         }
         if (found.empty()) {
-            std::string dir = executable_dir();
+            std::string dir = executable_dir_impl();
             if (!dir.empty() && file_readable(dir + "/ca-bundle.crt"))
                 found = dir + "/ca-bundle.crt";
         }
@@ -158,7 +158,7 @@ std::string make_temp_file(const char* name) {
         if (const char* v = std::getenv(var); v && *v) dirs.emplace_back(v);
     }
     dirs.emplace_back("/tmp");
-    std::string exe_dir = executable_dir();
+    std::string exe_dir = executable_dir_impl();
     if (!exe_dir.empty()) dirs.push_back(exe_dir);
     dirs.emplace_back(".");
     for (std::string dir : dirs) {
@@ -359,13 +359,43 @@ const CurlApi* load_curl() {
     static const CurlApi* api = []() -> const CurlApi* {
         if (std::getenv("YTDLP_CPP_FORCE_CURL_CLI")) return nullptr;
         static CurlApi a;
-        for (const char* name :
-             {"libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4",
-              "libcurl.4.dylib", "libcurl.dylib", "msys-curl-4.dll",
-              "libcurl-4.dll", "curl.dll"}) {
-            a.handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-            if (a.handle) break;
+        static const char* const kNames[] = {
+            "libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4",
+            "libcurl.4.dylib", "libcurl.dylib", "msys-curl-4.dll",
+            "libcurl-4.dll", "curl.dll"};
+        // Bundled copy next to the exe first, by full path. The
+        // Windows zip ships msys-curl-4.dll there, but the MSYS2
+        // runtime's dlopen only searches LD_LIBRARY_PATH and
+        // /usr/bin:/usr/lib -- not the exe directory, not PATH --
+        // so outside MSYS2 a bare-name dlopen never finds it and
+        // HTTPS silently degraded to the curl-CLI fallback (the
+        // packaged-zip smoke test died with no output at all).
+        // The exe directory is already trusted for the DLLs the
+        // Windows loader pulls in and for ca-bundle.crt.
+        std::string dir = executable_dir_impl();
+        if (!dir.empty()) {
+            for (const char* name : kNames) {
+                std::string path = dir + "/" + name;
+                if (!file_readable(path)) continue;
+                a.handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (a.handle) break;
+                if (http_debug()) {
+                    const char* err = dlerror();
+                    std::fprintf(stderr, "[http] dlopen %s failed: %s\n",
+                                 path.c_str(),
+                                 err ? err : "(no dlerror)");
+                }
+            }
         }
+        if (!a.handle) {
+            for (const char* name : kNames) {
+                a.handle = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+                if (a.handle) break;
+            }
+        }
+        if (http_debug())
+            std::fprintf(stderr, "[http] libcurl dlopen: %s\n",
+                         a.handle ? "ok" : "not found (curl CLI fallback)");
         if (!a.handle) return nullptr;
         auto sym = [&](const char* n) { return dlsym(a.handle, n); };
         a.easy_init = reinterpret_cast<decltype(a.easy_init)>(sym("curl_easy_init"));
@@ -891,6 +921,8 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
 }
 
 }  // namespace
+
+std::string executable_dir() { return executable_dir_impl(); }
 
 ParallelDownloadPlan parallel_download_plan(std::int64_t total,
                                             std::int64_t chunk_override,
