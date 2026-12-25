@@ -65,82 +65,151 @@ uint32_t read_u32(const std::vector<uint8_t>& d, size_t off) {
            (static_cast<uint32_t>(d[off + 3]) << 24);
 }
 
+// A dotted-name component / module stem: no separators, no "..".
+bool valid_name_part(const std::string& part) {
+    if (part.empty() || part.size() > 255) return false;
+    for (char c : part) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '$';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// Normalizes a zip entry name to a safe relative POSIX path.
+// Returns "" for unsafe names: absolute, drive-letter, NUL, or any
+// ".." component (backslashes count as separators too).
+std::string normalize_zip_entry(const std::string& raw, bool& is_dir) {
+    is_dir = !raw.empty() && (raw.back() == '/' || raw.back() == '\\');
+    if (raw.empty() || raw.size() > 4096) return "";
+    if (raw.find('\0') != std::string::npos) return "";
+    if (raw[0] == '/' || raw[0] == '\\') return "";
+    if (raw.size() >= 2 && raw[1] == ':' &&
+        ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')))
+        return "";
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t slash = raw.find_first_of("/\\", start);
+        std::string part = raw.substr(
+            start, slash == std::string::npos ? std::string::npos : slash - start);
+        if (part == "..") return "";  // traversal
+        if (!part.empty() && part != ".") parts.push_back(part);
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+    return join_path(parts);
+}
+
+struct ZipEntry {
+    std::string name;  // normalized, no trailing slash
+    bool is_dir = false;
+};
+
+// Reads and validates only the central directory (tail + CD segment),
+// enforcing archive/entry/count/uncompressed-size/ratio limits.
+// Returns {} on any structural violation; unsafe entry names are
+// skipped individually.
+std::vector<ZipEntry> read_zip_entries(const std::string& archive) {
+    std::error_code ec;
+    uintmax_t file_size = fs::file_size(archive, ec);
+    if (ec || file_size < 22 || file_size > kMaxZipArchiveSize) return {};
+    std::ifstream in(archive, std::ios::binary);
+    if (!in) return {};
+    size_t tail_size = static_cast<size_t>(std::min<uintmax_t>(file_size, 22 + 65535));
+    std::vector<uint8_t> tail(tail_size);
+    in.seekg(static_cast<std::streamoff>(file_size - tail_size));
+    if (!in.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tail_size)))
+        return {};
+    // Find EOCD whose comment length lands exactly at EOF.
+    size_t eocd = std::string::npos;
+    for (size_t i = tail_size - 22 + 1; i-- > 0;) {
+        if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 &&
+            tail[i + 3] == 0x06 &&
+            i + 22 + read_u16(tail, i + 20) == tail_size) {
+            eocd = i;
+            break;
+        }
+    }
+    if (eocd == std::string::npos) return {};
+    size_t eocd_pos = static_cast<size_t>(file_size) - tail_size + eocd;
+    uint16_t disk = read_u16(tail, eocd + 4);
+    uint16_t cd_disk = read_u16(tail, eocd + 6);
+    uint16_t entries_disk = read_u16(tail, eocd + 8);
+    uint16_t total = read_u16(tail, eocd + 10);
+    uint32_t cd_size = read_u32(tail, eocd + 12);
+    uint32_t cd_offset = read_u32(tail, eocd + 16);
+    if (disk != 0 || cd_disk != 0 || entries_disk != total) return {};
+    if (total > kMaxZipEntries) return {};
+    // ZIP64 sentinels: unsupported rather than trusting 64-bit fields.
+    if (total == 0xFFFF || cd_size == 0xFFFFFFFFu || cd_offset == 0xFFFFFFFFu)
+        return {};
+    if (cd_size > kMaxZipCentralDirSize) return {};
+    if (static_cast<uint64_t>(cd_offset) + cd_size > eocd_pos) return {};
+    if (cd_size < static_cast<uint64_t>(total) * 46) return {};
+
+    std::vector<uint8_t> cd(cd_size);
+    in.seekg(cd_offset);
+    if (cd_size && !in.read(reinterpret_cast<char*>(cd.data()),
+                            static_cast<std::streamsize>(cd_size)))
+        return {};
+    std::vector<ZipEntry> out;
+    uint64_t total_uncompressed = 0;
+    size_t p = 0;
+    for (uint16_t n = 0; n < total; ++n) {
+        if (p + 46 > cd.size()) return {};
+        if (read_u32(cd, p) != 0x02014b50) return {};
+        uint32_t compressed = read_u32(cd, p + 20);
+        uint32_t uncompressed = read_u32(cd, p + 24);
+        uint16_t name_len = read_u16(cd, p + 28);
+        uint16_t extra_len = read_u16(cd, p + 30);
+        uint16_t comment_len = read_u16(cd, p + 32);
+        uint16_t disk_start = read_u16(cd, p + 34);
+        uint32_t local_offset = read_u32(cd, p + 42);
+        if (disk_start != 0 || local_offset >= cd_offset) return {};
+        if (name_len == 0 || name_len > 4096) return {};
+        if (p + 46 + name_len + extra_len + comment_len > cd.size()) return {};
+        // Zip-bomb limits on the declared (expanded) sizes.
+        if (uncompressed > kMaxZipEntryUncompressed) return {};
+        total_uncompressed += uncompressed;
+        if (total_uncompressed > kMaxZipTotalUncompressed) return {};
+        if (uncompressed > (1u << 20) &&
+            static_cast<uint64_t>(uncompressed) >
+                static_cast<uint64_t>(compressed) * 100 + (1u << 20))
+            return {};
+        std::string raw(cd.begin() + static_cast<long>(p + 46),
+                        cd.begin() + static_cast<long>(p + 46 + name_len));
+        bool is_dir = false;
+        std::string name = normalize_zip_entry(raw, is_dir);
+        if (!name.empty()) out.push_back({name, is_dir});
+        p += 46 + name_len + extra_len + comment_len;
+    }
+    return out;
+}
+
 }  // namespace
 
 std::set<std::string> dirs_in_zip(const std::string& archive) {
-    std::ifstream in(archive, std::ios::binary);
-    if (!in) return {};
-    std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-    // Find the End Of Central Directory record (scan the tail).
-    size_t eocd = std::string::npos;
-    size_t scan_from = data.size() > 65557 ? data.size() - 65557 : 0;
-    for (size_t i = data.size(); i >= 4; --i) {
-        if (data[i - 4] == 0x50 && data[i - 3] == 0x4B && data[i - 2] == 0x05 &&
-            data[i - 1] == 0x06) {
-            eocd = i - 4;
-            break;
-        }
-        if (i - 4 <= scan_from) break;
-    }
-    if (eocd == std::string::npos || eocd + 22 > data.size()) return {};
-    uint16_t total = read_u16(data, eocd + 10);
-    uint32_t cd_offset = read_u32(data, eocd + 16);
     std::set<std::string> out;
-    size_t p = cd_offset;
-    for (uint16_t n = 0; n < total; ++n) {
-        if (p + 46 > data.size()) break;
-        if (read_u32(data, p) != 0x02014b50) break;
-        uint16_t name_len = read_u16(data, p + 28);
-        uint16_t extra_len = read_u16(data, p + 30);
-        uint16_t comment_len = read_u16(data, p + 32);
-        if (p + 46 + name_len > data.size()) break;
-        std::string name(data.begin() + static_cast<long>(p + 46),
-                         data.begin() + static_cast<long>(p + 46 + name_len));
-        // Parents of the entry (Path(file).parents, excluding '.').
-        std::string cur = name;
+    for (const auto& e : read_zip_entries(archive)) {
+        // Parents of the entry (Path(file).parents, excluding '.');
+        // a directory entry contributes itself as well.
+        std::string cur = e.name;
+        if (e.is_dir) out.insert(cur);
         while (true) {
             size_t slash = cur.rfind('/');
             if (slash == std::string::npos) break;
             cur = cur.substr(0, slash);
             if (!cur.empty()) out.insert(cur);
         }
-        p += 46 + name_len + extra_len + comment_len;
     }
     return out;
 }
 
 std::vector<std::string> zip_namelist(const std::string& archive) {
-    std::ifstream in(archive, std::ios::binary);
-    if (!in) return {};
-    std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-    size_t eocd = std::string::npos;
-    size_t scan_from = data.size() > 65557 ? data.size() - 65557 : 0;
-    for (size_t i = data.size(); i >= 4; --i) {
-        if (data[i - 4] == 0x50 && data[i - 3] == 0x4B && data[i - 2] == 0x05 &&
-            data[i - 1] == 0x06) {
-            eocd = i - 4;
-            break;
-        }
-        if (i - 4 <= scan_from) break;
-    }
-    if (eocd == std::string::npos || eocd + 22 > data.size()) return {};
-    uint16_t total = read_u16(data, eocd + 10);
-    uint32_t cd_offset = read_u32(data, eocd + 16);
     std::vector<std::string> out;
-    size_t p = cd_offset;
-    for (uint16_t n = 0; n < total; ++n) {
-        if (p + 46 > data.size()) break;
-        if (read_u32(data, p) != 0x02014b50) break;
-        uint16_t name_len = read_u16(data, p + 28);
-        uint16_t extra_len = read_u16(data, p + 30);
-        uint16_t comment_len = read_u16(data, p + 32);
-        if (p + 46 + name_len > data.size()) break;
-        out.emplace_back(data.begin() + static_cast<long>(p + 46),
-                         data.begin() + static_cast<long>(p + 46 + name_len));
-        p += 46 + name_len + extra_len + comment_len;
-    }
+    for (const auto& e : read_zip_entries(archive))
+        out.push_back(e.is_dir ? e.name + "/" : e.name);
     return out;
 }
 
@@ -204,6 +273,8 @@ std::vector<std::string> PluginSystem::default_plugin_paths() const {
 
 std::vector<std::string> PluginSystem::search_locations(const std::string& fullname) const {
     std::vector<std::string> parts = split_dots(fullname);
+    for (const auto& part : parts)
+        if (!valid_name_part(part)) return {};  // no "../" escape from plugin dirs
     std::vector<std::string> out;
     for (const auto& candidate : plugin_dirs) {
         std::vector<std::string> locations;
@@ -254,6 +325,7 @@ std::vector<std::string> PluginSystem::directories() const {
 std::vector<PluginSystem::ModuleRef> PluginSystem::iter_modules(
     const std::string& subpackage) const {
     std::vector<ModuleRef> out;
+    if (!valid_name_part(subpackage)) return out;
     std::string fullname = std::string(kPluginPackageName) + "." + subpackage;
     std::vector<std::string> locs;
     try {
@@ -273,9 +345,10 @@ std::vector<PluginSystem::ModuleRef> PluginSystem::iter_modules(
                     if (name.rfind(prefix, 0) != 0) continue;
                     std::string rest = name.substr(prefix.size());
                     if (rest.empty() || rest.find('/') != std::string::npos) continue;
-                    if (ends_with(rest, ".py")) {
-                        out.push_back({fullname + "." + rest.substr(0, rest.size() - 3),
-                                       zip + "!" + name});
+                    std::string stem = ends_with(rest, ".py")
+                                           ? rest.substr(0, rest.size() - 3) : "";
+                    if (!stem.empty() && valid_name_part(stem)) {
+                        out.push_back({fullname + "." + stem, zip + "!" + name});
                     }
                 }
             }
@@ -284,9 +357,9 @@ std::vector<PluginSystem::ModuleRef> PluginSystem::iter_modules(
         for (const auto& entry : fs::directory_iterator(loc, ec)) {
             fs::path p = entry.path();
             std::string stem = p.stem().string();
-            if (p.extension() == ".py") {
+            if (p.extension() == ".py" && valid_name_part(stem)) {
                 out.push_back({fullname + "." + stem, p.string()});
-            } else if (entry.is_directory(ec) &&
+            } else if (entry.is_directory(ec) && valid_name_part(p.filename().string()) &&
                        fs::exists(p / "__init__.py", ec)) {
                 out.push_back({fullname + "." + p.filename().string(), p.string()});
             }
@@ -317,6 +390,7 @@ std::map<std::string, PluginClass> PluginSystem::get_regular_classes(
 }
 
 std::map<std::string, PluginClass> PluginSystem::load_plugins(const std::string& module_name) {
+    if (!valid_name_part(module_name)) return {};
     auto spec_it = specs_.find(module_name);
     if (spec_it == specs_.end()) return {};
     PluginSpec& spec = spec_it->second;

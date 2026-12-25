@@ -3,6 +3,7 @@
 // captured by running the Python pure functions and query_update() with
 // a fake urlopen first (see the task notes), then pinned here.
 #include "test_common.hpp"
+#include "../src/process_runner.hpp"
 #include "../src/update.hpp"
 
 #include <cstdio>
@@ -836,6 +837,73 @@ int main() {
         CHECK_EQ(read_file(path7), "NEWBIN");
         CHECK(!file_exists(path7 + ".old"));
         ::unlink(path7.c_str());
+
+        // Stale .old from a previous update (Windows locked-exe
+        // leftover) is cleaned up; update still succeeds.
+        char tmpl8[] = "/tmp/test_update_bin_XXXXXX";
+        fd = ::mkstemp(tmpl8);
+        CHECK(fd >= 0);
+        std::string path8 = tmpl8;
+        CHECK(write_file(path8, "OLDBIN"));
+        ::close(fd);
+        CHECK(write_file(path8 + ".old", "STALE"));
+        TestYdl ty8;
+        FakeDl fake8 = standard_routes();
+        UpdaterConfig cfg8 = linux_exe_cfg("2026.12.05");
+        cfg8.executable_path = path8;
+        Updater u8(ty8.ydl, [&](const std::string& url, const std::map<std::string, std::string>& h) {
+            return fake8(url, h);
+        }, std::nullopt, cfg8);
+        CHECK(u8.update(u8.query_update()));
+        CHECK_EQ(read_file(path8), "NEWBIN");
+        CHECK(!file_exists(path8 + ".old"));
+        ::unlink(path8.c_str());
+
+        // Rollback recovery: fname missing (previous update died
+        // mid-rename) but fname.old present -> restored, then the
+        // update proceeds instead of deleting the only good copy.
+        char tmpl9[] = "/tmp/test_update_bin_XXXXXX";
+        fd = ::mkstemp(tmpl9);
+        CHECK(fd >= 0);
+        std::string path9 = tmpl9;
+        ::close(fd);
+        ::unlink(path9.c_str());
+        CHECK(write_file(path9 + ".old", "OLDBIN"));
+        TestYdl ty9;
+        FakeDl fake9 = standard_routes();
+        UpdaterConfig cfg9 = linux_exe_cfg("2026.12.05");
+        cfg9.executable_path = path9;
+        Updater u9(ty9.ydl, [&](const std::string& url, const std::map<std::string, std::string>& h) {
+            return fake9(url, h);
+        }, std::nullopt, cfg9);
+        CHECK(u9.update(u9.query_update()));
+        CHECK_EQ(read_file(path9), "NEWBIN");
+        CHECK(!file_exists(path9 + ".old"));
+        ::unlink(path9.c_str());
+
+        // Planted symlink at the predictable .new path must not be
+        // followed: the symlink target stays untouched.
+        char tmpl10[] = "/tmp/test_update_bin_XXXXXX";
+        fd = ::mkstemp(tmpl10);
+        CHECK(fd >= 0);
+        std::string path10 = tmpl10;
+        CHECK(write_file(path10, "OLDBIN"));
+        ::close(fd);
+        std::string victim = path10 + ".victim";
+        CHECK(write_file(victim, "VICTIM"));
+        CHECK(::symlink(victim.c_str(), (path10 + ".new").c_str()) == 0);
+        TestYdl ty10;
+        FakeDl fake10 = standard_routes();
+        UpdaterConfig cfg10 = linux_exe_cfg("2026.12.05");
+        cfg10.executable_path = path10;
+        Updater u10(ty10.ydl, [&](const std::string& url, const std::map<std::string, std::string>& h) {
+            return fake10(url, h);
+        }, std::nullopt, cfg10);
+        CHECK(u10.update(u10.query_update()));
+        CHECK_EQ(read_file(path10), "NEWBIN");
+        CHECK_EQ(read_file(victim), "VICTIM");
+        ::unlink(path10.c_str());
+        ::unlink(victim.c_str());
     }
 
     // ---- restart() ----
@@ -874,6 +942,41 @@ int main() {
         }, std::nullopt, linux_exe_cfg());
         CHECK_THROWS(u4.restart());
 
+        // No shell: metacharacters in argv are literal arguments,
+        // not commands (previously std::system on a quoted string).
+        char marker_tmpl[] = "/tmp/test_update_pwned_XXXXXX";
+        int mfd = ::mkstemp(marker_tmpl);
+        CHECK(mfd >= 0);
+        if (mfd >= 0) ::close(mfd);
+        std::string marker = marker_tmpl;
+        ::unlink(marker.c_str());
+        TestYdl ty6;
+        UpdaterConfig cfg6 = linux_exe_cfg();
+        cfg6.argv = {"/bin/echo", "hi; touch " + marker, "$(touch " + marker + ")"};
+        Updater u6(ty6.ydl, [](const std::string&, const std::map<std::string, std::string>&) -> std::vector<uint8_t> {
+            throw NetworkError("no net");
+        }, std::nullopt, cfg6);
+        CHECK_EQ(u6.restart(), 0);
+        CHECK(!file_exists(marker));
+
+        // Signal death -> -signal (WIFSIGNALED), not an exit code.
+        TestYdl ty7;
+        UpdaterConfig cfg7 = linux_exe_cfg();
+        cfg7.argv = {"/bin/sh", "-c", "kill -TERM $$"};
+        Updater u7(ty7.ydl, [](const std::string&, const std::map<std::string, std::string>&) -> std::vector<uint8_t> {
+            throw NetworkError("no net");
+        }, std::nullopt, cfg7);
+        CHECK_EQ(u7.restart(), -15);
+
+        // Nonexistent executable -> -1 (could not start).
+        TestYdl ty8;
+        UpdaterConfig cfg8 = linux_exe_cfg();
+        cfg8.argv = {"/nonexistent/ytdlp-no-such-bin"};
+        Updater u8(ty8.ydl, [](const std::string&, const std::map<std::string, std::string>&) -> std::vector<uint8_t> {
+            throw NetworkError("no net");
+        }, std::nullopt, cfg8);
+        CHECK_EQ(u8.restart(), -1);
+
         // Blocked by an unofficial target: error + retcode, no execution.
         TestYdl ty5;
         UpdaterConfig cfg5 = linux_exe_cfg();
@@ -908,30 +1011,30 @@ int main() {
         CHECK(!u2.current_git_head().has_value());
 
         // Source variant inside a real (temporary) git repo: the short HEAD.
+        // mkdtemp failure must be checked before use (nullptr would
+        // crash the std::string construction below).
         char dir_tmpl[] = "/tmp/test_update_git_XXXXXX";
         char* dir = ::mkdtemp(dir_tmpl);
         CHECK(dir != nullptr);
-        std::string repo_dir = dir;
-        std::string setup =
-            "git init -q " + repo_dir + " && git -C " + repo_dir +
-            " config user.email t@t && git -C " + repo_dir + " config user.name t";
-        CHECK_EQ(std::system(setup.c_str()), 0);
+        std::string repo_dir = dir != nullptr ? dir : "/tmp";
+        // Direct exec only -- no std::system/popen anywhere in the
+        // update path or this test.
+        CHECK_EQ(run_process({"git", "init", "-q", repo_dir}).returncode, 0);
+        CHECK_EQ(run_process({"git", "-C", repo_dir, "config", "user.email", "t@t"})
+                     .returncode,
+                 0);
+        CHECK_EQ(run_process({"git", "-C", repo_dir, "config", "user.name", "t"})
+                     .returncode,
+                 0);
         CHECK(write_file(repo_dir + "/f.txt", "x"));
-        std::string commit =
-            "git -C " + repo_dir + " add f.txt && git -C " + repo_dir + " commit -qm x";
-        CHECK_EQ(std::system(commit.c_str()), 0);
-        std::string expected;
-        {
-            std::string cmdline = "git -C " + repo_dir + " rev-parse --short HEAD";
-            FILE* p = ::popen(cmdline.c_str(), "r");
-            CHECK(p != nullptr);
-            char buf[64];
-            if (p && std::fgets(buf, sizeof(buf), p)) expected = buf;
-            if (p) ::pclose(p);
-            while (!expected.empty() &&
-                   (expected.back() == '\n' || expected.back() == '\r'))
-                expected.pop_back();
-        }
+        CHECK_EQ(run_process({"git", "-C", repo_dir, "add", "f.txt"}).returncode, 0);
+        CHECK_EQ(run_process({"git", "-C", repo_dir, "commit", "-qm", "x"}).returncode, 0);
+        std::string expected =
+            run_process({"git", "-C", repo_dir, "rev-parse", "--short", "HEAD"})
+                .stdout_text;
+        while (!expected.empty() &&
+               (expected.back() == '\n' || expected.back() == '\r'))
+            expected.pop_back();
         CHECK(!expected.empty());
         TestYdl ty3;
         UpdaterConfig cfg3;
@@ -941,8 +1044,7 @@ int main() {
             throw NetworkError("no net");
         }, std::nullopt, cfg3);
         CHECK_EQ(u3.current_git_head().value_or(""), expected);
-        int cleanup_rc = std::system(("rm -rf " + repo_dir).c_str());
-        (void)cleanup_rc;
+        CHECK_EQ(run_process({"rm", "-rf", repo_dir}).returncode, 0);
     }
 
     return test_finish("test_update");

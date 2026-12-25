@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <cctype>
-#include <regex>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 #include "downloader_external.hpp"
@@ -103,6 +106,120 @@ std::string urljoin_or(const std::string& base, const std::string& path) {
     return u ? *u : path;
 }
 
+// True when `line` is exactly `tag` or `tag:value`.  Plain prefix
+// matching also matched e.g. #EXT-X-DISCONTINUITY-SEQUENCE for
+// #EXT-X-DISCONTINUITY and #EXT-X-KEYFOO for #EXT-X-KEY.
+bool is_tag(const std::string& line, const std::string& tag) {
+    return line == tag ||
+           (line.size() > tag.size() && line.compare(0, tag.size(), tag) == 0 &&
+            line[tag.size()] == ':');
+}
+
+// Value after "tag:" ("" when the line is the bare tag).  Callers
+// must have checked is_tag(); never throws like substr() past end.
+std::string tag_value(const std::string& line, const std::string& tag) {
+    if (line.size() <= tag.size()) return "";
+    return line.substr(tag.size() + 1);
+}
+
+// Strict non-negative integer: whole string (after trim), digits
+// only, no sign, bounded.  Replaces std::stoll, which threw
+// std::invalid_argument/out_of_range on manifest-controlled input
+// and silently accepted prefixes ("12abc" -> 12, "-5" -> -5).
+bool parse_nonneg_ll(const std::string& s, long long& out,
+                     long long max_value = (long long)4e18) {
+    std::string t = trim_local(s);
+    if (t.empty() || t.size() > 19) return false;
+    for (char c : t) {
+        if (c < '0' || c > '9') return false;
+    }
+    long long v = 0;
+    auto res = std::from_chars(t.data(), t.data() + t.size(), v);
+    if (res.ec != std::errc() || res.ptr != t.data() + t.size()) return false;
+    if (v < 0 || v > max_value) return false;
+    out = v;
+    return true;
+}
+
+// "length[@start]" byte-range spec with overflow-checked end.
+bool parse_byte_range_spec(const std::string& spec, long long default_start,
+                           std::pair<long long, long long>& out) {
+    auto parts = split_char_local2(trim_local(spec), '@');
+    if (parts.empty() || parts.size() > 2) return false;
+    long long length = 0;
+    if (!parse_nonneg_ll(parts[0], length) || length == 0) return false;
+    long long start = default_start;
+    if (parts.size() == 2 && !parse_nonneg_ll(parts[1], start)) return false;
+    if (start < 0 || length > std::numeric_limits<long long>::max() - start) return false;
+    out = {start, start + length};
+    return true;
+}
+
+// Linear, quote-aware attribute scanner for one tag line
+// (NAME=value,NAME="quoted value",...).  Replaces regex search over
+// the whole manifest, which was quadratic on a long line full of
+// #EXT-X-KEY: prefixes (ReDoS) and matched tag-like text inside
+// segment URLs / comments / other attributes' quoted values.
+std::map<std::string, std::string> parse_tag_attributes(const std::string& attrs) {
+    std::map<std::string, std::string> out;
+    size_t i = 0;
+    while (i < attrs.size()) {
+        while (i < attrs.size() && (attrs[i] == ',' || attrs[i] == ' ' || attrs[i] == '\t')) ++i;
+        size_t name_start = i;
+        while (i < attrs.size() && attrs[i] != '=' && attrs[i] != ',') ++i;
+        if (i >= attrs.size() || attrs[i] != '=') break;
+        std::string name = trim_local(attrs.substr(name_start, i - name_start));
+        ++i;  // '='
+        std::string value;
+        if (i < attrs.size() && attrs[i] == '"') {
+            ++i;
+            size_t value_start = i;
+            while (i < attrs.size() && attrs[i] != '"') ++i;
+            value = attrs.substr(value_start, i - value_start);
+            if (i < attrs.size()) ++i;  // closing quote
+        } else {
+            size_t value_start = i;
+            while (i < attrs.size() && attrs[i] != ',') ++i;
+            value = trim_local(attrs.substr(value_start, i - value_start));
+        }
+        if (!name.empty()) out[name] = value;
+    }
+    return out;
+}
+
+std::string lower_local(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+// Segment/key URLs from a manifest may only be http(s): file://,
+// ftp://, data:, javascript: etc. must never reach the opener.
+// Requires "://" plus a non-empty host and no whitespace/control
+// characters (which could smuggle a second request line / path).
+bool is_http_url(const std::string& url) {
+    if (url.empty() || url.size() > 16384) return false;
+    for (unsigned char c : url) {
+        if (c <= ' ' || c == 0x7f) return false;
+    }
+    std::string lower = lower_local(url.substr(0, std::min<size_t>(url.size(), 8)));
+    size_t scheme_len = 0;
+    if (lower.rfind("https://", 0) == 0) scheme_len = 8;
+    else if (lower.rfind("http://", 0) == 0) scheme_len = 7;
+    else return false;
+    if (url.size() <= scheme_len) return false;
+    char host_first = url[scheme_len];
+    return host_first != '/' && host_first != '?' && host_first != '#';
+}
+
+// double (from JSON state) -> long long clamped to [lo, hi], no UB
+// on NaN/inf/huge values.
+long long clamp_ll_from_double(double v, long long lo, long long hi) {
+    if (!std::isfinite(v)) return lo;
+    if (v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return (long long)v;
+}
+
 bool is_ad_fragment_start(const std::string& s) {
     return (starts_with_local(s, "#ANVATO-SEGMENT-INFO") && s.find("type=ad") != std::string::npos) ||
            (starts_with_local(s, "#UPLYNK-SEGMENT") && ends_with_local(s, ",ad"));
@@ -118,8 +235,8 @@ bool is_ad_fragment_end(const std::string& s) {
 bool has_live_media_sequence(const std::string& s) {
     for (const auto& raw : split_lines_local(s)) {
         std::string line = trim_local(raw);
-        if (starts_with_local(line, "#EXT-X-MEDIA-SEQUENCE:")) {
-            if (trim_local(line.substr(22)) != "0") return true;
+        if (is_tag(line, "#EXT-X-MEDIA-SEQUENCE")) {
+            if (trim_local(tag_value(line, "#EXT-X-MEDIA-SEQUENCE")) != "0") return true;
         }
     }
     return false;
@@ -155,25 +272,44 @@ HlsFD::HlsFD(YdlHooks hooks, Value params, UrlOpener urlopen, ProcessRunner runn
       cookiejar_(std::move(cookiejar)) {}
 
 bool HlsFD::has_drm(const std::string& manifest) {
-    static const std::regex kDrm(
-        R"(#EXT-X-(?:SESSION-)?KEY:.*?URI="skd://)"
-        R"(|#EXT-X-(?:SESSION-)?KEY:.*?KEYFORMAT="com\.apple\.streamingkeydelivery")"
-        R"(|#EXT-X-(?:SESSION-)?KEY:.*?KEYFORMAT="com\.microsoft\.playready")"
-        R"(|#EXT-X-FAXS-CM:)");
-    return std::regex_search(manifest, kDrm);
+    // Line-based exact-tag/attribute matching instead of a regex
+    // over the whole manifest: linear time (no ReDoS on a long line
+    // of #EXT-X-KEY: prefixes) and no false positives from tag-like
+    // text in segment URLs, comments, or quoted attribute values.
+    for (const auto& raw : split_lines_local(manifest)) {
+        std::string line = trim_local(raw);
+        if (is_tag(line, "#EXT-X-FAXS-CM")) return true;
+        const char* tag = nullptr;
+        if (is_tag(line, "#EXT-X-KEY")) tag = "#EXT-X-KEY";
+        else if (is_tag(line, "#EXT-X-SESSION-KEY")) tag = "#EXT-X-SESSION-KEY";
+        else continue;
+        auto attrs = parse_tag_attributes(tag_value(line, tag));
+        auto uri = attrs.find("URI");
+        if (uri != attrs.end() && lower_local(uri->second.substr(0, 6)) == "skd://")
+            return true;
+        auto keyformat = attrs.find("KEYFORMAT");
+        if (keyformat != attrs.end() &&
+            (keyformat->second == "com.apple.streamingkeydelivery" ||
+             keyformat->second == "com.microsoft.playready"))
+            return true;
+    }
+    return false;
 }
 
 bool HlsFD::can_download(const std::string& manifest, const Value& info_dict,
                          bool allow_unplayable_formats) {
     if (info_dict.get_bool("is_live", false)) return false;
     if (!allow_unplayable_formats) {
-        // #EXT-X-KEY:METHOD=(?!NONE|AES-128): std::regex has no
-        // lookahead, so extract the method token and compare prefixes.
-        static const std::regex kKeyMethod(R"(#EXT-X-KEY:METHOD=([A-Za-z0-9_-]+))");
-        auto begin = std::sregex_iterator(manifest.begin(), manifest.end(), kKeyMethod);
-        for (auto it = begin; it != std::sregex_iterator(); ++it) {
-            std::string method = (*it)[1].str();
-            if (method.rfind("NONE", 0) != 0 && method.rfind("AES-128", 0) != 0) return false;
+        // Exact METHOD match (the old prefix check let AES-1280 /
+        // NONEXYZ through, which then was not decrypted at all),
+        // in any attribute position, line-based like has_drm().
+        for (const auto& raw : split_lines_local(manifest)) {
+            std::string line = trim_local(raw);
+            if (!is_tag(line, "#EXT-X-KEY")) continue;
+            auto attrs = parse_tag_attributes(tag_value(line, "#EXT-X-KEY"));
+            auto method = attrs.find("METHOD");
+            if (method == attrs.end()) return false;
+            if (method->second != "NONE" && method->second != "AES-128") return false;
         }
         if (has_drm(manifest)) return false;
     }
@@ -208,27 +344,37 @@ bool HlsFD::build_fragments(const std::string& manifest, const std::string& man_
 
     std::optional<long long> format_index;
     if (const Value* fi = info_dict.find("format_index")) {
-        if (fi->is_number()) format_index = (long long)fi->as_number();
+        if (fi->is_number())
+            format_index = clamp_ll_from_double(fi->as_number(), 0, (long long)1e9);
     }
 
     Value decrypt_info = Value::object({{"METHOD", Value("NONE")}});
     std::optional<std::vector<uint8_t>> external_aes_key, external_aes_iv;
     if (const Value* hls_aes = info_dict.find("hls_aes")) {
-        if (const Value* k = hls_aes->find("key")) {
-            if (k->is_string() && !k->as_string().empty()) {
-                external_aes_key = unhexlify_local(remove_start_local(k->as_string(), "0x"));
-                if (external_aes_key->size() != 16 && external_aes_key->size() != 24 &&
-                    external_aes_key->size() != 32) {
-                    throw DownloadError("Invalid length for HLS AES-128 key");
+        try {
+            if (const Value* k = hls_aes->find("key")) {
+                if (k->is_string() && !k->as_string().empty()) {
+                    std::string hex = remove_start_local(k->as_string(), "0x");
+                    hex = remove_start_local(hex, "0X");
+                    if (hex.size() > 64) throw DownloadError("Invalid length for HLS AES-128 key");
+                    external_aes_key = unhexlify_local(hex);
+                    if (external_aes_key->size() != 16 && external_aes_key->size() != 24 &&
+                        external_aes_key->size() != 32) {
+                        throw DownloadError("Invalid length for HLS AES-128 key");
+                    }
                 }
             }
-        }
-        if (const Value* iv = hls_aes->find("iv")) {
-            if (iv->is_string() && !iv->as_string().empty()) {
-                std::string hex = remove_start_local(iv->as_string(), "0x");
-                if (hex.size() < 32) hex = std::string(32 - hex.size(), '0') + hex;
-                external_aes_iv = unhexlify_local(hex);
+            if (const Value* iv = hls_aes->find("iv")) {
+                if (iv->is_string() && !iv->as_string().empty()) {
+                    std::string hex = remove_start_local(iv->as_string(), "0x");
+                    hex = remove_start_local(hex, "0X");
+                    if (hex.size() > 32) throw DownloadError("Invalid length for HLS AES IV");
+                    if (hex.size() < 32) hex = std::string(32 - hex.size(), '0') + hex;
+                    external_aes_iv = unhexlify_local(hex);
+                }
             }
+        } catch (const std::invalid_argument&) {
+            throw DownloadError("Invalid hex in HLS AES key/IV");
         }
     }
 
@@ -249,6 +395,10 @@ bool HlsFD::build_fragments(const std::string& manifest, const std::string& man_
             if (frag_index <= resume_index) continue;
             std::string frag_url = urljoin_or(man_url, line);
             if (!extra_segment_query.empty()) frag_url = update_url_query(frag_url, extra_segment_query);
+            if (!is_http_url(frag_url)) {
+                report_error("Refusing non-http(s) HLS segment URL");
+                return false;
+            }
             Fragment f;
             f.frag_index = frag_index;
             f.url = frag_url;
@@ -261,24 +411,33 @@ bool HlsFD::build_fragments(const std::string& manifest, const std::string& man_
                 byte_range_offset = byte_range->second;
                 byte_range = std::nullopt;
             }
-        } else if (starts_with_local(line, "#EXT-X-MAP")) {
+        } else if (is_tag(line, "#EXT-X-MAP")) {
             if (format_index && discontinuity_count != *format_index) continue;
             if (frag_index > 0) {
                 report_error("Initialization fragment found after media fragments, unable to download");
                 return false;
             }
             ++frag_index;
-            auto map_info = parse_m3u8_attributes(line.substr(11));
+            auto map_info = parse_m3u8_attributes(tag_value(line, "#EXT-X-MAP"));
             std::string frag_url;
             auto uri_it = map_info.find("URI");
-            if (uri_it != map_info.end()) frag_url = urljoin_or(man_url, uri_it->second);
-            if (!extra_segment_query.empty()) frag_url = update_url_query(frag_url, extra_segment_query);
+            if (uri_it != map_info.end() && !uri_it->second.empty())
+                frag_url = urljoin_or(man_url, uri_it->second);
+            if (!extra_segment_query.empty() && !frag_url.empty())
+                frag_url = update_url_query(frag_url, extra_segment_query);
+            if (!is_http_url(frag_url)) {
+                report_error("Refusing non-http(s) HLS initialization segment URL");
+                return false;
+            }
             std::optional<std::pair<long long, long long>> map_byte_range;
             auto br_it = map_info.find("BYTERANGE");
             if (br_it != map_info.end()) {
-                auto parts = split_char_local2(br_it->second, '@');
-                long long start = parts.size() == 2 ? std::stoll(parts[1]) : 0;
-                map_byte_range = {start, start + std::stoll(parts[0])};
+                std::pair<long long, long long> range;
+                if (!parse_byte_range_spec(br_it->second, 0, range)) {
+                    report_error("Invalid BYTERANGE in HLS initialization segment");
+                    return false;
+                }
+                map_byte_range = range;
             }
             Fragment f;
             f.frag_index = frag_index;
@@ -288,9 +447,9 @@ bool HlsFD::build_fragments(const std::string& manifest, const std::string& man_
             f.media_sequence = media_sequence;
             out.push_back(f);
             ++media_sequence;
-        } else if (starts_with_local(line, "#EXT-X-KEY")) {
+        } else if (is_tag(line, "#EXT-X-KEY")) {
             std::string decrypt_url = decrypt_info.get_string("URI");
-            auto attrs = parse_m3u8_attributes(line.substr(11));
+            auto attrs = parse_m3u8_attributes(tag_value(line, "#EXT-X-KEY"));
             Value::Object obj;
             for (const auto& kv : attrs) obj.emplace_back(kv.first, Value(kv.second));
             decrypt_info = Value(obj);
@@ -298,35 +457,70 @@ bool HlsFD::build_fragments(const std::string& manifest, const std::string& man_
                 if (external_aes_iv) {
                     decrypt_info.set("IV", Value(bytes_to_string_local(*external_aes_iv)));
                 } else if (decrypt_info.contains("IV")) {
+                    // Strip only an actual 0x prefix (the old code
+                    // blindly dropped the first two characters) and
+                    // reject over-long / non-hex IVs instead of
+                    // letting unhexlify throw out of the parser.
                     std::string iv_hex = decrypt_info.get_string("IV");
-                    if (iv_hex.size() >= 2) iv_hex = iv_hex.substr(2);
-                    else iv_hex = "";
+                    iv_hex = remove_start_local(iv_hex, "0x");
+                    iv_hex = remove_start_local(iv_hex, "0X");
+                    if (iv_hex.empty() || iv_hex.size() > 32) {
+                        report_error("Invalid IV in HLS key tag");
+                        return false;
+                    }
                     if (iv_hex.size() < 32) iv_hex = std::string(32 - iv_hex.size(), '0') + iv_hex;
-                    decrypt_info.set("IV", Value(bytes_to_string_local(unhexlify_local(iv_hex))));
+                    try {
+                        decrypt_info.set("IV",
+                                         Value(bytes_to_string_local(unhexlify_local(iv_hex))));
+                    } catch (const std::invalid_argument&) {
+                        report_error("Invalid IV in HLS key tag");
+                        return false;
+                    }
                 }
                 if (external_aes_key) {
                     decrypt_info.set("KEY", Value(bytes_to_string_local(*external_aes_key)));
                 } else {
-                    std::string uri = urljoin_or(man_url, decrypt_info.get_string("URI"));
+                    std::string raw_uri = decrypt_info.get_string("URI");
+                    if (raw_uri.empty()) {
+                        report_error("AES-128 HLS key tag without URI");
+                        return false;
+                    }
+                    std::string uri = urljoin_or(man_url, raw_uri);
                     if (!extra_key_query.empty() || !extra_segment_query.empty()) {
                         uri = update_url_query(
                             uri, !extra_key_query.empty() ? extra_key_query : extra_segment_query);
+                    }
+                    if (!is_http_url(uri)) {
+                        report_error("Refusing non-http(s) HLS key URL");
+                        return false;
                     }
                     decrypt_info.set("URI", Value(uri));
                     if (decrypt_url != uri) decrypt_info.set("KEY", Value());
                 }
             }
-        } else if (starts_with_local(line, "#EXT-X-MEDIA-SEQUENCE")) {
-            media_sequence = std::stoll(line.substr(22));
-        } else if (starts_with_local(line, "#EXT-X-BYTERANGE")) {
-            auto parts = split_char_local2(line.substr(17), '@');
-            long long start = parts.size() == 2 ? std::stoll(parts[1]) : byte_range_offset;
-            byte_range = {start, start + std::stoll(parts[0])};
+        } else if (is_tag(line, "#EXT-X-MEDIA-SEQUENCE")) {
+            long long seq = 0;
+            if (!parse_nonneg_ll(tag_value(line, "#EXT-X-MEDIA-SEQUENCE"), seq,
+                                 4611686018427387904LL)) {
+                report_error("Invalid EXT-X-MEDIA-SEQUENCE in HLS manifest");
+                return false;
+            }
+            media_sequence = seq;
+        } else if (is_tag(line, "#EXT-X-BYTERANGE")) {
+            std::pair<long long, long long> range;
+            if (!parse_byte_range_spec(tag_value(line, "#EXT-X-BYTERANGE"),
+                                       byte_range_offset, range)) {
+                report_error("Invalid EXT-X-BYTERANGE in HLS manifest");
+                return false;
+            }
+            byte_range = range;
         } else if (is_ad_fragment_start(line)) {
             ad_frag_next = true;
         } else if (is_ad_fragment_end(line)) {
             ad_frag_next = false;
-        } else if (starts_with_local(line, "#EXT-X-DISCONTINUITY")) {
+        } else if (line == "#EXT-X-DISCONTINUITY") {
+            // Exact match: #EXT-X-DISCONTINUITY-SEQUENCE is a
+            // different tag and must not bump the count.
             ++discontinuity_count;
         }
     }
@@ -439,7 +633,8 @@ bool HlsFD::real_download(const std::string& filename, const Value& info_dict) {
                     if (mpegts_last) extra.set("webvtt_mpegts_last", Value((long long)*mpegts_last));
                     else extra.set("webvtt_mpegts_last", Value());
                     if (overflow) {
-                        long long adj = (long long)extra.get_number("webvtt_mpegts_adjust", 0);
+                        long long adj = clamp_ll_from_double(
+                            extra.get_number("webvtt_mpegts_adjust", 0), 0, 1048576LL);
                         extra.set("webvtt_mpegts_adjust", Value(adj + 1));
                         overflow = false;
                     }
@@ -477,22 +672,38 @@ bool HlsFD::real_download(const std::string& filename, const Value& info_dict) {
                     continue;
                 }
                 if (block.kind == BlockKind::Magic) {
-                    int64_t mpegts = block.mpegts.value_or(0);
-                    long long adj0 = (long long)extra.get_number("webvtt_mpegts_adjust", 0);
-                    mpegts += adj0 << 33;
-                    long long last = (long long)extra.get_number("webvtt_mpegts_last", 0);
-                    if (mpegts < last) {
+                    // 33-bit MPEG-TS timestamp plus a wrap count.
+                    // All shifting/addition in uint64_t with the wrap
+                    // count clamped: the old signed `adj0 << 33` was
+                    // UB for negative/large adj0 read from state.
+                    constexpr uint64_t kMpegtsModulus = uint64_t{1} << 33;
+                    uint64_t raw = (uint64_t)block.mpegts.value_or(0) & (kMpegtsModulus - 1);
+                    uint32_t adj0 = (uint32_t)clamp_ll_from_double(
+                        extra.get_number("webvtt_mpegts_adjust", 0), 0, 1048576LL);
+                    uint64_t mpegts_u = raw + ((uint64_t)adj0 << 33);
+                    long long last = clamp_ll_from_double(
+                        extra.get_number("webvtt_mpegts_last", 0), 0,
+                        std::numeric_limits<long long>::max() / 2);
+                    if (mpegts_u < (uint64_t)last) {
                         overflow = true;
-                        mpegts += (1LL << 33);
+                        mpegts_u += kMpegtsModulus;
                     }
+                    int64_t mpegts = (int64_t)mpegts_u;
                     mpegts_last = mpegts;
                     if (frag_index == 1) {
                         extra.set("webvtt_mpegts", Value((long long)mpegts));
                         extra.set("webvtt_local", Value((long long)block.local.value_or(0)));
                     } else {
-                        adjust = (mpegts - (long long)extra.get_number("webvtt_mpegts", 0)) -
-                                 (block.local.value_or(0) -
-                                  (long long)extra.get_number("webvtt_local", 0));
+                        long long base = clamp_ll_from_double(
+                            extra.get_number("webvtt_mpegts", 0),
+                            std::numeric_limits<long long>::min() / 2,
+                            std::numeric_limits<long long>::max() / 2);
+                        long long local_base = clamp_ll_from_double(
+                            extra.get_number("webvtt_local", 0),
+                            std::numeric_limits<long long>::min() / 2,
+                            std::numeric_limits<long long>::max() / 2);
+                        adjust = ((long long)mpegts - base) -
+                                 (block.local.value_or(0) - local_base);
                         continue;
                     }
                 } else if (block.kind == BlockKind::Style || block.kind == BlockKind::Region) {

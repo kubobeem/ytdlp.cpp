@@ -409,6 +409,12 @@ YoutubeDLCookieJar& YoutubeDL::cookiejar() {
         cookiejar_ = std::make_shared<YoutubeDLCookieJar>();
         const Value* cookiefile = params.find("cookiefile");
         if (cookiefile && cookiefile->is_string() && !cookiefile->as_string().empty()) {
+            // Embedded NUL would truncate the path at the C API
+            // boundary and load a different file than configured.
+            if (cookiefile->as_string().find('\0') != std::string::npos) {
+                report_error("cookie file: path contains a NUL byte");
+                throw CookieLoadError("cookie file path contains a NUL byte");
+            }
             try {
                 cookiejar_->load(cookiefile->as_string());
             } catch (const std::exception& e) {
@@ -416,7 +422,10 @@ YoutubeDLCookieJar& YoutubeDL::cookiejar() {
                 throw CookieLoadError(e.what());
             }
         }
-        if (params.find("cookiesfrombrowser")) {
+        // Only a non-empty string spec counts (null/false/"" from
+        // --no-cookies-from-browser must not warn / be treated set).
+        const Value* cfb = params.find("cookiesfrombrowser");
+        if (cfb && cfb->is_string() && !cfb->as_string().empty()) {
             report_warning("cookiesfrombrowser is not supported in this port; "
                            "use --cookies (cookiefile) instead");
         }

@@ -2,6 +2,7 @@
 // Python socket.socket subclass -> POSIX socket wrapper. Wire formats,
 // error codes/messages and version checks mirror Python exactly.
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -86,9 +87,16 @@ private:
     std::pair<std::vector<uint8_t>, int> setup_socks5(const std::string& host, int port);
     int raw_connect(const std::string& host, int port); // 0 ok, else errno
     void apply_timeout();
+    // Throws TimeoutError when the overall connect/handshake deadline
+    // has passed; otherwise arms SO_RCVTIMEO/SO_SNDTIMEO with the
+    // remaining budget (or the plain per-op timeout outside connect).
+    void refresh_timeout();
     int fd_ = -1;
     std::optional<Proxy> proxy_;
     std::optional<double> timeout_;
+    // Overall deadline for connect()+handshake, set only while
+    // connect_ex() runs (when a timeout is configured).
+    std::optional<std::chrono::steady_clock::time_point> deadline_;
 };
 
 } // namespace ytdlp

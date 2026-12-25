@@ -6,6 +6,8 @@
 #include "test_common.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <fstream>
 #include <map>
 #include <set>
 #include <sstream>
@@ -295,6 +297,29 @@ static void test_hide_login_info() {
     // non-private options are untouched
     CHECK_EQ(Config::hide_login_info({"-f", "mp4"}),
              (std::vector<std::string>{"-f", "mp4"}));
+    // --client-certificate-password is private too
+    CHECK_EQ(Config::hide_login_info(
+                 {"--client-certificate-password", "secret"}),
+             (std::vector<std::string>{"--client-certificate-password",
+                                       "PRIVATE"}));
+    // optparse long-option abbreviations
+    CHECK_EQ(Config::hide_login_info({"--pass", "secret", "--usern=bob"}),
+             (std::vector<std::string>{"--pass", "PRIVATE",
+                                       "--usern=PRIVATE"}));
+    CHECK_EQ(Config::hide_login_info({"--video-pass=secret",
+                                      "--ap-user", "bob"}),
+             (std::vector<std::string>{"--video-pass=PRIVATE", "--ap-user",
+                                       "PRIVATE"}));
+    // attached short values and clusters
+    CHECK_EQ(Config::hide_login_info({"-psecret", "-ubob", "-vpsecret2"}),
+             (std::vector<std::string>{"-pPRIVATE", "-uPRIVATE",
+                                       "-vpPRIVATE"}));
+    // a value-taking short swallows the rest: -fmp4 has no -p in it
+    CHECK_EQ(Config::hide_login_info({"-fmp4", "--user-agent", "ua"}),
+             (std::vector<std::string>{"-fmp4", "--user-agent", "ua"}));
+    // after '--' everything is positional
+    CHECK_EQ(Config::hide_login_info({"--", "-p", "not-a-password"}),
+             (std::vector<std::string>{"--", "-p", "not-a-password"}));
 }
 
 // --- help --------------------------------------------------------------------
@@ -578,6 +603,38 @@ static void test_env_paths() {
     CHECK_EQ(get_system_config_dirs("yt-dlp"),
              (std::vector<std::string>{"/etc/yt-dlp"}));
     CHECK_EQ(get_executable_path(env, "/some/bin/yt-dlp"), "/some/bin");
+    // Windows-style executable path: drive root preserved
+    CHECK_EQ(get_executable_path(env, "C:\\tools\\yt-dlp.exe"), "C:/tools");
+    // home_dir fallbacks when HOME is unset (Windows/macOS shapes)
+    Env win = Env::from_map({{"USERPROFILE", "C:/Users/testing"}});
+    CHECK_EQ(win.home_dir(), "C:/Users/testing");
+    CHECK_EQ(win.expanduser("~\\yt-dlp.conf"),
+             "C:/Users/testing\\yt-dlp.conf");
+    Env win2 = Env::from_map(
+        {{"HOMEDRIVE", "C:"}, {"HOMEPATH", "\\Users\\testing"}});
+    CHECK_EQ(win2.home_dir(), "C:\\Users\\testing");
+    Env app = Env::from_map({{"APPDATA", "C:/Users/t/AppData/Roaming"}});
+    CHECK(!app.home_dir().empty());  // APPDATA or passwd fallback
+    // a set-but-empty HOME still wins (expanduser semantics)
+    Env empty_home = Env::from_map(
+        {{"HOME", ""}, {"USERPROFILE", "C:/Users/testing"}});
+    CHECK_EQ(empty_home.home_dir(), "");
+    // config file size cap: >1 MiB is rejected, small files parse
+    {
+        const char* path = "test_options_big_config.tmp";
+        {
+            std::ofstream out(path, std::ios::binary);
+            out << std::string((1 << 20) + 1, 'x');
+        }
+        CHECK_THROWS(Config::read_file_default(path));
+        {
+            std::ofstream out(path, std::ios::binary);
+            out << "--format mp4\n";
+        }
+        auto parsed = Config::read_file_default(path);
+        CHECK(parsed && parsed->size() == 2);
+        std::remove(path);
+    }
 }
 
 int main() {

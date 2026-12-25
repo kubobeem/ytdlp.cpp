@@ -490,6 +490,36 @@ static void test_helper() {
     }
     CHECK_THROWS(make_socks_proxy_opts("http://127.0.0.1:8080"));
     {
+        // Strict port parsing: digits only, 1-65535, no partial parse.
+        CHECK_EQ(make_socks_proxy_opts("socks5://127.0.0.1:1").port, 1);
+        CHECK_EQ(make_socks_proxy_opts("socks5://127.0.0.1:65535").port, 65535);
+        CHECK_EQ(make_socks_proxy_opts("socks5://[::1]:1080").addr, "::1");
+        for (const char* bad : {"socks5://127.0.0.1:", "socks5://127.0.0.1:abc",
+                                "socks5://127.0.0.1:1080abc", "socks5://127.0.0.1:-1",
+                                "socks5://127.0.0.1:0", "socks5://127.0.0.1:65536",
+                                "socks5://127.0.0.1:99999999999999999999",
+                                "socks5://127.0.0.1:+1080", "socks5://127.0.0.1: 1080",
+                                "socks5://[::1]:0", "socks5://[::1]junk",
+                                "socks5://[::1", "socks5://::1"}) {
+            CHECK_THROWS(make_socks_proxy_opts(bad));
+        }
+        // Empty host / empty username.
+        for (const char* bad : {"socks5://", "socks5://:1080", "socks5://user@:1080",
+                                "socks5://[]:1080", "socks5://@127.0.0.1:1080",
+                                "socks5://:pass@127.0.0.1:1080"}) {
+            CHECK_THROWS(make_socks_proxy_opts(bad));
+        }
+        // NUL: literal in input, %00 in user/pass/host.
+        CHECK_THROWS(make_socks_proxy_opts(std::string("socks5://127.0.0.1:1080\0x", 25)));
+        CHECK_THROWS(make_socks_proxy_opts("socks5://us%00er:pass@127.0.0.1:1080"));
+        CHECK_THROWS(make_socks_proxy_opts("socks5://user:pa%00ss@127.0.0.1:1080"));
+        CHECK_THROWS(make_socks_proxy_opts("socks5://127.0.0.1%00.evil:1080"));
+        // Percent-decoded credentials still work.
+        auto o = make_socks_proxy_opts("socks5://us%40er:p%3Ass@127.0.0.1:1080");
+        CHECK_EQ(o.username.value_or(""), "us@er");
+        CHECK_EQ(o.password.value_or(""), "p:ss");
+    }
+    {
         HTTPHeaderDict h;
         add_accept_encoding_header(h, {"gzip", "deflate"});
         CHECK_EQ(h.get("Accept-Encoding").value_or(""), "gzip, deflate");
@@ -611,6 +641,49 @@ static void test_urllib_redirect() {
         // Non-redirect status raises HTTPError.
         Request req("http://example.com/a");
         CHECK_THROWS(urllib_redirect_request(req, 200, {}, "http://example.com/b"));
+    }
+    {
+        // Non-http(s) redirect targets are refused.
+        Request req("https://example.com/a");
+        for (const char* bad : {"file:///etc/passwd", "ftp://example.com/x",
+                                "data:text/plain,hi", "javascript:alert(1)",
+                                "gopher://example.com/", "ws://example.com/"}) {
+            CHECK_THROWS(urllib_redirect_request(req, 302, {}, bad));
+        }
+        // Relative and protocol-relative Locations resolve.
+        auto rel = urllib_redirect_request(req, 302, {}, "/b?x=1");
+        CHECK_EQ(rel.url(), "https://example.com/b?x=1");
+        HTTPHeaderDict h;
+        h.set("Authorization", "Bearer x");
+        Request req2("https://example.com/a", std::nullopt, h);
+        auto pr = urllib_redirect_request(req2, 302, {}, "//other.com/b");
+        CHECK_EQ(pr.url(), "https://other.com/b");
+        CHECK(!pr.headers().contains("Authorization"));
+    }
+    {
+        // Extensions and proxies survive the redirect.
+        Request req("https://example.com/a");
+        auto jar = std::make_shared<YoutubeDLCookieJar>();
+        req.extensions().cookiejar = jar;
+        req.extensions().timeout = 5.0;
+        req.extensions().legacy_ssl = true;
+        req.extensions().keep_header_casing = true;
+        req.extensions().impersonate = ImpersonateTarget("chrome");
+        req.extensions().extra["x-custom"] = "1";
+        req.proxies()["https"] = "http://proxy:8080";
+        auto out = urllib_redirect_request(req, 307, {}, "https://example.com/b");
+        CHECK(out.extensions().cookiejar == jar);
+        CHECK_EQ(out.extensions().timeout.value_or(0), 5.0);
+        CHECK(out.extensions().legacy_ssl.value_or(false));
+        CHECK(out.extensions().keep_header_casing.value_or(false));
+        CHECK(out.extensions().impersonate.has_value());
+        CHECK_EQ(out.extensions().extra.count("x-custom"), 1u);
+        CHECK_EQ(out.proxies().at("https").value_or(""), "http://proxy:8080");
+        // update_request can carry extensions too.
+        RequestExtensions ext;
+        ext.timeout = 9.0;
+        update_request(req, std::nullopt, std::nullopt, nullptr, {}, &ext);
+        CHECK_EQ(req.extensions().timeout.value_or(0), 9.0);
     }
     {
         // update_request mirrors Request.update.

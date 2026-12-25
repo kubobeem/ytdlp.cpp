@@ -298,5 +298,75 @@ int main() {
         ::unsetenv("YTDLP_NO_PLUGINS");
     }
 
+    // ---- zip traversal / zip-bomb boundaries ----
+    {
+        fs::path zipdir = fs::temp_directory_path() / "ytdlp_zip_security";
+        std::error_code ec;
+        fs::remove_all(zipdir, ec);
+        fs::create_directories(zipdir);
+        std::string zip = (zipdir / "evil.zip").string();
+        write_zip(zip, {"../evil.py", "/abs.py", "C:/evil.py",
+                        "yt_dlp_plugins/../../evil2.py",
+                        "a\\..\\..\\evil3.py",
+                        "./yt_dlp_plugins//extractor/./ok.py"});
+        auto names = zip_namelist(zip);
+        CHECK_EQ(names.size(), 1u);
+        CHECK_EQ(names[0], "yt_dlp_plugins/extractor/ok.py");
+        auto parents = dirs_in_zip(zip);
+        CHECK(parents.count("yt_dlp_plugins/extractor"));
+        CHECK(!parents.count(".."));
+        CHECK(!parents.count("yt_dlp_plugins/../.."));
+
+        // Declared expanded sizes: patch central-directory comp/uncomp.
+        auto patch_sizes = [&](uint32_t comp, uint32_t uncomp) {
+            std::ifstream in(zip, std::ios::binary);
+            std::string data((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+            size_t cd = data.find("PK\x01\x02");
+            CHECK(cd != std::string::npos);
+            auto put32 = [&](size_t off, uint32_t v) {
+                for (int i = 0; i < 4; ++i) data[off + i] = char((v >> (8 * i)) & 0xFF);
+            };
+            put32(cd + 20, comp);
+            put32(cd + 24, uncomp);
+            std::ofstream out(zip, std::ios::binary);
+            out << data;
+        };
+        write_zip(zip, {"yt_dlp_plugins/extractor/ok.py"});
+        patch_sizes(10, 100u << 20);          // per-entry expanded cap
+        CHECK(zip_namelist(zip).empty());
+        write_zip(zip, {"yt_dlp_plugins/extractor/ok.py"});
+        patch_sizes(10, 10u << 20);           // compression-ratio cap
+        CHECK(zip_namelist(zip).empty());
+        write_zip(zip, {"yt_dlp_plugins/extractor/ok.py"});
+        patch_sizes(1u << 20, 10u << 20);     // plausible ratio: accepted
+        CHECK_EQ(zip_namelist(zip).size(), 1u);
+
+        // Entry-count cap
+        std::vector<std::string> many;
+        for (int i = 0; i < 10001; ++i)
+            many.push_back("yt_dlp_plugins/extractor/m" + std::to_string(i) + ".py");
+        write_zip(zip, many);
+        CHECK(zip_namelist(zip).empty());
+
+        // Archive-size cap (sparse file, never read into memory)
+        {
+            std::ofstream big(zip, std::ios::binary);
+            big.seekp(static_cast<std::streamoff>(kMaxZipArchiveSize));
+            big.put('\0');
+        }
+        CHECK(dirs_in_zip(zip).empty());
+        fs::remove_all(zipdir, ec);
+    }
+    // ---- dotted-name traversal ----
+    {
+        PluginSystem sys(fake_loader);
+        sys.plugin_dirs = {testdata_dir().string()};
+        CHECK(sys.search_locations("yt_dlp_plugins.../../etc").empty());
+        CHECK(sys.search_locations("../etc").empty());
+        CHECK(sys.iter_modules("../extractor").empty());
+        CHECK(sys.load_plugins("../extractor").empty());
+    }
+
     return test_finish("plugins");
 }

@@ -95,5 +95,71 @@ int main() {
         }
       }
     }
+    { // security boundaries: unpad_pkcs7 strict validation
+      CHECK_EQ(B2S(unpad_pkcs7(Bytes{'a','b',2,2})), "ab");
+      CHECK(unpad_pkcs7(Bytes(16, 16)).empty());          // pad == size: valid
+      CHECK_EQ(B2S(unpad_pkcs7(Bytes{'x',1})), "x");
+      CHECK_THROWS(unpad_pkcs7(Bytes{}));                 // empty
+      CHECK_THROWS(unpad_pkcs7(Bytes{'a','b',0}));        // pad length 0
+      CHECK_THROWS(unpad_pkcs7(Bytes(17, 17)));           // pad > block size
+      CHECK_THROWS(unpad_pkcs7(Bytes{'a',5}));            // pad > data size
+      CHECK_THROWS(unpad_pkcs7(Bytes{'a','b',3,3}));      // pad bytes mismatch
+      CHECK_THROWS(unpad_pkcs7(Bytes{'a',2,3}));          // last byte != run
+    }
+    { // key_expansion: only 16/24/32
+      CHECK_EQ(key_expansion(Bytes(16, 1)).size(), 176u);
+      CHECK_EQ(key_expansion(Bytes(24, 1)).size(), 208u);
+      CHECK_EQ(key_expansion(Bytes(32, 1)).size(), 240u);
+      for (size_t n : {0u, 1u, 8u, 15u, 17u, 20u, 31u, 33u, 64u})
+        CHECK_THROWS(key_expansion(Bytes(n, 1)));
+      CHECK_THROWS(aes_ecb_encrypt(secret, Bytes(15, 1)));
+      CHECK_THROWS(aes_cbc_encrypt_bytes(secret, Bytes(15, 1), iv));
+      CHECK_THROWS(aes_gcm_decrypt_and_verify_bytes(secret, Bytes(15, 1), Bytes(16, 0), Bytes(12, 0)));
+      CHECK_THROWS(aes_decrypt_text("AAAA", "pw", 15));
+      CHECK_THROWS(aes_decrypt_text("AAAA", "pw", -16));
+    }
+    { // ECB tail handling
+      CHECK(aes_ecb_encrypt(Bytes{}, key).empty());
+      CHECK(aes_ecb_decrypt(Bytes{}, key).empty());
+      // Partial final block is PKCS#7-padded on encrypt (24 -> 32 above);
+      // a single partial block round-trips through decrypt + unpad.
+      Bytes one = aes_ecb_encrypt(Bytes{'h','i'}, key);
+      CHECK_EQ(one.size(), 16u);
+      CHECK_EQ(B2S(unpad_pkcs7(aes_ecb_decrypt(one, key))), "hi");
+      // Already-padded / block-aligned input gets no extra block.
+      Bytes aligned = aes_ecb_encrypt(pkcs7_padding(secret), key);
+      CHECK_EQ(aligned.size(), 32u);
+      CHECK_EQ(B2S(unpad_pkcs7(aes_ecb_decrypt(aligned, key))), B2S(secret));
+      // Partial ciphertext block is rejected, not read out of bounds.
+      CHECK_THROWS(aes_ecb_decrypt(Bytes(15, 0), key));
+      CHECK_THROWS(aes_ecb_decrypt(Bytes(20, 0), key));
+      CHECK_THROWS(aes_ecb_decrypt(Bytes(1, 0), key));
+    }
+    { // inc_list: whole-list big-endian increment (yt-dlp spec, not inc32)
+      CHECK_EQ(hex_str(inc_list(from_hex("00000001"))), "00000002");
+      CHECK_EQ(hex_str(inc_list(from_hex("00ff"))), "0100");       // carry
+      CHECK_EQ(hex_str(inc_list(from_hex("ffffff"))), "000000");   // wrap
+      CHECK(inc_list(Bytes{}).empty());
+      // GCM J0-style: nonce||00000001 -> nonce||00000002, carry into the
+      // nonce only when the low word wraps (documented divergence).
+      CHECK_EQ(hex_str(inc_list(from_hex("0102030405060708090a0b0c00000001"))),
+               "0102030405060708090a0b0c00000002");
+      CHECK_EQ(hex_str(inc_list(from_hex("0102030405060708090a0b0cffffffff"))),
+               "0102030405060708090a0b0d00000000");
+    }
+    { // GCM tag: wrong length / last-byte mismatch rejected (both paths)
+      Bytes data = from_hex("153959cf35657564909c85265d141d0f2e08b454e42f17bd");
+      Bytes tag = from_hex("e82649807249079d7d59577555403a65");
+      Bytes n12(iv.begin(), iv.begin()+12);
+      Bytes bad_last = tag; bad_last.back() ^= 1;
+      CHECK_THROWS(aes_gcm_decrypt_and_verify(data, key, bad_last, n12));
+      CHECK_THROWS(aes_gcm_decrypt_and_verify_bytes(data, key, bad_last, n12));
+      CHECK_THROWS(aes_gcm_decrypt_and_verify(data, key, Bytes(tag.begin(), tag.end()-1), n12));
+      CHECK_THROWS(aes_gcm_decrypt_and_verify_bytes(data, key, Bytes(tag.begin(), tag.end()-1), n12));
+      Bytes long_tag = tag; long_tag.push_back(0);
+      CHECK_THROWS(aes_gcm_decrypt_and_verify(data, key, long_tag, n12));
+      CHECK_THROWS(aes_gcm_decrypt_and_verify_bytes(data, key, long_tag, n12));
+      CHECK_THROWS(aes_gcm_decrypt_and_verify(data, key, Bytes{}, n12));
+    }
     return test_finish("aes");
 }

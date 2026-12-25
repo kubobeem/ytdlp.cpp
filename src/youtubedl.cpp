@@ -211,6 +211,28 @@ std::optional<std::string> percent_format_check(const std::string& s) {
     return std::nullopt;
 }
 
+// First `max_cp` Unicode code points of `s` (Python str[:n] counts
+// characters, not bytes).  Never splits a UTF-8 sequence; an invalid
+// lead/continuation byte counts as one character and is kept as-is,
+// so malformed input is truncated, not mangled further.
+std::string utf8_truncate_codepoints(const std::string& s, size_t max_cp) {
+    size_t i = 0, cp = 0;
+    while (i < s.size() && cp < max_cp) {
+        unsigned char c = (unsigned char)s[i];
+        size_t len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+                     : (c & 0xF8) == 0xF0 ? 4 : 1;
+        if (len > 1) {
+            if (i + len > s.size()) len = 1;
+            for (size_t k = 1; len > 1 && k < len; ++k) {
+                if (((unsigned char)s[i + k] & 0xC0) != 0x80) len = 1;
+            }
+        }
+        i += len;
+        ++cp;
+    }
+    return s.substr(0, i);
+}
+
 }  // namespace
 
 std::string bug_reports_message(const std::string& before) {
@@ -371,7 +393,14 @@ void YoutubeDL::add_close_hook(VoidHook ch) { close_hooks_.push_back(std::move(c
 void YoutubeDL::add_postprocessor_hook(VoidHook ph) { postprocessor_hooks_.push_back(std::move(ph)); }
 
 void YoutubeDL::save_cookies() {
-    if (params.find("cookiefile") && sinks_.save_cookies) sinks_.save_cookies();
+    // Exact key only, and only a non-empty string path counts:
+    // cookiefile=null/false/""/123 (e.g. --no-cookies) must not be
+    // treated as a cookie file, and an embedded NUL would truncate
+    // the path at the C API boundary (writing a different file).
+    const Value* cookiefile = params.find("cookiefile");
+    if (cookiefile && cookiefile->is_string() && !cookiefile->as_string().empty() &&
+        cookiefile->as_string().find('\0') == std::string::npos && sinks_.save_cookies)
+        sinks_.save_cookies();
 }
 
 void YoutubeDL::close() {
@@ -2070,6 +2099,10 @@ std::optional<std::string> YoutubeDL::prepare_filename_impl(
         std::string expanded = outtmpl_expandpath(tmpl);
         std::string filename = evaluate_outtmpl(expanded, info_dict, OuttmplOptions{true});
         if (filename.empty()) return std::nullopt;
+        // An embedded NUL would silently truncate the path at the
+        // C API boundary and write a different file than reported.
+        if (filename.find('\0') != std::string::npos)
+            throw std::invalid_argument("filename contains a NUL byte");
 
         if (tmpl_type && (*tmpl_type == "" || *tmpl_type == "temp")) {
             const Value* fe = params.find("final_ext");
@@ -2094,8 +2127,13 @@ std::optional<std::string> YoutubeDL::prepare_filename_impl(
         }
 
         const Value* trim_v = params.find("trim_file_name");
-        if (trim_v && trim_v->is_number() && trim_v->as_number() != 0) {
-            long long trim = (long long)trim_v->as_number();
+        // Only a positive finite length trims.  0/negative/NaN/inf
+        // are ignored (casting them to an integer size is UB or a
+        // huge size_t), and an extreme length is capped at the
+        // filename size instead of being cast unchecked.
+        if (trim_v && trim_v->is_number() && std::isfinite(trim_v->as_number()) &&
+            trim_v->as_number() > 0) {
+            double trim_d = trim_v->as_number();
             // filename.rsplit('.', 2) -> [no_ext, *ext]
             std::vector<std::string> parts;
             std::string rest = filename;
@@ -2106,10 +2144,12 @@ std::optional<std::string> YoutubeDL::prepare_filename_impl(
                 rest = rest.substr(0, dot);
             }
             std::reverse(parts.begin(), parts.end());
+            size_t trim = trim_d > (double)rest.size() ? rest.size() : (size_t)trim_d;
             std::vector<std::optional<std::string>> vals;
-            vals.push_back(rest.substr(0, (size_t)trim));
+            vals.push_back(utf8_truncate_codepoints(rest, trim));
             for (const auto& p : parts) vals.push_back(p);
             filename = join_nonempty(vals, ".");
+            if (filename.empty()) return std::nullopt;
         }
         return filename;
     } catch (const std::invalid_argument& err) {

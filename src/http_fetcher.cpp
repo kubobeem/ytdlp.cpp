@@ -11,9 +11,11 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <string>
 #include <thread>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <utility>
 #include <vector>
 
@@ -49,14 +51,139 @@ std::string trim(const std::string& s) {
     size_t e = s.find_last_not_of(" \t\r\n");
     return s.substr(b, e - b + 1);
 }
+// Leaked-on-purpose statics: detached hedge-loser threads can
+// still be running while main() returns and static destructors
+// run, so anything they may touch (this flag, the CA bundle
+// cache, the dlopen'ed libcurl table and its share mutexes, the
+// executable-dir cache) is heap-allocated and never destroyed.
+// The function-local pointers themselves have trivial
+// destructors. Each is first touched on the main download path
+// (load_curl/ca_bundle_path) before any thread is detached.
 bool http_debug() {
-    static bool on = std::getenv("YTDLP_CPP_HTTP_DEBUG") != nullptr;
-    return on;
+    static const bool* on =
+        new bool(std::getenv("YTDLP_CPP_HTTP_DEBUG") != nullptr);
+    return *on;
 }
+bool http2_disabled_env() {
+    static const bool* off =
+        new bool(std::getenv("YTDLP_CPP_NO_HTTP2") != nullptr);
+    return *off;
+}
+
+// URL with credential-bearing parts masked for the debug log:
+// userinfo password and query/fragment parameter values whose
+// name looks like a signature/token/key/auth/cookie/secret
+// (googlevideo URLs carry sig/lsig, extraction URLs carry
+// tokens). Substring match on the lowercased name, so e.g.
+// "monkey" is over-masked -- acceptable in a debug log, the
+// reverse (leaking a live signature into a pasted log) is not.
+std::string mask_url_for_log(const std::string& url) {
+    std::string out = url;
+    size_t scheme = out.find("://");
+    if (scheme != std::string::npos) {
+        size_t auth_begin = scheme + 3;
+        size_t auth_end = out.find_first_of("/?#", auth_begin);
+        if (auth_end == std::string::npos) auth_end = out.size();
+        if (auth_end > auth_begin) {
+            size_t at = out.rfind('@', auth_end - 1);
+            if (at != std::string::npos && at >= auth_begin) {
+                size_t colon = out.find(':', auth_begin);
+                if (colon != std::string::npos && colon < at)
+                    out.replace(colon + 1, at - colon - 1, "***");
+            }
+        }
+    }
+    size_t q = out.find_first_of("?#");
+    if (q == std::string::npos) return out;
+    static const char* const kSensitive[] = {
+        "sig",     "token",  "key",    "auth",   "password",
+        "passwd",  "cookie", "secret", "session", "credential",
+        "private", "code",
+    };
+    std::string masked = out.substr(0, q + 1);
+    size_t pos = q + 1;
+    while (pos <= out.size()) {
+        size_t delim = out.find_first_of("&;#", pos);
+        std::string param = out.substr(pos, delim - pos);
+        size_t eq = param.find('=');
+        if (eq != std::string::npos) {
+            std::string name = lower(param.substr(0, eq));
+            bool sensitive = name == "pot";
+            for (const char* s : kSensitive)
+                sensitive |= name.find(s) != std::string::npos;
+            if (sensitive) param = param.substr(0, eq + 1) + "***";
+        }
+        masked += param;
+        if (delim == std::string::npos) break;
+        masked += out[delim];
+        pos = delim + 1;
+    }
+    return masked;
+}
+
+#if defined(_WIN32) || defined(__CYGWIN__)
+// Paths inside this file are UTF-8. The ANSI Win32 APIs
+// (GetModuleFileNameA, fopen, and CURLOPT_CAINFO as consumed by
+// a native-ANSI libcurl build) mangle non-ASCII characters
+// through the system code page, so an exe installed under e.g.
+// a Japanese user name produced a CA-bundle path that did not
+// exist and every HTTPS request failed verification.
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(),
+                                static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(),
+                        static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(),
+                                static_cast<int>(w.size()), nullptr, 0,
+                                nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(),
+                        static_cast<int>(w.size()), s.data(), n,
+                        nullptr, nullptr);
+    return s;
+}
+bool is_ascii(const std::string& s) {
+    for (unsigned char c : s)
+        if (c >= 0x80) return false;
+    return true;
+}
+// 8.3 short form of a path when it exists and is pure ASCII:
+// safe to hand to any CURLOPT_CAINFO consumer regardless of
+// the encoding it assumes. "" when unavailable (8.3 names
+// disabled, path missing); callers keep the UTF-8 path, which
+// the MSYS2 libcurl in the Windows zip handles correctly and
+// which fails verification loudly rather than silently on a
+// native-ANSI build.
+std::string windows_short_ascii_path(const std::string& utf8) {
+    if (is_ascii(utf8)) return utf8;
+    std::wstring w = utf8_to_wide(utf8);
+    if (w.empty()) return "";
+    DWORD n = GetShortPathNameW(w.c_str(), nullptr, 0);
+    if (n == 0) return "";
+    std::wstring buf(n, L'\0');
+    DWORD got = GetShortPathNameW(w.c_str(), buf.data(), n);
+    if (got == 0 || got >= n) return "";
+    buf.resize(got);
+    std::string out = wide_to_utf8(buf);
+    return is_ascii(out) ? out : "";
+}
+#endif  // _WIN32 || __CYGWIN__
 
 bool file_readable(const std::string& path) {
     if (path.empty()) return false;
+#if defined(_WIN32)
+    std::FILE* fp = _wfopen(utf8_to_wide(path).c_str(), L"rb");
+#else
     std::FILE* fp = std::fopen(path.c_str(), "rb");
+#endif
     if (!fp) return false;
     std::fclose(fp);
     return true;
@@ -68,15 +195,18 @@ bool file_readable(const std::string& path) {
 // (/usr/ssl/certs/ca-bundle.crt, which does not exist outside
 // MSYS2), so HTTPS verification needs the bundle found relative
 // to the exe, not relative to the cwd or PATH.
-std::string executable_dir_impl() {
+std::string executable_dir_compute() {
 #if defined(_WIN32) || defined(__CYGWIN__)
-    std::vector<char> buf(1024);
+    // Wide API + UTF-8 conversion: the ANSI form mangles a
+    // non-ASCII install path through the system code page.
+    std::vector<wchar_t> buf(1024);
     for (;;) {
-        DWORD n = GetModuleFileNameA(nullptr, buf.data(),
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(),
                                      static_cast<DWORD>(buf.size()));
         if (n == 0) return "";
         if (n < buf.size()) {
-            std::string path(buf.data(), n);
+            std::string path =
+                wide_to_utf8(std::wstring(buf.data(), n));
             for (char& c : path)
                 if (c == '\\') c = '/';
             size_t slash = path.rfind('/');
@@ -111,6 +241,16 @@ std::string executable_dir_impl() {
 #endif
 }
 
+// Cached once (magic-static initialization) and leaked: the
+// exe directory cannot change during the process, and detached
+// hedge threads must not race a static destructor (see
+// http_debug). Returns by value; callers are setup paths.
+std::string executable_dir_impl() {
+    static const std::string* dir =
+        new std::string(executable_dir_compute());
+    return *dir;
+}
+
 // CA bundle to hand libcurl / curl CLI explicitly, or "" to keep
 // the backend's built-in default. libcurl itself ignores the
 // CURL_CA_BUNDLE / SSL_CERT_FILE environment variables (only the
@@ -120,8 +260,13 @@ std::string executable_dir_impl() {
 // A candidate that does not exist is skipped rather than passed
 // on, since CAINFO pointing at a missing file fails every
 // HTTPS request instead of falling back.
+// Searched once and cached for the process (magic-static
+// initialization, leaked like http_debug's flag): every request
+// on every worker thread used to be a candidate for re-probing
+// the filesystem, and detached hedge threads read this after
+// the download that spawned them has returned.
 const std::string& ca_bundle_path() {
-    static const std::string path = [] {
+    static const std::string* path = new std::string([] {
         std::string found;
         for (const char* var :
              {"YTDLP_CPP_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"}) {
@@ -135,13 +280,25 @@ const std::string& ca_bundle_path() {
             if (!dir.empty() && file_readable(dir + "/ca-bundle.crt"))
                 found = dir + "/ca-bundle.crt";
         }
+#if defined(_WIN32) || defined(__CYGWIN__)
+        // CURLOPT_CAINFO takes a char* whose encoding libcurl
+        // interprets per build (MSYS2: UTF-8, native: ANSI code
+        // page). A non-ASCII bundle path therefore breaks on
+        // some builds; the 8.3 short form is pure ASCII and
+        // unambiguous everywhere. Keep the UTF-8 form when no
+        // short name exists (see windows_short_ascii_path).
+        if (!found.empty() && !is_ascii(found)) {
+            std::string short_path = windows_short_ascii_path(found);
+            if (!short_path.empty()) found = short_path;
+        }
+#endif
         if (http_debug())
             std::fprintf(stderr, "[http] CA bundle: %s\n",
                          found.empty() ? "(backend default)"
                                        : found.c_str());
         return found;
-    }();
-    return path;
+    }());
+    return *path;
 }
 
 #ifdef YTDLP_POSIX
@@ -213,6 +370,53 @@ std::string url_host(const std::string& url) {
     }
     size_t colon = auth.find(':');
     return lower(auth.substr(0, colon));
+}
+
+// Origin (scheme, host, effective port) of an http(s) URL.
+// Authorization may only survive a redirect within the same
+// origin: an https->http downgrade on the same host would put
+// the credential on the wire in cleartext, and a port change
+// on the same host reaches a different service that never
+// asked for it. Browsers and curl both strip it in those
+// cases, not just cross-host. An explicit default port
+// (https://h:443) equals the implicit one.
+struct UrlOrigin {
+    std::string scheme;
+    std::string host;
+    long port = -1;
+    bool operator==(const UrlOrigin& o) const {
+        return scheme == o.scheme && host == o.host && port == o.port;
+    }
+    bool operator!=(const UrlOrigin& o) const { return !(*this == o); }
+};
+UrlOrigin url_origin(const std::string& url) {
+    UrlOrigin o;
+    size_t p = url.find("://");
+    if (p == std::string::npos) return o;
+    o.scheme = lower(url.substr(0, p));
+    o.host = url_host(url);
+    o.port = o.scheme == "https" ? 443 : o.scheme == "http" ? 80 : -1;
+    std::string rest = url.substr(p + 3);
+    std::string auth = rest.substr(0, rest.find_first_of("/?#"));
+    size_t at = auth.rfind('@');
+    if (at != std::string::npos) auth = auth.substr(at + 1);
+    size_t colon = std::string::npos;
+    if (!auth.empty() && auth[0] == '[') {  // IPv6: port after ']'
+        size_t close = auth.find(']');
+        if (close != std::string::npos && close + 1 < auth.size() &&
+            auth[close + 1] == ':')
+            colon = close + 1;
+    } else {
+        colon = auth.find(':');
+    }
+    if (colon != std::string::npos && colon + 1 < auth.size()) {
+        std::string digits = auth.substr(colon + 1);
+        bool numeric = true;
+        for (char c : digits) numeric &= std::isdigit(
+            static_cast<unsigned char>(c)) != 0;
+        if (numeric) o.port = std::atol(digits.c_str());
+    }
+    return o;
 }
 
 // ---- cookie jar (YoutubeDLCookieJar: domain/path/expiry/secure) ----
@@ -323,6 +527,8 @@ struct RawResponse {
     std::vector<std::string> set_cookies;
     std::string location;       // Location header (redirects)
     std::string content_range;  // "bytes start-end/total" when present
+    bool body_overflow = false;  // body exceeded the caller's cap
+                                 // and was dropped (hedge racers)
 };
 
 // ---------------- libcurl via dlopen ----------------
@@ -355,10 +561,24 @@ struct CurlApi {
     }
 };
 
+// Mutexes for the libcurl share handle, leaked (see
+// http_debug): a detached hedge thread can be inside
+// easy_perform, taking these through libcurl, while static
+// destructors run at exit.
+std::mutex* curl_share_mutexes() {
+    static std::mutex* mu = new std::mutex[8];
+    return mu;
+}
+
 const CurlApi* load_curl() {
+    // api/a are leaked, never destroyed: detached hedge-loser
+    // threads call through this table (and the share handle in
+    // it) potentially past main()'s return. The dlopen handle
+    // is likewise never dlclosed.
     static const CurlApi* api = []() -> const CurlApi* {
         if (std::getenv("YTDLP_CPP_FORCE_CURL_CLI")) return nullptr;
-        static CurlApi a;
+        static CurlApi* a_ptr = new CurlApi();
+        CurlApi& a = *a_ptr;
         static const char* const kNames[] = {
             "libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4",
             "libcurl.4.dylib", "libcurl.dylib", "msys-curl-4.dll",
@@ -415,12 +635,13 @@ const CurlApi* load_curl() {
         if (a.global_init) a.global_init(3 /* CURL_GLOBAL_ALL */);
         if (a.share_init && a.share_setopt) {
             // CURLSHOPT_* / CURL_LOCK_DATA_* (stable ABI).
-            static std::mutex share_mu[8];
             auto lock_fn = [](void*, int data, int, void*) {
-                if (data >= 0 && data < 8) share_mu[data].lock();
+                if (data >= 0 && data < 8)
+                    curl_share_mutexes()[data].lock();
             };
             auto unlock_fn = [](void*, int data, void*) {
-                if (data >= 0 && data < 8) share_mu[data].unlock();
+                if (data >= 0 && data < 8)
+                    curl_share_mutexes()[data].unlock();
             };
             a.share = a.share_init();
             if (a.share) {
@@ -472,12 +693,38 @@ constexpr int kInfoEffectiveUrl = 0x100001;   // CURLINFO_EFFECTIVE_URL
 struct StringSink {
     std::string* out = nullptr;
     std::atomic<bool>* abort_flag = nullptr;  // hedging loser cancel
+    std::int64_t cap = -1;  // max body bytes kept (-1 = unbounded);
+                            // hedge racers pass the chunk size so a
+                            // Range-ignoring server cannot make each
+                            // racer buffer the whole file
+    bool overflow = false;
 };
+// These callbacks run inside libcurl's C frames: an exception
+// (bad_alloc from append, a throwing progress closure) must
+// never unwind through them.
 size_t write_to_string(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* sink = static_cast<StringSink*>(userdata);
-    if (sink->abort_flag && sink->abort_flag->load()) return 0;
-    sink->out->append(ptr, size * nmemb);
-    return size * nmemb;
+    size_t n = size * nmemb;
+    try {
+        if (sink->abort_flag && sink->abort_flag->load()) {
+            // Loser/cancelled: free the partial body now instead
+            // of holding it until the thread unwinds.
+            sink->out->clear();
+            sink->out->shrink_to_fit();
+            return 0;
+        }
+        if (sink->cap >= 0 &&
+            static_cast<std::int64_t>(sink->out->size() + n) > sink->cap) {
+            sink->overflow = true;
+            sink->out->clear();
+            sink->out->shrink_to_fit();
+            return 0;
+        }
+        sink->out->append(ptr, n);
+    } catch (...) {
+        return 0;
+    }
+    return n;
 }
 struct FileSink {
     std::FILE* fp = nullptr;
@@ -493,15 +740,19 @@ size_t write_to_file(char* ptr, size_t size, size_t nmemb, void* userdata) {
 }
 size_t collect_headers(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* resp = static_cast<RawResponse*>(userdata);
-    std::string line(ptr, size * nmemb);
-    if (starts_with_ci(line, "set-cookie:")) {
-        resp->set_cookies.push_back(trim(line.substr(11)));
-    }
-    if (starts_with_ci(line, "content-range:")) {
-        resp->content_range = trim(line.substr(14));
-    }
-    if (starts_with_ci(line, "location:")) {
-        resp->location = trim(line.substr(9));
+    try {
+        std::string line(ptr, size * nmemb);
+        if (starts_with_ci(line, "set-cookie:")) {
+            resp->set_cookies.push_back(trim(line.substr(11)));
+        }
+        if (starts_with_ci(line, "content-range:")) {
+            resp->content_range = trim(line.substr(14));
+        }
+        if (starts_with_ci(line, "location:")) {
+            resp->location = trim(line.substr(9));
+        }
+    } catch (...) {
+        return 0;
     }
     return size * nmemb;
 }
@@ -516,7 +767,12 @@ int xfer_progress(void* userdata, std::int64_t dltotal, std::int64_t dlnow,
     // about once a second even when no data is flowing, which is
     // what lets a hedged chunk's losing connection be dropped.
     if (ctx->abort_flag && ctx->abort_flag->load()) return 1;
-    if (ctx->cb) ctx->cb(dlnow, dltotal > 0 ? dltotal : -1);
+    try {
+        if (ctx->cb) ctx->cb(dlnow, dltotal > 0 ? dltotal : -1);
+    } catch (...) {
+        // A throwing progress closure must not unwind through
+        // libcurl; progress is advisory, keep downloading.
+    }
     return 0;
 }
 
@@ -524,7 +780,8 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
                                       const HttpOptions& opts,
                                       std::FILE* file_out,
                                       const DownloadProgress& progress,
-                                      std::atomic<bool>* abort_flag = nullptr) {
+                                      std::atomic<bool>* abort_flag = nullptr,
+                                      std::int64_t body_cap = -1) {
     // Reuse one easy handle per thread: keeps the connection (and
     // TLS session) alive across chunks/requests to the same host.
     // RAII so the handle (and its pooled connections) is cleaned
@@ -552,7 +809,7 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
 
     RawResponse resp;
     FileSink sink{file_out, false, abort_flag};
-    StringSink ssink{&resp.body, abort_flag};
+    StringSink ssink{&resp.body, abort_flag, body_cap, false};
     ProgressCtx pctx{progress, abort_flag};
 
     api.easy_setopt(curl, kOptUrl, p.url.c_str());
@@ -575,7 +832,7 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     // result is checked only for the debug log). Header
     // compression + one less round-trip on the extraction POST.
     // YTDLP_CPP_NO_HTTP2=1 disables it.
-    if (opts.allow_http2 && !std::getenv("YTDLP_CPP_NO_HTTP2")) {
+    if (opts.allow_http2 && !http2_disabled_env()) {
         int rc2 = api.easy_setopt(curl, kOptHttpVersion, kHttpVersion2Tls);
         if (rc2 != 0 && http_debug())
             std::fprintf(stderr, "[http] HTTP/2 setopt failed rc=%d\n", rc2);
@@ -629,27 +886,40 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     api.easy_getinfo(curl, kInfoEffectiveUrl, &eff);
     resp.status = status;
     resp.final_url = eff ? eff : p.url;
-    if (rc != 0 || sink.failed) return std::nullopt;
+    resp.body_overflow = ssink.overflow;
+    // Overflow is a deliberate abort by the sink, not a network
+    // failure: hand the response (status/headers, body dropped)
+    // back so redirect/retry/range-ignored handling can decide.
+    if ((rc != 0 && !ssink.overflow) || sink.failed)
+        return std::nullopt;
     return resp;
 }
 #endif  // YTDLP_POSIX
 
 // ---------------- curl CLI fallback ----------------
 #ifdef YTDLP_POSIX
-// Run curl with argv (no shell). Body goes to body_path (or stdout
-// capture when empty); POST body is fed on stdin.
+// Run curl with argv (no shell); POST body is fed on stdin.
+// The body always lands in a temp file first and is only
+// committed to body_path/file_out once curl succeeded with a
+// response the caller will keep: pointing curl -o straight at
+// the target truncated the existing file on every redirect
+// hop, every 429/5xx retry and every network failure, even
+// when a later hop/retry (or the caller's fallback) would
+// have left the original contents alone. Redirect and
+// retryable (429/5xx) bodies are dropped with the temp file,
+// mirroring the libcurl path's discard-on-redirect/reset-on-
+// retry, except the target is never touched at all.
 std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
                                           const HttpOptions& opts,
                                           const std::string& body_path,
-                                          bool show_progress) {
-    std::string meta_path = body_path;
-    if (body_path.empty()) {
-        meta_path = make_temp_file("body");
-        if (meta_path.empty()) return std::nullopt;
-    }
-    auto cleanup_temps = [&] {
-        if (body_path.empty()) std::remove(meta_path.c_str());
-    };
+                                          bool show_progress,
+                                          std::FILE* file_out = nullptr,
+                                          bool chunk_download = false,
+                                          std::int64_t body_cap = -1) {
+    std::int64_t file_start = file_out ? file_tell64(file_out) : -1;
+    std::string meta_path = make_temp_file("body");
+    if (meta_path.empty()) return std::nullopt;
+    auto cleanup_temps = [&] { std::remove(meta_path.c_str()); };
     int out_pipe[2];
     int in_pipe[2] = {-1, -1};
     if (pipe(out_pipe) != 0) { cleanup_temps(); return std::nullopt; }
@@ -768,18 +1038,85 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         if (eol == std::string::npos) break;
         pos = eol + 1;
     }
-    if (body_path.empty()) {
-        resp.body = read_file(meta_path);
-        std::remove(meta_path.c_str());
-    }
     // meta = "<code>\n<effective url>\n"
     size_t nl = meta.find('\n');
     if (nl != std::string::npos) {
         resp.status = std::atol(meta.substr(0, nl).c_str());
         resp.final_url = trim(meta.substr(nl + 1));
     }
-    if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) return std::nullopt;
     if (resp.final_url.empty()) resp.final_url = p.url;
+    if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+        cleanup_temps();  // partial body discarded, target intact
+        return std::nullopt;
+    }
+    if (body_cap >= 0) {
+        std::int64_t body_size = -1;
+        if (std::FILE* fp = std::fopen(meta_path.c_str(), "rb")) {
+            file_seek64(fp, 0, SEEK_END);
+            body_size = file_tell64(fp);
+            std::fclose(fp);
+        }
+        if (body_size > body_cap) {
+            resp.body_overflow = true;
+            cleanup_temps();
+            return resp;
+        }
+    }
+    if (body_path.empty() && !file_out) {
+        resp.body = read_file(meta_path);
+        cleanup_temps();
+        return resp;
+    }
+    bool redirect = (resp.status == 301 || resp.status == 302 ||
+                     resp.status == 303 || resp.status == 307 ||
+                     resp.status == 308) &&
+                    !resp.location.empty();
+    bool retryable = resp.status == 429 || resp.status >= 500;
+    if (redirect || retryable) {
+        cleanup_temps();  // next hop/retry re-fetches; target intact
+        return resp;
+    }
+    // Commit: the only point the target is truncated/written.
+    bool committed = false;
+    if (std::FILE* in = std::fopen(meta_path.c_str(), "rb")) {
+        std::FILE* out = file_out;
+        bool close_out = false;
+        if (!out && !body_path.empty()) {
+            out = std::fopen(body_path.c_str(), "wb");
+            close_out = out != nullptr;
+        }
+        if (out) {
+            if (file_out && file_start >= 0) {
+                std::fflush(out);
+                file_seek64(out, file_start, SEEK_SET);
+            }
+            char block[65536];
+            size_t r;
+            committed = true;
+            while ((r = std::fread(block, 1, sizeof(block), in)) > 0) {
+                if (std::fwrite(block, 1, r, out) != r) {
+                    committed = false;
+                    break;
+                }
+            }
+            if (std::ferror(in)) committed = false;
+            std::fflush(out);
+            // Whole-file target: drop a longer previous file's
+            // tail. Chunk downloads write at an offset into a
+            // pre-sized file shared with siblings: never truncate.
+            if (committed && file_out && file_start == 0 &&
+                !chunk_download) {
+                std::int64_t end = file_tell64(out);
+                if (end >= 0 &&
+                    ftruncate(fileno(out), static_cast<off_t>(end)) != 0)
+                    committed = false;
+            }
+            if (close_out) std::fclose(out);
+        }
+        std::fclose(in);
+    }
+    cleanup_temps();
+    if (!committed) return std::nullopt;
     return resp;
 }
 #endif  // YTDLP_POSIX
@@ -800,32 +1137,37 @@ std::optional<RawResponse> raw_fetch_once(const PreparedRequest& p,
                                           std::FILE* file_out,
                                           const std::string& file_path,
                                           const DownloadProgress& progress,
-                                          std::atomic<bool>* abort_flag = nullptr) {
+                                          std::atomic<bool>* abort_flag = nullptr,
+                                          std::int64_t body_cap = -1) {
 #ifdef YTDLP_POSIX
     if (const CurlApi* api = load_curl())
-        return curl_fetch(*api, p, opts, file_out, progress, abort_flag);
-    return curl_cli_fetch(p, opts, file_path, progress != nullptr);
+        return curl_fetch(*api, p, opts, file_out, progress, abort_flag,
+                          body_cap);
+    return curl_cli_fetch(p, opts, file_path, progress != nullptr,
+                          file_out, tls_chunk_download, body_cap);
 #else
     (void)p; (void)opts; (void)file_out; (void)file_path; (void)progress;
-    (void)abort_flag;
+    (void)abort_flag; (void)body_cap;
     return std::nullopt;
 #endif
 }
 
 // One request with manual redirect following: Cookie is recomputed
 // for every hop (no leaking to other domains), Set-Cookie is stored
-// per hop, Authorization is dropped on cross-host redirects, and
+// per hop, Authorization is dropped whenever the origin changes
+// (host, scheme downgrade, or port; see url_origin), and
 // 301/302/303 turn POST into GET like browsers/curl -L do.
 std::optional<RawResponse> raw_fetch_redirects(
     const PreparedRequest& p, const HttpOptions& opts, std::FILE* file_out,
     const std::string& file_path, const DownloadProgress& progress,
-    SessionJar* jar, std::atomic<bool>* abort_flag = nullptr) {
+    SessionJar* jar, std::atomic<bool>* abort_flag = nullptr,
+    std::int64_t body_cap = -1) {
     PreparedRequest cur = p;
     std::int64_t file_start = -1;
     if (file_out) file_start = file_tell64(file_out);
     for (long hop = 0;; ++hop) {
         auto resp = raw_fetch_once(cur, opts, file_out, file_path, progress,
-                                   abort_flag);
+                                   abort_flag, body_cap);
         if (!resp) return resp;
         resp->final_url = cur.url;
         if (jar)
@@ -834,26 +1176,47 @@ std::optional<RawResponse> raw_fetch_redirects(
         bool redirect = resp->status == 301 || resp->status == 302 ||
                         resp->status == 303 || resp->status == 307 ||
                         resp->status == 308;
-        if (!redirect || resp->location.empty()) return resp;
+        if (!redirect || resp->location.empty()) {
+            // Whole-file target actually written by this hop:
+            // drop a longer previous file's tail. The tell>start
+            // guard keeps the curl-CLI path (which commits only
+            // kept responses and otherwise leaves the file
+            // untouched) from truncating preserved contents.
+            if (file_out && file_start == 0 && !tls_chunk_download) {
+                std::fflush(file_out);
+                std::int64_t end = file_tell64(file_out);
+                if (end > file_start)
+                    ftruncate(fileno(file_out),
+                              static_cast<off_t>(end));
+            }
+            return resp;
+        }
         if (hop >= opts.max_redirects) return std::nullopt;
         std::string next_url = resolve_url(cur.url, resp->location);
         if (!starts_with_ci(next_url, "http://") &&
             !starts_with_ci(next_url, "https://"))
             return resp;
-        // Discard the redirect body already written to the file.
+        // Discard the redirect body if this hop actually wrote
+        // one to the file (libcurl path). The curl-CLI path
+        // commits only kept responses, so its file position is
+        // unchanged here and the target must not be truncated;
+        // likewise a file_path-only target is never touched on
+        // a redirect hop anymore (the old unconditional
+        // fopen("wb") erased existing contents even when the
+        // next hop then failed).
         if (file_out && file_start >= 0) {
             std::fflush(file_out);
-            // Only truncate at offset 0: parallel chunk downloads
-            // write at nonzero offsets into a pre-sized file, and
-            // truncating there would destroy sibling chunks. The
-            // next hop overwrites the redirect body in place.
-            if (file_start == 0 && !tls_chunk_download &&
-                ftruncate(fileno(file_out), 0) != 0)
-                return std::nullopt;
-            file_seek64(file_out, file_start, SEEK_SET);
-        } else if (!file_path.empty()) {
-            if (std::FILE* fp = std::fopen(file_path.c_str(), "wb"))
-                std::fclose(fp);
+            if (file_tell64(file_out) > file_start) {
+                // Only truncate at offset 0: parallel chunk
+                // downloads write at nonzero offsets into a
+                // pre-sized file, and truncating there would
+                // destroy sibling chunks. The next hop
+                // overwrites the redirect body in place.
+                if (file_start == 0 && !tls_chunk_download &&
+                    ftruncate(fileno(file_out), 0) != 0)
+                    return std::nullopt;
+                file_seek64(file_out, file_start, SEEK_SET);
+            }
         }
         auto base = cur.base_headers;
         // Headers added after prepare() (e.g. Range for chunked
@@ -878,7 +1241,7 @@ std::optional<RawResponse> raw_fetch_redirects(
                     ++it;
             }
         }
-        if (url_host(next_url) != url_host(cur.url)) {
+        if (url_origin(next_url) != url_origin(cur.url)) {
             for (auto it = base.begin(); it != base.end();) {
                 if (lower(it->first) == "authorization")
                     it = base.erase(it);
@@ -891,30 +1254,65 @@ std::optional<RawResponse> raw_fetch_redirects(
     }
 }
 
-// Retry transient failures (network error, 429, 5xx) like yt-dlp's
-// default retries; file downloads are not retried (partial state).
+// Retry transient failures (network error, 429, 5xx) like
+// yt-dlp's default retries, including file downloads: before
+// each retry the file position is reset to where the failed
+// attempt started (truncating a whole-file target) so partial
+// bytes from a 429/5xx/network-error attempt never prefix or
+// tail the retried body. Chunk downloads set retries=1 here
+// and retry at the chunk layer instead (no double retry).
+// The backoff sleep is abort-aware: a cancelled download or
+// hedge loser must not sit out the full sleep.
 std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
                                      const HttpOptions& opts,
                                      std::FILE* file_out,
                                      const std::string& file_path,
                                      const DownloadProgress& progress,
                                      SessionJar* jar = nullptr,
-                                     std::atomic<bool>* abort_flag = nullptr) {
-    int attempts = file_path.empty() && !file_out ? opts.retries : 1;
+                                     std::atomic<bool>* abort_flag = nullptr,
+                                     std::int64_t body_cap = -1) {
+    int attempts = opts.retries;
     if (attempts < 1) attempts = 1;
+    std::int64_t file_start = file_out ? file_tell64(file_out) : -1;
+    auto aborted = [&] {
+        return abort_flag && abort_flag->load();
+    };
     std::optional<RawResponse> resp;
     for (int attempt = 0; attempt < attempts; ++attempt) {
-        if (attempt > 0)
-            std::this_thread::sleep_for(std::chrono::seconds(attempt));
-        resp = raw_fetch_redirects(p, opts, file_out, file_path, progress, jar,
-                                   abort_flag);
+        if (aborted()) break;
+        if (attempt > 0) {
+            // Interruptible backoff (10ms slices; abort_flag is
+            // a bare atomic, there is no cv to wait on here).
+            for (int i = 0; i < 100 * attempt && !aborted(); ++i)
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(10));
+            if (aborted()) break;
+            if (file_out && file_start >= 0) {
+                std::fflush(file_out);
+                // Only reset when the failed attempt actually
+                // wrote (libcurl partial/error body). The
+                // curl-CLI path leaves the target untouched on
+                // retryable responses, and truncating here
+                // would erase the contents it preserved.
+                if (file_tell64(file_out) > file_start) {
+                    if (file_start == 0 && !tls_chunk_download &&
+                        ftruncate(fileno(file_out), 0) != 0)
+                        break;
+                    file_seek64(file_out, file_start, SEEK_SET);
+                }
+            }
+        }
+        resp = raw_fetch_redirects(p, opts, file_out, file_path, progress,
+                                   jar, abort_flag, body_cap);
         if (http_debug()) {
             std::fprintf(stderr, "[http] %s %s -> %s%ld (%zu bytes)\n",
-                         p.data ? "POST" : "GET", p.url.c_str(),
+                         p.data ? "POST" : "GET",
+                         mask_url_for_log(p.url).c_str(),
                          resp ? "" : "network-error ",
                          resp ? resp->status : 0L,
                          resp ? resp->body.size() : size_t(0));
         }
+        if (aborted()) break;
         if (resp && resp->status != 429 && resp->status < 500) break;
     }
     return resp;
@@ -964,11 +1362,15 @@ std::vector<std::string> OrderedChunkAssembler::push(std::int64_t offset,
                                                      std::string data) {
     std::vector<std::string> ready;
     if (data.empty() || offset < next_) return ready;
-    pending_.emplace(offset, std::move(data));
+    auto inserted = pending_.emplace(offset, std::move(data));
+    if (inserted.second)
+        pending_bytes_ +=
+            static_cast<std::int64_t>(inserted.first->second.size());
     for (;;) {
         auto it = pending_.find(next_);
         if (it == pending_.end()) break;
         next_ += static_cast<std::int64_t>(it->second.size());
+        pending_bytes_ -= static_cast<std::int64_t>(it->second.size());
         ready.push_back(std::move(it->second));
         pending_.erase(it);
     }
@@ -1131,6 +1533,103 @@ std::optional<std::string> http_get_bytes(
 
 namespace {
 
+struct ChunkResult {
+    bool ok = false;
+    long status = 0;
+    std::int64_t written = 0;
+    std::int64_t total = -1;
+    bool beyond_eof = false;
+    bool range_ignored = false;
+    bool aborted = false;  // hedge loser, result discarded
+    bool hedged = false;   // a duplicate request was launched
+};
+
+// One hedged chunk race. shared_ptr: detached racer threads
+// and the waiting worker all hold it, and a loser may still
+// be finishing after the worker has moved on.
+struct HedgeRaceState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool decided = false;  // winner chosen (under progress_mu)
+    bool have_result = false;
+    int launched = 0;
+    int finished = 0;
+    ChunkResult result;
+    std::string mem;           // winner's chunk bytes (moved)
+    std::int64_t counted = 0;  // progress bytes counted (progress_mu)
+    std::vector<std::shared_ptr<std::atomic<bool>>> aborts;
+};
+
+// Registry of live races so events outside a race can wake its
+// waiter instead of the waiter polling: cancellation
+// (request_cancel), a hedge slot freeing in another race
+// (HedgeInflightGuard), and the tail phase starting (a worker
+// claiming/completing a chunk). shared_ptr because detached
+// racers notify through it after ChunkedDownload is gone.
+struct HedgeCoord {
+    std::mutex mu;
+    std::vector<std::weak_ptr<HedgeRaceState>> races;
+    void add(const std::shared_ptr<HedgeRaceState>& st) {
+        std::lock_guard<std::mutex> lock(mu);
+        races.erase(std::remove_if(races.begin(), races.end(),
+                                   [](const auto& w) {
+                                       return w.expired();
+                                   }),
+                    races.end());
+        races.push_back(st);
+    }
+    void notify_all() noexcept {
+        try {
+            std::vector<std::shared_ptr<HedgeRaceState>> live;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                for (auto& w : races)
+                    if (auto st = w.lock()) live.push_back(st);
+            }
+            for (auto& st : live) {
+                // Acquire the race mutex before notifying: the
+                // conditions being signalled (cancel flag, hedge
+                // slot count, tail phase) live outside it, and
+                // without this a notify between the waiter's
+                // check and its wait would be lost.
+                std::lock_guard<std::mutex> lock(st->mu);
+                st->cv.notify_all();
+            }
+        } catch (...) {
+        }
+    }
+};
+
+// RAII hedge_inflight accounting: the counter is decremented
+// (and slot waiters woken) on every exit path -- normal
+// finish, exception in the racer thread, and thread-creation
+// failure in launch() -- never by a manual fetch_sub that an
+// early return or throw could skip and wedge hedging at the
+// cap for the rest of the download.
+struct HedgeInflightGuard {
+    std::shared_ptr<std::atomic<int>> counter;
+    std::shared_ptr<HedgeCoord> coord;
+    bool active = false;
+    HedgeInflightGuard(std::shared_ptr<std::atomic<int>> c,
+                       std::shared_ptr<HedgeCoord> h, bool is_hedge)
+        : counter(std::move(c)), coord(std::move(h)), active(is_hedge) {
+        if (active) counter->fetch_add(1);
+    }
+    HedgeInflightGuard(HedgeInflightGuard&& o) noexcept
+        : counter(std::move(o.counter)),
+          coord(std::move(o.coord)),
+          active(o.active) {
+        o.active = false;
+    }
+    HedgeInflightGuard(const HedgeInflightGuard&) = delete;
+    HedgeInflightGuard& operator=(const HedgeInflightGuard&) = delete;
+    ~HedgeInflightGuard() {
+        if (!active) return;
+        counter->fetch_sub(1);
+        if (coord) coord->notify_all();
+    }
+};
+
 // Parallel Range download core shared by download_file (chunks
 // written at offsets into a pre-sized file) and download_stream
 // (chunks reassembled in order and handed to a sink, e.g. an
@@ -1162,6 +1661,26 @@ struct ChunkedDownload {
     std::shared_ptr<std::mutex> progress_mu = std::make_shared<std::mutex>();
     std::shared_ptr<std::atomic<int>> hedge_inflight =
         std::make_shared<std::atomic<int>>(0);
+    std::shared_ptr<HedgeCoord> hedge_coord =
+        std::make_shared<HedgeCoord>();
+    // Cancellation (sink failure / chunk failure / range ignored):
+    // in-flight fetches poll this via the curl progress/write
+    // callbacks, so a cancel stops HTTP work within ~1s instead
+    // of waiting out a stalled chunk. shared_ptr because detached
+    // hedge racers may still be polling it after we return.
+    std::shared_ptr<std::atomic<bool>> cancel_flag =
+        std::make_shared<std::atomic<bool>>(false);
+    void request_cancel() {
+        cancel_flag->store(true);
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            cv.notify_all();
+        }
+        // Wake hedge race waiters too: they wait on their race
+        // cv, not this one, and must observe the cancel (and
+        // abort their racers) without polling.
+        hedge_coord->notify_all();
+    }
 
     std::atomic<bool> failed{false};
     std::atomic<bool> range_ignored{false};
@@ -1177,10 +1696,17 @@ struct ChunkedDownload {
     // Stream delivery runs on its own thread: a slow sink (mp3
     // encoding) must not block chunk workers, or connections sit
     // idle and googlevideo throttling gets worse. The queue is
-    // bounded (backpressure past 32 MiB) so a huge file cannot
-    // buffer entirely in memory.
-    std::vector<std::string> deliver_queue;
+    // bounded (backpressure past stream_buffer_limit, default
+    // 32 MiB, counting BOTH the deliver queue and the assembler's
+    // out-of-order pending chunks) so a huge file cannot buffer
+    // entirely in memory when the head chunk is slow. Workers
+    // blocked in deliver() additionally hold at most one chunk
+    // each, so total stream buffering stays within the limit
+    // plus (parallel + hedge racers) chunks in flight.
+    // YTDLP_CPP_STREAM_BUFFER_BYTES overrides the limit.
+    std::deque<std::string> deliver_queue;
     std::int64_t queued_bytes = 0;
+    std::int64_t stream_buffer_limit = 32 << 20;
     bool deliver_done = false;
     std::thread deliver_thread;
     std::int64_t chunk = 1 << 20;
@@ -1242,17 +1768,6 @@ struct ChunkedDownload {
         if (chunk_secs.size() < 256) chunk_secs.push_back(secs);
     }
 
-    struct ChunkResult {
-        bool ok = false;
-        long status = 0;
-        std::int64_t written = 0;
-        std::int64_t total = -1;
-        bool beyond_eof = false;
-        bool range_ignored = false;
-        bool aborted = false;  // hedge loser, result discarded
-        bool hedged = false;   // a duplicate request was launched
-    };
-
     // Side effects of a finished chunk, applied by the worker
     // that owns the chunk (never by a hedge racer thread, whose
     // result may be discarded).
@@ -1284,8 +1799,10 @@ struct ChunkedDownload {
     static ChunkResult fetch_chunk_attempts(
         const ChunkFetchCtx& ctx, std::int64_t offset, std::int64_t size,
         std::FILE* cfp, std::string* mem, std::atomic<bool>* abort_flag,
-        const std::function<void(std::int64_t)>& on_bytes) {
+        const std::function<void(std::int64_t)>& on_bytes,
+        std::int64_t body_cap = -1) {
         ChunkResult r;
+        long last_status = 0;
         for (int attempt = 0; attempt < 3; ++attempt) {
             if (abort_flag && abort_flag->load()) {
                 r.aborted = true;
@@ -1294,7 +1811,14 @@ struct ChunkedDownload {
             if (attempt > 0) {
                 // Interruptible backoff: a hedge loser must not
                 // sit out the sleep before noticing the abort.
-                for (int i = 0; i < 30 * attempt; ++i) {
+                // 429/5xx backs off longer (1s/2s, as raw_fetch
+                // does; chunk retries are the only retry layer
+                // here, ctx.opts.retries is forced to 1).
+                int slices =
+                    (last_status == 429 || last_status >= 500 ? 100
+                                                              : 30) *
+                    attempt;
+                for (int i = 0; i < slices; ++i) {
                     if (abort_flag && abort_flag->load()) {
                         r.aborted = true;
                         return r;
@@ -1321,13 +1845,35 @@ struct ChunkedDownload {
             {
                 ChunkDownloadGuard guard(cfp != nullptr);
                 resp = cfp ? raw_fetch(pc, ctx.opts, cfp, ctx.path, wrapped,
-                                       ctx.jar.get(), abort_flag)
+                                       ctx.jar.get(), abort_flag, body_cap)
                            : raw_fetch(pc, ctx.opts, nullptr, "", wrapped,
-                                       ctx.jar.get(), abort_flag);
+                                       ctx.jar.get(), abort_flag, body_cap);
             }
             if (abort_flag && abort_flag->load()) {
                 r.aborted = true;
                 return r;
+            }
+            if (resp) last_status = resp->status;
+            if (resp && resp->body_overflow) {
+                // Body exceeded the racer cap and was dropped:
+                // a 200 means Range was ignored and the whole
+                // file was on its way into this racer's memory.
+                // Report range_ignored (with no bytes) and let
+                // the caller reconcile via plain GET instead of
+                // buffering racers x file size.
+                r.status = resp->status;
+                if (resp->status == 200) {
+                    r.ok = true;
+                    r.range_ignored = true;
+                    r.written = 0;
+                    if (mem) {
+                        mem->clear();
+                        mem->shrink_to_fit();
+                    }
+                    return r;
+                }
+                if (resp->status >= 400) continue;  // retry w/ backoff
+                return r;  // oversize 206/3xx: retrying repeats it
             }
             std::int64_t written = 0;
             if (cfp) {
@@ -1388,14 +1934,28 @@ struct ChunkedDownload {
                             const std::function<bool()>& tail_phase) {
         auto t0 = std::chrono::steady_clock::now();
         ChunkFetchCtx ctx{p, opts, jar, path};
+        // Chunk layer owns retries (3 attempts in
+        // fetch_chunk_attempts); raw_fetch must not multiply
+        // them with its own 429/5xx retry loop.
+        ctx.opts.retries = 1;
         // Hedging racers fetch into memory and only the winner's
         // bytes are written/delivered, so there is never a write
         // race on the file or a duplicate push into the assembler.
-        // That needs the total known up front (a Range-ignoring
-        // server would otherwise buffer the whole file), a chunk
-        // big enough to be worth duplicating, and a bounded size.
+        // That needs the total known up front, a chunk big
+        // enough to be worth duplicating, and a bounded size.
+        // Memory bound: each racer's body is capped at the chunk
+        // size (body_cap below; a Range-ignoring 200 aborts at
+        // the cap instead of buffering the whole file per
+        // racer), so one race holds at most
+        // hedge_racers x chunk_size (default 5 x 1 MiB = 5 MiB),
+        // and concurrent in-flight bodies are bounded by
+        // (parallel primaries + hedge_max) x chunk_size
+        // (default (8+8) x 1 MiB = 16 MiB). The 4 MiB eligibility
+        // cap (was 8 MiB) halves the env-tuned worst case;
+        // losers additionally free their partial body at the
+        // first write after abort (write_to_string).
         bool eligible = hedge_ms != 0 && hedge_max > 0 &&
-                        size >= (64 << 10) && size <= (8 << 20) &&
+                        size >= (64 << 10) && size <= (4 << 20) &&
                         (expected_size > 0 || verified_total->load() > 0) &&
                         !failed.load() && !range_ignored.load();
         if (!eligible) {
@@ -1410,7 +1970,7 @@ struct ChunkedDownload {
                 }
             };
             ChunkResult r = fetch_chunk_attempts(
-                ctx, offset, size, cfp, mem, nullptr,
+                ctx, offset, size, cfp, mem, cancel_flag.get(),
                 progress ? std::function<void(std::int64_t)>(on_bytes)
                          : nullptr);
             apply_result(r, offset);
@@ -1423,86 +1983,146 @@ struct ChunkedDownload {
             return r;
         }
 
-        struct RaceState {
-            std::mutex mu;
-            std::condition_variable cv;
-            bool decided = false;      // winner chosen (progress_mu)
-            bool have_result = false;
-            int launched = 0;
-            int finished = 0;
-            ChunkResult result;
-            std::string mem;
-            std::int64_t counted = 0;  // progress_mu
-            std::vector<std::shared_ptr<std::atomic<bool>>> aborts;
-        };
-        auto st = std::make_shared<RaceState>();
+        auto st = std::make_shared<HedgeRaceState>();
+        hedge_coord->add(st);
         auto downloaded_sh = downloaded;
         auto verified_sh = verified_total;
         auto progress_mu_sh = progress_mu;
         auto hedge_inflight_sh = hedge_inflight;
+        auto hedge_coord_sh = hedge_coord;
         DownloadProgress outer = progress;
         std::int64_t expected = expected_size;
         auto delay = hedge_delay();
 
         auto launch = [&](bool is_hedge) {
+            // RAII from the moment of counting: if setup or
+            // thread creation throws, the guard (still in this
+            // scope, or moved into the thread lambda and
+            // destroyed with it) decrements hedge_inflight.
+            HedgeInflightGuard guard(hedge_inflight_sh,
+                                     hedge_coord_sh, is_hedge);
             auto abort_flag =
                 std::make_shared<std::atomic<bool>>(false);
-            {
-                std::lock_guard<std::mutex> lock(st->mu);
-                st->aborts.push_back(abort_flag);
-                st->launched++;
-            }
-            if (is_hedge) hedge_inflight_sh->fetch_add(1);
-            if (http_debug())
-                std::fprintf(stderr,
-                             "[http] hedge %s offset=%lld size=%lld\n",
-                             is_hedge ? "launch" : "primary",
-                             static_cast<long long>(offset),
-                             static_cast<long long>(size));
-            // Detached: the loser is aborted, not joined, so a
-            // stalled connection cannot add its abort latency
-            // (~1s progress-callback cadence) to the tail.
-            // Everything captured is by value / shared_ptr.
-            std::thread([=]() {
-                std::string local_mem;
-                auto on_bytes = [=](std::int64_t upto) {
-                    if (!outer) return;
-                    std::lock_guard<std::mutex> pg(*progress_mu_sh);
-                    {
-                        std::lock_guard<std::mutex> lock(st->mu);
-                        if (st->decided || upto <= st->counted) return;
-                        downloaded_sh->fetch_add(upto - st->counted);
-                        st->counted = upto;
-                    }
-                    std::int64_t vt = verified_sh->load();
-                    outer(downloaded_sh->load(), vt > 0 ? vt : expected);
-                };
-                ChunkResult r = fetch_chunk_attempts(
-                    ctx, offset, size, nullptr, &local_mem,
-                    abort_flag.get(),
-                    outer ? std::function<void(std::int64_t)>(on_bytes)
-                          : nullptr);
-                if (is_hedge) hedge_inflight_sh->fetch_sub(1);
-                // Lock order progress_mu -> st->mu (as on_bytes):
-                // setting decided under progress_mu guarantees no
-                // progress call after the winner is chosen, so a
-                // detached loser can never touch the caller's
-                // progress closure after download returns.
-                std::lock_guard<std::mutex> pg(*progress_mu_sh);
-                std::lock_guard<std::mutex> lock(st->mu);
-                st->finished++;
-                if (r.ok && !st->have_result) {
-                    st->have_result = true;
-                    st->decided = true;
-                    st->result = r;
-                    st->mem = std::move(local_mem);
-                    for (auto& a : st->aborts)
-                        if (a != abort_flag) a->store(true);
-                } else if (!r.ok && !r.aborted && !st->have_result) {
-                    st->result = r;  // last failure, if all fail
+            try {
+                {
+                    std::lock_guard<std::mutex> lock(st->mu);
+                    st->aborts.push_back(abort_flag);
+                    st->launched++;
                 }
-                st->cv.notify_all();
-            }).detach();
+                if (http_debug())
+                    std::fprintf(stderr,
+                                 "[http] hedge %s offset=%lld size=%lld\n",
+                                 is_hedge ? "launch" : "primary",
+                                 static_cast<long long>(offset),
+                                 static_cast<long long>(size));
+                // Detached: the loser is aborted, not joined, so
+                // a stalled connection cannot add its abort
+                // latency (~1s progress-callback cadence) to the
+                // tail. Captures are explicit by value: a [=]
+                // capture here would re-capture launch's [&]
+                // captures by reference and dangle into this
+                // stack frame after fetch_chunk returns.
+                std::thread(
+                    [st, downloaded_sh, verified_sh, progress_mu_sh,
+                     outer, expected, ctx, offset, size, abort_flag,
+                     guard = std::move(guard)]() mutable {
+                        // Nothing may escape a detached thread:
+                        // an uncaught exception is terminate().
+                        // Record a plain failure instead so the
+                        // waiter can launch another racer / give
+                        // up. The guard destructs after this
+                        // try/catch on every path, decrementing
+                        // hedge_inflight and waking slot waiters.
+                        try {
+                            std::string local_mem;
+                            auto on_bytes =
+                                [st, downloaded_sh, verified_sh,
+                                 progress_mu_sh, outer,
+                                 expected](std::int64_t upto) {
+                                    if (!outer) return;
+                                    std::lock_guard<std::mutex> pg(
+                                        *progress_mu_sh);
+                                    {
+                                        std::lock_guard<std::mutex>
+                                            lock(st->mu);
+                                        if (st->decided ||
+                                            upto <= st->counted)
+                                            return;
+                                        downloaded_sh->fetch_add(
+                                            upto - st->counted);
+                                        st->counted = upto;
+                                    }
+                                    std::int64_t vt =
+                                        verified_sh->load();
+                                    outer(downloaded_sh->load(),
+                                          vt > 0 ? vt : expected);
+                                };
+                            ChunkResult r = fetch_chunk_attempts(
+                                ctx, offset, size, nullptr,
+                                &local_mem, abort_flag.get(),
+                                outer ? std::function<void(
+                                            std::int64_t)>(on_bytes)
+                                      : nullptr,
+                                size /* body_cap */);
+                            // Lock order progress_mu -> st->mu
+                            // (as on_bytes): setting decided
+                            // under progress_mu guarantees no
+                            // progress call after the winner is
+                            // chosen, so a detached loser can
+                            // never touch the caller's progress
+                            // closure after download returns.
+                            std::lock_guard<std::mutex> pg(
+                                *progress_mu_sh);
+                            std::lock_guard<std::mutex> lock(st->mu);
+                            st->finished++;
+                            if (r.ok && !st->have_result) {
+                                st->have_result = true;
+                                st->decided = true;
+                                st->result = r;
+                                st->mem = std::move(local_mem);
+                                for (auto& a : st->aborts)
+                                    if (a != abort_flag)
+                                        a->store(true);
+                            } else {
+                                // Loser/failure bytes are dead
+                                // weight; free them now rather
+                                // than at thread exit.
+                                local_mem.clear();
+                                local_mem.shrink_to_fit();
+                                if (!r.ok && !r.aborted &&
+                                    !st->have_result)
+                                    st->result = r;  // last failure
+                            }
+                            st->cv.notify_all();
+                        } catch (...) {
+                            try {
+                                std::lock_guard<std::mutex> pg(
+                                    *progress_mu_sh);
+                                std::lock_guard<std::mutex> lock(
+                                    st->mu);
+                                st->finished++;
+                                if (!st->have_result)
+                                    st->result = ChunkResult{};
+                                st->cv.notify_all();
+                            } catch (...) {
+                            }
+                        }
+                    })
+                    .detach();
+            } catch (...) {
+                // Setup/thread creation failed: count this racer
+                // as finished-failed so the waiter does not wait
+                // for a thread that never started. (If launched
+                // was not yet incremented, finished>launched is
+                // still read as all-failed by the waiter.)
+                try {
+                    std::lock_guard<std::mutex> lock(st->mu);
+                    st->finished++;
+                    if (!st->have_result) st->result = ChunkResult{};
+                    st->cv.notify_all();
+                } catch (...) {
+                }
+            }
         };
 
         launch(false);
@@ -1510,14 +2130,30 @@ struct ChunkedDownload {
         ChunkResult result;
         std::string winner_mem;
         int launched = 1;
+        // Notify-driven wait, no polling: racers notify on
+        // finish, request_cancel wakes every race through
+        // hedge_coord, a hedge slot freeing in another race
+        // wakes through HedgeInflightGuard, and workers wake
+        // races when the tail phase may have started. The only
+        // timed wake is the next hedge deadline itself.
         for (;;) {
             std::unique_lock<std::mutex> lock(st->mu);
-            st->cv.wait_for(lock, std::chrono::milliseconds(50));
             if (st->have_result) {
                 result = st->result;
                 winner_mem = std::move(st->mem);
                 launched = st->launched;
                 break;
+            }
+            if (cancel_flag->load()) {
+                for (auto& a : st->aborts) a->store(true);
+                if (st->finished >= st->launched) {
+                    result = st->result;
+                    result.aborted = true;
+                    launched = st->launched;
+                    break;
+                }
+                st->cv.wait(lock);  // racer finish notifies
+                continue;
             }
             bool all_failed = st->finished >= st->launched;
             if (all_failed && st->launched >= hedge_racers) {
@@ -1537,6 +2173,23 @@ struct ChunkedDownload {
                 lock.unlock();
                 launch(true);
                 next_hedge_at = now + delay;
+                continue;
+            }
+            if (want_hedge || st->launched >= hedge_racers ||
+                failed.load() || range_ignored.load()) {
+                // Blocked on a hedge slot, out of racers, or
+                // hedging no longer wanted: only a racer
+                // finish / cancel / slot-free notify can change
+                // anything, and all of those notify.
+                st->cv.wait(lock);
+            } else {
+                // Waiting for the hedge deadline: next_hedge_at,
+                // or t0+4*delay when past it but not yet in the
+                // tail phase (a tail-phase notify wakes earlier).
+                auto deadline = now < next_hedge_at
+                                    ? next_hedge_at
+                                    : t0 + delay * 4;
+                st->cv.wait_until(lock, deadline);
             }
         }
         result.hedged = launched > 1;
@@ -1567,10 +2220,20 @@ struct ChunkedDownload {
     // Queue one finished chunk for in-order delivery to the sink.
     void deliver(std::int64_t offset, std::string data) {
         std::unique_lock<std::mutex> lock(mu);
+        // Backpressure on total buffered bytes: deliver queue +
+        // assembler pending. Counting only the queue let a slow
+        // head chunk accumulate the rest of the file in pending_.
+        // The missing head chunk itself always passes: it drains
+        // pending into the queue (a move, not growth, beyond its
+        // own bytes), and blocking it when pending alone fills
+        // the limit would deadlock (the sink has nothing to drain).
         cv.wait(lock, [&] {
-            return sink_failed.load() || queued_bytes < (32 << 20);
+            return sink_failed.load() || failed.load() ||
+                   offset == assembler->delivered() ||
+                   queued_bytes + assembler->pending_bytes() <
+                       stream_buffer_limit;
         });
-        if (sink_failed) return;
+        if (sink_failed || failed) return;
         for (auto& piece : assembler->push(offset, std::move(data))) {
             queued_bytes += static_cast<std::int64_t>(piece.size());
             deliver_queue.push_back(std::move(piece));
@@ -1590,15 +2253,20 @@ struct ChunkedDownload {
                     });
                     if (deliver_queue.empty()) return;
                     piece = std::move(deliver_queue.front());
-                    deliver_queue.erase(deliver_queue.begin());
+                    deliver_queue.pop_front();
                     queued_bytes -=
                         static_cast<std::int64_t>(piece.size());
                     cv.notify_all();
                 }
-                if (!sink(piece.data(), piece.size())) {
+                bool sink_ok = false;
+                try {
+                    sink_ok = sink(piece.data(), piece.size());
+                } catch (...) {
+                    sink_ok = false;  // throwing sink = failed sink
+                }
+                if (!sink_ok) {
                     sink_failed = true;
-                    std::lock_guard<std::mutex> lock(mu);
-                    cv.notify_all();
+                    request_cancel();
                     return;
                 }
             }
@@ -1620,20 +2288,23 @@ struct ChunkedDownload {
     void run_workers(std::int64_t begin, std::int64_t end) {
         std::atomic<std::int64_t> next_index{0};
         std::atomic<int> inflight{0};
-        auto worker = [&]() {
+        auto worker_impl = [&]() {
             std::FILE* cfp = nullptr;
             if (!path.empty()) {
                 cfp = std::fopen(path.c_str(), "r+b");
                 if (!cfp) {
                     failed = true;
-                    std::lock_guard<std::mutex> lock(mu);
-                    cv.notify_all();
+                    request_cancel();  // wakes cv + hedge races
                     return;
                 }
             }
             for (;;) {
                 if (failed || sink_failed || range_ignored) break;
                 std::int64_t i = next_index.fetch_add(1);
+                // Claiming a chunk may start the tail phase;
+                // wake hedge waiters to re-check tail_phase()
+                // instead of sleeping to their 4x deadline.
+                hedge_coord->notify_all();
                 std::int64_t offset = begin + i * chunk;
                 std::int64_t stop = end;
                 if (stop < 0) {
@@ -1676,6 +2347,7 @@ struct ChunkedDownload {
                 if (r.total > 0) learn_total(r.total);
                 if (r.range_ignored) {
                     range_ignored = true;
+                    request_cancel();
                     if (sink && offset == 0 && !mem.empty())
                         deliver(0, std::move(mem));
                     std::lock_guard<std::mutex> lock(mu);
@@ -1684,6 +2356,7 @@ struct ChunkedDownload {
                 }
                 if (!r.ok) {
                     failed = true;
+                    request_cancel();
                     std::lock_guard<std::mutex> lock(mu);
                     cv.notify_all();
                     break;
@@ -1708,8 +2381,21 @@ struct ChunkedDownload {
                     std::lock_guard<std::mutex> lock(mu);
                     cv.notify_all();
                 }
+                // learn_total above may have started the tail
+                // phase for a waiting race.
+                hedge_coord->notify_all();
             }
             if (cfp) std::fclose(cfp);
+        };
+        // An exception escaping a worker thread is terminate();
+        // turn it into a plain download failure + cancel.
+        auto worker = [&]() {
+            try {
+                worker_impl();
+            } catch (...) {
+                failed = true;
+                request_cancel();
+            }
         };
         if (parallel <= 1) {
             worker();
@@ -1783,6 +2469,12 @@ struct ChunkedDownload {
         int parallel_override = 0;
         if (const char* env = std::getenv("YTDLP_CPP_PARALLEL"))
             parallel_override = std::atoi(env);
+        if (const char* env =
+                std::getenv("YTDLP_CPP_STREAM_BUFFER_BYTES")) {
+            stream_buffer_limit = std::atoll(env);
+            if (stream_buffer_limit < (64 << 10))
+                stream_buffer_limit = 64 << 10;
+        }
         if (const char* env = std::getenv("YTDLP_CPP_HEDGE_MS"))
             hedge_ms = std::atol(env);
         if (const char* env = std::getenv("YTDLP_CPP_HEDGE_MAX")) {

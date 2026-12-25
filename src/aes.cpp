@@ -2,7 +2,9 @@
 #include "aes.hpp"
 #include "aes_tables.hpp"
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <memory>
 // YTDLP_NO_OPENSSL (Emscripten / wasm build): OpenSSL is not available as
 // an Emscripten port, so the *_bytes wrappers fall back to the literal List
 // port below. Results are identical by construction (EVP was only a speed
@@ -56,21 +58,29 @@ static List rotate_vec(List d) { // [*data[1:], data[0]]
     List r(d.begin() + 1, d.end()); r.push_back(d[0]); return r;
 }
 static List key_schedule_core(List d, int rcon_iter) {
+    if (d.size() != 4 || rcon_iter < 0 || rcon_iter >= (int)sizeof(RCON))
+        throw std::invalid_argument("key_schedule_core: bad word/rcon");
     d = rotate_vec(d); d = sub_bytes(d); d[0] = (uint8_t)(d[0] ^ RCON[rcon_iter]); return d;
 }
 List shift_rows(const List& data) {
+    if (data.size() < BLOCK_SIZE_BYTES)
+        throw std::invalid_argument("shift_rows: block shorter than 16 bytes");
     List r; r.reserve(16);
     for (int col = 0; col < 4; ++col) for (int row = 0; row < 4; ++row)
         r.push_back(data[(size_t)(((col + row) & 0b11) * 4 + row)]);
     return r;
 }
 List shift_rows_inv(const List& data) {
+    if (data.size() < BLOCK_SIZE_BYTES)
+        throw std::invalid_argument("shift_rows_inv: block shorter than 16 bytes");
     List r; r.reserve(16);
     for (int col = 0; col < 4; ++col) for (int row = 0; row < 4; ++row)
         r.push_back(data[(size_t)(((col - row) & 0b11) * 4 + row)]);
     return r;
 }
 static List iter_mix_columns(const List& data, const uint8_t matrix[4][4]) {
+    if (data.size() < BLOCK_SIZE_BYTES)
+        throw std::invalid_argument("mix_columns: block shorter than 16 bytes");
     List out;
     for (int i : {0, 4, 8, 12}) {
         for (int row = 0; row < 4; ++row) {
@@ -85,6 +95,12 @@ static List iter_mix_columns(const List& data, const uint8_t matrix[4][4]) {
     }
     return out;
 }
+// Spec check (yt_dlp/aes.py inc_list): increments the WHOLE list as a
+// big-endian integer with carry, wrapping all-0xFF to all-0x00. This is
+// deliberately not GCM's inc32 (last-32-bits-only): for a 12-byte nonce
+// J0 = nonce||00000001, so both agree until the low word wraps (2^32
+// blocks), and CTR mode upstream uses the same whole-IV increment.
+// Test vectors pin this behaviour; do not "fix" it to inc32.
 List inc_list(const List& data) {
     List d = data;
     for (int i = (int)d.size() - 1; i >= 0; --i) {
@@ -124,6 +140,11 @@ List ghash(const List& subkey, const List& data) {
 }
 
 List key_expansion(const List& input) {
+    // Only AES-128/192/256 keys. Other sizes previously read out of
+    // bounds (word_at underflow / RCON overrun) or produced garbage
+    // rounds; reject them instead of emulating the Python quirk.
+    if (input.size() != 16 && input.size() != 24 && input.size() != 32)
+        throw std::invalid_argument("key_expansion: key must be 16, 24 or 32 bytes");
     List data = input;
     int rcon_iteration = 1;
     size_t key_size = data.size();
@@ -159,11 +180,20 @@ List key_expansion(const List& input) {
 }
 
 Bytes unpad_pkcs7(const Bytes& data) {
-    if (data.empty()) throw std::out_of_range("unpad_pkcs7: empty data");
-    uint8_t last = data.back();
-    if (last == 0) return Bytes{}; // Python: data[:-0] == data[:0]
-    if (last >= data.size()) return Bytes{};
-    return Bytes(data.begin(), data.begin() + (long)(data.size() - last));
+    // Strict PKCS#7 validation. Python's data[:-data[-1]] silently
+    // returns b'' for a 0 pad and truncates on any last byte; accepting
+    // that here would let corrupt/forged plaintext pass as empty/short
+    // output, so invalid padding is an error. Note pad == data.size()
+    // (e.g. 16 x 0x10, empty plaintext) is valid and returns empty.
+    if (data.empty()) throw std::invalid_argument("unpad_pkcs7: empty data");
+    size_t pad = data.back();
+    if (pad == 0 || pad > BLOCK_SIZE_BYTES || pad > data.size())
+        throw std::invalid_argument("unpad_pkcs7: invalid padding length");
+    uint8_t bad = 0;
+    for (size_t i = data.size() - pad; i < data.size(); ++i)
+        bad = (uint8_t)(bad | (uint8_t)(data[i] ^ (uint8_t)pad));
+    if (bad) throw std::invalid_argument("unpad_pkcs7: padding bytes mismatch");
+    return Bytes(data.begin(), data.begin() + (long)(data.size() - pad));
 }
 List pkcs7_padding(const List& data) {
     size_t rem = BLOCK_SIZE_BYTES - data.size() % BLOCK_SIZE_BYTES;
@@ -187,6 +217,12 @@ List pad_block(const List& block_in, const std::string& mode) {
 
 List aes_encrypt(const List& data_in, const List& expanded_key) {
     int rounds = (int)expanded_key.size() / BLOCK_SIZE_BYTES - 1;
+    // rounds <= 0 is the upstream quirk (unexpanded/short key: plain XOR
+    // truncation, e.g. test_encrypt and anvato's 8-byte placeholder) and
+    // is kept. With real rounds a short block would read out of bounds
+    // in shift_rows/mix_columns, so reject it.
+    if (rounds >= 1 && data_in.size() < BLOCK_SIZE_BYTES)
+        throw std::invalid_argument("aes_encrypt: block shorter than 16 bytes");
     List data = xor_lists(data_in, slice_vec(expanded_key, 0, 16));
     for (int i = 1; i <= rounds; ++i) {
         data = sub_bytes(data);
@@ -198,6 +234,8 @@ List aes_encrypt(const List& data_in, const List& expanded_key) {
 }
 List aes_decrypt(const List& data_in, const List& expanded_key) {
     int rounds = (int)expanded_key.size() / BLOCK_SIZE_BYTES - 1;
+    if (rounds >= 1 && data_in.size() < BLOCK_SIZE_BYTES)
+        throw std::invalid_argument("aes_decrypt: block shorter than 16 bytes");
     List data = data_in;
     for (int i = rounds; i >= 1; --i) {
         data = xor_lists(data, slice_vec(expanded_key, (size_t)i * 16, (size_t)(i + 1) * 16));
@@ -214,21 +252,30 @@ List aes_ecb_encrypt(const List& data, const List& key, const List&) {
     List out;
     for (size_t i = 0; i < bc; ++i) {
         List block = slice_vec(data, i * 16, (i + 1) * 16);
-        List e = aes_encrypt(pkcs7_padding(block), expanded);
+        // Full blocks are encrypted as-is (no extra PKCS#7 block, even
+        // when already padded by the caller); only a partial final
+        // block is PKCS#7-padded up to 16. This matches the previous
+        // observable output, which relied on pkcs7_padding()+truncation
+        // inside aes_encrypt for full blocks.
+        if (block.size() < BLOCK_SIZE_BYTES) block = pkcs7_padding(block);
+        List e = aes_encrypt(block, expanded);
         out.insert(out.end(), e.begin(), e.end());
     }
     return out;
 }
 List aes_ecb_decrypt(const List& data, const List& key, const List&) {
+    // Ciphertext must be whole blocks. A partial final block used to
+    // read out of bounds in shift_rows_inv; reject it. (Padding is
+    // NOT stripped here, matching upstream; callers unpad_pkcs7.)
+    if (data.size() % BLOCK_SIZE_BYTES)
+        throw std::invalid_argument("aes_ecb_decrypt: data not a multiple of 16 bytes");
     List expanded = key_expansion(key);
-    size_t bc = ceil_div(data.size(), BLOCK_SIZE_BYTES);
     List out;
-    for (size_t i = 0; i < bc; ++i) {
-        List block = slice_vec(data, i * 16, (i + 1) * 16);
-        List e = aes_decrypt(block, expanded);
+    for (size_t i = 0; i < data.size(); i += BLOCK_SIZE_BYTES) {
+        List e = aes_decrypt(slice_vec(data, i, i + 16), expanded);
         out.insert(out.end(), e.begin(), e.end());
     }
-    return slice_vec(out, 0, data.size());
+    return out;
 }
 List aes_ctr_encrypt(const List& data, const List& key, const List& iv) {
     List expanded = key_expansion(key);
@@ -299,7 +346,14 @@ List aes_gcm_decrypt_and_verify(const List& data, const List& key,
     List lenb = to_bytes_be(8ULL * data.size(), 8);
     s_in.insert(s_in.end(), lenb.begin(), lenb.end());
     List s_tag = ghash(hash_subkey, s_in);
-    if (tag != aes_ctr_encrypt(s_tag, key, j0))
+    List expected = aes_ctr_encrypt(s_tag, key, j0);
+    // Constant-time tag comparison: no early exit on the first
+    // differing byte (List::operator!= would leak the match prefix).
+    // Length difference is folded in rather than branched on content.
+    uint8_t diff = (uint8_t)(tag.size() == expected.size() ? 0 : 1);
+    size_t n = std::min(tag.size(), expected.size());
+    for (size_t i = 0; i < n; ++i) diff = (uint8_t)(diff | (uint8_t)(tag[i] ^ expected[i]));
+    if (diff)
         throw std::invalid_argument("Mismatching authentication tag");
     return decrypted;
 }
@@ -340,11 +394,31 @@ static const EVP_CIPHER* gcm_cipher(size_t key_len) {
     }
 }
 
+// Every EVP call's return value is checked; any failure frees the
+// context (RAII) and throws instead of returning partial/garbage
+// output. Sizes are also checked against INT_MAX before the int casts
+// EVP requires.
+using EvpCtx = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
+static EvpCtx evp_ctx_new() {
+    EVP_CIPHER_CTX* raw = EVP_CIPHER_CTX_new();
+    if (!raw) throw std::runtime_error("EVP_CIPHER_CTX_new failed");
+    return EvpCtx(raw, &EVP_CIPHER_CTX_free);
+}
+static void evp_check(int ok, const char* what) {
+    if (ok != 1) throw std::runtime_error(std::string(what) + " failed");
+}
+static int evp_len(size_t n, const char* what) {
+    if (n > (size_t)INT_MAX) throw std::length_error(std::string(what) + ": input too large");
+    return (int)n;
+}
+
 Bytes aes_cbc_encrypt_bytes(const Bytes& d, const Bytes& k, const Bytes& iv,
                             const std::string& mode) {
     const EVP_CIPHER* cipher = cbc_cipher(k.size());
-    // Odd key/IV sizes have Python-quirk behaviour (truncated XOR, rounds==0);
-    // EVP cannot express them, so those inputs stay on the literal port.
+    // Odd IV sizes have Python-quirk behaviour (truncated XOR); EVP
+    // cannot express them, so those inputs stay on the literal port
+    // (which now rejects short blocks / non-AES key sizes). Odd key
+    // sizes likewise fall through to key_expansion()'s rejection.
     if (!cipher || iv.size() != BLOCK_SIZE_BYTES)
         return aes_cbc_encrypt(d, k, iv, mode);
     // pad_block() throws for an unknown mode on every block in Python, even
@@ -364,14 +438,21 @@ Bytes aes_cbc_encrypt_bytes(const Bytes& d, const Bytes& k, const Bytes& iv,
         buf.insert(buf.end(), padded.begin(), padded.end());
     }
     Bytes out(buf.size());
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-    EVP_EncryptInit_ex(ctx, cipher, nullptr, k.data(), iv.data());
-    EVP_CIPHER_CTX_set_padding(ctx, 0);
+    EvpCtx ctx = evp_ctx_new();
+    evp_check(EVP_EncryptInit_ex(ctx.get(), cipher, nullptr, k.data(), iv.data()),
+              "EVP_EncryptInit_ex");
+    evp_check(EVP_CIPHER_CTX_set_padding(ctx.get(), 0), "EVP_CIPHER_CTX_set_padding");
     int outlen = 0, tmplen = 0;
-    EVP_EncryptUpdate(ctx, out.data(), &outlen, buf.data(), (int)buf.size());
-    EVP_EncryptFinal_ex(ctx, out.data() + outlen, &tmplen);
+    evp_check(EVP_EncryptUpdate(ctx.get(), out.data(), &outlen, buf.data(),
+                                evp_len(buf.size(), "aes_cbc_encrypt_bytes")),
+              "EVP_EncryptUpdate");
+    if (outlen < 0 || (size_t)outlen > out.size())
+        throw std::runtime_error("EVP_EncryptUpdate: bad output length");
+    evp_check(EVP_EncryptFinal_ex(ctx.get(), out.data() + outlen, &tmplen),
+              "EVP_EncryptFinal_ex");
+    if (tmplen < 0 || (size_t)outlen + (size_t)tmplen > out.size())
+        throw std::runtime_error("EVP_EncryptFinal_ex: bad output length");
     outlen += tmplen;
-    EVP_CIPHER_CTX_free(ctx);
     out.resize((size_t)outlen);
     return out;
 }
@@ -386,14 +467,20 @@ Bytes aes_cbc_decrypt_bytes(const Bytes& d, const Bytes& k, const Bytes& iv) {
     size_t rem = buf.size() % BLOCK_SIZE_BYTES;
     if (rem) buf.insert(buf.end(), BLOCK_SIZE_BYTES - rem, 0);
     Bytes out(buf.size());
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-    EVP_DecryptInit_ex(ctx, cipher, nullptr, k.data(), iv.data());
-    EVP_CIPHER_CTX_set_padding(ctx, 0);
+    EvpCtx ctx = evp_ctx_new();
+    evp_check(EVP_DecryptInit_ex(ctx.get(), cipher, nullptr, k.data(), iv.data()),
+              "EVP_DecryptInit_ex");
+    evp_check(EVP_CIPHER_CTX_set_padding(ctx.get(), 0), "EVP_CIPHER_CTX_set_padding");
     int outlen = 0, tmplen = 0;
-    EVP_DecryptUpdate(ctx, out.data(), &outlen, buf.data(), (int)buf.size());
-    EVP_DecryptFinal_ex(ctx, out.data() + outlen, &tmplen);
-    outlen += tmplen;
-    EVP_CIPHER_CTX_free(ctx);
+    evp_check(EVP_DecryptUpdate(ctx.get(), out.data(), &outlen, buf.data(),
+                                evp_len(buf.size(), "aes_cbc_decrypt_bytes")),
+              "EVP_DecryptUpdate");
+    if (outlen < 0 || (size_t)outlen > out.size())
+        throw std::runtime_error("EVP_DecryptUpdate: bad output length");
+    evp_check(EVP_DecryptFinal_ex(ctx.get(), out.data() + outlen, &tmplen),
+              "EVP_DecryptFinal_ex");
+    if (tmplen < 0 || (size_t)outlen + (size_t)tmplen > out.size())
+        throw std::runtime_error("EVP_DecryptFinal_ex: bad output length");
     out.resize(d.size());
     return out;
 }
@@ -401,6 +488,7 @@ Bytes aes_gcm_decrypt_and_verify_bytes(const Bytes& d, const Bytes& k,
                                        const Bytes& tag, const Bytes& nonce) {
     const EVP_CIPHER* cipher = gcm_cipher(k.size());
     // Empty nonce: EVP rejects IVLEN 0, Python derives J0 via GHASH.
+    // Non-AES key sizes fall through to key_expansion()'s rejection.
     if (!cipher || nonce.empty())
         return aes_gcm_decrypt_and_verify(d, k, tag, nonce);
     // Python compares the tag against a 16-byte computed tag, so any
@@ -408,19 +496,34 @@ Bytes aes_gcm_decrypt_and_verify_bytes(const Bytes& d, const Bytes& k,
     if (tag.size() != BLOCK_SIZE_BYTES)
         throw std::invalid_argument("Mismatching authentication tag");
     Bytes out(d.size());
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-    EVP_DecryptInit_ex(ctx, cipher, nullptr, nullptr, nullptr);
-    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)nonce.size(), nullptr);
-    EVP_DecryptInit_ex(ctx, nullptr, nullptr, k.data(), nonce.data());
+    EvpCtx ctx = evp_ctx_new();
+    evp_check(EVP_DecryptInit_ex(ctx.get(), cipher, nullptr, nullptr, nullptr),
+              "EVP_DecryptInit_ex");
+    evp_check(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN,
+                                  evp_len(nonce.size(), "aes_gcm_decrypt_and_verify_bytes"),
+                                  nullptr),
+              "EVP_CTRL_GCM_SET_IVLEN");
+    evp_check(EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, k.data(), nonce.data()),
+              "EVP_DecryptInit_ex (key/iv)");
     int outlen = 0, tmplen = 0;
-    if (!d.empty())
-        EVP_DecryptUpdate(ctx, out.data(), &outlen, d.data(), (int)d.size());
-    EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, (int)tag.size(),
-                        const_cast<uint8_t*>(tag.data()));
-    int ok = EVP_DecryptFinal_ex(ctx, out.data() + outlen, &tmplen);
-    EVP_CIPHER_CTX_free(ctx);
+    if (!d.empty()) {
+        evp_check(EVP_DecryptUpdate(ctx.get(), out.data(), &outlen, d.data(),
+                                    evp_len(d.size(), "aes_gcm_decrypt_and_verify_bytes")),
+                  "EVP_DecryptUpdate");
+        if (outlen < 0 || (size_t)outlen > out.size())
+            throw std::runtime_error("EVP_DecryptUpdate: bad output length");
+    }
+    evp_check(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, (int)tag.size(),
+                                  const_cast<uint8_t*>(tag.data())),
+              "EVP_CTRL_GCM_SET_TAG");
+    // Final verifies the tag (constant-time inside OpenSSL); failure
+    // here is an authentication mismatch, not a setup error. The
+    // plaintext in `out` is discarded on mismatch.
+    int ok = EVP_DecryptFinal_ex(ctx.get(), out.data() + outlen, &tmplen);
     if (ok <= 0)
         throw std::invalid_argument("Mismatching authentication tag");
+    if (tmplen < 0 || (size_t)outlen + (size_t)tmplen > out.size())
+        throw std::runtime_error("EVP_DecryptFinal_ex: bad output length");
     outlen += tmplen;
     out.resize((size_t)outlen);
     return out;
@@ -429,6 +532,10 @@ Bytes aes_gcm_decrypt_and_verify_bytes(const Bytes& d, const Bytes& k,
 
 Bytes aes_decrypt_text(const std::string& data_b64, const std::string& password,
                        int key_size_bytes) {
+    // Reject non-AES sizes up front: a negative value would otherwise
+    // be cast to a huge size_t below.
+    if (key_size_bytes != 16 && key_size_bytes != 24 && key_size_bytes != 32)
+        throw std::invalid_argument("aes_decrypt_text: key size must be 16, 24 or 32");
     Bytes data = b64decode(data_b64);
     Bytes pw(password.begin(), password.end());
     List key(pw.begin(), pw.begin() + std::min<size_t>(pw.size(), (size_t)key_size_bytes));

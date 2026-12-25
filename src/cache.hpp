@@ -22,6 +22,13 @@
 //  - remove() calls to_screen() with the same three strings Python
 //    emits ('Removing cache dir ... .', '.', '.'); skip_eol has no
 //    C++ equivalent, so each call is a separate string.
+// Security hardening (deliberate deviations): section/dtype "." and
+// ".." are rejected; the temp file is O_EXCL|O_NOFOLLOW with a unique
+// random name and open()-mode permissions (no umask() call); remove()
+// validates the normalised path (refuses "/", system dirs, $HOME and
+// its ancestors, a bare ".cache", and a symlinked/non-directory
+// root); JSON nesting is capped and oversized version components take
+// the corrupt-cache warning path instead of escaping load().
 #pragma once
 
 #include <functional>

@@ -150,11 +150,16 @@ public:
     std::vector<std::string> push(std::int64_t offset, std::string data);
     bool complete() const;
     std::int64_t delivered() const { return next_; }
+    // Bytes held out of order in pending_ (not yet deliverable).
+    // Stream backpressure must count these too, or a slow head
+    // chunk lets the whole file pile up here.
+    std::int64_t pending_bytes() const { return pending_bytes_; }
     std::int64_t total() const { return total_; }
 
 private:
     std::int64_t total_;  // -1 = unknown
     std::int64_t next_ = 0;
+    std::int64_t pending_bytes_ = 0;
     std::map<std::int64_t, std::string> pending_;
 };
 

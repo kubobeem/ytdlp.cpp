@@ -23,10 +23,23 @@
 
 #include <openssl/evp.h>
 #if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #include "extractor_base.hpp"
@@ -109,7 +122,7 @@ std::string cli_version() {
 #ifdef YTDLP_CPP_VERSION
     return YTDLP_CPP_VERSION;
 #else
-    return "0.1.1";
+    return "0.1.2";
 #endif
 }
 
@@ -379,6 +392,18 @@ std::string sanitize_filename_component(const std::string& s) {
     if (b == std::string::npos) return out.empty() ? out : "_";
     out = out.substr(b);
     if (out == "." || out == "..") return "_";
+    // Windows reserved device names (with or without extension).
+    {
+        std::string stem = lower(out.substr(0, out.find('.')));
+        static const char* reserved[] = {"con", "prn", "aux", "nul",
+                                         "com1", "com2", "com3", "com4",
+                                         "com5", "com6", "com7", "com8",
+                                         "com9", "lpt1", "lpt2", "lpt3",
+                                         "lpt4", "lpt5", "lpt6", "lpt7",
+                                         "lpt8", "lpt9"};
+        for (const char* r : reserved)
+            if (stem == r) { out = "_" + out; break; }
+    }
     // Cap component length (bytes), not splitting a UTF-8 sequence.
     if (out.size() > 200) {
         size_t cut = 200;
@@ -391,10 +416,36 @@ std::string sanitize_filename_component(const std::string& s) {
     return out;
 }
 
+namespace {
+// Caps against template-width / metadata-size DoS: a width like
+// %(title)99999999s must not allocate ~100 MB of padding, and a
+// hostile title must not expand without bound. 1024 is far above
+// any sane filename field width; the final component is capped
+// at 200 bytes by sanitize_filename_component anyway.
+constexpr long kMaxTemplateWidth = 1024;
+constexpr size_t kMaxExpandedTemplate = 16384;
+constexpr size_t kMaxMetadataValue = 4096;
+
+// Neutralize path separators (and NUL/control bytes) inside a
+// metadata value at expansion time, so title="../../etc/passwd"
+// or title="..\\..\\evil" can never become directory structure.
+// The template's own literal '/' separators are untouched.
+std::string sanitize_metadata_value(std::string val) {
+    for (char& c : val) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (c == '/' || c == '\\' || u < 0x20 || u == 0x7f) c = '_';
+    }
+    if (val == "." || val == "..") return "_";
+    if (val.size() > kMaxMetadataValue) val.resize(kMaxMetadataValue);
+    return val;
+}
+}  // namespace
+
 std::string expand_output_template(const std::string& tmpl, const Value& info,
                                    const Value& format) {
     std::string out;
     for (size_t i = 0; i < tmpl.size();) {
+        if (out.size() >= kMaxExpandedTemplate) break;
         if (tmpl[i] != '%') { out += tmpl[i++]; continue; }
         if (i + 1 < tmpl.size() && tmpl[i + 1] == '%') {
             out += '%';
@@ -414,14 +465,25 @@ std::string expand_output_template(const std::string& tmpl, const Value& info,
         long width = 0;
         long precision = -1;
         if (j < tmpl.size() && tmpl[j] == '0') { zero_pad = true; ++j; }
-        while (j < tmpl.size() && std::isdigit(static_cast<unsigned char>(tmpl[j])))
-            width = width * 10 + (tmpl[j++] - '0');
+        // Saturating parse: arbitrarily many digits must not
+        // overflow (UB) or request a huge pad allocation.
+        while (j < tmpl.size() && std::isdigit(static_cast<unsigned char>(tmpl[j]))) {
+            if (width <= kMaxTemplateWidth)
+                width = width * 10 + (tmpl[j] - '0');
+            ++j;
+        }
+        if (width > kMaxTemplateWidth) width = kMaxTemplateWidth;
         if (j < tmpl.size() && tmpl[j] == '.') {
             ++j;
             precision = 0;
             while (j < tmpl.size() &&
-                   std::isdigit(static_cast<unsigned char>(tmpl[j])))
-                precision = precision * 10 + (tmpl[j++] - '0');
+                   std::isdigit(static_cast<unsigned char>(tmpl[j]))) {
+                if (precision <= static_cast<long>(kMaxMetadataValue))
+                    precision = precision * 10 + (tmpl[j] - '0');
+                ++j;
+            }
+            if (precision > static_cast<long>(kMaxMetadataValue))
+                precision = static_cast<long>(kMaxMetadataValue);
         }
         char conv = (j < tmpl.size()) ? tmpl[j] : 's';
         if (conv != 's' && conv != 'd' && conv != 'f') conv = 's';
@@ -448,6 +510,7 @@ std::string expand_output_template(const std::string& tmpl, const Value& info,
                 val = buf;
             }
         }
+        if (conv == 's') val = sanitize_metadata_value(std::move(val));
         if (precision >= 0 && conv == 's' &&
             static_cast<long>(val.size()) > precision)
             val = val.substr(0, static_cast<size_t>(precision));
@@ -462,36 +525,120 @@ std::string expand_output_template(const std::string& tmpl, const Value& info,
 }
 
 namespace {
+// Extension from metadata: alphanumerics only, capped. A hostile
+// ext="../../evil" must never reach a path (or a part-file name).
+std::string sanitize_ext(const std::string& ext) {
+    std::string out;
+    for (unsigned char c : ext) {
+        if (std::isalnum(c)) out += static_cast<char>(std::tolower(c));
+        if (out.size() >= 16) break;
+    }
+    return out;
+}
+
+std::vector<std::string> split_path_components(const std::string& p) {
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos <= p.size()) {
+        size_t slash = p.find_first_of("/\\", pos);
+        out.push_back(p.substr(pos, slash - pos));
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    return out;
+}
+bool is_drive_component(const std::string& c) {
+    return c.size() == 2 && std::isalpha(static_cast<unsigned char>(c[0])) &&
+           c[1] == ':';
+}
+
 // Expand + sanitize each path component; append .ext when the
 // template has no %(ext)s (yt-dlp does the same).
+//
+// Traversal defence in depth: metadata values already had their
+// separators neutralized during expansion, but a component can
+// still *become* "." or ".." by concatenation ("%(a)s%(b)s" with
+// a=b="."), and the template may use '\' separators. So the
+// final path is rebuilt component by component: '.'/'..'
+// components survive only when the user literally wrote them in
+// the template, a leading root/drive survives only when the
+// template literally starts with one, and every other component
+// is filename-sanitized.
 std::string output_path_for(const std::string& tmpl, const Value& info,
                             const Value& format) {
     std::string expanded = expand_output_template(tmpl, info, format);
-    std::string ext = fstr(format, "ext");
-    if (ext.empty()) ext = fstr(info, "ext");
+    std::string ext = sanitize_ext(fstr(format, "ext"));
+    if (ext.empty()) ext = sanitize_ext(fstr(info, "ext"));
     if (tmpl.find("%(ext)s") == std::string::npos && !ext.empty()) {
         std::string suffix = "." + ext;
         if (expanded.size() < suffix.size() ||
             lower(expanded.substr(expanded.size() - suffix.size())) != lower(suffix))
             expanded += suffix;
     }
-    // Sanitize components, preserving directory separators.
-    std::string out;
-    size_t pos = 0;
-    bool first = true;
-    while (pos <= expanded.size()) {
-        size_t slash = expanded.find('/', pos);
-        std::string comp = expanded.substr(pos, slash - pos);
-        if (!first) out += '/';
-        first = false;
-        out += (comp.empty() || comp == "." || comp == "..")
-                   ? comp
-                   : sanitize_filename_component(comp);
-        if (slash == std::string::npos) break;
-        pos = slash + 1;
+    bool tmpl_absolute =
+        !tmpl.empty() && (tmpl[0] == '/' || tmpl[0] == '\\');
+    bool tmpl_drive = tmpl.size() >= 3 && is_drive_component(tmpl.substr(0, 2)) &&
+                      (tmpl[2] == '/' || tmpl[2] == '\\');
+    bool tmpl_has_dotdot = false, tmpl_has_dot = false;
+    for (const auto& c : split_path_components(tmpl)) {
+        if (c == "..") tmpl_has_dotdot = true;
+        if (c == ".") tmpl_has_dot = true;
     }
+    std::string out;
+    if (tmpl_drive) out = tmpl.substr(0, 2);
+    else if (tmpl_absolute) out = "/";
+    for (const auto& comp : split_path_components(expanded)) {
+        if (comp.empty()) continue;  // duplicate/leading separators
+        if (is_drive_component(comp)) {
+            if (tmpl_drive && out == tmpl.substr(0, 2)) continue;
+            // A drive-like component from metadata: ':' is
+            // sanitized away below ("C:" -> "C_").
+        }
+        std::string clean;
+        if (comp == ".." && tmpl_has_dotdot) clean = comp;
+        else if (comp == "." && tmpl_has_dot) clean = comp;
+        else clean = sanitize_filename_component(comp);
+        if (!out.empty() && out.back() != '/') out += '/';
+        out += clean;
+    }
+    if (!expanded.empty() &&
+        (expanded.back() == '/' || expanded.back() == '\\') &&
+        !out.empty() && out.back() != '/')
+        out += "/video";
     if (out.empty() || out.back() == '/') out += "video";
     return out;
+}
+
+// Final containment check: the resolved output path must stay
+// under the directory the template's literal prefix points at
+// ("." for "%(title)s.%(ext)s", "/tmp/x" for
+// "/tmp/x/%(title)s/...", ".." for "../%(id)s"). This catches
+// escapes the component rebuild cannot see, notably a metadata
+// component naming a pre-existing symlink to elsewhere.
+// weakly_canonical resolves symlinks in the existing prefix.
+// (Residual TOCTOU if an attacker swaps a component for a
+// symlink between this check and open(); not defended here.)
+bool output_path_contained(const std::string& tmpl, const std::string& path) {
+    size_t dyn = tmpl.find("%(");
+    std::string literal = dyn == std::string::npos ? tmpl : tmpl.substr(0, dyn);
+    // Base = literal prefix up to its last separator.
+    size_t slash = literal.find_last_of("/\\");
+    std::string base = slash == std::string::npos ? "." : literal.substr(0, slash);
+    if (base.empty()) base = "/";  // template "/%(title)s..."
+    if (is_drive_component(base)) base += "/";
+    std::error_code ec;
+    auto base_abs = std::filesystem::weakly_canonical(
+        std::filesystem::absolute(base, ec), ec);
+    if (ec) return true;  // cannot resolve: component checks already ran
+    auto path_abs = std::filesystem::weakly_canonical(
+        std::filesystem::absolute(path, ec), ec);
+    if (ec) return true;
+    std::string b = base_abs.string(), p = path_abs.string();
+    for (char& c : b) if (c == '\\') c = '/';  // Windows separators
+    for (char& c : p) if (c == '\\') c = '/';
+    if (b.size() > 1 && b.back() == '/') b.pop_back();
+    return p == b || (p.size() > b.size() && p.compare(0, b.size(), b) == 0 &&
+                      p[b.size()] == '/');
 }
 }  // namespace
 
@@ -1173,18 +1320,43 @@ std::optional<std::string> normalize_url(const std::string& in,
         *error = "empty URL";
         return std::nullopt;
     }
-    if (url.find_first_of(" \t\r\n") != std::string::npos) {
-        *error = "invalid URL (contains spaces): " + in;
-        return std::nullopt;
+    // Spaces, controls and backslashes are never valid here and
+    // only serve parser-confusion (e.g. "https:\\evil.example").
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7f || c == '\\') {
+            *error = "invalid URL (contains spaces or controls): " + in;
+            return std::nullopt;
+        }
     }
     size_t scheme_end = url.find("://");
     if (scheme_end == std::string::npos) {
-        // Search prefixes (ytsearch:...) go to the extractors as-is.
         size_t colon = url.find(':');
-        if (colon != std::string::npos && colon > 1 &&
-            url.find('.') > colon)
-            return url;
-        if (url.find('.') == std::string::npos) {
+        size_t slash = url.find('/');
+        if (colon != std::string::npos &&
+            (slash == std::string::npos || colon < slash)) {
+            std::string prefix = lower(url.substr(0, colon));
+            // Search prefixes (ytsearch:, ytsearch5:, scsearch:...)
+            // go to the extractors as-is. Anything else with a
+            // scheme-like prefix -- file:, FILE:, data:, C: -- is
+            // rejected explicitly instead of being handed to the
+            // extractors or mangled into an https URL. A numeric
+            // port (host:8080/path) is a bare host, handled below.
+            bool search_prefix =
+                prefix.size() > 6 &&
+                (prefix.compare(prefix.size() - 6, 6, "search") == 0 ||
+                 (std::isdigit(static_cast<unsigned char>(prefix.back())) &&
+                  prefix.find("search") != std::string::npos));
+            bool port_like = colon + 1 < url.size() &&
+                             std::isdigit(
+                                 static_cast<unsigned char>(url[colon + 1]));
+            if (search_prefix) return url;
+            if (!port_like) {
+                *error = "unsupported URL scheme '" + prefix + "': " + in;
+                return std::nullopt;
+            }
+        }
+        if (url.find('.') == std::string::npos &&
+            lower(url).rfind("localhost", 0) != 0) {
             *error = "invalid URL: " + in;
             return std::nullopt;
         }
@@ -1193,17 +1365,24 @@ std::optional<std::string> normalize_url(const std::string& in,
     }
     std::string scheme = lower(url.substr(0, scheme_end));
     if (scheme != "http" && scheme != "https") {
+        // Includes file:/// -- rejected, never rewritten.
         *error = "unsupported URL scheme '" + scheme + "': " + in;
         return std::nullopt;
     }
     std::string rest = url.substr(scheme_end + 3);
-    std::string host = rest.substr(0, rest.find_first_of("/?#"));
-    if (host.empty() || host.find_first_of("!#$%^&*()[]{}|<>\"'") !=
-                             std::string::npos) {
+    std::string hostport = rest.substr(0, rest.find_first_of("/?#"));
+    std::string host = hostport.substr(hostport.rfind('@') == std::string::npos
+                                           ? 0
+                                           : hostport.rfind('@') + 1);
+    if (host.empty() ||
+        host.find_first_of("!#$%^&*(){}|<>\"'`") != std::string::npos) {
         *error = "invalid URL: " + in;
         return std::nullopt;
     }
-    return url;
+    // Canonicalize scheme case (HTTP:// -> http://) so downstream
+    // case-sensitive prefix checks cannot be bypassed/confused;
+    // host/path case is preserved.
+    return scheme + "://" + rest;
 }
 
 // Download one format to an exact path. Returns bytes or nullopt+error.
@@ -1283,6 +1462,68 @@ std::optional<std::int64_t> download_format_to(
     return bytes;
 }
 
+// --- ffmpeg subprocess helpers -------------------------------------
+// A local path handed to ffmpeg must not be reinterpreted as a
+// protocol ("file:...", "pipe:...", "concat:...") or an option
+// ("-y"). Prefixing "./" forces plain-file interpretation for
+// relative paths whose first component contains ':' or that
+// start with '-'. Absolute paths and paths with a directory
+// component are already unambiguous.
+std::string ffmpeg_local_path(const std::string& path) {
+    if (path.empty()) return path;
+    size_t slash = path.find('/');
+    if (slash != std::string::npos) return path;
+    if (path[0] == '-' || path.find(':') != std::string::npos)
+        return "./" + path;
+    return path;
+}
+bool valid_audio_format(const std::string& format) {
+    return format == "mp3" || format == "wav" || format == "m4a" ||
+           format == "opus" || format == "flac" || format == "best";
+}
+// Why ffmpeg integration cannot run, or "" when it can. Windows
+// has no fork/exec path here yet; callers must say so instead of
+// the misleading "is ffmpeg installed?".
+const char* ffmpeg_unavailable_reason() {
+#if defined(__unix__) || defined(__APPLE__)
+    return "";
+#else
+    return "ffmpeg integration is not supported on this platform yet";
+#endif
+}
+#if defined(__unix__) || defined(__APPLE__)
+// Wait for exactly this child, retrying on EINTR. Returns the
+// exit status, or -1 when the child could not be reaped / did
+// not exit normally. (A single waitpid() whose failure was
+// ignored left status==0, i.e. a fake "exit 0", and a SIGCHLD
+// handler or another thread reaping first made that reachable.)
+int wait_child(pid_t pid) {
+    int status = 0;
+    pid_t r;
+    do {
+        r = waitpid(pid, &status, 0);
+    } while (r < 0 && errno == EINTR);
+    if (r != pid) return -1;
+    if (!WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+// Child-side, between fork and exec: only async-signal-safe
+// calls, no heap allocation (argv is built before fork). Drop
+// every inherited fd above stderr (sockets, cookie files, ...)
+// so ffmpeg does not hold them open, and restore SIGPIPE.
+void child_before_exec() {
+    std::signal(SIGPIPE, SIG_DFL);
+#if defined(__linux__) && defined(SYS_close_range)
+    ::syscall(SYS_close_range, 3u, ~0u, 0u);
+#endif
+}
+bool ffmpeg_output_ok(const std::string& out_path) {
+    std::error_code ec;
+    auto size = std::filesystem::file_size(out_path, ec);
+    return !ec && size > 0;
+}
+#endif
+
 // Mux video+audio files with ffmpeg (-c copy, re-encode audio as a
 // fallback). False when ffmpeg is missing or muxing fails.
 bool mux_with_ffmpeg(const std::string& video_path,
@@ -1290,29 +1531,28 @@ bool mux_with_ffmpeg(const std::string& video_path,
                      const std::string& out_path) {
 #if defined(__unix__) || defined(__APPLE__)
     for (int attempt = 0; attempt < 2; ++attempt) {
+        // Build argv before fork: the child must not allocate.
+        std::vector<std::string> args = {
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-i", ffmpeg_local_path(video_path),
+            "-i", ffmpeg_local_path(audio_path),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", attempt == 0 ? "copy" : "aac",
+            ffmpeg_local_path(out_path)};
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
         pid_t pid = fork();
         if (pid < 0) return false;
         if (pid == 0) {
-            std::vector<std::string> args = {
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-i", video_path, "-i", audio_path,
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy",
-                "-c:a", attempt == 0 ? "copy" : "aac",
-                out_path};
-            std::vector<char*> argv;
-            for (auto& a : args) argv.push_back(a.data());
-            argv.push_back(nullptr);
+            child_before_exec();
             execvp("ffmpeg", argv.data());
             _exit(127);
         }
-        int status = 0;
-        waitpid(pid, &status, 0);
+        int rc = wait_child(pid);
+        if (rc == 0 && ffmpeg_output_ok(out_path)) return true;
         std::error_code ec;
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-            std::filesystem::exists(out_path) &&
-            std::filesystem::file_size(out_path, ec) > 0)
-            return true;
         std::filesystem::remove(out_path, ec);
     }
     return false;
@@ -1338,13 +1578,15 @@ std::vector<std::string> audio_codec_args(const std::string& format) {
 
 std::string audio_out_path(const std::string& in_path,
                            const std::string& format) {
+    // format is whitelist-validated by callers; sanitize anyway so
+    // it can never inject separators into the output path.
     std::string out_path = in_path;
     size_t dot = out_path.rfind('.');
-    size_t slash = out_path.rfind('/');
+    size_t slash = out_path.find_last_of("/\\");
     if (dot != std::string::npos &&
         (slash == std::string::npos || dot > slash))
         out_path = out_path.substr(0, dot);
-    return out_path + "." + format;
+    return out_path + "." + sanitize_ext(format);
 }
 
 // Convert a downloaded file to an audio format with ffmpeg.
@@ -1352,29 +1594,28 @@ std::string audio_out_path(const std::string& in_path,
 std::string convert_audio_with_ffmpeg(const std::string& in_path,
                                       const std::string& format) {
 #if defined(__unix__) || defined(__APPLE__)
+    if (!valid_audio_format(format) || format == "best") return "";
     std::string out_path = audio_out_path(in_path, format);
     if (out_path == in_path) return out_path;
     std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
-                                     "-i", in_path, "-vn"};
+                                     "-i", ffmpeg_local_path(in_path),
+                                     "-vn"};
     auto codec = audio_codec_args(format);
     args.insert(args.end(), codec.begin(), codec.end());
-    args.push_back(out_path);
+    args.push_back(ffmpeg_local_path(out_path));
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
     pid_t pid = fork();
     if (pid < 0) return "";
     if (pid == 0) {
-        std::vector<char*> argv;
-        for (auto& a : args) argv.push_back(a.data());
-        argv.push_back(nullptr);
+        child_before_exec();
         execvp("ffmpeg", argv.data());
         _exit(127);
     }
-    int status = 0;
-    waitpid(pid, &status, 0);
+    int rc = wait_child(pid);
+    if (rc == 0 && ffmpeg_output_ok(out_path)) return out_path;
     std::error_code ec;
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-        std::filesystem::exists(out_path) &&
-        std::filesystem::file_size(out_path, ec) > 0)
-        return out_path;
     std::filesystem::remove(out_path, ec);
     return "";
 #else
@@ -1398,15 +1639,30 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
 #if defined(__unix__) || defined(__APPLE__)
     std::string protocol = format_protocol(fmt);
     const Value* fragments = fmt.find("fragments");
-    if (!deps.download_stream ||
+    if (!deps.download_stream || !valid_audio_format(format) ||
+        format == "best" ||
         (protocol != "https" && protocol != "http" && !protocol.empty()) ||
         (fragments && fragments->is_array() &&
          !fragments->as_array().empty()))
         return "";
     std::string out_path = audio_out_path(path, format);
     if (out_path == path) return "";
+    // Build argv before fork: the child must not allocate.
+    std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel",
+                                     "error", "-i", "pipe:0", "-vn"};
+    auto codec = audio_codec_args(format);
+    args.insert(args.end(), codec.begin(), codec.end());
+    args.push_back(ffmpeg_local_path(out_path));
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
     int pipefd[2];
     if (pipe(pipefd) != 0) return "";
+    // Neither end may leak into other children we spawn later.
+    for (int fd : pipefd) {
+        int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
     // A dead ffmpeg must not kill us with SIGPIPE mid-download.
     static std::once_flag sigpipe_once;
     std::call_once(sigpipe_once,
@@ -1418,17 +1674,10 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
         return "";
     }
     if (pid == 0) {
-        dup2(pipefd[0], STDIN_FILENO);
+        if (dup2(pipefd[0], STDIN_FILENO) < 0) _exit(127);
         close(pipefd[0]);
         close(pipefd[1]);
-        std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel",
-                                         "error", "-i", "pipe:0", "-vn"};
-        auto codec = audio_codec_args(format);
-        args.insert(args.end(), codec.begin(), codec.end());
-        args.push_back(out_path);
-        std::vector<char*> argv;
-        for (auto& a : args) argv.push_back(a.data());
-        argv.push_back(nullptr);
+        child_before_exec();
         execvp("ffmpeg", argv.data());
         _exit(127);
     }
@@ -1463,19 +1712,26 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
         err << "   " << std::flush;
     };
     std::int64_t expected = static_cast<std::int64_t>(fnum(fmt, "filesize"));
-    auto bytes = deps.download_stream(fstr(fmt, "url"),
-                                      merge_headers(info, fmt), sink,
-                                      progress,
-                                      expected > 0 ? expected : -1);
+    std::optional<std::int64_t> bytes;
+    try {
+        bytes = deps.download_stream(fstr(fmt, "url"),
+                                     merge_headers(info, fmt), sink,
+                                     progress,
+                                     expected > 0 ? expected : -1);
+    } catch (...) {
+        // Never leak the pipe fd or leave a zombie / a ffmpeg
+        // blocked on stdin, whatever the downloader throws.
+        close(pipefd[1]);
+        (void)wait_child(pid);
+        std::error_code ec;
+        std::filesystem::remove(out_path, ec);
+        throw;
+    }
     err << "\n";
     close(pipefd[1]);
-    int status = 0;
-    waitpid(pid, &status, 0);
+    int rc = wait_child(pid);
+    if (bytes && rc == 0 && ffmpeg_output_ok(out_path)) return out_path;
     std::error_code ec;
-    if (bytes && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
-        std::filesystem::exists(out_path) &&
-        std::filesystem::file_size(out_path, ec) > 0)
-        return out_path;
     std::filesystem::remove(out_path, ec);
     return "";
 #else
@@ -1489,6 +1745,12 @@ int process_video(const Value& info_in, const std::string& extractor,
                   const CliOptions& opts, const CliDeps& deps,
                   std::ostream& out, std::ostream& err) {
     const Value& info = info_in;
+    if (opts.extract_audio && !opts.audio_format.empty() &&
+        !valid_audio_format(lower(opts.audio_format))) {
+        err << "ERROR: unsupported --audio-format '" << opts.audio_format
+            << "' (mp3, wav, m4a, opus, flac, best)\n";
+        return 1;
+    }
     if (opts.dump_json) {
         out << info.dump() << "\n";
         return 0;
@@ -1591,6 +1853,11 @@ int process_video(const Value& info_in, const std::string& extractor,
         if (lower(fstr(fmt, "ext")) != "ts") fmt.set("ext", Value("ts"));
     }
     std::string path = output_path_for(opts.output_template, info, fmt);
+    if (!output_path_contained(opts.output_template, path)) {
+        err << "ERROR: output path escapes the template directory: "
+            << path << "\n";
+        return 1;
+    }
     std::error_code ec;
     std::filesystem::path fpath(path);
     if (fpath.has_parent_path())
@@ -1605,8 +1872,11 @@ int process_video(const Value& info_in, const std::string& extractor,
                 std::string converted =
                     convert_audio_with_ffmpeg(path, want);
                 if (converted.empty()) {
-                    err << "ERROR: audio conversion failed "
-                           "(is ffmpeg installed?)\n";
+                    err << "ERROR: audio conversion failed ("
+                        << (ffmpeg_unavailable_reason()[0]
+                                ? ffmpeg_unavailable_reason()
+                                : "is ffmpeg installed?")
+                        << ")\n";
                     return 1;
                 }
                 out << "[ExtractAudio] " << converted << "\n";
@@ -1648,8 +1918,11 @@ int process_video(const Value& info_in, const std::string& extractor,
                 std::string converted =
                     convert_audio_with_ffmpeg(path, want);
                 if (converted.empty()) {
-                    err << "ERROR: audio conversion failed "
-                           "(is ffmpeg installed?)\n";
+                    err << "ERROR: audio conversion failed ("
+                        << (ffmpeg_unavailable_reason()[0]
+                                ? ffmpeg_unavailable_reason()
+                                : "is ffmpeg installed?")
+                        << ")\n";
                     return 1;
                 }
                 std::filesystem::remove(fpath, ec);
@@ -1662,7 +1935,7 @@ int process_video(const Value& info_in, const std::string& extractor,
     auto part_ext = [](const Value& f) {
         std::string p = format_protocol(f);
         if (p == "m3u8" || p == "m3u8_native") return std::string("ts");
-        std::string e = lower(fstr(f, "ext"));
+        std::string e = sanitize_ext(fstr(f, "ext"));
         return e.empty() ? std::string("bin") : e;
     };
     std::string video_part = path + ".part-video." + part_ext(selected[0]);
@@ -1701,7 +1974,11 @@ int process_video(const Value& info_in, const std::string& extractor,
         return 0;
     }
     // No ffmpeg / mux failed: keep the video part rather than lose it.
-    err << "WARNING: ffmpeg muxing failed (is ffmpeg installed?); "
+    err << "WARNING: ffmpeg muxing failed ("
+        << (ffmpeg_unavailable_reason()[0]
+                ? ffmpeg_unavailable_reason()
+                : "is ffmpeg installed?")
+        << "); "
            "keeping video-only file\n";
     std::filesystem::remove(audio_part, ec);
     std::filesystem::rename(video_part, fpath, ec);
@@ -1904,15 +2181,48 @@ CliDeps make_default_cli_deps(
 namespace {
 int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
                   std::ostream& out, std::ostream& err);
+#if defined(_WIN32)
+struct CliJob {
+    const std::vector<std::string>* args;
+    const CliDeps* deps;
+    std::ostream* out;
+    std::ostream* err;
+    int rc = 1;
+};
+inline thread_local bool cli_in_worker = false;
+DWORD WINAPI cli_thread_entry(void* p) {
+    cli_in_worker = true;
+    auto* job = static_cast<CliJob*>(p);
+    try {
+        job->rc = run_cli_inner(*job->args, *job->deps, *job->out, *job->err);
+    } catch (...) {
+        job->rc = 1;
+    }
+    return 0;
+}
+#endif
 }  // namespace
 
 int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
             std::ostream& out, std::ostream& err) {
 #if defined(__unix__) || defined(__APPLE__)
-    // libstdc++ std::regex matching is recursive and stack-overflows
-    // (segfault) on large pages with greedy patterns -- observed on a
-    // 439 KiB TikTok page. Run the whole CLI on a thread with a large
-    // (virtual) stack so extractors get the headroom Python has.
+    // libstdc++ std::regex matching is recursive (roughly one stack
+    // frame per character a greedy quantifier consumes) and
+    // stack-overflows (segfault) on large pages -- observed on a
+    // 439 KiB TikTok page. Measured 2026-12-25: a greedy pattern
+    // over 439 KiB of text needs between 128 and 256 MiB of stack
+    // (~0.5 KiB per character), so the default 8 MiB main-thread
+    // stack dies on ~16 KiB of greedy run. There are 600+ regex
+    // call sites ported from upstream patterns, so replacing them
+    // all with linear scans is not practical; the known hot spots
+    // (rta_search etc.) are already hand-scanned. Instead the
+    // whole CLI runs on a thread with a 512 MiB stack, covering a
+    // ~1 MiB greedy run. That reservation is virtual address
+    // space only: pages are committed on first touch, so RSS
+    // grows only by the depth actually reached (a few KiB for
+    // ordinary runs). YTDLP_CPP_NO_BIG_STACK=1 opts out (e.g. for
+    // address-space-constrained environments), at the risk of
+    // the segfault above.
     static thread_local bool in_worker = false;
     if (!in_worker && !std::getenv("YTDLP_CPP_NO_BIG_STACK")) {
         struct Job {
@@ -1943,6 +2253,23 @@ int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
                 return job.rc;
             }
             pthread_attr_destroy(&attr);
+        }
+    }
+#elif defined(_WIN32)
+    // Same 512 MiB stack as the POSIX branch above (Windows'
+    // default thread stack is ~1 MiB, even easier to overflow
+    // with recursive std::regex). dwStackSize is a reservation;
+    // pages commit on touch. YTDLP_CPP_NO_BIG_STACK opts out.
+    if (!cli_in_worker && !std::getenv("YTDLP_CPP_NO_BIG_STACK")) {
+        CliJob job{&args, &deps, &out, &err, 1};
+        HANDLE thread = CreateThread(nullptr, size_t(512) << 20,
+                                     cli_thread_entry, &job,
+                                     STACK_SIZE_PARAM_IS_A_RESERVATION,
+                                     nullptr);
+        if (thread) {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+            return job.rc;
         }
     }
 #endif

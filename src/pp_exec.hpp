@@ -1,8 +1,15 @@
 // Port of yt_dlp/postprocessor/exec.py (49 lines).
 // YoutubeDL.prepare_outtmpl / escape_outtmpl are core, so they arrive
 // through PpYdl (see postprocessor.hpp). The command runner is injected:
-// the default runs the shell command via std::system(); tests inject a
-// fake that records the command. ExecAfterDownloadPP is deprecated in
+// the default spawns /bin/sh -c directly via process_runner (no
+// std::system); tests inject a fake that records the command.
+// A shell is required by specification here: --exec takes a shell
+// command string written by the user (yt-dlp: shell=True). The
+// injection surface is therefore the DATA expanded into that string,
+// which is escaped: '{}' is substituted with the filepath escaped
+// for its quoting context (unquoted / single- / double-quoted), and
+// outtmpl expansions go through core's quoting/validation.
+// ExecAfterDownloadPP is deprecated in
 // Python; it is kept here as a thin alias class for the same reason.
 // Differences from Python (deliberate):
 //  - The unsafe-expansion validation in set_downloader() lives in

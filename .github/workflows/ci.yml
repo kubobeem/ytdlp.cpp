@@ -23,7 +23,7 @@ jobs:
         run: cmake --build build -j"$(nproc)"
 
       - name: Test
-        run: PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)"
+        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
@@ -33,6 +33,8 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/.ccache
     defaults:
       run:
         shell: msys2 {0}
@@ -59,34 +61,47 @@ jobs:
             zip
 
       - uses: actions/cache/restore@v4
+        id: ccache-restore
         with:
-          path: D:\a\.ccache
+          path: ${{ runner.temp }}/.ccache
           key: ccache-windows-${{ github.sha }}
           restore-keys: ccache-windows-
 
       - name: Configure
-        run: CCACHE_DIR=/d/a/.ccache cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBUILD_SHARED_LIBS=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBUILD_SHARED_LIBS=ON
 
       - name: Build
-        run: CCACHE_DIR=/d/a/.ccache cmake --build build -j"$(nproc)" -- -k 0
+        run: cmake --build build -j"$(nproc)" -- -k 0
 
       - name: ccache stats
         if: always()
-        run: CCACHE_DIR=/d/a/.ccache ccache -s
+        run: ccache -s
 
       - uses: actions/cache/save@v4
-        if: always()
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
-          path: D:\a\.ccache
+          path: ${{ runner.temp }}/.ccache
           key: ccache-windows-${{ github.sha }}
 
       - name: Test
+        id: test
         run: PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)"
 
+      # Only when the test step failed AND test_cookies itself is
+      # the one failing; unrelated failures (or a build failure
+      # with no test binary) skip the gdb run entirely.
       - name: Diagnose cookies crash
-        if: failure()
+        if: ${{ failure() && steps.test.outcome == 'failure' }}
         run: |
-          PATH="/mingw64/bin:$PATH" gdb -batch -ex run -ex bt --args ./build/test_cookies.exe || true
+          if [ ! -x ./build/test_cookies.exe ]; then
+            echo "test_cookies.exe not built; nothing to diagnose."
+            exit 0
+          fi
+          if ./build/test_cookies.exe; then
+            echo "test_cookies passes on re-run; failure was elsewhere, skipping gdb."
+            exit 0
+          fi
+          timeout 120 gdb -batch -ex run -ex bt --args ./build/test_cookies.exe || true
 
       - name: Package
         run: |
@@ -94,17 +109,30 @@ jobs:
           cp build/ytdlp-cpp.exe README.md LICENSE dist/
           cp build/*.dll dist/ 2>/dev/null || true
           # Bundle the MSYS2 runtime DLLs the exe (and dlopen'd libcurl /
-          # libsqlite3) need, so the zip runs outside MSYS2.
-          for dll in $(ldd build/ytdlp-cpp.exe | awk '/\/usr\/bin\// {print $3}'); do
-            cp "$dll" dist/
-          done
+          # libsqlite3) need, so the zip runs outside MSYS2. Walk the
+          # dependency graph recursively (DLLs of DLLs of DLLs...) with a
+          # visited set, so arbitrarily deep chains are covered and
+          # cyclic deps cannot loop forever.
           for dll in /usr/bin/msys-curl-4.dll /usr/bin/msys-sqlite3-0.dll; do
             [ -f "$dll" ] && cp "$dll" dist/ || true
           done
-          # Transitive deps of the bundled DLLs.
+          seeds=(build/ytdlp-cpp.exe)
           for f in dist/*.dll; do
-            for dll in $(ldd "$f" | awk '/\/usr\/bin\// {print $3}'); do
+            [ -e "$f" ] && seeds+=("$f")
+          done
+          queue=("${seeds[@]}")
+          seen=" "
+          while [ "${#queue[@]}" -gt 0 ]; do
+            f="${queue[0]}"
+            queue=("${queue[@]:1}")
+            for dll in $(ldd "$f" 2>/dev/null | awk '/\/usr\/bin\// {print $3}'); do
+              base="$(basename "$dll")"
+              case "$seen" in
+                *" $base "*) continue ;;
+              esac
+              seen="$seen$base "
               cp -n "$dll" dist/ || true
+              queue+=("$dll")
             done
           done
           # CA bundle next to the exe: the bundled MSYS2 libcurl
@@ -179,7 +207,23 @@ jobs:
             sleep 10
           done
           cat smoke-out.txt
-          test "$ok" = 1
+          if [ "$ok" != 1 ]; then
+            # Distinguish "YouTube rate-limited / bot-checked the
+            # runner" from "the zip is broken". A 403/429/sign-in
+            # wall still proves the bundled DLLs + CA bundle did
+            # real HTTPS to YouTube, which is what this smoke test
+            # exists to verify -- warn and pass instead of going
+            # red on YouTube's mood. Anything else (exe crash,
+            # missing DLL, TLS/CA failure, empty output) has no
+            # such marker and still fails hard.
+            if grep -q "version-rc=0" smoke-out.txt \
+               && grep -qiE "HTTP Error 40[39]|Too Many Requests|Sign in to confirm|not a bot|rate.?limit" smoke-out.txt; then
+              echo "::warning::YouTube rate-limited/bot-checked the smoke test after 3 attempts; HTTPS from the packaged zip reached YouTube, treating as pass. See output above."
+              exit 0
+            fi
+            echo "::error::Smoke test failed and the output shows no YouTube rate-limit/bot-check marker; treating as a real packaging/HTTPS failure."
+            exit 1
+          fi
 
       - name: Upload binary
         uses: actions/upload-artifact@v4

@@ -282,5 +282,108 @@ int main() {
         CHECK(ret.first);
         CHECK_EQ(read_file(fn), "hello world");
     }
+    // 14. Resume + max_filesize: resume_len counted once (11 total).
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        write_file(fn + ".part", "hello");  // 5 of 11
+        auto ft = std::make_shared<FakeTransport>();
+        HookCapture hc;
+        HttpFD fd(hc.hooks, Value::object({{"max_filesize", Value(11)}}),
+                  [ft](const Request& r) { return (*ft)(r); });
+        auto ret = fd.download(fn, Value::object({{"url", Value("http://example.com/f.bin")}}));
+        CHECK(ret.first);
+        CHECK_EQ(read_file(fn), "hello world");
+        // One byte under the true total still aborts.
+        std::string fn2 = dir + "/out2.bin";
+        write_file(fn2 + ".part", "hello");
+        HttpFD fd2(hc.hooks, Value::object({{"max_filesize", Value(10)}}),
+                   [ft](const Request& r) { return (*ft)(r); });
+        auto ret2 = fd2.download(fn2, Value::object({{"url", Value("http://example.com/f.bin")}}));
+        CHECK(!ret2.first);
+    }
+    // 15. 416 fallback with junk / missing / overflowing Content-Length:
+    // no stoll exception; the full body is downloaded instead.
+    for (const char* cl : {"junk", "-5", "99999999999999999999999", "11x"}) {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        write_file(fn + ".part", "hello world!");  // 12 > 11 -> 416
+        HookCapture hc;
+        std::string clv = cl;
+        HttpFD fd(hc.hooks, Value::object({}), [clv](const Request& r) {
+            if (r.headers().get("Range")) {
+                auto resp = std::make_shared<Response>(
+                    std::vector<uint8_t>{}, r.url(),
+                    std::vector<std::pair<std::string, std::string>>{}, 416,
+                    std::string("Range Not Satisfiable"));
+                throw HTTPError(resp);
+            }
+            return std::make_shared<Response>(
+                bytes_of("hello world"), r.url(),
+                std::vector<std::pair<std::string, std::string>>{{"Content-Length", clv}},
+                200, std::string("OK"));
+        });
+        auto ret = fd.download(fn, Value::object({{"url", Value("http://example.com/f.bin")}}));
+        CHECK(ret.first);
+        CHECK_EQ(read_file(fn), "hello world");
+    }
+    // 16. Range total_bytes is inclusive-end aware (bytes=6-10 == 5).
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = std::make_shared<FakeTransport>();
+        HookCapture hc;
+        HttpFD fd(hc.hooks, Value::object({}), [ft](const Request& r) { return (*ft)(r); });
+        fd.add_progress_hook([&](Value& st) { hc.progress.push_back(st); });
+        Value info = Value::object({
+            {"url", Value("http://example.com/f.bin")},
+            {"http_headers", Value::object({{"Range", Value("bytes=6-10")}})},
+        });
+        auto ret = fd.download(fn, info);
+        CHECK(ret.first);
+        bool saw_total = false;
+        for (auto& st : hc.progress) {
+            if (st.get_string("status") == "downloading") {
+                CHECK_EQ((long long)st.get_number("total_bytes"), 5);
+                saw_total = true;
+            }
+        }
+        CHECK(saw_total);
+    }
+    // 17. Rename failure: reported as failure, .part kept, no success.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = std::make_shared<FakeTransport>();
+        HookCapture hc;
+        HttpFD fd(hc.hooks, Value::object({}), [ft](const Request& r) { return (*ft)(r); });
+        // Create a non-empty directory at the destination mid-download
+        // so the final .part -> destination rename fails.
+        fd.add_progress_hook([&](Value& st) {
+            if (st.get_string("status") == "downloading") {
+                fs::create_directories(fn);
+                write_file(fn + "/keep", "x");
+            }
+        });
+        auto ret = fd.download(fn, Value::object({{"url", Value("http://example.com/f.bin")}}));
+        CHECK(!ret.first);
+        CHECK(fs::exists(fn + ".part"));
+        CHECK(!hc.errors.empty());
+    }
+    // 18. Negative Content-Length is ignored (unknown total), not fatal.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        HookCapture hc;
+        HttpFD fd(hc.hooks, Value::object({}), [](const Request& r) {
+            return std::make_shared<Response>(
+                bytes_of("hello world"), r.url(),
+                std::vector<std::pair<std::string, std::string>>{{"Content-Length", "-5"}},
+                200, std::string("OK"));
+        });
+        auto ret = fd.download(fn, Value::object({{"url", Value("http://example.com/f.bin")}}));
+        CHECK(ret.first);
+        CHECK_EQ(read_file(fn), "hello world");
+    }
     return test_finish("downloader_http");
 }

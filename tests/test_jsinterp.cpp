@@ -299,5 +299,50 @@ int main() {
         CHECK(r.is_array() && (*r.arr_)[0].is_undefined() && (*r.arr_)[1].is_undefined());
         CHECK(jsi.undefined_varnames() == std::set<std::string>{"b"});
     }
+    // ---- security boundaries ----
+    {   // infinite loop hits the iteration cap instead of hanging
+        JSInterpreter jsi("function f(){var a=0; for (i=0; 1; i++) {a++} return a}");
+        jsi.set_loop_limits(1000, 5.0);
+        CHECK_THROWS(jsi.call_function("f"));
+    }
+    {   // JS try/catch cannot reset the budget for a second loop
+        JSInterpreter jsi("function f(){var a=0; try{for(i=0;1;i++){a++}}catch{}"
+                          " try{for(i=0;1;i++){a++}}catch{return 7} return 8}");
+        jsi.set_loop_limits(1000, 5.0);
+        CHECK_EQ(jsi.call_function("f").num_, 7);
+    }
+    {   // time cap fires even with a huge iteration cap
+        JSInterpreter jsi("function f(){var a=0; for (i=0; 1; i++) {a++} return a}");
+        jsi.set_loop_limits(100000000, 0.05);
+        CHECK_THROWS(jsi.call_function("f"));
+    }
+    // legitimate loop well under the default caps still works
+    CHECK_EQ(call("function f(){var a=0; for (i=0; i<10000; i++) {a+=i} return a}").num_,
+             49995000);
+    // signed shifts go through uint32_t (no UB), JS int32 semantics
+    CHECK_EQ(call("function f(){return -1 << 1}").num_, -2);
+    CHECK_EQ(call("function f(){return -8 >> 2}").num_, -2);
+    CHECK_EQ(call("function f(){return 1 << 31}").num_, -2147483648.0);
+    CHECK_EQ(call("function f(){return -2147483648 >> 31}").num_, -1);
+    CHECK_EQ(call("function f(){return 5 << -1}").num_, -2147483648.0);
+    // huge integer literal: stoll overflow falls back to double, no throw
+    { JSValue v = call("function f(){return 999999999999999999999999999999}");
+      CHECK(v.is_number() && v.num_ > 1e29); }
+    // negative charCodeAt / oversize splice index are clamped, not OOB
+    CHECK(call("function f(){return \"abc\".charCodeAt(-1)}").is_null());
+    CHECK(js_eq(call("function f(){var a=[1,2]; a.splice(-100, 1); return a}"),
+                arr({num(2)})));
+    // exponential string growth is capped
+    CHECK_THROWS(call("function f(){var s=\"a\"; for (i=0; i<30; i++) {s=s+s} return s}"));
+    // self-referential array printing terminates
+    { JSValue v = call("function f(){var a=[]; a.push(a); return a}");
+      CHECK(v.js_str().find("...") != std::string::npos); }
+    // invalid / overlong names never reach a regex pattern
+    { JSInterpreter jsi("function f(){return 1}");
+      CHECK_THROWS(jsi.extract_function_code("../f"));
+      CHECK_THROWS(jsi.extract_function_code(std::string(300, 'a')));
+      CHECK_THROWS(jsi.extract_object("a b")); }
+    // oversize source rejected up front
+    CHECK_THROWS(JSInterpreter(std::string(17u << 20, ' ')));
     return test_finish("jsinterp");
 }

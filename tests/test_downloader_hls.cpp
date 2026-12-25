@@ -410,5 +410,123 @@ int main() {
         CHECK(content.find("WEBVTT") != std::string::npos);
     }
 
+    // ---- has_drm / can_download: exact tags/attrs, no regex ----
+    {
+        // Tag-like text outside a KEY tag line is not DRM.
+        CHECK(!HlsFD::has_drm("#EXTM3U\n#EXTINF:1,\nseg.ts?x=#EXT-X-KEY:METHOD=AES-128,"
+                              "URI=\"skd://foo\"\n"));
+        CHECK(!HlsFD::has_drm("# a comment mentioning #EXT-X-FAXS-CM: here\nseg.ts\n"));
+        CHECK(!HlsFD::has_drm("#EXT-X-KEY:METHOD=AES-128,URI=\"https://x/skd://y\"\n"));
+        // KEYFORMAT must match exactly, not as a prefix.
+        CHECK(!HlsFD::has_drm(
+            "#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT=\"com.microsoft.playready2\"\n"));
+        CHECK(HlsFD::has_drm("#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"skd://foo\""));
+        CHECK(HlsFD::has_drm(
+            "#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,"
+            "KEYFORMAT=\"com.apple.streamingkeydelivery\",URI=\"https://x/k\""));
+        // A long line full of KEY prefixes: linear scan, no DRM.
+        std::string long_line = "#EXT-X-KEY:";
+        for (int i = 0; i < 2000; ++i)
+            long_line += "METHOD=AES-128,URI=\"https://x/k\",";
+        CHECK(!HlsFD::has_drm(long_line + "\nseg.ts\n"));
+        // METHOD is exact and may appear in any attribute position.
+        CHECK(!HlsFD::can_download(
+            "#EXT-X-KEY:URI=\"https://x/k\",METHOD=SAMPLE-AES\nseg.ts\n", plain));
+        CHECK(!HlsFD::can_download("#EXT-X-KEY:METHOD=AES-1280,URI=\"https://x/k\"\nseg.ts\n",
+                                   plain));
+        CHECK(!HlsFD::can_download("#EXT-X-KEY:METHOD=NONEXYZ\nseg.ts\n", plain));
+        CHECK(!HlsFD::can_download("#EXT-X-KEY:URI=\"https://x/k\"\nseg.ts\n", plain));
+        CHECK(HlsFD::can_download("#EXT-X-KEY:URI=\"https://x/k\",METHOD=AES-128\nseg.ts\n",
+                                  plain));
+    }
+
+    // ---- build_fragments: malformed numbers/tags never throw ----
+    {
+        HlsFD fd;
+        std::vector<Fragment> frags;
+        auto build = [&](const std::string& man) {
+            frags.clear();
+            return fd.build_fragments(man, "https://x/v.m3u8", plain, 0, frags);
+        };
+        CHECK(!build("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:abc\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:-1\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:99999999999999999999999\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:12abc\nseg.ts\n"));
+        CHECK(build("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:42\nseg.ts\n"));
+        CHECK_EQ(frags[0].media_sequence, 42);
+        CHECK(!build("#EXTM3U\n#EXT-X-BYTERANGE:abc@0\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-BYTERANGE:0@0\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-BYTERANGE:100@-5\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-BYTERANGE:5000000000000000000@5000000000000000000\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-BYTERANGE\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-BYTERANGE:10@20@30\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-MAP\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"xyz\"\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-MAP:BYTERANGE=\"720@0\"\nseg.ts\n"));  // no URI
+        // Bare KEY tag: no crash (can_download rejects it upstream).
+        CHECK(build("#EXTM3U\n#EXT-X-KEY\nseg.ts\n"));
+        CHECK_EQ(frags.size(), (size_t)1);
+        // IV: non-hex / over-long rejected; missing 0x prefix is
+        // parsed as hex, not silently truncated by two chars.
+        CHECK(!build("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0xzzzz\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\","
+                     "IV=0x0000000000000000000000000000000001\nseg.ts\n"));
+        CHECK(build("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\","
+                    "IV=00000000000000000000000000000001\nseg.ts\n"));
+        CHECK_EQ((unsigned char)frags[0].decrypt_info.get_string("IV")[15], 1);
+        CHECK(!build("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\nseg.ts\n"));  // no key URI
+        // DISCONTINUITY-SEQUENCE is not DISCONTINUITY.
+        Value info2 = base_info("https://x/v.m3u8");
+        info2.set("format_index", Value(0.0));
+        frags.clear();
+        CHECK(fd.build_fragments(
+            "#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:3\n#EXTINF:1,\nseg.ts\n",
+            "https://x/v.m3u8", info2, 0, frags));
+        CHECK_EQ(frags.size(), (size_t)1);
+    }
+
+    // ---- build_fragments: http(s)-only segment/key/map URLs ----
+    {
+        HlsFD fd;
+        std::vector<Fragment> frags;
+        auto build = [&](const std::string& man) {
+            frags.clear();
+            return fd.build_fragments(man, "https://x/dir/v.m3u8", plain, 0, frags);
+        };
+        CHECK(!build("#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n"));
+        CHECK(!build("#EXTM3U\n#EXTINF:1,\nftp://x/seg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXTINF:1,\ndata:video/mp2t;base64,AAAA\n"));
+        CHECK(!build("#EXTM3U\n#EXTINF:1,\njavascript:alert(1)\n"));
+        CHECK(!build("#EXTM3U\n#EXTINF:1,\nhttps://x/a b.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXTINF:1,\nhttp:///seg.ts\n"));
+        CHECK(build("#EXTM3U\n#EXTINF:1,\n//cdn.example/seg.ts\n"));
+        CHECK_EQ(frags[0].url, "https://cdn.example/seg.ts");
+        CHECK(build("#EXTM3U\n#EXTINF:1,\nhttp://x/seg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"file:///etc/key\"\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"data:,AAAA\"\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-MAP:URI=\"file:///etc/init.mp4\"\nseg.ts\n"));
+        CHECK(!build("#EXTM3U\n#EXT-X-MAP:URI=\"ftp://x/init.mp4\"\nseg.ts\n"));
+        // A file:// manifest base makes relative segments file://.
+        frags.clear();
+        CHECK(!fd.build_fragments("#EXTM3U\n#EXTINF:1,\nseg.ts\n", "file:///tmp/v.m3u8",
+                                  plain, 0, frags));
+    }
+
+    // ---- external hls_aes: bad hex / over-long IV are errors ----
+    {
+        HlsFD fd;
+        std::vector<Fragment> frags;
+        std::string man =
+            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXTINF:1,\nseg1.ts\n";
+        Value bad_key = base_info("https://x/v.m3u8");
+        bad_key.set("hls_aes", Value::object({{"key", Value("0xzzzz")}}));
+        CHECK_THROWS(fd.build_fragments(man, "https://x/v.m3u8", bad_key, 0, frags));
+        Value long_iv = base_info("https://x/v.m3u8");
+        long_iv.set("hls_aes",
+                    Value::object({{"iv", Value("0x0000000000000000000000000000000001")}}));
+        CHECK_THROWS(fd.build_fragments(man, "https://x/v.m3u8", long_iv, 0, frags));
+    }
+
     return test_finish("downloader_hls");
 }

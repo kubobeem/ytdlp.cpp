@@ -193,8 +193,8 @@ int main() {
         CHECK(is_reextract);
     }
     {
-        // Live DASH: report_error is called (C++ hook does not throw,
-        // so the download continues -- documented deviation).
+        // Live DASH: report_error AND return false, no download
+        // (regression: missing return let it download anyway).
         std::string dir = tmpdir("live");
         FakeOpener opener;
         opener.bodies["https://x/a.m4s"] = to_bytes("AAAA");
@@ -206,9 +206,60 @@ int main() {
         info.set("is_live", Value(true));
         info.set("fragments", Value::array({frag("https://x/a.m4s")}));
         std::string out = dir + "/out.mp4";
-        CHECK(fd.real_download(out, info));
+        CHECK(!fd.real_download(out, info));
         CHECK(error_reported);
-        CHECK_EQ(read_file(out), "AAAA");
+        CHECK_EQ(read_file(out), "");
+    }
+    {
+        // Delegated (external/ffmpeg) path with requested_formats:
+        // BOTH formats must be delegated, each to its own filepath
+        // with its own url (regression: returned after the first,
+        // dropping the second format).  section_start forces the
+        // ffmpeg delegate; the fake runner answers -bsfs probes and
+        // writes the input url into the output file.
+        std::string dir = tmpdir("delegated");
+        int downloads = 0;
+        ProcessRunner runner = [&](const std::vector<std::string>& cmd,
+                                   const ProcessOptions&) {
+            ProcessResult r;
+            r.returncode = 0;
+            for (const auto& a : cmd) {
+                if (a == "-bsfs") {
+                    r.stdout_text =
+                        "ffmpeg version 6.0 Copyright (c) 2000-2023 the FFmpeg developers\n"
+                        "  libavutil      58.  2.100 / 58.  2.100\n"
+                        "  libavcodec     60.  3.100 / 60.  3.100\n"
+                        "  libavformat    60.  3.100 / 60.  3.100\n";
+                    return r;
+                }
+            }
+            ++downloads;
+            std::string url;
+            for (size_t i = 0; i + 1 < cmd.size(); ++i)
+                if (cmd[i] == "-i") url = cmd[i + 1];
+            std::string out = cmd.back();
+            if (out.rfind("file:", 0) == 0) out = out.substr(5);
+            FILE* f = std::fopen(out.c_str(), "wb");
+            if (f) {
+                std::fwrite(url.data(), 1, url.size(), f);
+                std::fclose(f);
+            }
+            return r;
+        };
+        DashSegmentsFD fd(YdlHooks(), Value::object({}), nullptr, runner);
+        Value fmt_v = fmt_with_frags({frag("https://x/v.m4s")});
+        fmt_v.set("filepath", Value(dir + "/video.mp4"));
+        fmt_v.set("url", Value("https://x/video"));
+        Value fmt_a = fmt_with_frags({frag("https://x/a.m4s")});
+        fmt_a.set("filepath", Value(dir + "/audio.m4a"));
+        fmt_a.set("url", Value("https://x/audio"));
+        Value info = base_info();
+        info.set("section_start", Value(1.0));
+        info.set("requested_formats", Value::array({fmt_v, fmt_a}));
+        CHECK(fd.real_download(dir + "/out.mp4", info));
+        CHECK_EQ(downloads, 2);
+        CHECK_EQ(read_file(dir + "/video.mp4"), "https://x/video");
+        CHECK_EQ(read_file(dir + "/audio.m4a"), "https://x/audio");
     }
     {
         // Generator protocol: no external delegation, native download.

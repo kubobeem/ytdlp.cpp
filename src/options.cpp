@@ -16,16 +16,32 @@
 #include <sstream>
 #include <utility>
 
-#if defined(__linux__)
+#if defined(__unix__) || defined(__APPLE__)
 #include <pwd.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 // NOTE: must be at global scope; inside namespace ytdlp it would declare
-// ytdlp::environ and fail to link into a PIE.
-#if defined(__linux__)
+// ytdlp::environ and fail to link into a PIE. POSIX (Linux + macOS)
+// exposes environ; MSVC/MinGW expose _environ instead. Gating this
+// on __linux__ alone left Env empty on macOS/Windows.
+#if defined(__unix__) || defined(__APPLE__)
 extern char** environ;
+#elif defined(_WIN32)
+extern char** _environ;
 #endif
 
 namespace ytdlp {
@@ -66,16 +82,26 @@ std::vector<std::string> split_keep_empty(const std::string& s, char delim) {
     return out;
 }
 // os.path.join semantics: absolute rhs wins; empty lhs is dropped.
+// Windows forms count as absolute too: '\...' (rooted), 'C:\...' /
+// 'C:/...' (drive), '\\server\share' (UNC).
+bool is_absolute_path(const std::string& p) {
+    if (p.empty()) return false;
+    if (p[0] == '/' || p[0] == '\\') return true;
+    return p.size() >= 3 &&
+           std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':' &&
+           (p[2] == '/' || p[2] == '\\');
+}
 std::string join_path(const std::string& a, const std::string& b) {
     if (b.empty()) return a;
-    if (!b.empty() && b[0] == '/') return b;
+    if (is_absolute_path(b)) return b;
     if (a.empty()) return b;
     std::string r = a;
-    while (!r.empty() && r.back() == '/') r.pop_back();
+    while (!r.empty() && (r.back() == '/' || r.back() == '\\')) r.pop_back();
+    if (r.empty()) return "/" + b;  // a was all separators (root)
     return r + "/" + b;
 }
 std::pair<std::string, std::string> split_path(const std::string& p) {
-    size_t pos = p.rfind('/');
+    size_t pos = p.find_last_of("/\\");
     if (pos == std::string::npos) return {"", p};
     return {p.substr(0, pos), p.substr(pos + 1)};
 }
@@ -399,13 +425,18 @@ std::string shlex_join(const std::vector<std::string>& args) {
 // --- Env ------------------------------------------------------------------------
 Env Env::from_real_environ() {
     Env e;
-#if defined(__linux__)
-    for (char** p = environ; p && *p; ++p) {
+#if defined(__unix__) || defined(__APPLE__)
+    char** envp = environ;
+#elif defined(_WIN32)
+    char** envp = _environ;
+#else
+    char** envp = nullptr;
+#endif
+    for (char** p = envp; p && *p; ++p) {
         std::string kv(*p);
         size_t eq = kv.find('=');
         if (eq != std::string::npos) e.vars[kv.substr(0, eq)] = kv.substr(eq + 1);
     }
-#endif
     return e;
 }
 std::optional<std::string> Env::get(const std::string& name) const {
@@ -419,19 +450,35 @@ std::string Env::get_or(const std::string& name, const std::string& dflt) const 
     return *v;
 }
 std::string Env::home_dir() const {
-    // os.path.expanduser: a set HOME wins even when empty; only an unset
-    // HOME falls back to the passwd entry.
+    // os.path.expanduser: a set HOME wins even when empty; only an
+    // unset HOME falls back further. Native Windows normally has
+    // no HOME: ntpath.expanduser then uses USERPROFILE, else
+    // HOMEDRIVE+HOMEPATH. POSIX falls back to the passwd entry
+    // (Linux and macOS alike). APPDATA is a last resort so config
+    // lookup still lands somewhere writable instead of "".
     auto h = get("HOME");
     if (h) return *h;
-#if defined(__linux__)
+    if (auto profile = get("USERPROFILE"); profile && !profile->empty())
+        return *profile;
+    if (auto drive = get("HOMEDRIVE"), path = get("HOMEPATH");
+        drive && path && !drive->empty() && !path->empty())
+        return *drive + *path;
+#if defined(__unix__) || defined(__APPLE__)
     struct passwd* pw = getpwuid(getuid());
     if (pw && pw->pw_dir) return pw->pw_dir;
 #endif
+    if (auto appdata = get("APPDATA"); appdata && !appdata->empty())
+        return *appdata;
+    if (auto appdata = get("appdata"); appdata && !appdata->empty())
+        return *appdata;
     return "";
 }
 std::string Env::expanduser(const std::string& path) const {
     if (path == "~") return home_dir();
-    if (starts_with(path, "~/")) return home_dir() + path.substr(1);
+    if (starts_with(path, "~/") || starts_with(path, "~\\"))
+        return home_dir() + path.substr(1);
+    // "~user" is deliberately not expanded (no passwd lookup for
+    // other users from config-supplied paths).
     return path;
 }
 std::string Env::expandvars(const std::string& s) const {
@@ -487,19 +534,45 @@ std::string get_executable_path(const Env& env, const std::string& override_path
             buf[n] = '\0';
             exe = buf;
         }
+#elif defined(__APPLE__)
+        char buf[4096];
+        uint32_t size = sizeof(buf);
+        if (_NSGetExecutablePath(buf, &size) == 0) exe = buf;
+#elif defined(_WIN32)
+        char buf[4096];
+        DWORD n = GetModuleFileNameA(nullptr, buf, sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) exe.assign(buf, n);
 #endif
     }
     if (exe.empty()) return "";
-    // os.path.dirname(os.path.abspath(exe))
+    // os.path.dirname(os.path.abspath(exe)), with '\' treated as a
+    // separator and a drive/UNC root preserved.
+    for (char& c : exe) if (c == '\\') c = '/';
     std::string abs = exe;
-    if (abs.empty() || abs[0] != '/') {
+    if (!is_absolute_path(abs)) {
         std::error_code ec;
         auto cwd = std::filesystem::current_path(ec);
-        if (!ec) abs = cwd.string() + "/" + abs;
+        if (!ec) {
+            std::string cwd_str = cwd.string();
+            for (char& c : cwd_str) if (c == '\\') c = '/';
+            abs = cwd_str + "/" + abs;
+        }
+    }
+    std::string root = "/";
+    std::string rest = abs;
+    if (abs.size() >= 3 && std::isalpha(static_cast<unsigned char>(abs[0])) &&
+        abs[1] == ':' && abs[2] == '/') {
+        root = abs.substr(0, 3);  // "C:/"
+        rest = abs.substr(3);
+    } else if (starts_with(abs, "//")) {
+        root = "//";  // UNC
+        rest = abs.substr(2);
+    } else if (!abs.empty() && abs[0] == '/') {
+        rest = abs.substr(1);
     }
     // lexically normalize '.' and '..'
     std::vector<std::string> parts;
-    for (const auto& p : split_keep_empty(abs, '/')) {
+    for (const auto& p : split_keep_empty(rest, '/')) {
         if (p.empty() || p == ".") continue;
         if (p == "..") {
             if (!parts.empty()) parts.pop_back();
@@ -507,23 +580,35 @@ std::string get_executable_path(const Env& env, const std::string& override_path
         }
         parts.push_back(p);
     }
-    std::string norm = "/" + join_str(parts, "/");
-    size_t slash = norm.rfind('/');
-    if (slash == std::string::npos) return "";
-    if (slash == 0) return "/";
-    return norm.substr(0, slash);
+    if (parts.empty()) return root;
+    parts.pop_back();  // dirname
+    if (parts.empty()) return root;
+    return root + join_str(parts, "/");
 }
 std::vector<std::string> get_user_config_dirs(const std::string& package, const Env& env) {
     std::vector<std::string> out;
     std::string xdg = env.get_or("XDG_CONFIG_HOME", env.expanduser("~/.config"));
     out.push_back(join_path(xdg, package));
-    auto appdata = env.get("appdata");  // lowercase, like Python os.getenv('appdata')
+    // Python os.getenv('appdata'): on Windows the environment is
+    // case-insensitive, so this finds APPDATA; on POSIX only the
+    // literal lowercase name counts. Mirror that exactly.
+    auto appdata = env.get("appdata");
+#if defined(_WIN32)
+    if (!appdata || appdata->empty()) appdata = env.get("APPDATA");
+#endif
     if (appdata && !appdata->empty()) out.push_back(join_path(*appdata, package));
     out.push_back(join_path(env.expanduser("~"), "." + package));
     return out;
 }
 std::vector<std::string> get_system_config_dirs(const std::string& package) {
+#if defined(_WIN32)
+    if (const char* program_data = std::getenv("PROGRAMDATA");
+        program_data && *program_data)
+        return {join_path(program_data, package)};
+    return {};
+#else
     return {join_path("/etc", package)};
+#endif
 }
 
 // --- OptionParser -------------------------------------------------------------
@@ -570,6 +655,7 @@ long long parse_optparse_int(const std::string& raw, const std::string& opt) {
             else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10;
             else return false;
             if (digit >= base) return false;
+            if (v > (9223372036854775807LL - digit) / base) return false;
             v = v * base + digit;
         }
         value = v;
@@ -692,11 +778,16 @@ std::string apply_format_spec(const std::string& val, const std::string& spec) {
         align = spec[0];
         i = 1;
     }
+    // Saturating parse + cap: "{0:>99999999}" in an --alias must
+    // not allocate ~100 MB (or wrap size_t) of padding.
+    constexpr size_t kMaxFormatWidth = 4096;
     size_t width = 0;
     while (i < spec.size() && std::isdigit((unsigned char)spec[i])) {
-        width = width * 10 + (size_t)(spec[i] - '0');
+        if (width <= kMaxFormatWidth)
+            width = width * 10 + (size_t)(spec[i] - '0');
         ++i;
     }
+    if (width > kMaxFormatWidth) width = kMaxFormatWidth;
     if (i != spec.size())
         throw std::invalid_argument("unsupported format spec " + spec);
     if (val.size() >= width) return val;
@@ -741,7 +832,13 @@ std::string format_python(const std::string& fmt, const std::vector<std::string>
             } else if (!f.name.empty() &&
                        std::all_of(f.name.begin(), f.name.end(),
                                    [](char ch) { return std::isdigit((unsigned char)ch); })) {
-                size_t idx = (size_t)std::stoul(f.name);
+                // Saturating parse: a huge index is out of range,
+                // not a std::stoul out_of_range escape.
+                size_t idx = 0;
+                for (char ch : f.name) {
+                    if (idx <= args.size())
+                        idx = idx * 10 + (size_t)(ch - '0');
+                }
                 if (idx >= args.size())
                     throw std::invalid_argument("tuple index out of range");
                 val = args[idx];
@@ -1674,9 +1771,15 @@ int OptionParser::terminal_width() const {
         } catch (...) {
         }
     }
-#if defined(__linux__)
+#if defined(__unix__) || defined(__APPLE__)
     struct winsize ws;
     if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+#elif defined(_WIN32)
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) {
+        int w = info.srWindow.Right - info.srWindow.Left + 1;
+        if (w > 0) return w;
+    }
 #endif
     return 80;
 }
@@ -1965,9 +2068,18 @@ Config::Config(OptionParser& parser, const Env& env, ReadFileFn read_file,
       read_file_(read_file ? std::move(read_file) : &Config::read_file_default),
       read_stdin_(read_stdin ? std::move(read_stdin)
                              : [] {
-                                   std::string all(
-                                       (std::istreambuf_iterator<char>(std::cin)),
-                                       std::istreambuf_iterator<char>());
+                                   // Same 1 MiB cap as config files.
+                                   std::string all;
+                                   char buf[16384];
+                                   while (std::cin) {
+                                       std::cin.read(buf, sizeof(buf));
+                                       all.append(buf, static_cast<size_t>(
+                                                           std::cin.gcount()));
+                                       if (all.size() > (1u << 20))
+                                           throw std::invalid_argument(
+                                               "config file too large "
+                                               "(>1 MiB): stdin");
+                                   }
                                    return shlex_split(all, true);
                                }),
       executable_path_(std::move(executable_path)),
@@ -2061,28 +2173,93 @@ std::string Config::to_string() const {
 }
 
 std::vector<std::string> Config::hide_login_info(std::vector<std::string> opts) {
-    static const std::set<std::string> kPrivate = {
-        "-p", "--password", "-u", "--username", "--video-password",
-        "--ap-password", "--ap-username"};
-    // ^(key)=.+$ with the private option names escaped
-    static const std::regex eq_re(
-        R"(^(\-\-ap\-password|\-\-ap\-username|\-\-video\-password|\-\-password|\-\-username|\-p|\-u)=.+$)");
-    for (auto& o : opts) {
-        std::smatch m;
-        if (std::regex_match(o, m, eq_re)) o = m[1].str() + "=PRIVATE";
-    }
+    // Private options, incl. --client-certificate-password (missed
+    // before). Beyond the exact forms upstream masks, also cover
+    // what optparse actually accepts: unambiguous long-option
+    // abbreviations (--pass, --video-pass, --ap-user, ...) and
+    // attached short values (-pSECRET, -uuser, clusters like
+    // -vpSECRET). Over-masking in a debug dump is safe; leaking
+    // a password is not.
+    static const std::vector<std::string> kPrivateLong = {
+        "--password", "--username", "--video-password", "--ap-password",
+        "--ap-username", "--client-certificate-password"};
+    auto is_private_long = [&](const std::string& name) {
+        for (const auto& p : kPrivateLong) {
+            if (name == p) return true;
+            // Abbreviation: optparse matches any unique prefix.
+            // Require >= "--pa" length so "--p" (ambiguous, never
+            // a real password option) does not mask the next arg.
+            if (name.size() >= 4 && starts_with(p, name)) return true;
+        }
+        return false;
+    };
+    // Short options that take a value: in a cluster, everything
+    // after one of these is its value, not more option letters
+    // (so -fmp4 must not be read as containing -p).
+    static const std::string kValueShorts = "abEfIoOPRrStTN";
     for (size_t i = 0; i < opts.size(); ++i) {
-        if (kPrivate.count(opts[i]) && i + 1 < opts.size()) opts[i + 1] = "PRIVATE";
+        std::string& o = opts[i];
+        if (o == "--") break;  // rest are positional (URLs)
+        if (starts_with(o, "--")) {
+            size_t eq = o.find('=');
+            std::string name = o.substr(0, eq);
+            if (!is_private_long(name)) continue;
+            if (eq != std::string::npos) {
+                if (eq + 1 < o.size()) o = name + "=PRIVATE";
+            } else if (i + 1 < opts.size()) {
+                opts[i + 1] = "PRIVATE";
+            }
+            continue;
+        }
+        if (o.size() >= 2 && o[0] == '-') {
+            for (size_t j = 1; j < o.size(); ++j) {
+                char c = o[j];
+                if (c == 'p' || c == 'u') {
+                    if (j + 1 < o.size())
+                        o = o.substr(0, j + 1) + "PRIVATE";
+                    else if (i + 1 < opts.size())
+                        opts[i + 1] = "PRIVATE";
+                    break;
+                }
+                if (kValueShorts.find(c) != std::string::npos) break;
+            }
+        }
     }
     return opts;
 }
 
+// Config files are option lists; 1 MiB is orders of magnitude
+// beyond any real one. Cap the read so a huge/hostile file (or
+// stdin) cannot exhaust memory before parsing even starts.
+constexpr size_t kMaxConfigBytes = 1 << 20;
+std::string read_capped(std::istream& in, const std::string& what) {
+    std::string bytes;
+    char buf[16384];
+    while (in) {
+        in.read(buf, sizeof(buf));
+        bytes.append(buf, static_cast<size_t>(in.gcount()));
+        if (bytes.size() > kMaxConfigBytes)
+            throw std::invalid_argument(
+                "config file too large (>1 MiB): " + what);
+    }
+    return bytes;
+}
+
 std::optional<std::vector<std::string>> Config::read_file_default(
     const std::string& path) {
+    std::error_code ec;
+    auto size = std::filesystem::file_size(path, ec);
+    if (!ec && size > kMaxConfigBytes)
+        throw std::invalid_argument("Unable to parse \"" + path +
+                                    "\": config file too large (>1 MiB)");
     std::ifstream in(path, std::ios::binary);
     if (!in) return std::nullopt;
-    std::string bytes((std::istreambuf_iterator<char>(in)),
-                      std::istreambuf_iterator<char>());
+    std::string bytes;
+    try {
+        bytes = read_capped(in, path);
+    } catch (const std::exception& err) {
+        throw std::invalid_argument("Unable to parse \"" + path + "\": " + err.what());
+    }
     std::string text;
     try {
         text = decode_config_bytes(bytes);

@@ -1,16 +1,55 @@
 // Port of yt_dlp/postprocessor/exec.py. See the header.
 #include "pp_exec.hpp"
 
-#include <cstdlib>
-#include <sys/wait.h>
+#include "process_runner.hpp"
 
 namespace ytdlp {
 
+namespace {
+
+// Escape a value for insertion inside an existing single-quoted
+// shell string: ' -> '\'' (close, escaped quote, reopen).
+std::string escape_single_quoted(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    return out;
+}
+
+// Escape a value for insertion inside an existing double-quoted
+// shell string: $, `, ", \, ! and newline keep special meaning.
+std::string escape_double_quoted(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        if (c == '$' || c == '`' || c == '"' || c == '\\' || c == '!' || c == '\n')
+            out += '\\';
+        out += c;
+    }
+    return out;
+}
+
+}  // namespace
+
 int run_shell_command(const std::string& cmd) {
-    int rc = std::system(cmd.c_str());
-    if (rc == -1) return 1;
-    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
-    return 1;
+    // --exec is by specification a shell command the USER wrote
+    // (yt-dlp runs it with shell=True), so a shell is required here;
+    // what must not happen is unescaped data reaching it. That is
+    // handled at expansion time (parse_cmd shell-quotes the filepath;
+    // %(filepath)q is quoted by core, and unsafe unquoted expansions
+    // are rejected by core's prepare_outtmpl validation).
+    // std::system() is still avoided: it goes through an extra
+    // shell layer with implementation-defined signal handling.
+    // Spawn /bin/sh -c directly via the process runner instead,
+    // inheriting stdio like system() did.
+    ProcessOptions opts;
+    opts.capture_stdout = false;
+    opts.capture_stderr = false;
+    opts.inherit_stdin = true;
+    ProcessResult r = run_process({"/bin/sh", "-c", cmd}, opts);
+    if (r.returncode < 0) return 1;  // shell could not be started
+    return r.returncode;             // exit code, or 128+signal
 }
 
 ExecPP::ExecPP(PpYdl* ydl, std::vector<std::string> exec_cmd, CommandRunner runner)
@@ -63,13 +102,42 @@ std::string ExecPP::parse_cmd(const std::string& cmd, const Value& info) {
     if (!filepath.empty()) {
         std::string c = cmd;
         if (c.find("{}") == std::string::npos) c += " {}";
-        std::string quoted = shell_quote({filepath});
-        size_t pos = 0;
-        while ((pos = c.find("{}", pos)) != std::string::npos) {
-            c.replace(pos, 2, quoted);
-            pos += quoted.size();
+        // Substitute {} with the filepath escaped for the quoting
+        // context it appears in. Plain shell_quote() is only safe
+        // OUTSIDE quotes: inside '{}' a filepath containing a quote
+        // (attacker-controlled filename) would break out of the
+        // user's quotes and inject shell syntax. Track quote state
+        // while scanning; backslash escapes the next char outside
+        // single quotes.
+        std::string out;
+        out.reserve(c.size() + filepath.size() + 2);
+        enum class Quote { None, Single, Double };
+        Quote quote = Quote::None;
+        for (size_t i = 0; i < c.size();) {
+            if (c.compare(i, 2, "{}") == 0) {
+                switch (quote) {
+                    case Quote::None: out += shell_quote({filepath}); break;
+                    case Quote::Single: out += escape_single_quoted(filepath); break;
+                    case Quote::Double: out += escape_double_quoted(filepath); break;
+                }
+                i += 2;
+                continue;
+            }
+            char ch = c[i];
+            if (ch == '\\' && quote != Quote::Single && i + 1 < c.size()) {
+                out += ch;
+                out += c[i + 1];
+                i += 2;
+                continue;
+            }
+            if (ch == '\'' && quote == Quote::None) quote = Quote::Single;
+            else if (ch == '\'' && quote == Quote::Single) quote = Quote::None;
+            else if (ch == '"' && quote == Quote::None) quote = Quote::Double;
+            else if (ch == '"' && quote == Quote::Double) quote = Quote::None;
+            out += ch;
+            ++i;
         }
-        return c;
+        return out;
     }
     return cmd;
 }

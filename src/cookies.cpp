@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <openssl/evp.h>
 #include <sstream>
 #include <sys/stat.h>
@@ -162,6 +163,13 @@ std::optional<std::string> decrypt_aes_gcm(
 }
 
 Bytes decrypt_windows_dpapi(const Bytes& data, const Logger& logger) {
+    // DATA_BLOB.cbData is a DWORD: reject inputs that would truncate.
+    if (data.size() > std::numeric_limits<uint32_t>::max()) {
+        logger.error("Failed to decrypt with DPAPI: input is too large (" +
+                     std::to_string(data.size()) + " bytes, limit " +
+                     std::to_string(std::numeric_limits<uint32_t>::max()) + ")");
+        throw std::runtime_error("DPAPI input exceeds the 32-bit DATA_BLOB size limit");
+    }
 #if defined(_WIN32) || defined(__CYGWIN__)
     // Python uses ctypes CryptUnprotectData; load crypt32 at runtime so
     // there is no link-time dependency.
@@ -175,7 +183,7 @@ Bytes decrypt_windows_dpapi(const Bytes& data, const Logger& logger) {
         unsigned char* pbData;
     };
     using CryptUnprotectDataFn = int(YTDLP_WINAPI*)(DataBlob*, void**, DataBlob*, void*,
-                                                 void*, unsigned long, DataBlob*);
+                                                 void*, uint32_t, DataBlob*);
     using LocalFreeFn = void*(YTDLP_WINAPI*)(void*);
     static HMODULE lib = LoadLibraryA("crypt32.dll");
     static auto crypt_unprotect =
@@ -184,41 +192,229 @@ Bytes decrypt_windows_dpapi(const Bytes& data, const Logger& logger) {
     static HMODULE kernel32 = LoadLibraryA("kernel32.dll");
     static auto local_free =
         kernel32 ? reinterpret_cast<LocalFreeFn>(GetProcAddress(kernel32, "LocalFree")) : nullptr;
-    if (crypt_unprotect) {
-        DataBlob in{static_cast<uint32_t>(data.size()),
-                    const_cast<unsigned char*>(data.data())};
-        DataBlob out{0, nullptr};
-        if (crypt_unprotect(&in, nullptr, nullptr, nullptr, nullptr, 0, &out)) {
-            Bytes plain(out.pbData, out.pbData + out.cbData);
-            if (local_free) local_free(out.pbData);
-            return plain;
-        }
+    if (!crypt_unprotect) {
+        // Load failure, distinct from a decryption failure below.
+        logger.error("Failed to decrypt with DPAPI: could not load "
+                     "CryptUnprotectData from crypt32.dll");
+        throw std::runtime_error(
+            "DPAPI decryption is not available: failed to load "
+            "CryptUnprotectData from crypt32.dll");
     }
-#endif
+    DataBlob in{static_cast<uint32_t>(data.size()),
+                const_cast<unsigned char*>(data.data())};
+    DataBlob out{0, nullptr};
+    if (!crypt_unprotect(&in, nullptr, nullptr, nullptr, nullptr, 0, &out)) {
+        uint32_t err = static_cast<uint32_t>(GetLastError());
+        if (out.pbData && local_free) local_free(out.pbData);
+        logger.error("Failed to decrypt with DPAPI: CryptUnprotectData failed "
+                     "(Windows error " +
+                     std::to_string(err) +
+                     "). See https://github.com/yt-dlp/yt-dlp/issues/10927 for more info");
+        throw std::runtime_error("DPAPI decryption failed: CryptUnprotectData "
+                                 "returned an error (Windows error " +
+                                 std::to_string(err) + ")");
+    }
+    if (out.cbData > 0 && !out.pbData) {
+        // Success with a non-empty size but no buffer: treat as failure.
+        // pbData is null, so there is nothing for LocalFree to release.
+        logger.error("Failed to decrypt with DPAPI: CryptUnprotectData "
+                     "returned no data buffer for a non-empty result");
+        throw std::runtime_error(
+            "DPAPI decryption failed: CryptUnprotectData returned a null "
+            "buffer with a non-zero size");
+    }
+    Bytes plain;
+    if (out.pbData && out.cbData > 0) plain.assign(out.pbData, out.pbData + out.cbData);
+    if (out.pbData && local_free) local_free(out.pbData);
+    return plain;
+#else
     logger.error("Failed to decrypt with DPAPI. See "
                  "https://github.com/yt-dlp/yt-dlp/issues/10927 for more info");
     throw std::runtime_error("DPAPI decryption is not available on this platform");
+#endif
 }
 
 // ---- Windows v10 key ----------------------------------------------------------
-// Minimal JSON string extraction: find "encrypted_key": "<base64>"
+// Minimal JSON string extraction for Local State's os_crypt.encrypted_key.
+//
+// This scans the document structurally instead of searching for the raw key
+// text: string literals are decoded and skipped as units (so a key spelled
+// out inside some other string value is never matched), a string only counts
+// as a key when a ':' follows it, and the object path is tracked so that
+// "encrypted_key" is taken from os_crypt, not from some other nested object.
+// A top-level "encrypted_key" is kept as a fallback for simplified fixtures.
+// Escapes in keys and values (\/ \\ \" \b \f \n \r \t \uXXXX, including
+// surrogate pairs) are decoded to UTF-8. Unterminated strings and invalid
+// escapes yield nullopt rather than a partial value.
+namespace {
+
+// Parse the JSON string starting at text[pos] == '"'. On success returns the
+// decoded value and sets end just past the closing quote; nullopt if the
+// string is unterminated or contains an invalid escape / control character.
+std::optional<std::string> parse_json_string(const std::string& text, size_t pos,
+                                             size_t& end) {
+    auto hex4 = [&](size_t p, uint32_t& cp) -> bool {
+        if (p + 4 > text.size()) return false;
+        cp = 0;
+        for (size_t k = 0; k < 4; ++k) {
+            char c = text[p + k];
+            cp <<= 4;
+            if (c >= '0' && c <= '9') cp |= (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') cp |= (uint32_t)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') cp |= (uint32_t)(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    };
+    auto append_utf8 = [](std::string& out, uint32_t cp) {
+        if (cp < 0x80) {
+            out += (char)cp;
+        } else if (cp < 0x800) {
+            out += (char)(0xC0 | (cp >> 6));
+            out += (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += (char)(0xE0 | (cp >> 12));
+            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+        } else {
+            out += (char)(0xF0 | (cp >> 18));
+            out += (char)(0x80 | ((cp >> 12) & 0x3F));
+            out += (char)(0x80 | ((cp >> 6) & 0x3F));
+            out += (char)(0x80 | (cp & 0x3F));
+        }
+    };
+
+    std::string out;
+    size_t i = pos + 1;
+    while (i < text.size()) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '"') {
+            end = i + 1;
+            return out;
+        }
+        if (c < 0x20) return std::nullopt;  // raw control char: invalid JSON
+        if (c != '\\') {
+            out += text[i++];
+            continue;
+        }
+        if (i + 1 >= text.size()) return std::nullopt;
+        char esc = text[i + 1];
+        i += 2;
+        switch (esc) {
+            case '"': out += '"'; break;
+            case '\\': out += '\\'; break;
+            case '/': out += '/'; break;
+            case 'b': out += '\b'; break;
+            case 'f': out += '\f'; break;
+            case 'n': out += '\n'; break;
+            case 'r': out += '\r'; break;
+            case 't': out += '\t'; break;
+            case 'u': {
+                uint32_t cp;
+                if (!hex4(i, cp)) return std::nullopt;
+                i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    // High surrogate: a \uDC00-\uDFFF escape must follow.
+                    uint32_t lo;
+                    if (i + 2 > text.size() || text[i] != '\\' || text[i + 1] != 'u' ||
+                        !hex4(i + 2, lo) || lo < 0xDC00 || lo > 0xDFFF)
+                        return std::nullopt;
+                    i += 6;
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    return std::nullopt;  // lone low surrogate
+                }
+                append_utf8(out, cp);
+                break;
+            }
+            default: return std::nullopt;  // invalid escape
+        }
+    }
+    return std::nullopt;  // unterminated string
+}
+
+}  // namespace
+
 static std::optional<std::string> json_string_value(const std::string& text,
                                                     const std::string& key) {
-    std::string needle = "\"" + key + "\"";
-    size_t pos = text.find(needle);
-    if (pos == std::string::npos) return std::nullopt;
-    pos = text.find(':', pos + needle.size());
-    if (pos == std::string::npos) return std::nullopt;
-    ++pos;
-    while (pos < text.size() && std::isspace((unsigned char)text[pos])) ++pos;
-    if (pos >= text.size() || text[pos] != '"') return std::nullopt;
-    ++pos;
-    std::string out;
-    while (pos < text.size() && text[pos] != '"') {
-        if (text[pos] == '\\' && pos + 1 < text.size()) { out += text[pos + 1]; pos += 2; }
-        else out += text[pos++];
+    struct Frame {
+        char type;                              // '{' or '['
+        std::vector<std::string> path;          // object keys leading here
+        std::optional<std::string> pending_key; // key whose value comes next
+    };
+    auto skip_ws = [&](size_t i) {
+        while (i < text.size() && std::isspace((unsigned char)text[i])) ++i;
+        return i;
+    };
+
+    std::vector<Frame> stack;
+    std::optional<std::string> fallback;  // top-level "encrypted_key"
+    size_t i = 0;
+    while (i < text.size()) {
+        char c = text[i];
+        if (std::isspace((unsigned char)c) || c == ':' || c == ',') {
+            ++i;
+            continue;
+        }
+        if (c == '{' || c == '[') {
+            Frame frame{c, {}, std::nullopt};
+            if (!stack.empty()) {
+                frame.path = stack.back().path;
+                if (stack.back().type == '{' && stack.back().pending_key)
+                    frame.path.push_back(*stack.back().pending_key);
+                stack.back().pending_key.reset();
+            }
+            stack.push_back(std::move(frame));
+            ++i;
+            continue;
+        }
+        if (c == '}' || c == ']') {
+            if (stack.empty() || stack.back().type != (c == '}' ? '{' : '['))
+                return std::nullopt;  // mismatched brackets: malformed JSON
+            stack.pop_back();
+            if (!stack.empty()) stack.back().pending_key.reset();
+            ++i;
+            continue;
+        }
+        if (c == '"') {
+            size_t end = i;
+            auto value = parse_json_string(text, i, end);
+            if (!value) return std::nullopt;  // unterminated / invalid string
+            size_t after = skip_ws(end);
+            bool is_key = after < text.size() && text[after] == ':' &&
+                          !stack.empty() && stack.back().type == '{';
+            if (is_key) {
+                stack.back().pending_key = *value;
+                i = after + 1;  // consume through ':'
+                continue;
+            }
+            // A string value: adopt it only as the value of the wanted key.
+            if (!stack.empty() && stack.back().type == '{' &&
+                stack.back().pending_key && *stack.back().pending_key == key) {
+                const auto& path = stack.back().path;
+                if (key == "encrypted_key") {
+                    if (path == std::vector<std::string>{"os_crypt"}) return value;
+                    if (path.empty() && !fallback) fallback = value;
+                    // Any other nesting level is a different object's key.
+                } else {
+                    return value;
+                }
+            }
+            if (!stack.empty()) stack.back().pending_key.reset();
+            i = end;
+            continue;
+        }
+        // Number / true / false / null: skip the token. A wanted key with a
+        // non-string value is not adopted; scanning continues past it.
+        size_t start = i;
+        while (i < text.size() && !std::isspace((unsigned char)text[i]) &&
+               text[i] != ',' && text[i] != '}' && text[i] != ']')
+            ++i;
+        if (i == start) return std::nullopt;  // unexpected character
+        if (!stack.empty()) stack.back().pending_key.reset();
     }
-    return out;
+    if (!stack.empty()) return std::nullopt;  // truncated document
+    return fallback;
 }
 
 std::optional<Bytes> get_windows_v10_key_encrypted(const std::string& browser_root,

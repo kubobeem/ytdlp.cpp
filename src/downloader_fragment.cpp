@@ -45,6 +45,58 @@ std::vector<uint8_t> be64_iv(long long media_sequence) {
     return iv;
 }
 
+// Security caps (manifest/params are attacker-controlled in the
+// extractor case): a key URI is a URL, not a document; an AES key is
+// 16/24/32 bytes; worker threads are bounded regardless of params.
+constexpr size_t kMaxKeyUriSize = 16384;
+constexpr size_t kMaxKeySize = 32;
+constexpr long long kMaxWorkers = 32;
+
+// Lock ctx's shared dl/dest_stream.  A ctx whose io_mutex was nulled
+// by hand falls back to a process-wide mutex rather than racing.
+std::unique_lock<std::mutex> lock_ctx_io(FragCtx& ctx) {
+    if (ctx.io_mutex) return std::unique_lock<std::mutex>(*ctx.io_mutex);
+    static std::mutex fallback;
+    return std::unique_lock<std::mutex>(fallback);
+}
+
+// RAII cleanup for downloaded-but-not-yet-appended fragment files:
+// on failure/exception the guard deletes whatever is still
+// registered; a fragment is dismissed once appended (append_fragment
+// already removed it, unless keep_fragments).  The .part resume
+// state of an in-flight fragment is deliberately NOT registered.
+struct TempFragmentGuard {
+    std::function<void(const std::string&)> remove_fn;
+    std::vector<std::string> paths;
+    bool keep = false;
+    ~TempFragmentGuard() {
+        if (keep) return;
+        for (const auto& p : paths) {
+            if (!p.empty()) {
+                try {
+                    remove_fn(p);
+                } catch (...) {
+                }
+            }
+        }
+    }
+    void add(const std::string& p) {
+        if (!p.empty() && std::find(paths.begin(), paths.end(), p) == paths.end())
+            paths.push_back(p);
+    }
+    void dismiss(const std::string& p) {
+        paths.erase(std::remove(paths.begin(), paths.end(), p), paths.end());
+    }
+};
+
+// double param -> long long without UB on NaN/inf/huge values.
+long long clamp_param_ll(double v, long long lo, long long hi, long long fallback) {
+    if (!std::isfinite(v)) return fallback;
+    if (v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return (long long)v;
+}
+
 }  // namespace
 
 FragmentFD::FragmentFD(YdlHooks hooks, Value params, UrlOpener urlopen)
@@ -190,6 +242,7 @@ void FragmentFD::prepare_frag_download(FragCtx& ctx) {
 }
 
 double FragmentFD::start_frag_download(FragCtx& ctx, const Value& info_dict) {
+    if (!ctx.dl) throw DownloadError("FragmentFD: start_frag_download before prepare");
     long long resume_len = ctx.complete_frags_downloaded_bytes;
     long long total_frags = ctx.total_frags;
     std::optional<std::string> ctx_id = ctx.ctx_id;
@@ -239,8 +292,17 @@ double FragmentFD::start_frag_download(FragCtx& ctx, const Value& info_dict) {
                 if (db->is_number()) downloaded_bytes = (long long)db->as_number();
             }
             if (!ctx.is_live()) {
-                double estimated = ((double)ctx.complete_frags_downloaded_bytes + frag_total_bytes) /
-                                   (state->get_number("fragment_index") + 1) * total_frags;
+                // fragment_index is state, not a trusted divisor: it
+                // can be -1 (or NaN via a corrupt resume), which made
+                // this a division by zero / UB cast.
+                double denom = state->get_number("fragment_index") + 1;
+                double estimated = 0;
+                if (std::isfinite(denom) && denom > 0 && total_frags > 0) {
+                    estimated = ((double)ctx.complete_frags_downloaded_bytes + frag_total_bytes) /
+                                denom * (double)total_frags;
+                }
+                if (!std::isfinite(estimated) || estimated < 0) estimated = 0;
+                if (estimated > 9.0e18) estimated = 9.0e18;
                 progress->set_total((long long)estimated);
                 progress->update(downloaded_bytes);
                 auto tot = progress->total();
@@ -268,7 +330,10 @@ double FragmentFD::start_frag_download(FragCtx& ctx, const Value& info_dict) {
 }
 
 bool FragmentFD::finish_frag_download(FragCtx& ctx, const Value& info_dict) {
-    if (ctx.dest_stream) ctx.dest_stream->close();
+    {
+        auto lock = lock_ctx_io(ctx);
+        if (ctx.dest_stream) ctx.dest_stream->close();
+    }
     if (do_ytdl_file(ctx)) try_remove(ytdl_filename(ctx.filename));
     double elapsed = now_seconds() - ctx.started;
 
@@ -336,6 +401,7 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
     if (request_data) fragment_info_dict.set("request_data", Value(*request_data));
     if (ctx.ctx_id) fragment_info_dict.set("ctx_id", Value(*ctx.ctx_id));
 
+    if (!ctx.dl) throw DownloadError("FragmentFD: download_fragment before prepare");
     long long frag_resume_len = 0;
     if (ctx.dl->param_bool("continuedl", true)) {
         frag_resume_len = filesize_or_none(ctx.dl->temp_name(fragment_filename));
@@ -343,6 +409,12 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
     fragment_info_dict.set("frag_resume_len", Value((double)frag_resume_len));
     ctx.frag_resume_len = frag_resume_len;
 
+    // ctx.dl is shared by every FragCtx copy in the concurrent path
+    // and HttpFD keeps mutable per-download state (last_filetime,
+    // progress hooks): serialize the download itself.  This trades
+    // parallel fragment throughput for race-freedom until HttpFD can
+    // be cloned per worker with its progress hook re-registered.
+    auto lock = lock_ctx_io(ctx);
     auto [success, downloaded] = ctx.dl->download(fragment_filename, fragment_info_dict);
     if (!success) return false;
     if (auto ft = ctx.dl->last_filetime()) ctx.fragment_filetime = ft;
@@ -369,6 +441,8 @@ std::optional<std::vector<uint8_t>> FragmentFD::read_fragment(FragCtx& ctx) {
 }
 
 void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_content) {
+    if (!ctx.dest_stream) throw DownloadError("FragmentFD: append_fragment before prepare");
+    auto lock = lock_ctx_io(ctx);
     try {
         ctx.dest_stream->write(frag_content);
     } catch (...) {
@@ -404,6 +478,7 @@ FragmentFD::Decrypter FragmentFD::decrypter(const Value& info_dict) {
         const Value* ivv = di.find("IV");
         if (ivv && ivv->is_string() && !ivv->as_string().empty()) {
             const std::string& s = ivv->as_string();
+            if (s.size() != 16) throw DownloadError("FragmentFD: invalid AES IV size");
             iv.assign(s.begin(), s.end());
         } else {
             iv = be64_iv(fragment.media_sequence);
@@ -412,6 +487,8 @@ FragmentFD::Decrypter FragmentFD::decrypter(const Value& info_dict) {
         const Value* keyv = di.find("KEY");
         if (keyv && keyv->is_string() && !keyv->as_string().empty()) {
             const std::string& s = keyv->as_string();
+            if (s.size() != 16 && s.size() != 24 && s.size() != 32)
+                throw DownloadError("FragmentFD: invalid AES key size");
             key.assign(s.begin(), s.end());
         } else {
             std::string uri;
@@ -422,10 +499,23 @@ FragmentFD::Decrypter FragmentFD::decrypter(const Value& info_dict) {
                 }
             }
             if (uri.empty()) uri = di.get_string("URI");
+            if (uri.empty()) throw DownloadError("FragmentFD: AES-128 fragment without key URI");
+            if (uri.size() > kMaxKeyUriSize)
+                throw DownloadError("FragmentFD: AES key URI too long");
             auto it = key_cache->find(uri);
             if (it == key_cache->end()) {
                 auto resp = urlopen_request(prepare_url(info_dict, uri));
-                std::vector<uint8_t> bytes = resp->read();
+                // Bounded read: a key endpoint must not be able to
+                // stream an unbounded body into memory.  One byte
+                // past the cap distinguishes "exactly 32" from more.
+                std::vector<uint8_t> bytes;
+                while (bytes.size() <= kMaxKeySize) {
+                    std::vector<uint8_t> chunk = resp->read(kMaxKeySize + 1 - bytes.size());
+                    if (chunk.empty()) break;
+                    bytes.insert(bytes.end(), chunk.begin(), chunk.end());
+                }
+                if (bytes.size() != 16 && bytes.size() != 24 && bytes.size() != 32)
+                    throw DownloadError("FragmentFD: invalid AES key size from key URI");
                 (*key_cache)[uri] = bytes;
                 key = bytes;
             } else {
@@ -443,6 +533,9 @@ void FragmentFD::download_single_fragment(FragCtx& ctx, const Fragment& fragment
                                           const std::function<bool(long long)>& is_fatal_fn) {
     long long frag_index = ctx.fragment_index = fragment.frag_index;
     ctx.last_error = std::nullopt;
+    // Never let read_fragment pick up a previous fragment's file
+    // when this download fails.
+    ctx.fragment_filename_sanitized.clear();
     HTTPHeaderDict headers = [&] {
         HTTPHeaderDict h;
         if (const Value* hh = info_dict.find("http_headers")) {
@@ -455,8 +548,24 @@ void FragmentFD::download_single_fragment(FragCtx& ctx, const Fragment& fragment
         return h;
     }();
     if (fragment.byte_range) {
-        headers.set("Range", "bytes=" + std::to_string(fragment.byte_range->first) + "-" +
-                                 std::to_string(fragment.byte_range->second - 1));
+        long long start = fragment.byte_range->first;
+        long long end = fragment.byte_range->second;  // exclusive
+        if (start < 0 || (end >= 0 && end <= start)) {
+            // Invalid/empty range: the old code emitted e.g.
+            // "bytes=4--1" (end==0) or "bytes=-1-...".  Treat the
+            // fragment as unavailable so skip/fatal policy applies
+            // instead of appending wrong bytes.
+            ctx.fragment_filename_sanitized.clear();
+            ctx.last_error = "invalid byte_range";
+            return;
+        }
+        if (end < 0) {
+            // Negative end is the open-ended sentinel: bytes=start-
+            headers.set("Range", "bytes=" + std::to_string(start) + "-");
+        } else {
+            headers.set("Range", "bytes=" + std::to_string(start) + "-" +
+                                     std::to_string(end - 1));
+        }
     }
     long long idx = (fragment.index && *fragment.index != 0) ? *fragment.index
                                                              : (frag_index - 1);
@@ -466,9 +575,11 @@ void FragmentFD::download_single_fragment(FragCtx& ctx, const Fragment& fragment
     if (const Value* rd = info_dict.find("request_data")) {
         if (rd->is_string()) request_data = rd->as_string();
     }
-    int frag_retries = (int)param_number("fragment_retries", 0);
+    int frag_retries =
+        (int)clamp_param_ll(param_number("fragment_retries", 0), 0, 10000, 0);
     RetryManager rm(frag_retries, [&](const std::string& err, int count, int retries) {
         if (fatal && count > retries) {
+            auto lock = lock_ctx_io(ctx);
             if (ctx.dest_stream) ctx.dest_stream->close();
         }
         report_retry(err, count, retries, frag_index, fatal);
@@ -508,6 +619,7 @@ bool FragmentFD::append_one_fragment(FragCtx& ctx,
     } else if (!is_fatal_fn(frag_index - 1)) {
         report_skip_fragment(frag_index, "fragment not found");
     } else {
+        auto lock = lock_ctx_io(ctx);
         if (ctx.dest_stream) ctx.dest_stream->close();
         report_error("fragment " + std::to_string(frag_index) + " not found, unable to continue");
         return false;
@@ -528,9 +640,37 @@ bool FragmentFD::download_and_append_fragments(FragCtx& ctx, std::vector<Fragmen
     }
     Decrypter decrypt_fragment = decrypter(info_dict);
 
+    // Unappended temp fragments are deleted on every exit path
+    // (failure return, exception, interrupt) unless keep_fragments.
+    TempFragmentGuard guard;
+    guard.keep = param_bool("keep_fragments", false);
+    guard.remove_fn = [this](const std::string& p) { try_remove(p); };
+
+    // max_progress<=0 was a division by zero; NaN/inf/huge
+    // concurrent_fragment_downloads was UB in the cast and could
+    // spawn unbounded threads.  Clamp both, cap workers, and never
+    // spawn more workers than fragments.
     long long max_progress = ctx.max_progress.value_or(1);
-    long long max_workers = (long long)std::ceil(param_number("concurrent_fragment_downloads", 1) /
-                                                 (double)max_progress);
+    if (max_progress < 1) max_progress = 1;
+    double concurrent = param_number("concurrent_fragment_downloads", 1);
+    long long max_workers = 1;
+    if (std::isfinite(concurrent) && concurrent > 1) {
+        double want = std::ceil(concurrent / (double)max_progress);
+        max_workers = clamp_param_ll(want, 1, kMaxWorkers, 1);
+    }
+    if (max_workers > (long long)fragments.size())
+        max_workers = (long long)fragments.size();
+    // Duplicate frag_index => duplicate temp filename: concurrent
+    // workers would overwrite/delete each other's fragment file.
+    // Fall back to sequential for that (degenerate) input.
+    if (max_workers > 1) {
+        std::vector<long long> indices;
+        indices.reserve(fragments.size());
+        for (const auto& f : fragments) indices.push_back(f.frag_index);
+        std::sort(indices.begin(), indices.end());
+        if (std::adjacent_find(indices.begin(), indices.end()) != indices.end())
+            max_workers = 1;
+    }
     if (max_workers > 1) {
         std::atomic<size_t> next_idx{0};
         std::vector<std::optional<std::string>> filenames(fragments.size());
@@ -553,30 +693,47 @@ bool FragmentFD::download_and_append_fragments(FragCtx& ctx, std::vector<Fragmen
             });
         }
         for (auto& t : pool) t.join();
+        for (const auto& fn : filenames) {
+            if (fn) guard.add(*fn);
+        }
         for (size_t i = 0; i < fragments.size(); ++i) {
-            if (errors[i]) std::rethrow_exception(errors[i]);
+            if (errors[i]) std::rethrow_exception(errors[i]);  // guard cleans up
             ctx.fragment_filename_sanitized = filenames[i].value_or("");
             ctx.fragment_index = fragments[i].frag_index;
             auto content = read_fragment(ctx);
-            if (!append_one_fragment(ctx, decrypt_fragment(fragments[i], content),
-                                     fragments[i].frag_index, is_fatal_fn, opts)) {
-                return false;
+            auto decrypted = decrypt_fragment(fragments[i], content);
+            bool had_content = decrypted && !decrypted->empty();
+            if (!append_one_fragment(ctx, decrypted, fragments[i].frag_index,
+                                     is_fatal_fn, opts)) {
+                return false;  // guard cleans up the rest
             }
+            if (had_content) guard.dismiss(filenames[i].value_or(""));
         }
     } else {
         for (auto& fragment : fragments) {
             if (!interrupt_trigger->load()) break;
             download_single_fragment(ctx, fragment, info_dict, is_fatal_fn);
+            guard.add(ctx.fragment_filename_sanitized);
             auto content = read_fragment(ctx);
-            if (!append_one_fragment(ctx, decrypt_fragment(fragment, content),
-                                     fragment.frag_index, is_fatal_fn, opts)) {
-                return false;
+            auto decrypted = decrypt_fragment(fragment, content);
+            bool had_content = decrypted && !decrypted->empty();
+            std::string frag_file = ctx.fragment_filename_sanitized;
+            if (!append_one_fragment(ctx, decrypted, fragment.frag_index,
+                                     is_fatal_fn, opts)) {
+                return false;  // guard cleans up
             }
+            if (had_content) guard.dismiss(frag_file);
         }
     }
 
     if (opts.finish_func) {
-        ctx.dest_stream->write(opts.finish_func());
+        std::vector<uint8_t> tail = opts.finish_func();
+        if (!tail.empty()) {
+            if (!ctx.dest_stream)
+                throw DownloadError("FragmentFD: finish_func before prepare");
+            auto lock = lock_ctx_io(ctx);
+            ctx.dest_stream->write(tail);
+        }
     }
     return finish_frag_download(ctx, info_dict);
 }
@@ -586,6 +743,21 @@ bool FragmentFD::download_and_append_fragments_multiple(
     const FragDownloadOptions& opts) {
     auto interrupt_trigger = std::make_shared<std::atomic<bool>>(true);
     size_t max_progress = args.size();
+    if (max_progress == 0) return false;
+    {
+        // The same FragCtx in two threads races on every field, not
+        // just dl/dest_stream; a null ctx is a caller bug.  Fail
+        // before spawning anything.
+        std::vector<FragCtx*> seen;
+        for (const auto& [ctx, fragments, info_dict] : args) {
+            (void)fragments;
+            (void)info_dict;
+            if (!ctx) throw DownloadError("FragmentFD: null FragCtx in multiple download");
+            if (std::find(seen.begin(), seen.end(), ctx) != seen.end())
+                throw DownloadError("FragmentFD: same FragCtx twice in multiple download");
+            seen.push_back(ctx);
+        }
+    }
     if (max_progress == 1) {
         auto& [ctx, fragments, info_dict] = args[0];
         FragDownloadOptions o = opts;
@@ -598,24 +770,30 @@ bool FragmentFD::download_and_append_fragments_multiple(
         (void)fragments;
         if (info_dict.get_bool("is_live", false)) is_live = true;
     }
-    std::vector<std::thread> threads;
     std::vector<bool> results(max_progress, false);
     std::vector<std::exception_ptr> errors(max_progress);
-    for (size_t idx = 0; idx < args.size(); ++idx) {
-        threads.emplace_back([&, idx] {
-            try {
-                auto& [ctx, fragments, info_dict] = args[idx];
-                ctx->max_progress = (long long)max_progress;
-                ctx->progress_idx = (long long)idx;
-                FragDownloadOptions o = opts;
-                o.interrupt_trigger = interrupt_trigger;
-                results[idx] = download_and_append_fragments(*ctx, fragments, info_dict, o);
-            } catch (...) {
-                errors[idx] = std::current_exception();
-            }
-        });
+    // Bounded thread count: run ctxs in batches of kMaxWorkers
+    // instead of one thread per arg, however many args there are.
+    for (size_t base = 0; base < args.size(); base += (size_t)kMaxWorkers) {
+        std::vector<std::thread> threads;
+        size_t batch_end = std::min(args.size(), base + (size_t)kMaxWorkers);
+        for (size_t idx = base; idx < batch_end; ++idx) {
+            threads.emplace_back([&, idx] {
+                try {
+                    auto& [ctx, fragments, info_dict] = args[idx];
+                    ctx->max_progress = (long long)max_progress;
+                    ctx->progress_idx = (long long)idx;
+                    FragDownloadOptions o = opts;
+                    o.interrupt_trigger = interrupt_trigger;
+                    results[idx] =
+                        download_and_append_fragments(*ctx, fragments, info_dict, o);
+                } catch (...) {
+                    errors[idx] = std::current_exception();
+                }
+            });
+        }
+        for (auto& t : threads) t.join();
     }
-    for (auto& t : threads) t.join();
     for (auto& e : errors) {
         if (e) std::rethrow_exception(e);
     }

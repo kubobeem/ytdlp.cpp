@@ -4,6 +4,7 @@
 // the modules' own behaviour (no dedicated Python tests for the other two).
 #include "test_common.hpp"
 
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <sys/stat.h>
@@ -12,6 +13,7 @@
 
 #include "infodict.hpp"
 #include "pp_exec.hpp"
+#include "process_runner.hpp"
 #include "pp_movefiles.hpp"
 #include "pp_xattr.hpp"
 
@@ -224,6 +226,103 @@ int main() {
         // Apple key is darwin-only: must not be written on Linux.
         CHECK_EQ(read_xattr(file, "com.apple.metadata:kMDItemWhereFroms"), "\x01<missing>");
         fs::remove_all(dir);
+    }
+
+    // ---- run_shell_command: shell by spec, but no std::system ----
+    CHECK_EQ(run_shell_command("exit 3"), 3);
+    CHECK_EQ(run_shell_command("true"), 0);
+    // Shell features still work (user's own command string).
+    CHECK_EQ(run_shell_command("x=1; [ $x = 1 ]"), 0);
+    // Signal death surfaces as 128+signal, not a bogus exit code.
+    CHECK_EQ(run_shell_command("kill -TERM $$"), 128 + 15);
+
+    // ---- parse_cmd {} quoting contexts (injection via filename) ----
+    {
+        PpYdl ydl;  // no prepare_outtmpl: '{}' substitution path
+        ExecPP pp(&ydl, {});
+        Value evil = Value::object({{"filepath", Value("a'; echo PWNED; echo 'b")}});
+        // Unquoted: whole filepath single-quoted.
+        CHECK_EQ(pp.parse_cmd("echo {}", evil),
+                 "echo 'a'\"'\"'; echo PWNED; echo '\"'\"'b'");
+        // Inside the user's single quotes: quote escaped in place,
+        // the '; echo PWNED' stays inside the quoted string.
+        CHECK_EQ(pp.parse_cmd("echo '{}'", evil),
+                 "echo 'a'\\''; echo PWNED; echo '\\''b'");
+        // Inside double quotes: $, `, " escaped.
+        Value evil2 = Value::object({{"filepath", Value("$(echo PWNED)`id`\"x")}});
+        CHECK_EQ(pp.parse_cmd("echo \"{}\"", evil2),
+                 "echo \"\\$(echo PWNED)\\`id\\`\\\"x\"");
+        // And end-to-end: the evil name is data, not code.
+        std::string dir = tmpdir("exec_inject");
+        std::string marker = dir + "/pwned";
+        Value evil3 = Value::object(
+            {{"filepath", Value("x'; touch " + marker + "; echo '")}});
+        CHECK_EQ(run_shell_command(pp.parse_cmd("echo '{}' >/dev/null", evil3)), 0);
+        CHECK(!fs::exists(marker));
+        fs::remove_all(dir);
+    }
+
+    // ---- run_process hardening ----
+    {
+        // argv is exec'd directly: metacharacters are literal data.
+        ProcessResult r = run_process({"/bin/echo", "a; echo PWNED $(id)"});
+        CHECK_EQ(r.returncode, 0);
+        CHECK_EQ(r.stdout_text, "a; echo PWNED $(id)\n");
+        // Not started -> -1 (no shell fallback).
+        CHECK_EQ(run_process({"/nonexistent/ytdlp-no-such-bin"}).returncode, -1);
+        CHECK_EQ(run_process({"ytdlp-no-such-bin-xyz"}).returncode, -1);
+        // Signal death: 128+sig and term_signal set (WIFSIGNALED path).
+        ProcessResult sig = run_process({"/bin/sh", "-c", "kill -KILL $$"});
+        CHECK_EQ(sig.returncode, 128 + 9);
+        CHECK_EQ(sig.term_signal, 9);
+        // Plain exit(137) is distinguishable from SIGKILL.
+        ProcessResult ex = run_process({"/bin/sh", "-c", "exit 137"});
+        CHECK_EQ(ex.returncode, 137);
+        CHECK_EQ(ex.term_signal, 0);
+        // env_extra reaches the child; stdin is delivered.
+        ProcessOptions opts;
+        opts.env_extra = {{"YTDLP_TEST_VAR", "hello"}};
+        opts.stdin_data = "stdin-data";
+        ProcessResult env = run_process(
+            {"/bin/sh", "-c", "printf '%s:' \"$YTDLP_TEST_VAR\"; cat"}, opts);
+        CHECK_EQ(env.stdout_text, "hello:stdin-data");
+        // cwd option.
+        ProcessOptions copts;
+        copts.cwd = "/tmp";
+        ProcessResult cwd_r = run_process({"/bin/pwd"}, copts);
+        CHECK(cwd_r.stdout_text == "/tmp\n" || cwd_r.stdout_text == "/private/tmp\n");
+        CHECK_EQ(run_process({"/bin/true"}, [] {
+                     ProcessOptions o;
+                     o.cwd = "/nonexistent/ytdlp-no-such-dir";
+                     return o;
+                 }())
+                     .returncode,
+                 -1);
+        // SIGPIPE: writing 1 MiB to a child that exits immediately
+        // must yield EPIPE handling, not kill this process.
+        ProcessOptions popts;
+        popts.stdin_data = std::string(1 << 20, 'x');
+        CHECK_EQ(run_process({"/bin/true"}, popts).returncode, 0);
+        // FD leaks: an unrelated open fd must not reach the child.
+        // (The shell's glob itself transiently holds fd 3 for the
+        // directory scan, so check a specific high fd instead.)
+        std::vector<int> held;
+        int leak_fd = -1;
+        while (leak_fd < 10) {
+            leak_fd = ::open("/dev/null", O_RDONLY);
+            CHECK(leak_fd >= 0);
+            if (leak_fd < 0) break;
+            held.push_back(leak_fd);
+        }
+        ProcessResult fds = run_process({"/bin/sh", "-c", "echo /proc/$$/fd/*"});
+        for (int held_fd : held) ::close(held_fd);
+        CHECK_EQ(fds.returncode, 0);
+        CHECK(fds.stdout_text.find("/fd/0") != std::string::npos);
+        CHECK(fds.stdout_text.find("/fd/1") != std::string::npos);
+        CHECK(fds.stdout_text.find("/fd/2") != std::string::npos);
+        CHECK(fds.stdout_text.find("/fd/" + std::to_string(leak_fd)) ==
+              std::string::npos);
+        CHECK(fds.stdout_text.find("/fd/4") == std::string::npos);
     }
 
     return test_finish("postprocessor");

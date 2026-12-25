@@ -9,6 +9,9 @@
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <csignal>
 #include <thread>
 #include <unistd.h>
@@ -20,6 +23,9 @@ struct Opts {
     int reply = 0;       // socks5 status / socks4 cd (0 = success/90)
     double sleep_s = 0;
     bool bad_version = false;
+    int force_method = -1;  // socks5: reply this auth method, then stop
+    int force_atype = -1;   // socks5: reply this address type
+    int reserved = 0;       // socks5: reply reserved byte
 };
 struct Server {
     int listen_fd = -1; int port = 0; std::thread th;
@@ -81,6 +87,7 @@ static void handle5(int fd, Opts o) {
         bool has_up = false, has_none = false;
         for (auto m : methods) { if (m == 2) has_up = true; if (m == 0) has_none = true; }
         int reply = o.reply ? o.reply : 0;
+        if (o.force_method >= 0) { send_all_fd(fd, pack8({5, o.force_method})); return; }
         if (o.auth && !has_up) { send_all_fd(fd, pack8({5, 0xFF})); return; }
         if (has_up) {
             send_all_fd(fd, pack8({o.bad_version ? 4 : 5, 2}));
@@ -99,7 +106,8 @@ static void handle5(int fd, Opts o) {
         else if (atype == 3) { int l = r.byte(); auto v = r.exact((size_t)l); domain.assign(v.begin(), v.end()); }
         else if (atype == 4) { auto v = r.exact(16); char b[64]; inet_ntop(AF_INET6, v.data(), b, sizeof(b)); ipv6 = b; }
         auto pb = r.exact(2); int port = (pb[0] << 8) | pb[1];
-        std::vector<uint8_t> resp = pack8({5, reply, 0, 1});
+        std::vector<uint8_t> resp = pack8({5, reply, o.reserved,
+                                           o.force_atype >= 0 ? o.force_atype : 1});
         resp.insert(resp.end(), {127, 0, 0, 1}); resp.push_back(40000 >> 8); resp.push_back(40000 & 0xff);
         send_all_fd(fd, resp);
         if (reply != 0) return;
@@ -249,5 +257,55 @@ int main() { std::signal(SIGPIPE, SIG_IGN);
     // no proxy at all: direct connect to a plain HTTP server is out of scope
     // here (SocksSocket without proxy just connects); smoke-test connect_ex
     { SocksSocket s; int rc = s.connect_ex("127.0.0.1", 1); CHECK(rc != 0); }
+
+    // ---- security boundaries ----
+    { SocksSocket s;
+      CHECK_THROWS(s.setproxy(ProxyType::SOCKS5, "127.0.0.1", 0));
+      CHECK_THROWS(s.setproxy(ProxyType::SOCKS5, "127.0.0.1", 65536));
+      CHECK_THROWS(s.setproxy(ProxyType::SOCKS5, "127.0.0.1", -1));
+      CHECK_THROWS(s.setproxy(ProxyType::SOCKS5, std::string(256, 'a'), 1080));
+      CHECK_THROWS(s.setproxy(ProxyType::SOCKS5, "", 1080));
+      CHECK_THROWS(s.setproxy(ProxyType::SOCKS5, std::string("a\0b", 3), 1080));
+      CHECK_THROWS(s.setproxy(ProxyType::SOCKS5, "127.0.0.1", 1080, true,
+                              std::string(256, 'u'), std::string("p")));
+      CHECK_THROWS(s.setproxy(ProxyType::SOCKS5, "127.0.0.1", 1080, true,
+                              std::string("u"), std::string(256, 'p')));
+      // exactly 255 bytes is representable and accepted
+      s.setproxy(ProxyType::SOCKS5, std::string(255, 'a'), 65535, true,
+                 std::string(255, 'u'), std::string(255, 'p'));
+      CHECK_THROWS(s.settimeout(std::nan("")));
+      s.settimeout(-1);  // clears the timeout, no throw
+    }
+    { SocksSocket s;  // destination validation happens before any connect
+      CHECK_EQ(s.connect_ex("127.0.0.1", 0), EINVAL);
+      CHECK_EQ(s.connect_ex("127.0.0.1", 65536), EINVAL);
+      CHECK_EQ(s.connect_ex(std::string(256, 'a'), 80), EINVAL);
+      CHECK_EQ(s.connect_ex("", 80), EINVAL);
+      CHECK(!s.is_open());
+      CHECK_THROWS(s.sendall(std::string("x")));
+      CHECK_THROWS(s.recvall(1));
+    }
+    // unoffered auth method (GSSAPI), bad address type, nonzero reserved:
+    // all rejected, and the fd is closed on every error path
+    for (Opts o : {Opts{.force_method = 1}, Opts{.force_method = 0xFF},
+                   Opts{.force_atype = 9}, Opts{.reserved = 1},
+                   Opts{.reply = 5}, Opts{.bad_version = true}}) {
+        auto sv = start_server(true, o);
+        SocksSocket s; s.setproxy(ProxyType::SOCKS5, "127.0.0.1", sv.port);
+        bool threw = false;
+        try { s.connect("127.0.0.1", 40000); } catch (ProxyError&) { threw = true; }
+        CHECK(threw);
+        CHECK(!s.is_open());
+    }
+    // overall deadline covers the handshake, not just one recv
+    { auto sv = start_server(true, {.sleep_s = 2});
+      SocksSocket s; s.setproxy(ProxyType::SOCKS5, "127.0.0.1", sv.port);
+      s.settimeout(0.5);
+      auto t0 = std::chrono::steady_clock::now();
+      bool threw = false;
+      try { s.connect("127.0.0.1", 40000); } catch (std::exception&) { threw = true; }
+      double elapsed = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - t0).count();
+      CHECK(threw); CHECK(elapsed < 1.5); CHECK(!s.is_open()); }
     return test_finish("socks");
 }

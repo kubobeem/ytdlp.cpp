@@ -4,6 +4,8 @@
 // Numbers are doubles with an is_int flag so `2 + "b"` prints "2b"
 // and `42.0` prints "42.0" the way Python's f-strings do.
 #pragma once
+#include <chrono>
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
@@ -127,6 +129,13 @@ public:
     std::pair<JSValue, bool> interpret_statement(const std::string& stmt, LocalNameSpace& local_vars,
                                                  int allow_recursion = 100, bool is_var_declaration = false);
 
+    // Resource limits for untrusted JS: total `for` iterations and
+    // wall-clock budget per top-level evaluation. Defaults are far
+    // above legitimate decipher-function needs.
+    void set_loop_limits(size_t max_iterations, double max_seconds) {
+        max_loop_iterations_ = max_iterations;
+        max_loop_seconds_ = max_seconds;
+    }
     const std::set<std::string>& undefined_varnames() const { return undefined_varnames_; }
     const std::string& code() const { return code_; }
 
@@ -139,6 +148,12 @@ private:
     std::map<std::string, JSValue> objects_;
     std::set<std::string> undefined_varnames_;
     int named_object_counter_ = 0;
+    size_t max_loop_iterations_ = 1000000;
+    double max_loop_seconds_ = 10.0;
+    size_t loop_iterations_ = 0;
+    int statement_depth_ = 0;
+    std::chrono::steady_clock::time_point budget_start_{};
+    void check_loop_budget();  // throws Exception past iteration/time cap
 
     std::string named_object(LocalNameSpace& ns, JSValue obj);
     std::string dump(JSValue obj, LocalNameSpace& ns);

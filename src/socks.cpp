@@ -2,8 +2,12 @@
 #include "socks.hpp"
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
+#include <fcntl.h>
+#include <memory>
 #include <netdb.h>
+#include <poll.h>
 #include <system_error>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -11,6 +15,43 @@
 #include <unistd.h>
 
 namespace ytdlp {
+namespace {
+
+// SOCKS length fields are one byte: hostnames and credentials longer
+// than 255 bytes cannot be represented and must not be truncated.
+constexpr size_t kMaxFieldLen = 255;
+
+bool valid_port(int port) { return port >= 1 && port <= 65535; }
+
+bool valid_host(const std::string& host) {
+    if (host.empty() || host.size() > kMaxFieldLen) return false;
+    for (unsigned char c : host)
+        if (c <= 0x20 || c == 0x7f) return false;  // NUL / controls / space
+    return true;
+}
+
+bool valid_credential(const std::optional<std::string>& s) {
+    if (!s) return true;
+    if (s->size() > kMaxFieldLen) return false;
+    return s->find('\0') == std::string::npos;
+}
+
+// RAII fd: closes on every exit path unless release()d.
+struct FdGuard {
+    int fd = -1;
+    explicit FdGuard(int f = -1) : fd(f) {}
+    ~FdGuard() { if (fd >= 0) ::close(fd); }
+    FdGuard(const FdGuard&) = delete;
+    FdGuard& operator=(const FdGuard&) = delete;
+    int release() { int f = fd; fd = -1; return f; }
+};
+
+struct AddrInfoGuard {
+    addrinfo* p = nullptr;
+    ~AddrInfoGuard() { if (p) freeaddrinfo(p); }
+};
+
+}  // namespace
 
 const char* Socks4Error::code_message(int code) {
     switch (code) {
@@ -48,35 +89,61 @@ SocksSocket::~SocksSocket() { close(); }
 void SocksSocket::close() { if (fd_ >= 0) { ::close(fd_); fd_ = -1; } }
 void SocksSocket::setproxy(ProxyType t, const std::string& addr, int port, bool rdns,
                            std::optional<std::string> u, std::optional<std::string> p) {
+    if (!valid_host(addr)) throw std::invalid_argument("invalid proxy host");
+    if (!valid_port(port)) throw std::invalid_argument("invalid proxy port");
+    if (!valid_credential(u) || !valid_credential(p))
+        throw std::invalid_argument("proxy credential too long or contains NUL");
     proxy_ = Proxy{t, addr, port, std::move(u), std::move(p), rdns};
 }
 void SocksSocket::settimeout(double seconds) {
-    timeout_ = seconds; apply_timeout();
+    if (std::isnan(seconds) || std::isinf(seconds) || seconds > 86400.0)
+        throw std::invalid_argument("invalid timeout");
+    if (seconds <= 0) timeout_.reset();  // <=0 means no timeout
+    else timeout_ = seconds;
+    apply_timeout();
 }
 void SocksSocket::apply_timeout() {
-    if (fd_ < 0 || !timeout_) return;
+    if (fd_ < 0) return;
+    double secs = timeout_ ? *timeout_ : 0.0;  // 0 timeval = no timeout
     timeval tv{};
-    tv.tv_sec = (time_t)*timeout_;
-    tv.tv_usec = (suseconds_t)((*timeout_ - tv.tv_sec) * 1000000);
+    tv.tv_sec = (time_t)secs;
+    tv.tv_usec = (suseconds_t)((secs - (double)tv.tv_sec) * 1000000);
+    setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+void SocksSocket::refresh_timeout() {
+    if (!deadline_) { apply_timeout(); return; }
+    auto now = std::chrono::steady_clock::now();
+    if (now >= *deadline_) throw TimeoutError("timed out");
+    if (fd_ < 0) return;
+    double secs = std::chrono::duration<double>(*deadline_ - now).count();
+    timeval tv{};
+    tv.tv_sec = (time_t)secs;
+    tv.tv_usec = (suseconds_t)((secs - (double)tv.tv_sec) * 1000000);
+    if (tv.tv_sec == 0 && tv.tv_usec == 0) tv.tv_usec = 1;  // 0 would disable
     setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
 static void append_u8(std::vector<uint8_t>& v, uint8_t x) { v.push_back(x); }
 static void append_u16be(std::vector<uint8_t>& v, uint16_t x) { v.push_back((uint8_t)(x >> 8)); v.push_back((uint8_t)x); }
-static void append_u32be(std::vector<uint8_t>& v, uint32_t x) {
-    v.push_back((uint8_t)(x >> 24)); v.push_back((uint8_t)(x >> 16)); v.push_back((uint8_t)(x >> 8)); v.push_back((uint8_t)x);
+static void append_len_data(std::vector<uint8_t>& v, const std::string& s) {
+    if (s.size() > kMaxFieldLen) throw std::invalid_argument("field too long for SOCKS");
+    append_u8(v, (uint8_t)s.size());
+    v.insert(v.end(), s.begin(), s.end());
 }
 
 std::vector<uint8_t> SocksSocket::recv_some(size_t cnt) {
+    if (fd_ < 0) throw std::system_error(EBADF, std::generic_category(), "recv on closed socket");
     std::vector<uint8_t> buf(cnt);
-    ssize_t n = ::recv(fd_, buf.data(), cnt, 0);
-    if (n < 0) {
+    while (true) {
+        refresh_timeout();
+        ssize_t n = ::recv(fd_, buf.data(), cnt, 0);
+        if (n >= 0) { buf.resize((size_t)n); return buf; }
+        if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) throw TimeoutError("timed out");
         throw std::system_error(errno, std::generic_category(), "recv failed");
     }
-    buf.resize((size_t)n);
-    return buf;
 }
 std::vector<uint8_t> SocksSocket::recvall(size_t cnt) {
     std::vector<uint8_t> data;
@@ -89,32 +156,72 @@ std::vector<uint8_t> SocksSocket::recvall(size_t cnt) {
     return data;
 }
 void SocksSocket::sendall(const std::vector<uint8_t>& data) {
+    if (fd_ < 0) throw std::system_error(EBADF, std::generic_category(), "send on closed socket");
     size_t off = 0;
     while (off < data.size()) {
+        refresh_timeout();
         ssize_t n = ::send(fd_, data.data() + off, data.size() - off, MSG_NOSIGNAL);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) throw TimeoutError("timed out");
-            throw std::system_error(errno, std::generic_category(), "send failed");
-        }
-        off += (size_t)n;
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n == 0)  // no progress: would spin forever
+            throw std::system_error(EPIPE, std::generic_category(), "send made no progress");
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) throw TimeoutError("timed out");
+        throw std::system_error(errno, std::generic_category(), "send failed");
     }
 }
 void SocksSocket::sendall(const std::string& s) { sendall(std::vector<uint8_t>(s.begin(), s.end())); }
 
 int SocksSocket::raw_connect(const std::string& host, int port) {
     addrinfo hints{}; hints.ai_socktype = SOCK_STREAM; hints.ai_family = AF_UNSPEC;
-    addrinfo* res = nullptr;
+    AddrInfoGuard res;
     std::string port_s = std::to_string(port);
-    if (getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res) != 0 || !res) return ECONNREFUSED;
+    // Note: getaddrinfo itself has no deadline API; the deadline is
+    // re-checked right after it returns (below, via refresh/poll).
+    if (getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res.p) != 0 || !res.p)
+        return ECONNREFUSED;
     int last_err = ECONNREFUSED;
-    for (addrinfo* ai = res; ai; ai = ai->ai_next) {
-        int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) { last_err = errno; continue; }
-        fd_ = fd; apply_timeout();
-        if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) { freeaddrinfo(res); return 0; }
-        last_err = errno; ::close(fd); fd_ = -1;
+    for (addrinfo* ai = res.p; ai; ai = ai->ai_next) {
+        FdGuard guard(::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+        if (guard.fd < 0) { last_err = errno; continue; }
+        int fd = guard.fd;
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            last_err = errno; continue;
+        }
+        int rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc != 0 && (errno == EINPROGRESS || errno == EINTR)) {
+            // Wait for completion, bounded by the overall deadline.
+            while (true) {
+                int wait_ms = -1;
+                if (deadline_) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (now >= *deadline_) { last_err = ETIMEDOUT; rc = -1; break; }
+                    double ms = std::chrono::duration<double, std::milli>(*deadline_ - now).count();
+                    wait_ms = ms > 60000.0 ? 60000 : (int)ms + 1;
+                }
+                pollfd pfd{fd, POLLOUT, 0};
+                int pr = ::poll(&pfd, 1, wait_ms);
+                if (pr > 0) {
+                    int err = 0; socklen_t elen = sizeof(err);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0) err = errno;
+                    if (err == 0) rc = 0;
+                    else { last_err = err; rc = -1; }
+                    break;
+                }
+                if (pr == 0) { last_err = ETIMEDOUT; rc = -1; break; }
+                if (errno == EINTR) continue;
+                last_err = errno; rc = -1; break;
+            }
+        } else if (rc != 0) {
+            last_err = errno;
+        }
+        if (rc != 0) continue;  // guard closes fd
+        fcntl(fd, F_SETFL, flags);  // back to blocking
+        fd_ = guard.release();
+        try { refresh_timeout(); }
+        catch (const TimeoutError&) { close(); return ETIMEDOUT; }
+        return 0;
     }
-    freeaddrinfo(res);
     return last_err;
 }
 
@@ -136,18 +243,17 @@ SocksSocket::Resolved SocksSocket::resolve_address(const std::string& dest,
     }
     addrinfo hints{}; hints.ai_socktype = SOCK_STREAM;
     hints.ai_family = family_hint ? family_hint : AF_UNSPEC;
-    addrinfo* res = nullptr;
-    if (getaddrinfo(dest.c_str(), nullptr, &hints, &res) != 0 || !res)
+    AddrInfoGuard res;
+    if (getaddrinfo(dest.c_str(), nullptr, &hints, &res.p) != 0 || !res.p)
         throw std::system_error(EAI_NONAME, std::generic_category(), "getaddrinfo failed for " + dest);
     Resolved r;
-    if (res->ai_family == AF_INET) {
-        auto* a = (sockaddr_in*)res->ai_addr;
+    if (res.p->ai_family == AF_INET) {
+        auto* a = (sockaddr_in*)res.p->ai_addr;
         r.family = AF_INET; r.ip.assign((uint8_t*)&a->sin_addr, (uint8_t*)&a->sin_addr + 4); r.has_ip = true;
-    } else if (res->ai_family == AF_INET6) {
-        auto* a = (sockaddr_in6*)res->ai_addr;
+    } else if (res.p->ai_family == AF_INET6) {
+        auto* a = (sockaddr_in6*)res.p->ai_addr;
         r.family = AF_INET6; r.ip.assign((uint8_t*)&a->sin6_addr, (uint8_t*)&a->sin6_addr + 16); r.has_ip = true;
     }
-    freeaddrinfo(res);
     if (!r.has_ip) throw std::system_error(EAI_NONAME, std::generic_category(), "no address for " + dest);
     return r;
 }
@@ -159,11 +265,14 @@ void SocksSocket::check_response_version(int expected, int got) {
 std::pair<uint32_t, int> SocksSocket::setup_socks4(const std::string& host, int port, bool is_4a) {
     static const std::vector<uint8_t> kDefaultDstIp = {0, 0, 0, 0xFF};
     auto res = resolve_address(host, kDefaultDstIp, is_4a, AF_INET);
+    std::string user = proxy_ && proxy_->username ? *proxy_->username : "";
+    if (user.size() > kMaxFieldLen || user.find('\0') != std::string::npos)
+        throw std::invalid_argument("SOCKS4 user id too long or contains NUL");
+    if (host.size() > kMaxFieldLen) throw std::invalid_argument("host too long for SOCKS");
     std::vector<uint8_t> packet;
     append_u8(packet, SOCKS4_VERSION); append_u8(packet, Socks4Command::CMD_CONNECT);
     append_u16be(packet, (uint16_t)port);
     packet.insert(packet.end(), res.ip.begin(), res.ip.end());
-    std::string user = proxy_ && proxy_->username ? *proxy_->username : "";
     packet.insert(packet.end(), user.begin(), user.end()); packet.push_back(0);
     if (is_4a && proxy_ && proxy_->remote_dns && res.ip == kDefaultDstIp) {
         packet.insert(packet.end(), host.begin(), host.end()); packet.push_back(0);
@@ -179,32 +288,27 @@ std::pair<uint32_t, int> SocksSocket::setup_socks4(const std::string& host, int 
 }
 
 void SocksSocket::socks5_auth() {
+    bool has_creds = proxy_ && proxy_->username && proxy_->password &&
+                     !proxy_->username->empty() && !proxy_->password->empty();
     std::vector<uint8_t> packet;
     append_u8(packet, SOCKS5_VERSION);
     std::vector<uint8_t> methods = {(uint8_t)Socks5Auth::AUTH_NONE};
-    if (proxy_ && proxy_->username && proxy_->password &&
-        !proxy_->username->empty() && !proxy_->password->empty())
-        methods.push_back((uint8_t)Socks5Auth::AUTH_USER_PASS);
+    if (has_creds) methods.push_back((uint8_t)Socks5Auth::AUTH_USER_PASS);
     append_u8(packet, (uint8_t)methods.size());
     packet.insert(packet.end(), methods.begin(), methods.end());
     sendall(packet);
     auto r = recvall(2);
     int version = r[0], method = r[1];
     check_response_version(SOCKS5_VERSION, version);
-    bool has_creds = proxy_ && proxy_->username && proxy_->password &&
-                     !proxy_->username->empty() && !proxy_->password->empty();
-    if (method == Socks5Auth::AUTH_NO_ACCEPTABLE ||
-        (method == Socks5Auth::AUTH_USER_PASS && !has_creds)) {
-        close(); throw Socks5Error(Socks5Auth::AUTH_NO_ACCEPTABLE);
-    }
+    // The server must pick a method we actually offered.
+    bool offered = method == Socks5Auth::AUTH_NONE ||
+                   (method == Socks5Auth::AUTH_USER_PASS && has_creds);
+    if (!offered) { close(); throw Socks5Error(Socks5Auth::AUTH_NO_ACCEPTABLE); }
     if (method == Socks5Auth::AUTH_USER_PASS) {
         std::vector<uint8_t> p2;
         append_u8(p2, SOCKS5_USER_AUTH_VERSION);
-        auto add_len_data = [&](const std::string& s) {
-            append_u8(p2, (uint8_t)s.size());
-            p2.insert(p2.end(), s.begin(), s.end());
-        };
-        add_len_data(*proxy_->username); add_len_data(*proxy_->password);
+        append_len_data(p2, *proxy_->username);
+        append_len_data(p2, *proxy_->password);
         sendall(p2);
         auto r2 = recvall(2);
         check_response_version(SOCKS5_USER_AUTH_VERSION, r2[0]);
@@ -219,26 +323,31 @@ std::pair<std::vector<uint8_t>, int> SocksSocket::setup_socks5(const std::string
     append_u8(packet, SOCKS5_VERSION); append_u8(packet, Socks5Command::CMD_CONNECT); append_u8(packet, 0);
     if (!res.has_ip) {
         append_u8(packet, Socks5AddressType::ATYP_DOMAINNAME);
-        append_u8(packet, (uint8_t)host.size());
-        packet.insert(packet.end(), host.begin(), host.end());
+        append_len_data(packet, host);  // rejects >255 instead of truncating
     } else if (res.family == AF_INET) {
         append_u8(packet, Socks5AddressType::ATYP_IPV4);
         packet.insert(packet.end(), res.ip.begin(), res.ip.end());
     } else if (res.family == AF_INET6) {
         append_u8(packet, Socks5AddressType::ATYP_IPV6);
         packet.insert(packet.end(), res.ip.begin(), res.ip.end());
+    } else {
+        throw std::invalid_argument("unsupported address family for SOCKS5");
     }
     append_u16be(packet, (uint16_t)port);
     sendall(packet);
     auto hdr = recvall(4);
-    int version = hdr[0], status = hdr[1], atype = hdr[3];
+    int version = hdr[0], status = hdr[1], reserved = hdr[2], atype = hdr[3];
     check_response_version(SOCKS5_VERSION, version);
     if (status != Socks5Error::ERR_SUCCESS) { close(); throw Socks5Error(status); }
+    if (reserved != 0) { close(); throw Socks5Error(Socks5Error::ERR_GENERAL_FAILURE); }
     std::vector<uint8_t> dest;
     if (atype == Socks5AddressType::ATYP_IPV4) dest = recvall(4);
     else if (atype == Socks5AddressType::ATYP_DOMAINNAME) {
-        auto l = recvall(1); dest = recvall(l[0]);
+        auto l = recvall(1);
+        if (l[0] == 0) { close(); throw Socks5Error(Socks5Error::ERR_GENERAL_FAILURE); }
+        dest = recvall(l[0]);
     } else if (atype == Socks5AddressType::ATYP_IPV6) dest = recvall(16);
+    else { close(); throw Socks5Error(0x08); }  // address type not supported
     auto pb = recvall(2);
     int destport = (pb[0] << 8) | pb[1];
     return {dest, destport};
@@ -249,15 +358,35 @@ void SocksSocket::connect(const std::string& host, int port) {
     if (rc != 0) throw std::system_error(rc, std::generic_category(), "connect failed");
 }
 int SocksSocket::connect_ex(const std::string& host, int port) {
-    if (!proxy_) return raw_connect(host, port);
-    int result = raw_connect(proxy_->host, proxy_->port);
-    if (result != 0) return result;
-    switch (proxy_->type) {
-        case ProxyType::SOCKS4: setup_socks4(host, port, false); break;
-        case ProxyType::SOCKS4A: setup_socks4(host, port, true); break;
-        case ProxyType::SOCKS5: setup_socks5(host, port); break;
+    if (!valid_host(host) || !valid_port(port)) return EINVAL;
+    if (proxy_ && (!valid_host(proxy_->host) || !valid_port(proxy_->port) ||
+                   !valid_credential(proxy_->username) ||
+                   !valid_credential(proxy_->password)))
+        return EINVAL;
+    close();  // never leak a previous connection's fd on reuse
+    if (timeout_)
+        deadline_ = std::chrono::steady_clock::now() +
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double>(*timeout_));
+    try {
+        int result = proxy_ ? raw_connect(proxy_->host, proxy_->port)
+                            : raw_connect(host, port);
+        if (result != 0) { deadline_.reset(); return result; }
+        if (proxy_) {
+            switch (proxy_->type) {
+                case ProxyType::SOCKS4: setup_socks4(host, port, false); break;
+                case ProxyType::SOCKS4A: setup_socks4(host, port, true); break;
+                case ProxyType::SOCKS5: setup_socks5(host, port); break;
+            }
+        }
+        deadline_.reset();
+        apply_timeout();  // back to plain per-op timeout after handshake
+        return 0;
+    } catch (...) {
+        deadline_.reset();
+        close();  // every handshake error path releases the fd
+        throw;
     }
-    return result;
 }
 
 } // namespace ytdlp

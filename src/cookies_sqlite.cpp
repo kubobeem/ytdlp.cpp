@@ -12,12 +12,14 @@
 #include "http_fetcher.hpp"  // executable_dir()
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <unistd.h>
 
@@ -231,7 +233,16 @@ Cookie make_cookie(const std::string& domain, const std::string& name,
 
 std::optional<int64_t> value_as_int(const SqliteDb::Value& v) {
     if (v.type == SqliteDb::Value::Type::Int) return v.i;
-    if (v.type == SqliteDb::Value::Type::Real) return static_cast<int64_t>(v.d);
+    if (v.type == SqliteDb::Value::Type::Real) {
+        // A hostile/corrupt DB can hold 1e300 / inf / NaN here; casting
+        // those to int64_t is UB. Clamp instead.
+        if (std::isnan(v.d)) return std::nullopt;
+        if (v.d >= static_cast<double>(std::numeric_limits<int64_t>::max()))
+            return std::numeric_limits<int64_t>::max();
+        if (v.d <= static_cast<double>(std::numeric_limits<int64_t>::min()))
+            return std::numeric_limits<int64_t>::min();
+        return static_cast<int64_t>(v.d);
+    }
     if (v.type == SqliteDb::Value::Type::Text || v.type == SqliteDb::Value::Type::Blob) {
         try {
             return std::stoll(v.s);
@@ -282,10 +293,16 @@ std::shared_ptr<SqliteDb> SqliteDb::open_file(const std::string& path) {
 }
 
 SqliteDb::~SqliteDb() {
+    // Must never throw (implicitly noexcept; an escaping exception here
+    // is std::terminate, e.g. during stack unwinding). sqlite_api() can
+    // throw if libsqlite3 failed to load, so swallow everything.
     if (db_) {
-        const SqliteApi& api = sqlite_api();
-        api.close(db_);
+        void* db = db_;
         db_ = nullptr;
+        try {
+            sqlite_api().close(db);
+        } catch (...) {
+        }
     }
 }
 
@@ -300,7 +317,19 @@ int64_t SqliteDb::user_version() {
 
 std::vector<std::string> SqliteDb::column_names(const std::string& table) {
     // Python _get_column_names: PRAGMA table_info(table), row[1] is the name.
-    auto rows = query("PRAGMA table_info(" + table + ")");
+    // PRAGMA arguments cannot be bound parameters, so the table name is
+    // concatenated into SQL: whitelist it to a plain identifier first
+    // (anything else is an injection attempt / bug), then quote it.
+    bool valid = !table.empty() && table.size() <= 128 &&
+                 ((table[0] >= 'A' && table[0] <= 'Z') ||
+                  (table[0] >= 'a' && table[0] <= 'z') || table[0] == '_');
+    for (size_t i = 1; valid && i < table.size(); ++i) {
+        char c = table[i];
+        valid = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '_';
+    }
+    if (!valid) throw std::invalid_argument("invalid table name: " + table);
+    auto rows = query("PRAGMA table_info(\"" + table + "\")");
     std::vector<std::string> names;
     for (const auto& row : rows) {
         if (row.size() > 1) names.push_back(value_as_text(row[1]));
@@ -312,8 +341,20 @@ std::vector<std::vector<SqliteDb::Value>> SqliteDb::query(
     const std::string& sql, const std::vector<std::string>& params) {
     const SqliteApi& api = sqlite_api();
     if (!db_) throw std::runtime_error("sqlite database is not open");
+    // prepare_v2 takes an int length (-1 = NUL-terminated): reject SQL
+    // that would be silently truncated at an embedded NUL or overflow
+    // the int length, and params that overflow bind_text's int args.
+    if (sql.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+        sql.find('\0') != std::string::npos)
+        throw std::invalid_argument("sqlite SQL too large or contains NUL");
+    if (params.size() > static_cast<size_t>(std::numeric_limits<int>::max() - 1))
+        throw std::invalid_argument("too many sqlite parameters");
+    for (const auto& p : params) {
+        if (p.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+            throw std::invalid_argument("sqlite parameter too large");
+    }
     void* stmt = nullptr;
-    int rc = api.prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr);
+    int rc = api.prepare_v2(db_, sql.c_str(), static_cast<int>(sql.size()), &stmt, nullptr);
     if (rc != kSqliteOk) {
         std::string msg = api.errmsg(db_) ? api.errmsg(db_) : "unknown error";
         throw std::runtime_error("sqlite prepare failed for '" + sql + "': " + msg);
@@ -321,8 +362,14 @@ std::vector<std::vector<SqliteDb::Value>> SqliteDb::query(
     struct StmtGuard {
         const SqliteApi& api;
         void* stmt;
-        ~StmtGuard() { api.finalize(stmt); }
+        ~StmtGuard() {
+            try {
+                if (stmt) api.finalize(stmt);
+            } catch (...) {
+            }
+        }
     } guard{api, stmt};
+    if (!stmt) throw std::runtime_error("sqlite prepare produced no statement");
     for (size_t i = 0; i < params.size(); ++i) {
         rc = api.bind_text(stmt, static_cast<int>(i + 1), params[i].data(),
                            static_cast<int>(params[i].size()), sqlite_transient());
@@ -334,12 +381,15 @@ std::vector<std::vector<SqliteDb::Value>> SqliteDb::query(
     std::vector<std::vector<Value>> out;
     while ((rc = api.step(stmt)) == kSqliteRow) {
         int n = api.column_count(stmt);
+        if (n < 0) throw std::runtime_error("sqlite column_count is negative");
         std::vector<Value> row;
         row.reserve(static_cast<size_t>(n));
         for (int c = 0; c < n; ++c) {
             Value v;
             int t = api.column_type(stmt, c);
             int nbytes = api.column_bytes(stmt, c);
+            // Negative byte count cast to size_t would be a huge alloc.
+            if (nbytes < 0) throw std::runtime_error("sqlite column_bytes is negative");
             if (t == kSqliteInteger) {
                 v.type = Value::Type::Int;
                 v.i = api.column_int64(stmt, c);
@@ -646,6 +696,9 @@ YoutubeDLCookieJar extract_chrome_cookies(
     auto meta_version_opt = value_as_int(meta_rows[0][0]);
     if (!meta_version_opt)
         throw std::runtime_error("could not read version from meta table");
+    if (*meta_version_opt < std::numeric_limits<int>::min() ||
+        *meta_version_opt > std::numeric_limits<int>::max())
+        throw std::runtime_error("meta table version out of range");
     int meta_version = static_cast<int>(*meta_version_opt);
 
     // get_cookie_decryptor: platform-specific decryptor, providers injected.

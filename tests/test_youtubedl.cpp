@@ -2,6 +2,7 @@
 // helpers).  Oracle: yt_dlp/YoutubeDL.py + test/test_YoutubeDL.py
 // (test_prepare_outtmpl_and_filename's validate cases).  Output is
 // captured through injected sinks; nothing is printed for real.
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -668,6 +669,64 @@ int main() {
         CHECK(c9.err.find("--paths is ignored since an absolute path") != std::string::npos);
     }
 
+    // ---- trim_file_name boundaries / cookiefile key判定 ----
+    {
+        auto info = Value::object({{"id", Value("abc123")},
+                                   {"title", Value("Hello World")},
+                                   {"ext", Value("mp4")}});
+        auto with_trim = [&](Value trim, const Value& inf) {
+            Captured c;
+            auto ydl = c.make(params_with(
+                {{"outtmpl", Value::object({{"default", Value("%(title)s.%(ext)s")}})},
+                 {"trim_file_name", std::move(trim)}}));
+            return ydl.prepare_filename(inf);
+        };
+        // UTF-8: count code points, never split a sequence.
+        Value jp = Value::object({{"title", Value("\xE3\x81\x82\xE3\x81\x84\xE3\x81\x86")},
+                                  {"ext", Value("mp4")}});
+        CHECK_EQ(with_trim(Value(2), jp), "\xE3\x81\x82\xE3\x81\x84.mp4");
+        Value emoji = Value::object({{"title", Value("a\xF0\x9F\x98\x80" "b")},
+                                     {"ext", Value("mp4")}});
+        CHECK_EQ(with_trim(Value(2), emoji), "a\xF0\x9F\x98\x80.mp4");
+        // 0 / negative / NaN / inf / extreme: no trim, no UB.
+        CHECK_EQ(with_trim(Value(0), info), "Hello World.mp4");
+        CHECK_EQ(with_trim(Value(-5), info), "Hello World.mp4");
+        CHECK_EQ(with_trim(Value(std::nan("")), info), "Hello World.mp4");
+        CHECK_EQ(with_trim(Value(INFINITY), info), "Hello World.mp4");
+        CHECK_EQ(with_trim(Value(1e30), info), "Hello World.mp4");
+        CHECK_EQ(with_trim(Value("5"), info), "Hello World.mp4");
+        // Empty stem does not produce an empty filename.
+        Value empty_title = Value::object({{"title", Value("")}, {"ext", Value("mp4")}});
+        CHECK(!with_trim(Value(5), empty_title).empty());
+        // Embedded NUL in the expanded filename is rejected.
+        Captured cn;
+        auto ydln = cn.make(params_with(
+            {{"ignoreerrors", Value(true)},
+             {"outtmpl", Value::object({{"default", Value("%(title)s.%(ext)s")}})}}));
+        Value nul_title = Value::object(
+            {{"title", Value(std::string("a\0b", 3))}, {"ext", Value("mp4")}});
+        CHECK(ydln.prepare_filename(nul_title).find('\0') == std::string::npos);
+
+        // cookiefile: only the exact key with a non-empty,
+        // NUL-free string path triggers save_cookies.
+        auto saves = [&](Value params) {
+            bool saved = false;
+            YdlSinks sinks;
+            sinks.save_cookies = [&saved]() { saved = true; };
+            YoutubeDL ydl(std::move(params), std::move(sinks));
+            ydl.save_cookies();
+            return saved;
+        };
+        CHECK(saves(params_with({{"cookiefile", Value("/tmp/x.txt")}})));
+        CHECK(!saves(params_with({{"cookiefile", Value("")}})));
+        CHECK(!saves(params_with({{"cookiefile", Value()}})));
+        CHECK(!saves(params_with({{"cookiefile", Value(false)}})));
+        CHECK(!saves(params_with({{"cookiefile", Value(123)}})));
+        CHECK(!saves(params_with({{"cookiefile2", Value("/tmp/x.txt")}})));
+        CHECK(!saves(params_with({{"Cookiefile", Value("/tmp/x.txt")}})));
+        CHECK(!saves(params_with(
+            {{"cookiefile", Value(std::string("/tmp/x\0.txt", 11))}})));
+    }
 
     return test_finish("youtubedl");
 }

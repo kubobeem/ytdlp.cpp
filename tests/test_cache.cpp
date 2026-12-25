@@ -232,6 +232,117 @@ int main() {
         CHECK_THROWS(c.remove());
     }
 
+    // ---- security boundaries ----
+    {
+        TestCb t;
+        Cache c(CacheConfig{root, true}, t.cb);
+        // "." / ".." sections are traversal, not names.
+        CHECK_THROWS(c.cache_filename(".", "k"));
+        CHECK_THROWS(c.cache_filename("..", "k"));
+        CHECK_THROWS(c.cache_filename("sec", "k", ".."));
+        CHECK_THROWS(c.cache_filename("sec", "k", "../json"));
+        CHECK_THROWS(c.cache_filename("sec", "k", "a/b"));
+        // "..." / "..foo" are ordinary names and stay valid.
+        CHECK_EQ(c.cache_filename("...", "k"), root + "/.../k.json");
+        CHECK_EQ(c.cache_filename("..foo", "k"), root + "/..foo/k.json");
+        // store() with a traversal section must not write above root
+        // (cache_filename throws before store's warning try block).
+        CHECK_THROWS(c.store("..", "evil", "{}"));
+        CHECK_THROWS(c.load("..", "evil"));
+        CHECK(!file_exists(tmp + "/evil.json"));
+    }
+    {
+        // Deeply nested JSON: capped, warning path, no stack overflow.
+        TestCb t;
+        std::string root2 = tmp + "/yt-dlp-cache2";
+        Cache c(CacheConfig{root2, true}, t.cb);
+        std::string deep(5000, '[');
+        deep += std::string(5000, ']');
+        c.store("sec", "deep", deep);
+        CHECK_EQ(t.warns.size(), size_t(1));  // rejected on store
+        CHECK(!file_exists(c.cache_filename("sec", "deep")));
+        // Same payload planted on disk: load warns and returns nullopt.
+        std::string fn = c.cache_filename("sec", "deep2");
+        CHECK(::mkdir(root2.c_str(), 0755) == 0 || file_exists(root2));
+        CHECK(::mkdir((root2 + "/sec").c_str(), 0755) == 0 || file_exists(root2 + "/sec"));
+        CHECK(write_file(fn, "{\"yt-dlp_version\": \"2026.12.06\", \"data\": " + deep + "}"));
+        CHECK(!c.load("sec", "deep2").has_value());
+        CHECK_EQ(t.warns.size(), size_t(2));
+        // Moderately nested JSON still round-trips.
+        std::string ok = "1";
+        for (int i = 0; i < 50; ++i) ok = "[" + ok + "]";
+        c.store("sec", "nested", ok);
+        CHECK_EQ(c.load("sec", "nested").value_or(""), ok);
+        // Oversized version component: warning path, no escaping exception.
+        std::string fn2 = c.cache_filename("sec", "bigver");
+        CHECK(write_file(fn2, "{\"yt-dlp_version\": \"99999999999999999999999999.1\", \"data\": 1}"));
+        CHECK(!c.load("sec", "bigver", "json", "2020.01.01").has_value());
+        CHECK_EQ(t.warns.size(), size_t(3));
+        // Oversized min_ver likewise.
+        c.store("sec", "v", "1");
+        CHECK(!c.load("sec", "v", "json", "99999999999999999999999999.1").has_value());
+        CHECK_EQ(t.warns.size(), size_t(4));
+        // Pre-planted symlink at the destination is replaced, not followed.
+        std::string victim = tmp + "/victim.txt";
+        CHECK(write_file(victim, "original"));
+        std::string fn3 = c.cache_filename("sec", "linky");
+        CHECK(::symlink(victim.c_str(), fn3.c_str()) == 0);
+        c.store("sec", "linky", "{\"x\": 2}");
+        CHECK_EQ(read_file(victim), "original");
+        CHECK_EQ(c.load("sec", "linky").value_or(""), "{\"x\": 2}");
+        // No temp files left behind.
+        CHECK(!file_exists(fn3 + "." + std::to_string(::getpid()) + ".tmp"));
+    }
+    {
+        // remove() refuses dangerous roots (none of these may delete).
+        for (const char* bad : {"/", "/tmp", "/var/cache", "/var/tmp", "/etc",
+                                "/home", "/root", "/var/plain_xyz",
+                                "/tmp/../etc", "/home/user/tmp_backup"}) {
+            TestCb t;
+            Cache c(CacheConfig{std::string(bad), true}, t.cb);
+            CHECK_THROWS(c.remove());
+        }
+        // $HOME itself and a bare .cache under it are refused.
+        ::setenv("HOME", "/tmp/fakehome_cacheuser", 1);
+        for (const char* bad : {"/tmp/fakehome_cacheuser",
+                                "/tmp/fakehome_cacheuser/.cache"}) {
+            TestCb t;
+            Cache c(CacheConfig{std::string(bad), true}, t.cb);
+            CHECK_THROWS(c.remove());
+        }
+        // Symlinked root is refused and the target survives.
+        std::string real = tmp + "/real-cache-target";
+        CHECK(::mkdir(real.c_str(), 0755) == 0);
+        CHECK(write_file(real + "/keep.txt", "keep"));
+        std::string link = tmp + "/link-cache";
+        CHECK(::symlink(real.c_str(), link.c_str()) == 0);
+        {
+            TestCb t;
+            Cache c(CacheConfig{link, true}, t.cb);
+            CHECK_THROWS(c.remove());
+        }
+        CHECK_EQ(read_file(real + "/keep.txt"), "keep");
+        // A regular file as root is refused, not deleted.
+        std::string file_root = tmp + "/file-cache";
+        CHECK(write_file(file_root, "data"));
+        {
+            TestCb t;
+            Cache c(CacheConfig{file_root, true}, t.cb);
+            CHECK_THROWS(c.remove());
+        }
+        CHECK_EQ(read_file(file_root), "data");
+        // A normal cache dir under tmp still removes cleanly.
+        std::string good = tmp + "/good-cache";
+        CHECK(::mkdir(good.c_str(), 0755) == 0);
+        CHECK(write_file(good + "/x.json", "{}"));
+        {
+            TestCb t;
+            Cache c(CacheConfig{good, true}, t.cb);
+            c.remove();
+        }
+        CHECK(!file_exists(good));
+    }
+
     int rc = ::system(("rm -rf " + tmp).c_str());
     (void)rc;
     return test_finish("test_cache");

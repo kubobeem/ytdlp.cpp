@@ -101,6 +101,7 @@ bool DashSegmentsFD::real_download(const std::string& filename, const Value& inf
     if (!is_generator) {
         if (info_dict.get_bool("is_live", false)) {
             report_error("Live DASH videos are not supported");
+            return false;
         }
         // Python: get_suitable_downloader(..., None, protocol='dash_frag_urls')
         real_name = get_suitable_downloader_name(info_dict, params_, "dash_frag_urls",
@@ -129,6 +130,7 @@ bool DashSegmentsFD::real_download(const std::string& filename, const Value& inf
 
     std::vector<std::tuple<FragCtx*, std::vector<Fragment>, Value>> args;
     std::vector<FragCtx> ctxs;
+    bool delegated_ok = true;
     ctxs.reserve(requested_formats.size());
     for (const auto& fmt : requested_formats) {
         // Re-extract if --load-info-json is used and 'fragments' was
@@ -164,7 +166,13 @@ bool DashSegmentsFD::real_download(const std::string& filename, const Value& inf
 
         if (!real_name.empty()) {
             to_screen("[dashsegments] Fragment downloads will be delegated to " + real_name);
-            Value info_copy = info_dict.deep_copy();
+            // Per-format copy: using info_dict here (and returning
+            // after the first format) dropped every requested_format
+            // after the first and gave the delegate the wrong
+            // url/filepath.  Drop requested_formats so the delegate
+            // does not re-merge all formats into each output.
+            Value info_copy = fmt.deep_copy();
+            info_copy.erase("requested_formats");
             Value::Array arr;
             for (const auto& f : fragments_to_download) {
                 Value::Object obj;
@@ -178,14 +186,15 @@ bool DashSegmentsFD::real_download(const std::string& filename, const Value& inf
             }
             info_copy.set("fragments", Value(arr));
             auto fd = make_downloader(real_name, hooks_, params_, urlopen_, runner_, cookiejar_);
-            if (!fd) return false;
-            return fd->real_download(filename, info_copy);
+            if (!fd || !fd->real_download(ctx.filename, info_copy)) delegated_ok = false;
+            continue;
         }
 
         ctxs.push_back(ctx);
         args.emplace_back(&ctxs.back(), std::move(fragments_to_download), fmt);
     }
 
+    if (!real_name.empty()) return delegated_ok;
     FragDownloadOptions opts;
     opts.is_fatal = [](long long idx) { return idx == 0; };
     return download_and_append_fragments_multiple(std::move(args), opts);

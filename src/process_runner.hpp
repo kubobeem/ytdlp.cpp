@@ -22,13 +22,19 @@ namespace ytdlp {
 struct ProcessResult {
     std::string stdout_text;
     std::string stderr_text;
-    int returncode = 0;  // -1 when the process could not be started
+    int returncode = 0;  // -1 when the process could not be started;
+                         // 128+signal when killed by a signal
+    int term_signal = 0;  // signal number when killed by one, else 0
+                          // (disambiguates exit(137) from SIGKILL)
 };
 
 struct ProcessOptions {
     std::optional<std::string> stdin_data;  // written to stdin, then closed
-    bool capture_stdout = true;
-    bool capture_stderr = true;
+    bool capture_stdout = true;   // false: inherit the parent's stdout
+    bool capture_stderr = true;   // false: inherit the parent's stderr
+    bool inherit_stdin = false;   // true (and no stdin_data): inherit
+                                  // stdin instead of /dev/null
+    std::string cwd;              // empty: inherit the working directory
     std::map<std::string, std::string> env_extra;  // added to the environment
 };
 

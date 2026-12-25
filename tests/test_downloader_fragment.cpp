@@ -361,5 +361,196 @@ int main() {
         CHECK(!warns.empty());
         fd.report_skip_fragment(7, "gone");
     }
+    // 13. Open-ended byte_range (end < 0 sentinel): bytes=start-
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = std::make_shared<FakeTransport>();
+        ft->bodies["http://example.com/big"] = "0123456789ABCDEF";
+        FragmentFD fd(YdlHooks{}, Value::object({}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        Fragment f = frag(1, "http://example.com/big");
+        f.byte_range = std::make_pair(4LL, -1LL);
+        bool ok = fd.download_and_append_fragments(ctx, {f}, Value::object({}));
+        CHECK(ok);
+        CHECK_EQ(read_file(fn), "456789ABCDEF");
+        CHECK_EQ(ft->ranges_seen.size(), 1u);
+        CHECK_EQ(ft->ranges_seen[0], "bytes=4-");
+    }
+    // 14. Invalid byte_ranges never emit "bytes=4--1" / negative
+    // starts; the fragment is treated as unavailable.
+    for (auto range : {std::make_pair(4LL, 4LL), std::make_pair(0LL, 0LL),
+                       std::make_pair(-1LL, 5LL), std::make_pair(8LL, 4LL)}) {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = std::make_shared<FakeTransport>();
+        ft->bodies["http://example.com/big"] = "0123456789ABCDEF";
+        FragmentFD fd(YdlHooks{}, Value::object({}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        Fragment f = frag(1, "http://example.com/big");
+        f.byte_range = range;
+        bool ok = fd.download_and_append_fragments(ctx, {f}, Value::object({}));
+        CHECK(!ok);
+        CHECK(ft->ranges_seen.empty());
+        CHECK_EQ(ft->calls.load(), 0);
+    }
+    // 15. Decrypter key/URI/IV size caps.
+    {
+        auto ft = std::make_shared<FakeTransport>();
+        ft->bodies["http://example.com/key"] = std::string(100, 'k');  // too large
+        FragmentFD fd(YdlHooks{}, Value::object({}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        auto dec = fd.decrypter(Value::object({}));
+        std::optional<std::vector<uint8_t>> content = bytes_of("0123456789abcdef");
+        std::string iv16 = "fedcba9876543210";
+        {
+            Fragment f = frag(1, "http://example.com/frag1",
+                              Value::object({{"METHOD", Value("AES-128")},
+                                             {"URI", Value("http://example.com/key")},
+                                             {"IV", Value(iv16)}}));
+            CHECK_THROWS(dec(f, content));
+        }
+        {
+            // Over-long key URI is rejected before any fetch.
+            int before = ft->key_calls.load();
+            std::string long_uri = "http://example.com/key" + std::string(20000, 'a');
+            Fragment f = frag(1, "http://example.com/frag1",
+                              Value::object({{"METHOD", Value("AES-128")},
+                                             {"URI", Value(long_uri)},
+                                             {"IV", Value(iv16)}}));
+            CHECK_THROWS(dec(f, content));
+            CHECK_EQ(ft->key_calls.load(), before);
+        }
+        {
+            Fragment f = frag(1, "http://example.com/frag1",
+                              Value::object({{"METHOD", Value("AES-128")},
+                                             {"IV", Value(iv16)}}));
+            CHECK_THROWS(dec(f, content));  // no URI, no KEY
+        }
+        {
+            Fragment f = frag(1, "http://example.com/frag1",
+                              Value::object({{"METHOD", Value("AES-128")},
+                                             {"KEY", Value("0123456789abcdef")},
+                                             {"IV", Value("short")}}));
+            CHECK_THROWS(dec(f, content));  // bad IV size
+        }
+        {
+            Fragment f = frag(1, "http://example.com/frag1",
+                              Value::object({{"METHOD", Value("AES-128")},
+                                             {"KEY", Value("short")},
+                                             {"IV", Value(iv16)}}));
+            CHECK_THROWS(dec(f, content));  // bad KEY size
+        }
+    }
+    // 16. Temp fragment files do not leak on exception (sequential
+    // and concurrent), unless keep_fragments.
+    auto count_frag_files = [](const std::string& dir) {
+        int n = 0;
+        for (const auto& e : fs::directory_iterator(dir)) {
+            if (e.path().filename().string().find("-Frag") != std::string::npos) ++n;
+        }
+        return n;
+    };
+    for (int concurrent : {1, 4}) {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(4);
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"concurrent_fragment_downloads", Value(concurrent)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 4;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags;
+        for (int i = 1; i <= 4; ++i)
+            frags.push_back(frag(i, "http://example.com/frag" + std::to_string(i)));
+        FragDownloadOptions opts;
+        opts.pack_func = [](const std::vector<uint8_t>& c, long long idx) {
+            if (idx == 2) throw std::runtime_error("pack boom");
+            return c;
+        };
+        CHECK_THROWS(fd.download_and_append_fragments(ctx, frags, Value::object({}), opts));
+        CHECK_EQ(count_frag_files(dir), 0);
+    }
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(2);
+        FragmentFD fd(YdlHooks{}, Value::object({{"keep_fragments", Value(true)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 2;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2")};
+        FragDownloadOptions opts;
+        opts.pack_func = [](const std::vector<uint8_t>& c, long long idx) {
+            if (idx == 2) throw std::runtime_error("pack boom");
+            return c;
+        };
+        CHECK_THROWS(fd.download_and_append_fragments(ctx, frags, Value::object({}), opts));
+        CHECK(count_frag_files(dir) >= 1);  // kept on request
+    }
+    // 17. Huge concurrent param is capped; max_progress=0 is not a
+    // division by zero.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(3);
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"concurrent_fragment_downloads", Value(1e9)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 3;
+        ctx.max_progress = 0;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2"),
+                                       frag(3, "http://example.com/frag3")};
+        bool ok = fd.download_and_append_fragments(ctx, frags, Value::object({}));
+        CHECK(ok);
+        CHECK_EQ(read_file(fn), "F1-data;F2-data;F3-data;");
+    }
+    // 18. Duplicate frag_index under concurrency falls back to
+    // sequential instead of racing on one temp filename.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(2);
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"concurrent_fragment_downloads", Value(2)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 2;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(1, "http://example.com/frag2")};
+        bool ok = fd.download_and_append_fragments(ctx, frags, Value::object({}));
+        CHECK(ok);
+        CHECK_EQ(read_file(fn), "F1-data;F2-data;");
+    }
+    // 19. Multiple-download argument validation.
+    {
+        FragmentFD fd(YdlHooks{}, Value::object({}), nullptr);
+        FragCtx ctx;
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1")};
+        CHECK(!fd.download_and_append_fragments_multiple({}));
+        CHECK_THROWS(fd.download_and_append_fragments_multiple(
+            {{&ctx, frags, Value::object({})}, {&ctx, frags, Value::object({})}}));
+        CHECK_THROWS(fd.download_and_append_fragments_multiple(
+            {{nullptr, frags, Value::object({})}, {&ctx, frags, Value::object({})}}));
+    }
     return test_finish("downloader_fragment");
 }

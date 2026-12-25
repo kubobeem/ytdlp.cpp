@@ -7,8 +7,10 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 
 #include "pp_ffmpeg.hpp"
+#include "utils_str.hpp"
 
 namespace fs = std::filesystem;
 using namespace ytdlp;
@@ -67,6 +69,8 @@ struct FakeRunner {
         "Bitstream filters:\n aac_adtstoasc\n setts\n";
     std::string ffmpeg_i_stderr;  // for get_audio_codec ffmpeg -i fallback
     int ffmpeg_i_rc = 0;
+    bool fail_conversion = false;  // conversion runs write partial output, rc=1
+    std::string last_concat_spec;  // spec file content seen by a concat run
 
     ProcessResult operator()(const std::vector<std::string>& argv, const ProcessOptions&) {
         calls.push_back(argv);
@@ -128,13 +132,23 @@ struct FakeRunner {
         }
         // Conversion run: create the output file (last argv element).
         // ffmpeg args carry a 'file:' prefix (_ffmpeg_filename_argument).
+        if (has_pair(argv, "-f", "concat")) {
+            for (const auto& a : argv) {
+                std::string p = a.rfind("file:", 0) == 0 ? a.substr(5) : a;
+                if (p.find(".concat") != std::string::npos) last_concat_spec = read_file(p);
+            }
+        }
         r.returncode = 0;
         if (!argv.empty()) {
             std::string last = argv.back();
             if (last.rfind("file:", 0) == 0) last = last.substr(5);
             if (!last.empty() && last[0] != '-') {
-                write_file(last, "fake-output");
+                write_file(last, fail_conversion ? "partial" : "fake-output");
             }
+        }
+        if (fail_conversion) {
+            r.returncode = 1;
+            r.stderr_text = "boom";
         }
         return r;
     }
@@ -777,6 +791,196 @@ int main() {
             if (has_pair(c, "-f", "concat")) concat_flag = true;
         }
         CHECK(concat_flag);
+    }
+
+    // ---- security boundaries: utils_str ----
+    {
+        // truncate_string: left < ellipsis length must not underflow.
+        CHECK_EQ(truncate_string("hello world", 0), "");
+        CHECK_EQ(truncate_string("hello world", 1), "h");
+        CHECK_EQ(truncate_string("hello world", 2), "he");
+        CHECK_EQ(truncate_string("hello world", 2, 3), "herld");
+        CHECK_EQ(truncate_string("hello", 3), "...");
+        CHECK_EQ(truncate_string("hello", 4), "h...");
+        CHECK_EQ(truncate_string("hello", 5), "hello");
+        CHECK_EQ(truncate_string("hello world", 7, 3), "hell...rld");
+        const size_t kMax = std::numeric_limits<size_t>::max();
+        CHECK_EQ(truncate_string("hello", kMax), "hello");
+        CHECK_EQ(truncate_string("hello", 2, kMax), "hello");
+        CHECK_EQ(truncate_string("hello", kMax, kMax), "hello");
+        CHECK_EQ(truncate_string("", 0), "");
+    }
+    {
+        // decode_base_n: exact max ok, one past / huge inputs throw
+        // instead of wrapping; many leading zeros are not overflow.
+        CHECK_EQ(decode_base_n("9223372036854775807", 10),
+                 std::numeric_limits<long long>::max());
+        CHECK_THROWS(decode_base_n("9223372036854775808", 10));
+        CHECK_THROWS(decode_base_n(std::string(100, '9'), 10));
+        CHECK_THROWS(decode_base_n(std::string(50, 'Z'), 62));
+        CHECK_EQ(decode_base_n(std::string(1000, '0') + "1", 10), 1LL);
+        CHECK_EQ(decode_base_n("", 10), 0LL);
+    }
+    {
+        // js_to_json: huge hex/octal literals clamp, never throw.
+        std::string hex = js_to_json("{a: 0xffffffffffffffffffff}");
+        CHECK(hex.find("9223372036854775807") != std::string::npos);
+        std::string oct = js_to_json("{a: 0777777777777777777777777}");
+        CHECK(oct.find("9223372036854775807") != std::string::npos);
+        std::string key = js_to_json("{0xffffffffffffffffffff: 1}");
+        CHECK(key.find("\"9223372036854775807\"") != std::string::npos);
+        std::string empty_hex = js_to_json("{a: 0x}");
+        CHECK(empty_hex.find('0') != std::string::npos);
+        CHECK_EQ(js_to_json("{a: 0x10}"), "{\"a\": 16}");
+        CHECK_EQ(js_to_json("{a: 010}"), "{\"a\": 8}");
+    }
+
+    // ---- security: concat demuxer ----
+    {
+        // Spaces/quote/absolute paths: spec must use safe symlink
+        // names and -safe 1, and leave no spec/link behind.
+        std::string dir = tmpdir("concat_safe");
+        std::string a = dir + "/a b's.mp4", b = dir + "/b.mp4";
+        write_file(a, "a");
+        write_file(b, "b");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        std::string out = dir + "/out.mp4";
+        pp.concat_files({a, b}, out, {{{"inpoint", "1.500000"}}, {}});
+        CHECK(fs::exists(out));
+        bool safe1 = false, safe0 = false;
+        for (const auto& c : fake.calls) {
+            if (has_pair(c, "-safe", "1")) safe1 = true;
+            if (has_pair(c, "-safe", "0")) safe0 = true;
+        }
+        CHECK(safe1);
+        CHECK(!safe0);
+        CHECK(fake.last_concat_spec.find("ytdlp-concat-") != std::string::npos);
+        CHECK(fake.last_concat_spec.find(dir) == std::string::npos);
+        CHECK(fake.last_concat_spec.find("inpoint 1.500000") != std::string::npos);
+        for (const auto& e : fs::directory_iterator(dir)) {
+            std::string name = e.path().filename().string();
+            CHECK(name.find(".concat") == std::string::npos);
+            CHECK(name.find("ytdlp-concat-") == std::string::npos);
+        }
+    }
+    {
+        // Directive injection via path / option value / protocol URL.
+        std::string dir = tmpdir("concat_inject");
+        std::string a = dir + "/a.mp4";
+        write_file(a, "a");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        std::string out = dir + "/out.mp4";
+        CHECK_THROWS(pp.concat_files({a + "\nfile '/etc/passwd'"}, out));
+        CHECK_THROWS(pp.concat_files({"http://example.com/x.mp4"}, out));
+        CHECK_THROWS(pp.concat_files({"concat:a.mp4|b.mp4"}, out));
+        CHECK_THROWS(pp.concat_files({a}, out, {{{"inpoint", "1\nfile '/etc/passwd'"}}}));
+        CHECK_THROWS(pp.concat_files({a}, out, {{{"file", "/etc/passwd"}}}));
+        CHECK(!fs::exists(out + ".concat"));
+    }
+    {
+        // Pre-planted symlink at the predictable spec path is not
+        // followed/truncated.
+        std::string dir = tmpdir("concat_symlink");
+        std::string a = dir + "/a.mp4", victim = dir + "/victim.txt";
+        write_file(a, "a");
+        write_file(victim, "keep-me");
+        std::string out = dir + "/out.mp4";
+        std::error_code ec;
+        fs::create_symlink(victim, out + ".concat", ec);
+        CHECK(!ec);
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        pp.concat_files({a, a}, out);
+        CHECK_EQ(read_file(victim), "keep-me");
+        CHECK(fs::is_symlink(out + ".concat"));
+    }
+    {
+        // Failed concat: spec and symlinks are cleaned up (RAII).
+        std::string dir = tmpdir("concat_fail");
+        std::string a = dir + "/a.mp4";
+        write_file(a, "a");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.fail_conversion = true;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        CHECK_THROWS(pp.concat_files({a, a}, dir + "/out.mp4"));
+        for (const auto& e : fs::directory_iterator(dir)) {
+            std::string name = e.path().filename().string();
+            CHECK(name.find(".concat") == std::string::npos);
+            CHECK(name.find("ytdlp-concat-") == std::string::npos);
+        }
+    }
+
+    // ---- security: replace_file / temp RAII via public PPs ----
+    {
+        // Metadata failure: original preserved, .temp and .meta gone.
+        std::string dir = tmpdir("metadata_fail");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "original");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.fail_conversion = true;
+        FFmpegMetadataPP pp(&ydl, true, true, Value(false), fake.as_runner());
+        Value info = info_with(file, "mp4");
+        info.set("title", Value("T"));
+        info.set("chapters", parse_json(R"([{"start_time":0,"end_time":5,"title":"C1"}])"));
+        CHECK_THROWS(pp.run_wrapped(info));
+        CHECK_EQ(read_file(file), "original");
+        CHECK(!fs::exists(dir + "/v.temp.mp4"));
+        CHECK(!fs::exists(dir + "/v.meta"));
+    }
+    {
+        // Fixup failure: original preserved, temp gone.
+        std::string dir = tmpdir("fixup_fail");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "original");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.fail_conversion = true;
+        FFmpegCopyStreamPP pp(&ydl, fake.as_runner());
+        CHECK_THROWS(pp.run_wrapped(info_with(file, "mp4")));
+        CHECK_EQ(read_file(file), "original");
+        CHECK(!fs::exists(dir + "/v.temp.mp4"));
+    }
+    {
+        // replace_file with a missing source must not clobber an
+        // existing destination (single-file concat move).
+        std::string dir = tmpdir("replace_missing");
+        std::string out = dir + "/full.mp4";
+        write_file(out, "keep-me");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegConcatPP pp(&ydl, false, fake.as_runner());
+        CHECK_THROWS(pp.concat_files_checked({dir + "/missing.mp4"}, out));
+        CHECK_EQ(read_file(out), "keep-me");
+    }
+    {
+        // replace_file onto an existing destination replaces it and
+        // removes the source (webp fixup rename).
+        std::string dir = tmpdir("replace_existing");
+        std::string thumb = dir + "/t.jpg";
+        write_file(thumb, std::string("RIFF\x00\x00\x00\x00WEBP", 12) + "new");
+        write_file(dir + "/t.webp", "old");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegThumbnailsConvertorPP pp(&ydl, "jpg", fake.as_runner());
+        Value info = Value::object({});
+        Value thumb_dict = Value::object({});
+        thumb_dict.set("filepath", Value(thumb));
+        Value thumbs_arr = Value::array({});
+        thumbs_arr.as_array().push_back(thumb_dict);
+        info.set("thumbnails", thumbs_arr);
+        pp.fixup_webp(info, -1);
+        CHECK(!fs::exists(thumb));
+        CHECK(read_file(dir + "/t.webp").find("new") != std::string::npos);
+        for (const auto& e : fs::directory_iterator(dir)) {
+            CHECK(e.path().filename().string().find(".replace-") == std::string::npos);
+        }
     }
 
     return test_finish("pp_ffmpeg");

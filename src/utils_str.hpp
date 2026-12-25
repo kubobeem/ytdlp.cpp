@@ -23,7 +23,12 @@ std::string lowercase_escape(const std::string& s);
 std::string limit_length(const std::string& s, size_t length);
 std::vector<int> version_tuple(const std::string& v, bool lenient = false);
 bool is_outdated_version(const std::string& version, const std::string& limit, bool assume_new = true);
+// args_to_str renders argv as a copy-pasteable command line for the host
+// shell: POSIX sh on non-Windows, cmd.exe on Windows (_WIN32). The two
+// explicit variants exist so both quotings are testable on either host.
 std::string args_to_str(const std::vector<std::string>& args);
+std::string args_to_str_posix(const std::vector<std::string>& args);
+std::string args_to_str_cmd(const std::vector<std::string>& args);
 // error message of a std::exception (Python error_to_str).
 std::string error_to_str(const std::exception& err);
 std::string encode_compat_str(const std::string& s);

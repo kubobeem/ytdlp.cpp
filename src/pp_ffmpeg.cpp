@@ -2,6 +2,7 @@
 #include "pp_ffmpeg.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -92,6 +93,171 @@ void write_text_file(const std::string& path, const std::string& content) {
     std::ofstream f(path, std::ios::binary);
     if (!f) throw PostProcessingError("Unable to write file: " + path);
     f << content;
+    f.flush();
+    if (!f) throw PostProcessingError("Unable to write file: " + path);
+}
+
+// RAII cleanup for temp files: removed on scope exit (exception or
+// early return included) unless dismiss()ed after a successful
+// replace/delete. Never throws.
+struct TempFileGuard {
+    std::vector<std::string> paths;
+    TempFileGuard() = default;
+    explicit TempFileGuard(std::string path) { add(std::move(path)); }
+    TempFileGuard(const TempFileGuard&) = delete;
+    TempFileGuard& operator=(const TempFileGuard&) = delete;
+    ~TempFileGuard() {
+        for (const auto& p : paths) {
+            std::error_code ec;
+            fs::remove(p, ec);
+        }
+    }
+    void add(std::string path) {
+        if (!path.empty()) paths.push_back(std::move(path));
+    }
+    void dismiss(const std::string& path) {
+        paths.erase(std::remove(paths.begin(), paths.end(), path), paths.end());
+    }
+    void dismiss_all() { paths.clear(); }
+};
+
+unsigned long long next_temp_counter() {
+    static std::atomic<unsigned long long> counter{0};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool path_lexists(const std::string& path) {
+    std::error_code ec;
+    auto st = fs::symlink_status(path, ec);
+    return !ec && st.type() != fs::file_type::not_found;
+}
+
+// os.replace with atomicity: rename(2) first (atomic, same filesystem).
+// Cross-device / dest-exists fallback copies to a staging file in the
+// destination directory and renames that over the destination, so a
+// failed/interrupted copy never truncates the original destination
+// (the old copy_file(overwrite_existing) fallback did). On any failure
+// the destination and the source are both left in place.
+void replace_file(const std::string& from, const std::string& to) {
+    if (from == to) return;
+    {
+        std::error_code ec;
+        if (fs::equivalent(from, to, ec) && !ec) return;
+    }
+    std::error_code ec;
+    fs::rename(from, to, ec);
+    if (!ec) return;
+    // Staging file next to the destination: same filesystem, so the
+    // final rename is atomic. copy_file without overwrite_existing
+    // refuses a pre-planted path/symlink; retry with a fresh name.
+    std::string staging;
+    TempFileGuard staging_guard;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        staging = to + ".replace-tmp-" + std::to_string(next_temp_counter());
+        ec.clear();
+        fs::copy_file(from, staging, ec);
+        if (!ec) break;
+        if (!path_lexists(staging)) {
+            throw std::system_error(ec, "os.replace " + from + " -> " + to);
+        }
+        staging.clear();
+    }
+    if (staging.empty()) {
+        throw std::system_error(
+            std::make_error_code(std::errc::file_exists),
+            "os.replace " + from + " -> " + to + ": no free staging name");
+    }
+    staging_guard.add(staging);
+    ec.clear();
+    fs::rename(staging, to, ec);
+    if (ec && path_lexists(to)) {
+        // Windows rename() will not replace an existing destination:
+        // move it aside, rename staging in, restore on failure.
+        std::string backup;
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            std::string cand = to + ".replace-old-" + std::to_string(next_temp_counter());
+            if (!path_lexists(cand)) {
+                backup = cand;
+                break;
+            }
+        }
+        if (!backup.empty()) {
+            TempFileGuard backup_guard(backup);
+            std::error_code bec;
+            fs::rename(to, backup, bec);
+            if (!bec) {
+                ec.clear();
+                fs::rename(staging, to, ec);
+                if (!ec) {
+                    std::error_code rec;
+                    fs::remove(backup, rec);
+                    backup_guard.dismiss_all();
+                } else {
+                    std::error_code rec;
+                    fs::rename(backup, to, rec);  // restore original
+                    // Dismiss either way: on restore failure the
+                    // backup file is the only copy of the original
+                    // and must not be cleaned up.
+                    backup_guard.dismiss_all();
+                }
+            }
+        }
+    }
+    if (ec) throw std::system_error(ec, "os.replace " + from + " -> " + to);
+    staging_guard.dismiss_all();
+    ec.clear();
+    fs::remove(from, ec);
+    if (ec) throw std::system_error(ec, "os.replace " + from + " -> " + to);
+}
+
+// ---- concat demuxer safety ----
+// The ffconcat spec is line-based: a newline (or other control char)
+// in a path or option value would break out of its directive and let
+// a crafted filename inject e.g. `file 'http://...'` / `file '/etc/..'`.
+// Reject those outright, plus protocol URLs (only local paths, with an
+// optional file: prefix, are legitimate concat inputs here).
+std::string validate_concat_path(const std::string& path) {
+    std::string p = path;
+    if (p.rfind("file:", 0) == 0) p = p.substr(5);
+    if (p.empty()) throw PostProcessingError("Empty concat input path");
+    for (unsigned char c : p) {
+        if (c < 0x20 || c == 0x7f)
+            throw PostProcessingError("Control character in concat input path: " + path);
+    }
+    // Scheme check: "http:...", "concat:...", ... A single letter is a
+    // Windows drive ("C:\..."), not a scheme.
+    size_t colon = p.find(':');
+    size_t slash = p.find_first_of("/\\");
+    if (colon != std::string::npos && colon > 1 &&
+        (slash == std::string::npos || colon < slash)) {
+        bool scheme = std::isalpha((unsigned char)p[0]) != 0;
+        for (size_t i = 1; scheme && i < colon; ++i) {
+            unsigned char c = (unsigned char)p[i];
+            scheme = std::isalnum(c) || c == '+' || c == '-' || c == '.';
+        }
+        if (scheme)
+            throw PostProcessingError("Protocol URL not allowed as concat input: " + path);
+    }
+    return p;
+}
+
+void validate_concat_opts(const std::vector<std::map<std::string, std::string>>& opts) {
+    for (const auto& o : opts) {
+        for (const auto& [key, value] : o) {
+            if (key != "inpoint" && key != "outpoint" && key != "duration")
+                throw PostProcessingError("Unknown concat directive: " + key);
+            // Values are written raw into the spec: numbers only.
+            bool ok = !value.empty();
+            bool dot = false, digit = false;
+            for (char c : value) {
+                if (c >= '0' && c <= '9') digit = true;
+                else if (c == '.' && !dot) dot = true;
+                else ok = false;
+            }
+            if (!ok || !digit)
+                throw PostProcessingError("Invalid concat " + key + " value: " + value);
+        }
+    }
 }
 
 std::string read_text_file(const std::string& path) {
@@ -723,22 +889,108 @@ std::string FFmpegPostProcessor::force_keyframes(const std::string& filename,
     }
     opts.push_back("-force_key_frames");
     opts.push_back(kf);
+    TempFileGuard guard(keyframe_file);
     run_ffmpeg(filename, keyframe_file, opts);
+    guard.dismiss_all();  // caller owns (and deletes) the returned file
     return keyframe_file;
 }
 
 void FFmpegPostProcessor::concat_files(
     const std::vector<std::string>& in_files, const std::string& out_file,
     const std::vector<std::map<std::string, std::string>>& concat_opts) {
-    std::string concat_file = out_file + ".concat";
+    // Validate before writing anything: no directive injection via
+    // newlines/control chars in paths or raw option values, no
+    // protocol URLs (see validate_concat_path).
+    std::vector<std::string> cleaned;
+    cleaned.reserve(in_files.size());
+    for (const auto& f : in_files) cleaned.push_back(validate_concat_path(f));
+    validate_concat_opts(concat_opts);
+
+    // Unique spec name: never follow a pre-planted symlink at the
+    // predictable out_file + ".concat" path.
+    std::string concat_file;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        std::string cand = out_file + ".concat";
+        if (attempt) cand += "." + std::to_string(attempt);
+        if (!path_lexists(cand)) {
+            concat_file = cand;
+            break;
+        }
+    }
+    if (concat_file.empty())
+        throw PostProcessingError("Unable to find a free concat spec filename for " + out_file);
+    TempFileGuard concat_guard(concat_file);
     write_debug("Writing concat spec to " + concat_file);
-    std::vector<ConcatOpts> opts;
-    for (const auto& o : concat_opts) opts.push_back(o);
-    write_text_file(concat_file, ModifyChaptersPP::concat_spec(in_files, opts));
+
+    // Prefer -safe 1: ffmpeg's safe mode only accepts relative paths
+    // whose components are [A-Za-z0-9._-] and don't start with '.',
+    // which real download filenames (spaces, unicode, absolute paths)
+    // almost never satisfy. So point the spec at freshly created
+    // symlinks with safe names next to the spec file instead of at
+    // the real paths. If symlink creation is unavailable (e.g.
+    // Windows without the privilege), fall back to the validated,
+    // quote-escaped real paths with -safe 0.
+    fs::path concat_dir = fs::path(concat_file).parent_path();
+    if (concat_dir.empty()) concat_dir = ".";
+    TempFileGuard link_guard;
+    std::vector<std::string> entries;
+    bool safe_mode = true;
+    for (size_t i = 0; i < cleaned.size() && safe_mode; ++i) {
+        fs::path target = fs::path(cleaned[i]).is_absolute()
+                              ? fs::path(cleaned[i])
+                              : concat_dir / cleaned[i];
+        std::error_code ec;
+        fs::path abs_target = fs::weakly_canonical(fs::absolute(target, ec), ec);
+        if (ec) abs_target = target;
+        // Preserve a sanitized extension for format probing.
+        std::string ext = fs::path(cleaned[i]).extension().string();
+        std::string safe_ext;
+        if (ext.size() > 1 && ext.size() <= 17) {
+            safe_ext = ext;
+            for (size_t k = 1; k < safe_ext.size(); ++k) {
+                unsigned char c = (unsigned char)safe_ext[k];
+                if (!std::isalnum(c)) safe_ext.clear();
+            }
+        }
+        bool linked = false;
+        for (int attempt = 0; attempt < 100 && !linked; ++attempt) {
+            std::string name = "ytdlp-concat-" + std::to_string(i) + "-" +
+                               std::to_string(next_temp_counter()) + safe_ext;
+            fs::path link = concat_dir / name;
+            ec.clear();
+            fs::create_symlink(abs_target, link, ec);
+            if (!ec) {
+                link_guard.add(link.string());
+                entries.push_back(name);
+                linked = true;
+            } else if (!path_lexists(link.string())) {
+                break;  // symlinks unavailable here: fall back
+            }
+        }
+        if (!linked) safe_mode = false;
+    }
+    if (!safe_mode) entries = cleaned;
+
+    std::string spec = "ffconcat version 1.0\n";
+    for (size_t i = 0; i < entries.size(); ++i) {
+        spec += "file " + quote_for_ffmpeg(entries[i]) + "\n";
+        if (i < concat_opts.size()) {
+            for (const char* directive : {"inpoint", "outpoint", "duration"}) {
+                auto it = concat_opts[i].find(directive);
+                if (it != concat_opts[i].end())
+                    spec += std::string(directive) + " " + it->second + "\n";
+            }
+        }
+    }
+    write_text_file(concat_file, spec);
     std::vector<std::string> out_flags = stream_copy_opts(true, determine_ext(out_file).value_or(""));
-    real_run_ffmpeg({{concat_file, {"-hide_banner", "-nostdin", "-f", "concat", "-safe", "0"}}},
-                    {{out_file, out_flags}});
+    real_run_ffmpeg(
+        {{concat_file,
+          {"-hide_banner", "-nostdin", "-f", "concat", "-safe", safe_mode ? "1" : "0"}}},
+        {{out_file, out_flags}});
     delete_downloaded_files({concat_file});
+    concat_guard.dismiss_all();
+    // link_guard removes the symlinks on scope exit, success or throw.
 }
 
 
@@ -755,17 +1007,6 @@ std::string ext_of(const std::string& filename) {
     size_t slash = filename.find_last_of("/\\");
     if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) return "";
     return filename.substr(dot + 1);
-}
-
-// os.replace that falls back to copy+remove on cross-device moves.
-void replace_file(const std::string& from, const std::string& to) {
-    std::error_code ec;
-    fs::rename(from, to, ec);
-    if (ec) {
-        fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
-        if (!ec) fs::remove(from, ec);
-    }
-    if (ec) throw std::system_error(ec, "os.replace " + from + " -> " + to);
 }
 
 }  // namespace
@@ -886,9 +1127,23 @@ std::pair<std::vector<std::string>, Value> FFmpegExtractAudioPP::run_impl(Value 
         return {{}, info};
     }
     to_screen("Destination: " + new_path);
+    TempFileGuard temp_guard;
+    // Don't delete a pre-existing destination file on failure.
+    if (!(temp_path == new_path && file_exists(temp_path))) temp_guard.add(temp_path);
     run_ffmpeg_audio(path, temp_path, acodec, more_opts);
     replace_file(path, orig_path);
-    replace_file(temp_path, new_path);
+    try {
+        replace_file(temp_path, new_path);
+    } catch (...) {
+        // Roll the original back if it was moved aside above, so a
+        // failed second rename doesn't strand it at orig_path.
+        if (orig_path != path && !file_exists(path) && file_exists(orig_path)) {
+            std::error_code ec;
+            fs::rename(orig_path, path, ec);
+        }
+        throw;
+    }
+    temp_guard.dismiss_all();  // temp_path is now new_path
     info.set("filepath", Value(new_path));
     info.set("ext", Value(extension));
     if (const Value* ft = info.find("filetime")) {
@@ -1015,8 +1270,10 @@ std::pair<std::vector<std::string>, Value> FFmpegEmbedSubtitlePP::run_impl(Value
     }
     std::string temp_filename = prepend_extension(filename, "temp", std::nullopt);
     to_screen("Embedding subtitles in \"" + filename + "\"");
+    TempFileGuard temp_guard(temp_filename);
     run_ffmpeg_multiple_files(input_files, temp_filename, opts);
     replace_file(temp_filename, filename);
+    temp_guard.dismiss_all();
     std::vector<std::string> files_to_delete =
         already_have_subtitle_ ? std::vector<std::string>{} : sub_filenames;
     return {files_to_delete, info};
@@ -1205,10 +1462,15 @@ std::pair<std::vector<std::string>, Value> FFmpegMetadataPP::run_impl(Value info
     std::vector<std::string> files_to_delete;
     std::vector<std::string> options;
     std::string metadata_filename;
+    // Temp files (chapter metadata, generated infojson, ffmpeg output)
+    // are removed on exception/early return; on success the existing
+    // delete_downloaded_files/replace path dismisses them.
+    TempFileGuard temp_guard;
     if (add_chapters_) {
         const Value* chapters = info.find("chapters");
         if (chapters && chapters->is_array() && !chapters->as_array().empty()) {
             metadata_filename = replace_extension(filename, "meta");
+            temp_guard.add(metadata_filename);
             auto co = chapter_opts(chapters->as_array(), metadata_filename);
             options.insert(options.end(), co.begin(), co.end());
             files_to_delete.push_back(metadata_filename);
@@ -1223,11 +1485,25 @@ std::pair<std::vector<std::string>, Value> FFmpegMetadataPP::run_impl(Value info
         std::string ext = info.get_string("ext");
         if (ext == "mkv" || ext == "mka") {
             std::string infojson_filename = info.get_string("infojson_filename");
-            auto io = infojson_opts(info);
+            std::vector<std::string> io;
+            try {
+                io = infojson_opts(info);
+            } catch (...) {
+                // infojson_opts may have written the temp infojson
+                // before failing (e.g. in get_stream_number).
+                if (infojson_filename.empty()) {
+                    std::string created = info.get_string("infojson_filename");
+                    if (!created.empty()) temp_guard.add(created);
+                }
+                throw;
+            }
             options.insert(options.end(), io.begin(), io.end());
             if (infojson_filename.empty()) {
                 std::string created = info.get_string("infojson_filename");
-                if (!created.empty()) files_to_delete.push_back(created);
+                if (!created.empty()) {
+                    files_to_delete.push_back(created);
+                    temp_guard.add(created);
+                }
             }
         } else if (add_infojson_.is_bool() && add_infojson_.as_bool()) {
             to_screen("The info-json can only be attached to mkv/mka files");
@@ -1246,9 +1522,12 @@ std::pair<std::vector<std::string>, Value> FFmpegMetadataPP::run_impl(Value info
     if (!metadata_filename.empty()) inputs.push_back(metadata_filename);
     std::vector<std::pair<std::optional<std::string>, std::vector<std::string>>> in_opts;
     for (const auto& p : inputs) in_opts.push_back({p, {}});
+    temp_guard.add(temp_filename);
     real_run_ffmpeg(in_opts, {{temp_filename, all_opts}});
     delete_downloaded_files(files_to_delete);
+    for (const auto& f : files_to_delete) temp_guard.dismiss(f);
     replace_file(temp_filename, filename);
+    temp_guard.dismiss(temp_filename);
     return {{}, info};
 }
 
@@ -1290,10 +1569,10 @@ std::pair<std::vector<std::string>, Value> FFmpegMergerPP::run_impl(Value info) 
     if (files && files->is_array()) {
         for (const auto& f : files->as_array()) merge_files.push_back(f.as_string());
     }
+    TempFileGuard temp_guard(temp_filename);
     run_ffmpeg_multiple_files(merge_files, temp_filename, args);
-    std::error_code ec;
-    fs::rename(temp_filename, filename, ec);
-    if (ec) replace_file(temp_filename, filename);
+    replace_file(temp_filename, filename);
+    temp_guard.dismiss_all();
     return {merge_files, info};
 }
 
@@ -1301,8 +1580,10 @@ void FFmpegFixupPostProcessor::fixup(const std::string& msg, const std::string& 
                                      const std::vector<std::string>& options) {
     std::string temp_filename = prepend_extension(filename, "temp", std::nullopt);
     to_screen(msg + " of \"" + filename + "\"");
+    TempFileGuard temp_guard(temp_filename);
     run_ffmpeg(filename, temp_filename, options);
     replace_file(temp_filename, filename);
+    temp_guard.dismiss_all();
 }
 
 std::pair<std::vector<std::string>, Value> FFmpegFixupStretchedPP::run_impl(Value info) {
@@ -1500,10 +1781,12 @@ std::pair<std::vector<std::string>, Value> FFmpegSplitChaptersPP::run_impl(Value
     }
     std::vector<Value> chaps = chapters->as_array();
     std::string in_file = info.get_string("filepath");
+    TempFileGuard keyframe_guard;
     if (force_keyframes_ && chaps.size() > 1) {
         std::vector<double> starts;
         for (const auto& c : chaps) starts.push_back(c.get_number("start_time"));
         in_file = force_keyframes(in_file, starts);
+        if (in_file != info.get_string("filepath")) keyframe_guard.add(in_file);
     }
     to_screen("Splitting video by chapters; " + std::to_string(chaps.size()) + " chapters found");
     for (size_t i = 0; i < chaps.size(); ++i) {
@@ -1513,6 +1796,7 @@ std::pair<std::vector<std::string>, Value> FFmpegSplitChaptersPP::run_impl(Value
     }
     if (in_file != info.get_string("filepath")) {
         delete_downloaded_files({in_file});
+        keyframe_guard.dismiss_all();
     }
     info.set("chapters", Value(chaps));
     return {{}, info};

@@ -2,6 +2,7 @@
 #include "infodict.hpp"
 #include <algorithm>
 #include <cctype>
+#include <limits>
 #include <regex>
 #include <sstream>
 
@@ -76,7 +77,18 @@ std::string regex_replace_fn(const std::string& s, const std::regex& re,
 }  // namespace
 
 std::string truncate_string(const std::string& s, size_t left, size_t right) {
-    if (s.size() <= left + right) return s;
+    // Overflow-safe form of s.size() <= left + right (left/right may be
+    // SIZE_MAX from a hostile/buggy caller).
+    if (s.size() <= left || s.size() - left <= right) return s;
+    // Here right < s.size(), so the tail slice cannot underflow.
+    if (left < 3) {
+        // The ellipsis does not fit in `left`; hard-truncate instead of
+        // computing left - 3 (size_t underflow). Result stays within
+        // left + right bytes.
+        std::string out = s.substr(0, left);
+        if (right) out += s.substr(s.size() - right);
+        return out;
+    }
     std::string out = s.substr(0, left - 3) + "...";
     if (right) out += s.substr(s.size() - right);
     return out;
@@ -175,21 +187,129 @@ bool is_outdated_version(const std::string& version, const std::string& limit, b
     } catch (...) { return !assume_new; }
 }
 
-std::string args_to_str(const std::vector<std::string>& args) {
-    // Python: shell_quote(args) (shlex.join on POSIX).
+namespace {
+
+bool is_ascii_alnum(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+// POSIX sh quoting for one argument (shlex.quote equivalent, except that
+// an embedded single quote uses the '\'' idiom instead of shlex's '"'"';
+// both are equivalent to the shell). Inside single quotes every other
+// byte -- space, $, ;, &, |, <, >, `, ", \, newline -- is literal, so a
+// quoted argument can never break out into a second command.
+std::string quote_posix_one(const std::string& a) {
+    if (a.empty()) return "''";
+    // shlex's safe set: word chars plus @%+=:,./- (no shell meaning).
+    bool safe = true;
+    for (char ch : a) {
+        unsigned char c = (unsigned char)ch;
+        if (!is_ascii_alnum(c) && std::string("@%_+=:,./-").find(ch) == std::string::npos) {
+            safe = false;
+            break;
+        }
+    }
+    if (safe) return a;
+    std::string out = "'";
+    for (char c : a) {
+        // '\'' == close quote, backslash-escaped quote, reopen quote.
+        // (Writing this as "'\''" in C++ would collapse to "'''" -- the
+        // backslash is consumed by the char escape -- and let the rest
+        // of the argument escape the quoting: command injection.)
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += '\'';
+    return out;
+}
+
+// cmd.exe quoting for one argument, safe to copy-paste into an
+// interactive cmd.exe or a batch file. cmd.exe has no single-quote
+// quoting and parses metacharacters before the program sees argv, so:
+//  - Args made only of [A-Za-z0-9_.\/:\-+=] need no quoting.
+//  - Everything else is wrapped in double quotes, inside which cmd.exe
+//    treats space, &, |, <, >, ^, ;, ,, (, ) literally. Trailing
+//    backslashes of a quoted run are doubled so CommandLineToArgvW
+//    does not read them as escaping the closing quote.
+//  - '%' is doubled: %% is an escaped percent in batch files and an
+//    inert pair interactively, so %VAR% never expands.
+//  - '"' and '!' cannot appear inside the quotes safely ('"' would
+//    toggle cmd.exe's quote state and expose following metacharacters;
+//    '!' may start delayed expansion, which ignores quotes). They are
+//    emitted between quoted runs as ^" / ^!, which cmd.exe reads as a
+//    literal character. (The '"' is then lost for CommandLineToArgvW;
+//    cmd.exe offers no way to preserve it copy-paste-safely, so this
+//    errs on the safe side for a debug/display string.)
+//  - Control characters (incl. CR/LF, which would end the command) have
+//    no cmd.exe representation and are replaced with '?'; tab is kept
+//    inside quotes.
+std::string quote_cmd_one(const std::string& a) {
+    if (a.empty()) return "\"\"";
+    bool safe = true;
+    for (char ch : a) {
+        unsigned char c = (unsigned char)ch;
+        if (!is_ascii_alnum(c) && std::string("_./\\:+-=").find(ch) == std::string::npos) {
+            safe = false;
+            break;
+        }
+    }
+    if (safe) return a;
+    std::string out;
+    std::string run;  // pending run to emit as one double-quoted segment
+    auto flush_run = [&]() {
+        if (run.empty()) return;
+        size_t trailing_bs = 0;
+        while (trailing_bs < run.size() && run[run.size() - 1 - trailing_bs] == '\\') ++trailing_bs;
+        out += '"';
+        out += run;
+        out.append(trailing_bs, '\\');  // double them before the closing quote
+        out += '"';
+        run.clear();
+    };
+    for (char ch : a) {
+        unsigned char c = (unsigned char)ch;
+        if (ch == '"' || ch == '!') {
+            flush_run();
+            out += '^';
+            out += ch;
+        } else if (ch == '%') {
+            run += "%%";
+        } else if ((c < 0x20 && ch != '\t') || c == 0x7F) {
+            run += '?';
+        } else {
+            run += ch;
+        }
+    }
+    flush_run();
+    return out;
+}
+
+std::string join_quoted(const std::vector<std::string>& args, bool cmd) {
     std::string out;
     for (size_t i = 0; i < args.size(); ++i) {
         if (i) out += ' ';
-        const std::string& a = args[i];
-        if (a.empty()) { out += "''"; continue; }
-        bool safe = true;
-        for (char c : a) if (!(std::isalnum((unsigned char)c) || std::string("@%_+=:,./-").find(c) != std::string::npos)) { safe = false; break; }
-        if (safe) { out += a; continue; }
-        out += '\'';
-        for (char c : a) { if (c == '\'') out += "'\''"; else out += c; }
-        out += '\'';
+        out += cmd ? quote_cmd_one(args[i]) : quote_posix_one(args[i]);
     }
     return out;
+}
+
+}  // namespace
+
+std::string args_to_str_posix(const std::vector<std::string>& args) {
+    return join_quoted(args, false);
+}
+std::string args_to_str_cmd(const std::vector<std::string>& args) {
+    return join_quoted(args, true);
+}
+std::string args_to_str(const std::vector<std::string>& args) {
+    // Python: shell_quote(args) -- shlex.join on POSIX,
+    // subprocess.list2cmdline-style quoting on Windows (hardened above
+    // for cmd.exe metacharacters, which list2cmdline does not handle).
+#if defined(_WIN32)
+    return args_to_str_cmd(args);
+#else
+    return args_to_str_posix(args);
+#endif
 }
 std::string error_to_str(const std::exception& err) { return err.what(); }
 std::string encode_compat_str(const std::string& s) { return s; }
@@ -234,6 +354,10 @@ long long decode_base_n(const std::string& s, int n, const std::string& table) {
     for (char c : s) {
         size_t pos = t.find(c);
         if (pos == std::string::npos) throw std::invalid_argument("Invalid base-n digit");
+        // Python ints are unbounded; here a huge input must not wrap
+        // (signed overflow is UB). n >= 1 and pos < n, both non-negative.
+        if (out > (std::numeric_limits<long long>::max() - (long long)pos) / n)
+            throw std::overflow_error("decode_base_n: value out of range");
         out = out * n + (long long)pos;
     }
     return out;
@@ -308,6 +432,20 @@ std::string strip_jsonp(const std::string& code) {
 }
 
 std::string js_to_json(const std::string& code_in, const std::map<std::string, std::string>& vars, bool strict) {
+    // Hex/octal literals come from untrusted page text: std::stoll throws
+    // std::out_of_range on huge literals (and invalid_argument on an
+    // empty hex body like "0x"). Clamp to LLONG_MAX / 0 instead of
+    // leaking the exception to callers that expect a JSON string.
+    auto parse_clamped = [](const std::string& digits, int base) -> long long {
+        if (digits.empty()) return 0;
+        try {
+            return std::stoll(digits, nullptr, base);
+        } catch (const std::out_of_range&) {
+            return std::numeric_limits<long long>::max();
+        } catch (const std::invalid_argument&) {
+            return 0;
+        }
+    };
     std::string code = code_in;
     // Array(...) -> [...]
     code = regex_replace_fn(code, std::regex(R"((?:new\s+)?Array\((.*?)\))"), [](const std::smatch& m) {
@@ -429,7 +567,7 @@ std::string js_to_json(const std::string& code_in, const std::map<std::string, s
                 size_t k = j;
                 while (k < code.size() && std::isspace((unsigned char)code[k])) ++k;
                 bool is_key = k < code.size() && code[k] == ':';
-                long long val = std::stoll(code.substr(i + 2, j - i - 2), nullptr, 16);
+                long long val = parse_clamped(code.substr(i + 2, j - i - 2), 16);
                 out += is_key ? json_quote(std::to_string(val)) + ":" : std::to_string(val);
                 i = j;
                 continue;
@@ -442,7 +580,7 @@ std::string js_to_json(const std::string& code_in, const std::map<std::string, s
             // Octal: leading 0, all digits 0-7, length>1
             if (num.size() > 1 && num[0] == '0' && num.find('.') == std::string::npos &&
                 num.find_first_not_of("01234567") == std::string::npos) {
-                long long val = std::stoll(num, nullptr, 8);
+                long long val = parse_clamped(num, 8);
                 out += is_key ? json_quote(std::to_string(val)) + ":" : std::to_string(val);
             } else if (is_key) {
                 out += json_quote(num) + ":";

@@ -5,10 +5,9 @@
 //  - 'fragments' is a Value array here (no callables/generators); a
 //    string value raises ReExtractInfo exactly like Python (the
 //    --load-info-json re-extract case).
-//  - Live DASH: Python calls report_error but keeps going (it raises
-//    only via trouble/ignoreerrors); here report_error is the
-//    non-throwing hook and execution continues, matching the C++
-//    FileDownloader convention.
+//  - Live DASH (non-generator): report_error, then return false
+//    without downloading (Python returns False; the C++ report_error
+//    hook does not throw, so the explicit return is required).
 //  - The fragment-delegation call uses default=None (""), like Python.
 #pragma once
 #include <memory>

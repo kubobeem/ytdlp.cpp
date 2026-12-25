@@ -4,10 +4,16 @@
 #include "downloader_external.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <random>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "utils_misc.hpp"
 #include "utils_str.hpp"
@@ -33,6 +39,81 @@ std::string header_value_str(const Value& v) {
         return std::to_string(d);
     }
     return v.dump();
+}
+
+// CRLF injection guard: header names must be RFC 9110 tokens and
+// values must not contain CR/LF/NUL (a value like "x\r\nCookie: y"
+// would smuggle a second header into curl/wget/ffmpeg/... argv).
+// The offending value is never echoed (it may be a credential).
+bool valid_header_name(const std::string& n) {
+    if (n.empty()) return false;
+    for (unsigned char c : n) {
+        if (std::isalnum(c)) continue;
+        if (std::string("!#$%&'*+-.^_`|~").find((char)c) == std::string::npos) return false;
+    }
+    return true;
+}
+void check_header_value(const std::string& v) {
+    if (v.find_first_of("\r\n") != std::string::npos || v.find('\0') != std::string::npos)
+        throw DownloadError("Invalid http header value (CR/LF/NUL not allowed)");
+}
+std::string header_arg(const std::string& name, const Value& value,
+                       const std::string& sep = ": ") {
+    if (!valid_header_name(name)) throw DownloadError("Invalid http header name");
+    std::string v = header_value_str(value);
+    check_header_value(v);
+    return name + sep + v;
+}
+std::string header_arg_str(const std::string& name, const std::string& v,
+                           const std::string& sep = ": ") {
+    if (!valid_header_name(name)) throw DownloadError("Invalid http header name");
+    check_header_value(v);
+    return name + sep + v;
+}
+// Cookie fields embedded in ffmpeg's CRLF-joined -cookies string:
+// strip the separators/control chars instead of rejecting the jar.
+std::string strip_crlf(std::string v) {
+    v.erase(std::remove_if(v.begin(), v.end(),
+                           [](char c) { return c == '\r' || c == '\n' || c == '\0'; }),
+            v.end());
+    return v;
+}
+
+bool sensitive_header_name(std::string n) {
+    for (auto& c : n) c = (char)std::tolower((unsigned char)c);
+    return n == "cookie" || n == "authorization" || n == "proxy-authorization" ||
+           n == "x-api-key" || n == "api-key" || n == "x-auth-token";
+}
+// scheme://user:pass@host -> scheme://user:***@host (also key=URL form).
+std::string redact_url_password(std::string a) {
+    size_t scheme = a.find("://");
+    if (scheme == std::string::npos) return a;
+    size_t auth_begin = scheme + 3;
+    size_t auth_end = a.find_first_of("/?#", auth_begin);
+    size_t at = a.rfind('@', auth_end == std::string::npos ? a.size() : auth_end);
+    if (at == std::string::npos || at < auth_begin) return a;
+    size_t colon = a.find(':', auth_begin);
+    if (colon == std::string::npos || colon > at) return a;
+    return a.substr(0, colon + 1) + "***" + a.substr(at);
+}
+// One argv element, redacted for debug logging.  prev is argv[i-1].
+std::string redact_arg(const std::string& prev, const std::string& a) {
+    if (prev == "-cookies" || prev == "-headers") return "***";
+    if (prev == "--header" || prev == "-H") {
+        size_t colon = a.find(':');
+        if (colon != std::string::npos && sensitive_header_name(a.substr(0, colon)))
+            return a.substr(0, colon + 1) + " ***";
+        return a;
+    }
+    if (prev == "--proxy" || prev == "--all-proxy" || prev == "-U" || prev == "--user" ||
+        prev == "--proxy-user" || prev == "--execute")
+        return redact_url_password(a);
+    // httpie item form: Cookie:value / Authorization:value
+    size_t colon = a.find(':');
+    if (colon != std::string::npos && colon > 0 &&
+        sensitive_header_name(a.substr(0, colon)) && a.substr(colon, 3) != "://")
+        return a.substr(0, colon + 1) + "***";
+    return redact_url_password(a);
 }
 
 std::vector<std::string> split_char_local(const std::string& s, char c) {
@@ -66,18 +147,37 @@ std::string trim_local(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
-// tempfile.NamedTemporaryFile(suffix='.cookies', delete=False).
+// tempfile.NamedTemporaryFile(suffix='.cookies', delete=False), but
+// hardened: unpredictable name, O_EXCL (no symlink pre-planting) and
+// mode 0600 regardless of umask -- the file holds session cookies.
 std::string make_temp_cookies_file() {
     fs::path dir = fs::temp_directory_path();
+    std::random_device rd;
     for (int i = 0; i < 100; ++i) {
-        auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-        fs::path p = dir / ("ytdlp_cookies_" + std::to_string(now) + "_" + std::to_string(i) +
-                            ".cookies");
+        char suffix[33];
+        std::snprintf(suffix, sizeof suffix, "%016llx%016llx",
+                      (unsigned long long)(((uint64_t)rd() << 32) | rd()),
+                      (unsigned long long)(((uint64_t)rd() << 32) | rd()));
+        fs::path p = dir / ("ytdlp_cookies_" + std::string(suffix) + ".cookies");
+#ifndef _WIN32
+        int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            ::close(fd);
+            return p.string();
+        }
+        if (errno != EEXIST) break;
+#else
         std::error_code ec;
         if (!fs::exists(p, ec)) {
-            std::ofstream out(p, std::ios::binary);
-            if (out) return p.string();
+            std::ofstream out(p, std::ios::binary | std::ios::trunc);
+            if (out) {
+                out.close();
+                fs::permissions(p, fs::perms::owner_read | fs::perms::owner_write,
+                                fs::perm_options::replace, ec);
+                return p.string();
+            }
         }
+#endif
     }
     throw std::runtime_error("cannot create temporary cookies file");
 }
@@ -102,6 +202,15 @@ ExternalFD::ExternalFD(YdlHooks hooks, Value params, UrlOpener urlopen, ProcessR
       runner_(runner ? std::move(runner) : default_process_runner()),
       cookiejar_(std::move(cookiejar)),
       exe_name_(std::move(exe_name)) {}
+
+ExternalFD::~ExternalFD() {
+    // RAII: never leave a session-cookie temp file behind, even when
+    // make_cmd was called without real_download or an exception flew.
+    if (!cookies_tempfile_.empty()) {
+        std::error_code ec;
+        fs::remove(cookies_tempfile_, ec);
+    }
+}
 
 std::string ExternalFD::get_basename() const { return "external"; }
 
@@ -155,7 +264,16 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
     cookies_tempfile_.clear();
 
     auto start = std::chrono::steady_clock::now();
-    int retval = call_downloader(tmpfilename, info_dict);
+    int retval;
+    try {
+        retval = call_downloader(tmpfilename, info_dict);
+    } catch (...) {
+        if (!cookies_tempfile_.empty()) {
+            try_remove(cookies_tempfile_);
+            cookies_tempfile_.clear();
+        }
+        throw;
+    }
     if (!cookies_tempfile_.empty()) {
         try_remove(cookies_tempfile_);
         cookies_tempfile_.clear();
@@ -172,11 +290,18 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
         if (filename != "-") {
             std::error_code ec;
             auto fsize = fs::file_size(tmpfilename, ec);
-            if (!ec) {
-                try_rename(tmpfilename, filename);
-                status.set("downloaded_bytes", Value((double)fsize));
-                status.set("total_bytes", Value((double)fsize));
+            if (ec) {
+                report_error(get_basename() + " exited with code 0 but produced no file");
+                return false;
             }
+            try_rename(tmpfilename, filename);
+            // try_rename swallows failures (report only); verify.
+            if (tmpfilename != filename && fs::exists(tmpfilename, ec)) {
+                report_error("unable to rename downloaded file");
+                return false;
+            }
+            status.set("downloaded_bytes", Value((double)fsize));
+            status.set("total_bytes", Value((double)fsize));
         }
         hook_progress(status, info_dict);
         return true;
@@ -259,14 +384,32 @@ ProcessResult ExternalFD::call_process(const std::vector<std::string>& cmd,
 
 std::string ExternalFD::write_cookies() {
     if (!cookiejar_) return "";
-    if (!cookiejar_->filename()) {
+    if (!cookiejar_->filename() && cookies_tempfile_.empty()) {
         cookies_tempfile_ = make_temp_cookies_file();
         to_screen("[download] Writing temporary cookies file to \"" + cookies_tempfile_ + "\"");
     }
     // save(None) writes to the jar filename; save(temp) to the temp file.
+    // Reuse an existing temp file instead of leaking one per call.
     std::optional<std::string> target =
         cookies_tempfile_.empty() ? std::nullopt : std::optional<std::string>(cookies_tempfile_);
-    cookiejar_->save(target, true, true);
+    try {
+        cookiejar_->save(target, true, true);
+    } catch (...) {
+        if (!cookies_tempfile_.empty()) {
+            std::error_code ec;
+            fs::remove(cookies_tempfile_, ec);
+            cookies_tempfile_.clear();
+        }
+        throw;
+    }
+    if (!cookies_tempfile_.empty()) {
+        // save() truncates in place (mode preserved); re-assert 0600
+        // in case anything widened it between create and write.
+        std::error_code ec;
+        fs::permissions(cookies_tempfile_,
+                        fs::perms::owner_read | fs::perms::owner_write,
+                        fs::perm_options::replace, ec);
+    }
     if (cookiejar_->filename()) return *cookiejar_->filename();
     return cookies_tempfile_;
 }
@@ -315,7 +458,13 @@ std::vector<std::string> ExternalFD::configuration_args(
 }
 
 void ExternalFD::debug_cmd(const std::vector<std::string>& cmd) const {
-    write_debug("External downloader command line: " + args_to_str(cmd));
+    // Never log cookie / Authorization header values or proxy
+    // passwords, even in --verbose debug output.
+    std::vector<std::string> redacted;
+    redacted.reserve(cmd.size());
+    for (size_t i = 0; i < cmd.size(); ++i)
+        redacted.push_back(redact_arg(i ? cmd[i - 1] : "", cmd[i]));
+    write_debug("External downloader command line: " + args_to_str(redacted));
 }
 
 std::optional<std::string> ExternalFD::cookie_header(const std::string& url) const {
@@ -385,7 +534,7 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
-            cmd += {"--header", kv.first + ": " + header_value_str(kv.second)};
+            cmd += {"--header", header_arg(kv.first, kv.second)};
         }
     }
 
@@ -438,12 +587,12 @@ std::vector<std::string> AxelFD::make_cmd(const std::string& tmpfilename,
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
-            cmd += {"-H", kv.first + ": " + header_value_str(kv.second)};
+            cmd += {"-H", header_arg(kv.first, kv.second)};
         }
     }
     std::optional<std::string> ch = cookie_header(info_dict.get_string("url"));
     if (ch) {
-        cmd += {"-H", "Cookie: " + *ch, "--max-redirect=0"};
+        cmd += {"-H", header_arg_str("Cookie", *ch), "--max-redirect=0"};
     }
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
@@ -460,7 +609,7 @@ std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
-            cmd += {"--header", kv.first + ": " + header_value_str(kv.second)};
+            cmd += {"--header", header_arg(kv.first, kv.second)};
         }
     }
     auto limit = option("--limit-rate", "ratelimit");
@@ -503,7 +652,7 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
-            cmd += {"--header", kv.first + ": " + header_value_str(kv.second)};
+            cmd += {"--header", header_arg(kv.first, kv.second)};
         }
     }
     auto limit = option("--max-overall-download-limit", "ratelimit");
@@ -540,17 +689,19 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
 
 std::vector<std::string> HttpieFD::make_cmd(const std::string& tmpfilename,
                                             const Value& info_dict) {
-    std::vector<std::string> cmd = {"http", "--download", "--output", tmpfilename,
+    // '--' so a URL starting with '-' is never parsed as an option;
+    // header items after it stay positional for httpie.
+    std::vector<std::string> cmd = {exe(), "--download", "--output", tmpfilename, "--",
                                     info_dict.get_string("url")};
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
-            cmd.push_back(kv.first + ":" + header_value_str(kv.second));
+            cmd.push_back(header_arg(kv.first, kv.second, ":"));
         }
     }
     std::optional<std::string> ch = cookie_header(info_dict.get_string("url"));
     if (ch) {
-        cmd.push_back("Cookie:" + *ch);
+        cmd.push_back(header_arg_str("Cookie", *ch, ":"));
     }
     return cmd;
 }
@@ -685,8 +836,9 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             if (!cookies.empty()) {
                 std::string cookie_str;
                 for (const auto& c : cookies) {
-                    cookie_str += c.name + "=" + c.value.value_or("") + "; path=" + c.path +
-                                  "; domain=" + c.domain + ";\r\n";
+                    cookie_str += strip_crlf(c.name) + "=" + strip_crlf(c.value.value_or("")) +
+                                  "; path=" + strip_crlf(c.path) +
+                                  "; domain=" + strip_crlf(c.domain) + ";\r\n";
                 }
                 args += {"-cookies", cookie_str};
             }
@@ -696,7 +848,7 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         if (http_headers && http_headers->is_object() && is_http) {
             std::string headers_str;
             for (const auto& kv : http_headers->as_object()) {
-                headers_str += kv.first + ": " + header_value_str(kv.second) + "\r\n";
+                headers_str += header_arg(kv.first, kv.second) + "\r\n";
             }
             args += {"-headers", headers_str};
         }
@@ -868,23 +1020,40 @@ int FFmpegFD::call_downloader(const std::string& tmpfilename, const Value& info_
 // ---- free functions ----
 
 std::vector<std::string> list_external_downloaders() {
-    return {"aria2c", "axel", "curl", "ffmpeg", "httpie"};
+    return {"aria2c", "axel", "curl", "ffmpeg", "httpie", "wget"};
 }
 
 std::optional<std::string> get_external_downloader_name(const std::string& external_downloader) {
     fs::path p(external_downloader);
-    std::string bn = p.stem().string();
+    std::string bn = lower_str_local(p.stem().string());
     static const std::vector<std::pair<std::string, std::string>> kByName = {
         {"curl", "curl"}, {"axel", "axel"}, {"wget", "wget"},
         {"aria2c", "aria2c"}, {"httpie", "http"}, {"ffmpeg", "ffmpeg"},
     };
     for (const auto& kv : kByName) {
-        if (kv.first == bn) return kv.first;
+        if (kv.first == bn || kv.second == bn) return kv.first;
     }
+    // Token-boundary match only ("my-curl-thing", "curl-7.0"): a bare
+    // substring would mis-select e.g. "mycurlfoo" or "httpfoo" (http).
+    // Longest candidate first so "httpie-x" is not claimed by "http".
+    std::vector<std::pair<std::string, std::string>> candidates;
     for (const auto& kv : kByName) {
-        if (bn.find(kv.second) != std::string::npos) return kv.first;
+        candidates.emplace_back(kv.first, kv.first);
+        if (kv.second != kv.first) candidates.emplace_back(kv.second, kv.first);
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    auto is_alnum = [](char c) { return std::isalnum((unsigned char)c) != 0; };
+    for (const auto& cand : candidates) {
+        size_t pos = 0;
+        while ((pos = bn.find(cand.first, pos)) != std::string::npos) {
+            bool left_ok = pos == 0 || !is_alnum(bn[pos - 1]);
+            size_t after = pos + cand.first.size();
+            bool right_ok = after == bn.size() || !is_alnum(bn[after]);
+            if (left_ok && right_ok) return cand.second;
+            ++pos;
+        }
     }
     return std::nullopt;
 }
-
 }  // namespace ytdlp

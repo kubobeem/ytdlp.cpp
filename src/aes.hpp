@@ -5,8 +5,13 @@
 // 2026-12-06), quirks included (see aes.cpp). The *_bytes wrappers
 // (aes_cbc_*_bytes, aes_gcm_decrypt_and_verify_bytes) use OpenSSL EVP since
 // 2026-12-07 and match the port's observable behaviour, falling back to the
-// literal port for inputs EVP cannot express (odd key/IV sizes, empty GCM
+// literal port for inputs EVP cannot express (odd IV sizes, empty GCM
 // nonce). OpenSSL is also used as a cross-check in the tests (EVP CBC).
+// Security hardening (deliberate deviations from the Python quirks):
+// unpad_pkcs7 strictly validates padding, key_expansion only accepts
+// 16/24/32-byte keys, aes_ecb_decrypt rejects partial blocks, and the
+// GCM tag comparison is constant-time. Invalid inputs throw
+// std::invalid_argument.
 #pragma once
 #include <cstdint>
 #include <string>

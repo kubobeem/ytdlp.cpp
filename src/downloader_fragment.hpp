@@ -24,6 +24,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -66,6 +67,11 @@ struct FragCtx {
     long long frag_resume_len = 0;
     std::shared_ptr<HttpFD> dl;
     std::shared_ptr<OutputSink> dest_stream;
+    // Guards the shared dl/dest_stream above: FragCtx copies (the
+    // concurrent path) share both pointers AND this mutex, so worker
+    // threads cannot race inside HttpFD/OutputSink.  Never null in a
+    // default-constructed ctx; copies share the same mutex.
+    std::shared_ptr<std::mutex> io_mutex = std::make_shared<std::mutex>();
     long long complete_frags_downloaded_bytes = 0;
     double started = 0;
     double speed = 0;

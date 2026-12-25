@@ -148,9 +148,10 @@ int main() {
     {
         // Registry helpers.
         auto names = list_external_downloaders();
-        CHECK_EQ(names.size(), 5u);
+        CHECK_EQ(names.size(), 6u);
         CHECK_EQ(names[0], "aria2c");
         CHECK_EQ(names[4], "httpie");
+        CHECK_EQ(names[5], "wget");
         CHECK_EQ(get_external_downloader_name("curl").value_or(""), "curl");
         CHECK_EQ(get_external_downloader_name("/usr/bin/wget").value_or(""), "wget");
         CHECK_EQ(get_external_downloader_name("http").value_or(""), "httpie");
@@ -158,6 +159,14 @@ int main() {
         CHECK_EQ(get_external_downloader_name("ffmpeg").value_or(""), "ffmpeg");
         CHECK_EQ(get_external_downloader_name("my-curl-thing").value_or(""), "curl");
         CHECK(!get_external_downloader_name("unknown-tool"));
+        // No bare-substring mis-selection.
+        CHECK(!get_external_downloader_name("mycurlfoo"));
+        CHECK(!get_external_downloader_name("curlfoo"));
+        CHECK(!get_external_downloader_name("httpfoo"));
+        CHECK(!get_external_downloader_name("aria2"));
+        CHECK_EQ(get_external_downloader_name("httpie-x").value_or(""), "httpie");
+        CHECK_EQ(get_external_downloader_name("CURL").value_or(""), "curl");
+        CHECK_EQ(get_external_downloader_name("/usr/bin/http").value_or(""), "httpie");
     }
     {
         // CurlFD version probe.
@@ -308,6 +317,63 @@ int main() {
         CHECK(has_pair(cmd, "--output", "/tmp/out.mp4"));
         CHECK(has_arg(cmd, "X-A:1"));
         CHECK(has_arg(cmd, "Cookie:session=abc"));
+        // '--' guards the URL against option parsing.
+        CHECK(has_pair(cmd, "--", "https://example.com/v.mp4"));
+        auto cmd2 = fd.make_cmd("/tmp/out.mp4", base_info("-evil"));
+        CHECK(has_pair(cmd2, "--", "-evil"));
+    }
+    {
+        // CRLF injection in header name/value is rejected everywhere.
+        FakeRunner fake;
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("http_headers",
+                 Value::object({{"X-A", Value("1\r\nCookie: stolen")}}));
+        AxelFD axel(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK_THROWS(axel.make_cmd("/tmp/out.mp4", info));
+        HttpieFD httpie(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK_THROWS(httpie.make_cmd("/tmp/out.mp4", info));
+        WgetFD wget(YdlHooks(), Value::object({}), nullptr, fake.as_runner(),
+                    jar_with_cookie());
+        CHECK_THROWS(wget.make_cmd("/tmp/out.mp4", info));
+        Value bad_name = base_info("https://example.com/v.mp4");
+        bad_name.set("http_headers", Value::object({{"X Bad", Value("1")}}));
+        CHECK_THROWS(axel.make_cmd("/tmp/out.mp4", bad_name));
+    }
+    {
+        // Temporary cookies file: 0600, reused, removed on destruction.
+        std::string cookie_file;
+        {
+            FakeRunner fake;
+            WgetFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner(),
+                      jar_with_cookie());
+            auto cmd = fd.make_cmd("/tmp/out.mp4", base_info("https://example.com/v.mp4"));
+            for (size_t i = 0; i + 1 < cmd.size(); ++i)
+                if (cmd[i] == "--load-cookies") cookie_file = cmd[i + 1];
+            CHECK(!cookie_file.empty());
+            CHECK(fs::exists(cookie_file));
+            auto perms = fs::status(cookie_file).permissions();
+            CHECK((perms & (fs::perms::group_all | fs::perms::others_all)) == fs::perms::none);
+            CHECK((perms & fs::perms::owner_read) != fs::perms::none);
+            CHECK(read_file(cookie_file).find("session") != std::string::npos);
+            CHECK_EQ(fd.write_cookies(), cookie_file);  // no second leak
+        }
+        CHECK(!fs::exists(cookie_file));  // RAII cleanup
+    }
+    {
+        // Debug command line redacts cookie / Authorization values.
+        std::string dir = tmpdir("redact");
+        FakeRunner fake;
+        YdlHooks hooks;
+        std::string debug;
+        hooks.write_debug = [&](const std::string& m, bool) { debug += m + "\n"; };
+        AxelFD fd(hooks, Value::object({}), nullptr, fake.as_runner(), jar_with_cookie());
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("http_headers",
+                 Value::object({{"Authorization", Value("Bearer secret-token")}}));
+        CHECK(fd.real_download(dir + "/v.mp4", info));
+        CHECK(debug.find("secret-token") == std::string::npos);
+        CHECK(debug.find("session=abc") == std::string::npos);
+        CHECK(debug.find("***") != std::string::npos);
     }
     {
         // supports().

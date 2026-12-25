@@ -115,6 +115,16 @@ private:
     std::string base_package_path_;
 };
 
+// Zip safety limits (zip-bomb / traversal defence). Archives beyond
+// these, ZIP64 archives, and entries with unsafe paths (absolute,
+// drive-letter, or ".." components) are rejected/skipped; only the
+// central directory is read, never the whole archive.
+inline constexpr size_t kMaxZipArchiveSize = 64u << 20;    // .zip file itself
+inline constexpr size_t kMaxZipCentralDirSize = 16u << 20;
+inline constexpr size_t kMaxZipEntries = 10000;
+inline constexpr size_t kMaxZipEntryUncompressed = 64u << 20;
+inline constexpr size_t kMaxZipTotalUncompressed = 256u << 20;
+
 // dirs_in_zip(archive): parent dirs of every entry in the zip, as
 // POSIX-style paths (central directory only). Empty on missing file.
 std::set<std::string> dirs_in_zip(const std::string& archive);

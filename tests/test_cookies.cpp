@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <set>
+#include <type_traits>
 
 static bool starts_with_for_test(const std::string& s, const std::string& prefix) {
     return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
@@ -655,6 +656,34 @@ static void test_sqlite_extraction() {
         CHECK_THROWS(SqliteDb::open_file("/nonexistent-dir-xyz/db.sqlite"));
         CHECK_THROWS(SqliteDb::open_copy("/nonexistent-dir-xyz/db.sqlite",
                                          tmpdir.string()));
+        // PRAGMA table name is concatenated (cannot be bound): only
+        // plain identifiers are accepted, injection shapes throw and
+        // leave the table intact.
+        CHECK_THROWS(db->column_names("moz_cookies; DROP TABLE moz_cookies"));
+        CHECK_THROWS(db->column_names("moz_cookies)"));
+        CHECK_THROWS(db->column_names("moz cookies"));
+        CHECK_THROWS(db->column_names(""));
+        CHECK_THROWS(db->column_names("123abc"));
+        CHECK_THROWS(db->column_names(std::string(129, 'a')));
+        CHECK_THROWS(db->column_names("moz_cookies\""));
+        CHECK_EQ(db->column_names("moz_cookies").size(), 7u);
+        CHECK_EQ(db->column_names("nonexistent_table").size(), 0u);
+        CHECK_EQ(db->query("SELECT COUNT(*) FROM moz_cookies")[0][0].as_int(),
+                 std::optional<int64_t>(3));
+        // Embedded NUL in SQL must not silently truncate the statement.
+        CHECK_THROWS(db->query(std::string("SELECT 1") + '\0' + "; DROP TABLE moz_cookies"));
+        // Destructor is noexcept and safe to run during unwinding.
+        static_assert(std::is_nothrow_destructible<SqliteDb>::value,
+                      "SqliteDb destructor must not throw");
+        bool unwound = false;
+        try {
+            auto db2 = SqliteDb::open_copy(
+                (outdir / "ff_plain" / "cookies.sqlite").string(), tmpdir.string());
+            throw std::runtime_error("unwind");
+        } catch (const std::runtime_error&) {
+            unwound = true;
+        }
+        CHECK(unwound);
     }
 
     // --- browser dirs / cookie db discovery ---

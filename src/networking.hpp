@@ -549,6 +549,8 @@ private:
 // follow-up request for a 301/302/303/307/308, stripping Cookie and
 // Proxy-Authorization always, Authorization on cross-origin redirects,
 // and the body + Content-* headers when the method changes to GET/HEAD.
+// Relative Locations are resolved; non-http(s) targets throw HTTPError.
+// Proxies and extensions are preserved.
 Request urllib_redirect_request(const Request& req, int code,
                                 const std::vector<std::pair<std::string, std::string>>& resp_headers,
                                 const std::string& new_url);
@@ -556,7 +558,8 @@ Request urllib_redirect_request(const Request& req, int code,
 void update_request(Request& req, const std::optional<std::string>& url = std::nullopt,
                     const std::optional<std::vector<uint8_t>>& data = std::nullopt,
                     const HTTPHeaderDict* headers = nullptr,
-                    const std::map<std::string, std::vector<std::string>>& query = {});
+                    const std::map<std::string, std::vector<std::string>>& query = {},
+                    const RequestExtensions* extensions = nullptr);
 
 class RequestsRH : public RequestHandler {
 public:

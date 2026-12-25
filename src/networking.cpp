@@ -770,6 +770,8 @@ std::string get_redirect_method(const std::string& method, int status) {
 }
 
 SocksProxyOpts make_socks_proxy_opts(const std::string& socks_proxy) {
+    if (socks_proxy.find('\0') != std::string::npos)
+        throw std::invalid_argument("Invalid SOCKS proxy url: NUL byte");
     ParsedUrl parts = url_parse(socks_proxy);
     std::string scheme = parts.scheme;
     std::transform(scheme.begin(), scheme.end(), scheme.begin(),
@@ -793,7 +795,7 @@ SocksProxyOpts make_socks_proxy_opts(const std::string& socks_proxy) {
     // url_parse splits netloc; hostname/port/userinfo need re-splitting.
     std::string netloc = parts.netloc;
     std::string userinfo;
-    auto at = netloc.find('@');
+    auto at = netloc.rfind('@');  // userinfo ends at the last '@' 
     if (at != std::string::npos) {
         userinfo = netloc.substr(0, at);
         netloc = netloc.substr(at + 1);
@@ -813,25 +815,59 @@ SocksProxyOpts make_socks_proxy_opts(const std::string& socks_proxy) {
         }
         return out;
     };
-    if (!userinfo.empty()) {
+    if (at != std::string::npos) {
+        if (userinfo.empty() || colon == 0)
+            throw std::invalid_argument("Invalid SOCKS proxy url: empty username");
         opts.username = unquote(colon == std::string::npos ? userinfo : userinfo.substr(0, colon));
         if (colon != std::string::npos) opts.password = unquote(userinfo.substr(colon + 1));
+        // %00 in userinfo must not smuggle a NUL into credentials
+        // (downstream C APIs would truncate at it).
+        if (opts.username->find('\0') != std::string::npos ||
+            (opts.password && opts.password->find('\0') != std::string::npos))
+            throw std::invalid_argument("Invalid SOCKS proxy url: NUL in credentials");
     }
     // host[:port]; IPv6 literals are bracketed.
     std::string host = netloc;
     int port = 1080;
+    auto parse_port = [](const std::string& v) {
+        if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos)
+            throw std::invalid_argument("Invalid SOCKS proxy port: " + v);
+        long long n = 0;
+        for (char c : v) {
+            n = n * 10 + (c - '0');
+            if (n > 65535) throw std::invalid_argument("Invalid SOCKS proxy port: " + v);
+        }
+        if (n < 1) throw std::invalid_argument("Invalid SOCKS proxy port: " + v);
+        return (int)n;
+    };
     if (!netloc.empty() && netloc[0] == '[') {
         auto close = netloc.find(']');
-        host = netloc.substr(1, close == std::string::npos ? std::string::npos : close - 1);
-        if (close != std::string::npos && close + 1 < netloc.size() && netloc[close + 1] == ':')
-            port = std::stoi(netloc.substr(close + 2));
+        if (close == std::string::npos)
+            throw std::invalid_argument("Invalid SOCKS proxy url: unclosed '['");
+        host = netloc.substr(1, close - 1);
+        if (close + 1 < netloc.size()) {
+            if (netloc[close + 1] != ':')
+                throw std::invalid_argument("Invalid SOCKS proxy url: junk after ']'");
+            port = parse_port(netloc.substr(close + 2));
+        }
     } else {
         auto c = netloc.rfind(':');
         if (c != std::string::npos) {
             host = netloc.substr(0, c);
-            port = std::stoi(netloc.substr(c + 1));
+            port = parse_port(netloc.substr(c + 1));
         }
+        // Bare IPv6 / stray ':' must use brackets.
+        if (host.find(':') != std::string::npos)
+            throw std::invalid_argument("Invalid SOCKS proxy url: unbracketed ':' in host");
     }
+    if (host.empty())
+        throw std::invalid_argument("Invalid SOCKS proxy url: empty host");
+    for (unsigned char c : host) {
+        if (c <= 0x20 || c == 0x7f)
+            throw std::invalid_argument("Invalid SOCKS proxy url: control/space in host");
+    }
+    if (unquote(host).find('\0') != std::string::npos)
+        throw std::invalid_argument("Invalid SOCKS proxy url: NUL in host");
     opts.addr = host;
     opts.port = port;
     return opts;
@@ -895,10 +931,32 @@ Request urllib_redirect_request(const Request& req, int code,
                                 const std::string& new_url) {
     if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308)
         throw HTTPError(std::make_shared<Response>(std::vector<uint8_t>{}, req.url(), std::vector<std::pair<std::string, std::string>>{}, code));
+    // Resolve relative / protocol-relative Location against the
+    // request URL, then restrict redirects to http/https: a server
+    // must not bounce the client to file:/ftp:/data:/... (SSRF /
+    // local-file disclosure).  Control chars are rejected outright
+    // (scheme smuggling via "ht\ttps:" / leading whitespace).
+    for (unsigned char c : new_url) {
+        if (c < 0x20 || c == 0x7f)
+            throw HTTPError(std::make_shared<Response>(std::vector<uint8_t>{}, req.url(), std::vector<std::pair<std::string, std::string>>{}, code));
+    }
+    std::string resolved = new_url;
+    std::string scheme = url_parse(resolved).scheme;
+    if (scheme.empty()) {
+        auto joined = urljoin(req.url(), resolved);
+        if (!joined)
+            throw HTTPError(std::make_shared<Response>(std::vector<uint8_t>{}, req.url(), std::vector<std::pair<std::string, std::string>>{}, code));
+        resolved = *joined;
+        scheme = url_parse(resolved).scheme;
+    }
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    if (scheme != "http" && scheme != "https")
+        throw HTTPError(std::make_shared<Response>(std::vector<uint8_t>{}, req.url(), std::vector<std::pair<std::string, std::string>>{}, code));
     std::string new_method = get_redirect_method(req.method(), code);
     std::optional<std::vector<uint8_t>> new_data = req.data();
     std::vector<std::string> remove_headers = {"Cookie", "Proxy-Authorization"};
-    if (should_strip_sensitive_headers(req.url(), new_url))
+    if (should_strip_sensitive_headers(req.url(), resolved))
         remove_headers.push_back("Authorization");
     if (new_method != req.method()) {
         new_data = std::nullopt;
@@ -912,16 +970,19 @@ Request urllib_redirect_request(const Request& req, int code,
             if (HTTPHeaderDict::title_case(k) == r) drop = true;
         if (!drop) new_headers.set(k, v);
     }
-    Request out(new_url, new_data, new_headers, req.proxies(), {},
-                std::optional<std::string>(new_method));
+    // Extensions (cookiejar/timeout/impersonate/...) and proxies carry
+    // over the redirect; dropping them silently changed behaviour.
+    Request out(resolved, new_data, new_headers, req.proxies(), {},
+                std::optional<std::string>(new_method), req.extensions());
     return out;
 }
 
 void update_request(Request& req, const std::optional<std::string>& url,
                     const std::optional<std::vector<uint8_t>>& data,
                     const HTTPHeaderDict* headers,
-                    const std::map<std::string, std::vector<std::string>>& query) {
-    req.update(url, data, headers, query, nullptr);
+                    const std::map<std::string, std::vector<std::string>>& query,
+                    const RequestExtensions* extensions) {
+    req.update(url, data, headers, query, extensions);
 }
 
 // ---- RequestsRH ----

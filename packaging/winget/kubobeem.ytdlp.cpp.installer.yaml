@@ -8,7 +8,10 @@ NestedInstallerFiles:
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/kubobeem/ytdlp.cpp/releases/download/v0.1.1/ytdlp-cpp-v0.1.1-windows-x86_64.zip
-    # TODO: replace with the sha256 of the published release zip.
-    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    # sha256 of the published v0.1.1 zip (verified against the
+    # GitHub API asset digest and a fresh download). Bump
+    # PackageVersion/InstallerUrl/InstallerSha256 together after
+    # each release; see SHA256SUMS on the release page.
+    InstallerSha256: 83180D41397C7B31C346EDF48D9C207DC18701785D7F7C0A15E793B2D8D3299A
 ManifestType: installer
 ManifestVersion: 1.6.0

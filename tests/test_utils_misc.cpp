@@ -6,6 +6,7 @@
 #include "test_common.hpp"
 #include "utils_errors.hpp"
 #include "utils_misc.hpp"
+#include "utils_str.hpp"
 
 namespace fs = std::filesystem;
 
@@ -132,6 +133,106 @@ static void test_sanitize_path() {
     // Non-windows: force=false returns the input unchanged.
     CHECK_EQ(sanitize_path("abc/def"), "abc/def");
     CHECK_EQ(sanitize_path("abc/def", false, true), "abc\\def");
+}
+
+// Security: args_to_str must be safe to copy-paste into a shell.
+static void test_args_to_str_posix() {
+    CHECK_EQ(args_to_str_posix({"ffmpeg", "-i", "in.mp4"}), "ffmpeg -i in.mp4");
+    CHECK_EQ(args_to_str_posix({""}), "''");
+    CHECK_EQ(args_to_str_posix({"a b", "c"}), "'a b' c");
+    // Embedded single quote: '\'' idiom (close, escaped quote, reopen).
+    CHECK_EQ(args_to_str_posix({"it's"}), "'it'\\''s'");
+    CHECK_EQ(args_to_str_posix({"a'; rm -rf / #"}), "'a'\\''; rm -rf / #'");
+    CHECK_EQ(args_to_str_posix({"$HOME", "$(id)", "`id`"}), "'$HOME' '$(id)' '`id`'");
+    CHECK_EQ(args_to_str_posix({"a;b", "a&&b", "a|b"}), "'a;b' 'a&&b' 'a|b'");
+    CHECK_EQ(args_to_str_posix({"a\nb"}), "'a\nb'");
+    CHECK_EQ(args_to_str_posix({"a\"b", "a\\b"}), "'a\"b' 'a\\b'");
+    CHECK_EQ(args_to_str_posix({"*.mp4", "~root", "#x"}), "'*.mp4' '~root' '#x'");
+    CHECK_EQ(args_to_str_posix({"a>b", "a<b", "a(b)"}), "'a>b' 'a<b' 'a(b)'");
+#ifndef _WIN32
+    CHECK_EQ(args_to_str({"it's"}), args_to_str_posix({"it's"}));
+#endif
+}
+
+// Security: cmd.exe variant (double quotes, %, ^, ", !, controls).
+static void test_args_to_str_cmd() {
+    CHECK_EQ(args_to_str_cmd({"ffmpeg", "-i", "C:\\in.mp4"}), "ffmpeg -i C:\\in.mp4");
+    CHECK_EQ(args_to_str_cmd({""}), "\"\"");
+    CHECK_EQ(args_to_str_cmd({"a b"}), "\"a b\"");
+    CHECK_EQ(args_to_str_cmd({"a&b", "a|calc"}), "\"a&b\" \"a|calc\"");
+    CHECK_EQ(args_to_str_cmd({"%PATH%"}), "\"%%PATH%%\"");
+    CHECK_EQ(args_to_str_cmd({"a^b"}), "\"a^b\"");  // ^ is literal inside quotes
+    // Embedded " must not toggle cmd.exe's quote state and expose &.
+    CHECK_EQ(args_to_str_cmd({"a\" & calc & \""}), "\"a\"^\"\" & calc & \"^\"");
+    CHECK_EQ(args_to_str_cmd({"!PATH!"}), "^!\"PATH\"^!");
+    CHECK_EQ(args_to_str_cmd({"C:\\Program Files\\"}), "\"C:\\Program Files\\\\\"");
+    CHECK_EQ(args_to_str_cmd({"a\nb\rc\x1b" "d"}), "\"a?b?c?d\"");
+    CHECK_EQ(args_to_str_cmd({"a<b>c", "a;b,c", "(x)"}), "\"a<b>c\" \"a;b,c\" \"(x)\"");
+    CHECK_EQ(args_to_str_cmd({"it's"}), "\"it's\"");
+#ifdef _WIN32
+    CHECK_EQ(args_to_str({"a&b"}), args_to_str_cmd({"a&b"}));
+#endif
+}
+
+// Security: an untrusted filename component cannot traverse or name a
+// Windows device; control characters are dropped.
+static void test_sanitize_filename_hardening() {
+    CHECK_EQ(sanitize_filename(".."), "_");
+    CHECK_EQ(sanitize_filename("."), "_");
+    CHECK_EQ(sanitize_filename("..."), "_");
+    CHECK_EQ(sanitize_filename(". ."), "_");
+    CHECK_EQ(sanitize_filename(".. .."), "_");
+    CHECK_EQ(sanitize_filename("..", true), "_");
+    CHECK_EQ(sanitize_filename("..", false, true), "_");
+    CHECK_EQ(sanitize_filename("../evil"), "..\xe2\xa7\xb8" "evil");   // '/' -> U+29F8
+    CHECK_EQ(sanitize_filename("..\\evil"), "..\xe2\xa7\xb9" "evil");  // '\\' -> U+29F9
+    CHECK_EQ(sanitize_filename("CON"), "CON_");
+    CHECK_EQ(sanitize_filename("con.txt"), "con_.txt");
+    CHECK_EQ(sanitize_filename("PRN"), "PRN_");
+    CHECK_EQ(sanitize_filename("AUX.mp3"), "AUX_.mp3");
+    CHECK_EQ(sanitize_filename("NUL"), "NUL_");
+    CHECK_EQ(sanitize_filename("COM1"), "COM1_");
+    CHECK_EQ(sanitize_filename("COM9.txt"), "COM9_.txt");
+    CHECK_EQ(sanitize_filename("LPT1"), "LPT1_");
+    CHECK_EQ(sanitize_filename("lpt9.txt"), "lpt9_.txt");
+    CHECK_EQ(sanitize_filename("CON .txt"), "CON_ .txt");
+    CHECK_EQ(sanitize_filename("CON.txt", true), "CON_.txt");
+    CHECK_EQ(sanitize_filename("console"), "console");
+    CHECK_EQ(sanitize_filename("COM10"), "COM10");
+    CHECK_EQ(sanitize_filename("contact.txt"), "contact.txt");
+    CHECK_EQ(sanitize_filename("a\x01" "b\x1f" "c\x7f" "d"), "abcd");
+    CHECK_EQ(sanitize_filename(std::string("a\0b", 3)), "ab");
+    CHECK_EQ(sanitize_filename("a\tb"), "ab");
+    CHECK_EQ(sanitize_filename("a\rb"), "ab");
+    CHECK_EQ(sanitize_filename("a\nb"), "a b");
+}
+
+// Security: sanitize_path components (reserved names, controls), ".."
+// clamped at an absolute root, device namespace broken up. A relative
+// leading ".." / absolute root of a user-specified path is preserved
+// (yt-dlp compatibility, see test_sanitize_path).
+static void test_sanitize_path_hardening() {
+    auto sp = [](const std::string& s) { return sanitize_path(s, false, true); };
+    CHECK_EQ(sp("CON"), "CON#");
+    CHECK_EQ(sp("dir/CON.txt"), "dir\\CON#.txt");
+    CHECK_EQ(sp("com1"), "com1#");
+    CHECK_EQ(sp("lpt9.txt"), "lpt9#.txt");
+    CHECK_EQ(sp("console.txt"), "console.txt");
+    CHECK_EQ(sp("C:CON"), "C:CON#");
+    CHECK_EQ(sp("a\x01" "b/c\x7f" "d"), "a#b\\c#d");
+    CHECK_EQ(sp("a\tb"), "a#b");
+    CHECK_EQ(sanitize_path("a\x01" "b"), "a#b");  // even on the pass-through path
+    CHECK_EQ(sp("C:\\..\\..\\evil"), "C:\\evil");
+    CHECK_EQ(sp("\\..\\evil"), "\\evil");
+    CHECK_EQ(sp("\\\\server\\share\\..\\..\\evil"), "\\\\server\\share\\evil");
+    CHECK_EQ(sanitize_path("/../../etc/passwd", true), "/etc/passwd");
+    CHECK_EQ(sanitize_path("/a/../../b", true), "/b");
+    CHECK_EQ(sanitize_path("../abc", true), "../abc");
+    CHECK_EQ(sanitize_path("a/../../b", true), "../b");
+    CHECK_EQ(sp("\\\\.\\CON"), "\\\\#\\CON#");
+    CHECK_EQ(sp("\\\\.\\PhysicalDrive0"), "\\\\#\\PhysicalDrive0");
+    CHECK_EQ(sp("\\\\?\\C:\\CON.txt"), "\\\\?\\C:\\CON#.txt");
+    CHECK_EQ(sp(".."), "..");
 }
 
 static void test_expand_path() {
@@ -645,6 +746,10 @@ int main() {
     test_sanitize_filename_restricted();
     test_sanitize_ids();
     test_sanitize_path();
+    test_args_to_str_posix();
+    test_args_to_str_cmd();
+    test_sanitize_filename_hardening();
+    test_sanitize_path_hardening();
     test_expand_path();
     test_extensions();
     test_ordered_merge();

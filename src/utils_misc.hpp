@@ -21,9 +21,17 @@
 namespace ytdlp {
 
 // is_id: nullopt == NO_DEFAULT (yt-dlp's new rules), true/false as given.
+// Hardened beyond yt-dlp: a result of only dots/spaces (".", "..", ...)
+// becomes "_" and Windows reserved device names (CON, CON.txt, COM1,
+// ...) get a '_' after the stem, so an untrusted component cannot
+// traverse directories or name a device. Control chars are dropped.
 std::string sanitize_filename(const std::string& s, bool restricted = false,
                               std::optional<bool> is_id = std::nullopt);
 // windows=true reproduces the win32 branch (tested with mocked platform).
+// A user-specified whole path keeps its root / leading ".." (yt-dlp
+// compatibility), but ".." cannot climb above an absolute root,
+// control characters and reserved device components are neutralized,
+// and the \\.\ device namespace is broken up.
 std::string sanitize_path(const std::string& s, bool force = false, bool windows = false);
 
 std::string prepend_extension(const std::string& filename, const std::string& ext,

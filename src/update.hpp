@@ -18,10 +18,14 @@
 //    branch, for callers that need it.
 //  - system_identifier() mirrors the Python shape but reports the C++
 //    runtime ("C++17 (native ...)") instead of a Python version.
-//  - update(): the Windows atexit deletion of the .old file (ping +
-//    del) is not implemented; on win_* variants the .old file is left
-//    in place. restart() uses std::system() with a shell-quoted argv
-//    (Python uses Popen with an argv list).
+//  - update(): instead of Python's Windows atexit deletion of the
+//    .old file (ping + del), removal is attempted immediately and,
+//    if the running exe is locked, the stale .old is cleaned up at
+//    the start of the next update(); if fname is missing but
+//    fname.old exists (crashed/failed previous update), it is
+//    restored first (rollback recovery). restart() and
+//    current_git_head() exec argv directly via process_runner
+//    (no std::system/popen, no shell).
 //  - Python's update()/query_update() return None on failure paths;
 //    here they return false / std::nullopt.
 //  - _process_update_spec(): a malformed lock line (too few fields)
@@ -201,8 +205,8 @@ public:
     // detect_variant() / _get_variant_and_executable_path()
     std::string detect_variant() const;
     std::pair<std::string, std::string> variant_and_executable_path() const;
-    // current_git_head(): popen 'git rev-parse --short HEAD' in the
-    // executable's directory, only when variant == 'source'.
+    // current_git_head(): 'git -C <exe dir> rev-parse --short HEAD'
+    // via direct exec, only when variant == 'source'.
     std::optional<std::string> current_git_head() const;
 
     std::optional<std::string> is_non_updateable() const;
@@ -235,7 +239,8 @@ public:
     // update(info): nullopt means "no update" -> false.
     bool update();
     bool update(const std::optional<UpdateInfo>& update_info);
-    // restart(): runs cmd() via std::system(), returns the returncode.
+    // restart(): execs cmd() directly (no shell), returns the
+    // returncode (-signal when killed by one, -1 when not started).
     // Throws std::runtime_error when the command is unknown. When
     // blocked (unofficial repo / unverified build), reports the error
     // and returns ydl._download_retcode instead.

@@ -267,8 +267,10 @@ struct Env {
     std::optional<std::string> get(const std::string& name) const;
     // os.getenv(name) or fallback (empty string counts as unset, like `or`)
     std::string get_or(const std::string& name, const std::string& dflt) const;
-    std::string home_dir() const;  // $HOME, else passwd entry
-    std::string expanduser(const std::string& path) const;  // '~' only
+    // $HOME (wins even when empty), else USERPROFILE, else
+    // HOMEDRIVE+HOMEPATH, else passwd entry (POSIX), else APPDATA.
+    std::string home_dir() const;
+    std::string expanduser(const std::string& path) const;  // '~', '~/', '~\'; not '~user'
     std::string expandvars(const std::string& s) const;     // $VAR / ${VAR}
     std::string expand_path(const std::string& s) const;    // expandvars+user
 };
@@ -406,7 +408,8 @@ public:
         return read_file_(path);
     }
     // Default read_file: open, strip UTF-8 BOM, shlex.split(comments=True).
-    // Throws std::invalid_argument('Unable to parse "path": ...') on error.
+    // Files over 1 MiB are rejected. Throws
+    // std::invalid_argument('Unable to parse "path": ...') on error.
     static std::optional<std::vector<std::string>> read_file_default(
         const std::string& path);
 

@@ -1,6 +1,8 @@
 // Port of yt_dlp/update.py. See update.hpp for the deliberate differences.
 #include "update.hpp"
 
+#include "process_runner.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -18,6 +20,7 @@
 #include <openssl/evp.h>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <limits.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -717,21 +720,12 @@ std::optional<std::string> Updater::current_git_head() const {
     size_t slash = dir.rfind('/');
     std::string cwd = (slash == std::string::npos) ? "." : dir.substr(0, slash);
     if (cwd.empty()) cwd = "/";
-    std::string quoted = "'";
-    for (char c : cwd) {
-        if (c == '\'') quoted += "'\"'\"'";
-        else quoted += c;
-    }
-    quoted += "'";
-    std::string cmdline = "cd " + quoted + " && git rev-parse --short HEAD 2>/dev/null";
-    FILE* pipe = ::popen(cmdline.c_str(), "r");
-    if (!pipe) return std::nullopt;
-    char buf[128];
-    std::string out;
-    size_t n;
-    while ((n = std::fread(buf, 1, sizeof(buf), pipe)) > 0) out.append(buf, n);
-    ::pclose(pipe);
-    std::string head = trim_copy(out);
+    // Direct exec, no shell: the directory (which may contain shell
+    // metacharacters) is a single argv entry via git -C, never
+    // interpolated into a command line (previously popen + quoting).
+    ProcessResult r = run_process({"git", "-C", cwd, "rev-parse", "--short", "HEAD"});
+    if (r.returncode != 0) return std::nullopt;
+    std::string head = trim_copy(r.stdout_text);
     if (head.empty()) return std::nullopt;
     for (char c : head) {
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return std::nullopt;
@@ -1068,9 +1062,21 @@ bool Updater::update(const std::optional<UpdateInfo>& update_info) {
         return false;
     }
 
-    std::string fname;
+    std::string fname = filename();
+    {
+        // Rollback recovery: a previous update that died between
+        // "rename fname -> fname.old" and "rename fname.new -> fname"
+        // (or whose rollback rename failed) leaves no fname but a
+        // good fname.old. Restore it instead of deleting it below
+        // and bricking the install. (On Windows this also covers a
+        // .old left behind because the running exe was locked.)
+        std::error_code rec_ec;
+        std::string old_candidate = fname + ".old";
+        if (!fs::exists(fname, rec_ec) && fs::exists(old_candidate, rec_ec)) {
+            fs::rename(old_candidate, fname, rec_ec);
+        }
+    }
     try {
-        fname = filename();
         if (ydl_.to_screen) ydl_.to_screen("Current Build Hash: " + sha256_file(fname));
     } catch (const std::exception&) {
         // Python raises here (FileNotFoundError); report as a permission
@@ -1096,12 +1102,15 @@ bool Updater::update(const std::optional<UpdateInfo>& update_info) {
     }
 
     std::error_code ec;
+    // Stale .old cleanup: fname exists and hashed OK above, so .old
+    // can only be a leftover from a previous successful update
+    // (notably Windows, where the running exe's .old cannot be
+    // deleted until it exits; by the next update it can). Best
+    // effort here; removal is retried, fatally, just before the
+    // rename that needs the name free.
     if (!old_filename.empty() && fs::exists(old_filename, ec)) {
-        fs::remove(old_filename, ec);
-        if (ec) {
-            report_error("Unable to remove the old version");
-            return false;
-        }
+        std::error_code rm_ec;
+        fs::remove(old_filename, rm_ec);
     }
 
     std::vector<uint8_t> newcontent;
@@ -1127,63 +1136,115 @@ bool Updater::update(const std::optional<UpdateInfo>& update_info) {
         return false;
     }
 
+    // Write the new binary. fname.new is a predictable path in the
+    // exe directory: unlink any stale/symlinked entry first, then
+    // create with O_EXCL|O_NOFOLLOW so a planted symlink cannot
+    // redirect the write. (zip variant replaces in place; fname is
+    // already realpath-resolved.) Partial writes are cleaned up.
+    auto remove_new = [&]() {
+        if (new_filename != fname) {
+            std::error_code rm_ec;
+            fs::remove(new_filename, rm_ec);
+        }
+    };
+#ifndef _WIN32
+    if (new_filename != fname) {
+        std::error_code rm_ec;
+        fs::remove(new_filename, rm_ec);  // stale .new or planted symlink
+        int fd = ::open(new_filename.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) return report_permission_error(new_filename);
+        size_t off = 0;
+        bool ok = true;
+        while (off < newcontent.size()) {
+            ssize_t k = ::write(fd, newcontent.data() + off, newcontent.size() - off);
+            if (k > 0) {
+                off += static_cast<size_t>(k);
+            } else if (k < 0 && errno == EINTR) {
+                continue;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && ::fsync(fd) != 0) ok = false;  // durable before rename
+        if (::close(fd) != 0) ok = false;
+        if (!ok) {
+            remove_new();
+            return report_permission_error(new_filename);
+        }
+    } else
+#endif
     {
+        std::error_code rm_ec;
+        if (new_filename != fname) fs::remove(new_filename, rm_ec);
         std::ofstream out(new_filename, std::ios::binary | std::ios::trunc);
         if (!out) return report_permission_error(new_filename);
         out.write(reinterpret_cast<const char*>(newcontent.data()),
                   static_cast<std::streamsize>(newcontent.size()));
         out.flush();
-        if (!out) return report_permission_error(new_filename);
+        if (!out) {
+            out.close();
+            remove_new();
+            return report_permission_error(new_filename);
+        }
     }
 
-    unsigned long mask = 0755;
+    [[maybe_unused]] unsigned long mask = 0755;
     if (!old_filename.empty()) {
 #ifndef _WIN32
         struct stat st {};
         if (::stat(fname.c_str(), &st) == 0) mask = static_cast<unsigned long>(st.st_mode);
-        fs::rename(fname, old_filename, ec);
-        if (ec) {
-            report_error("Unable to move current version");
-            return false;
-        }
-        fs::rename(new_filename, fname, ec);
-        if (ec) {
-            report_error("Unable to overwrite current version");
-            std::error_code ec2;
-            fs::rename(old_filename, fname, ec2);
-            return false;
-        }
-#else
-        fs::rename(fname, old_filename, ec);
-        if (ec) {
-            report_error("Unable to move current version");
-            return false;
-        }
-        fs::rename(new_filename, fname, ec);
-        if (ec) {
-            report_error("Unable to overwrite current version");
-            std::error_code ec2;
-            fs::rename(old_filename, fname, ec2);
+        // Set the mode on .new BEFORE it becomes fname, so the
+        // installed binary never sits non-executable and a chmod
+        // failure leaves the old version fully intact.
+        if (::chmod(new_filename.c_str(), static_cast<mode_t>(mask)) != 0) {
+            report_error("Unable to set permissions. Run: sudo chmod a+rx " +
+                         shell_quote_argv({fname}));
+            remove_new();
             return false;
         }
 #endif
+        // The .old name must be free (Windows rename will not
+        // replace an existing destination).
+        if (fs::exists(old_filename, ec)) {
+            fs::remove(old_filename, ec);
+            if (ec) {
+                report_error("Unable to remove the old version");
+                remove_new();
+                return false;
+            }
+        }
+        fs::rename(fname, old_filename, ec);
+        if (ec) {
+            report_error("Unable to move current version");
+            remove_new();
+            return false;
+        }
+        fs::rename(new_filename, fname, ec);
+        if (ec) {
+            report_error("Unable to overwrite current version");
+            // Roll back: restore the previous binary.
+            std::error_code ec2;
+            fs::rename(old_filename, fname, ec2);
+            remove_new();
+            return false;
+        }
     }
 
     std::string variant = detect_variant();
-    if (variant.rfind("win", 0) == 0) {
-        // Python registers an atexit Popen (ping + del) to remove the
-        // .old file after exit. Not implemented in C++; the .old file
-        // is left in place (see update.hpp).
-    } else if (!old_filename.empty()) {
-        fs::remove(old_filename, ec);
-        if (ec) report_error("Unable to remove the old version");
-#ifndef _WIN32
-        if (::chmod(fname.c_str(), static_cast<mode_t>(mask)) != 0) {
-            report_error("Unable to set permissions. Run: sudo chmod a+rx " +
-                         shell_quote_argv({fname}));
-            return false;
+    if (!old_filename.empty()) {
+        // Remove .old now that the new binary is in place. On
+        // Windows this fails while the old exe is still running
+        // (locked); that is not fatal -- the stale .old is cleaned
+        // up at the start of the next update() (see above), which
+        // replaces Python's atexit ping+del helper.
+        std::error_code rm_ec;
+        fs::remove(old_filename, rm_ec);
+        if (rm_ec && variant.rfind("win", 0) != 0 && ydl_.report_warning) {
+            ydl_.report_warning("Unable to remove the old version (" + old_filename +
+                                "); it will be cleaned up on the next update");
         }
-#endif
     }
 
     if (ydl_.to_screen) ydl_.to_screen("Updated yt-dlp to " + update_label);
@@ -1199,13 +1260,16 @@ int Updater::restart() {
         throw std::runtime_error("Unable to determine argv");
     }
     if (ydl_.write_debug) ydl_.write_debug("Restarting: " + shell_quote_argv(config_.argv));
-    int rc = std::system(shell_quote_argv(config_.argv).c_str());
-    if (rc == -1) return -1;
-#ifndef _WIN32
-    if (WIFEXITED(rc)) return WEXITSTATUS(rc);
-    if (WIFSIGNALED(rc)) return -WTERMSIG(rc);
-#endif
-    return rc;
+    // Direct exec of the argv list (Python: Popen(argv)), never a
+    // shell: argv entries containing spaces/metacharacters stay
+    // single arguments. shell_quote_argv above is display-only.
+    ProcessOptions opts;
+    opts.capture_stdout = false;
+    opts.capture_stderr = false;
+    opts.inherit_stdin = true;
+    ProcessResult r = run_process(config_.argv, opts);
+    if (r.term_signal != 0) return -r.term_signal;  // Python: -signal
+    return r.returncode;  // exit code, or -1 when it could not start
 }
 
 void Updater::block_restart(const std::string& msg) {

@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
 #include <random>
 #include <stdexcept>
 #include <sys/stat.h>
@@ -27,24 +29,24 @@ struct SucceedDownload {};
 
 // int_or_none on a header string (Python: int_or_none(str)).
 std::optional<long long> parse_ll_opt(const std::string& s) {
-    try {
-        size_t used = 0;
-        long long v = std::stoll(s, &used);
-        if (used != s.size()) return std::nullopt;
-        return v;
-    } catch (...) {
-        return std::nullopt;
+    // Strict unsigned decimal (surrounding OWS tolerated): a negative,
+    // signed, junk-suffixed or overflowing Content-Length is invalid,
+    // not a stoll exception / negative size downstream.
+    size_t a = s.find_first_not_of(" \t");
+    if (a == std::string::npos) return std::nullopt;
+    size_t b = s.find_last_not_of(" \t");
+    long long v = 0;
+    for (size_t i = a; i <= b; ++i) {
+        if (s[i] < '0' || s[i] > '9') return std::nullopt;
+        int digit = s[i] - '0';
+        if (v > (LLONG_MAX - digit) / 10) return std::nullopt;
+        v = v * 10 + digit;
     }
+    return v;
 }
 std::optional<long long> parse_ll_opt(const std::optional<std::string>& s) {
     if (!s) return std::nullopt;
     return parse_ll_opt(*s);
-}
-
-// Python `a or b` for optionals (0 / None are falsy).
-std::optional<long long> or_else(std::optional<long long> a, std::optional<long long> b) {
-    if (a && *a != 0) return a;
-    return b;
 }
 
 double now_seconds() {
@@ -116,7 +118,13 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
 
     std::optional<long long> range_start;
     if (ctx.resume_len > 0) {
-        range_start = ctx.resume_len + (req_start ? *req_start : 0);
+        long long add = req_start ? *req_start : 0;
+        if (add < 0 || ctx.resume_len > LLONG_MAX - add) {
+            ctx.resume_len = 0;
+            ctx.open_mode = "wb";
+            throw RetryDownload{"Conflicting range. (resume offset overflow)"};
+        }
+        range_start = ctx.resume_len + add;
         if (ctx.is_resume) report_resuming_byte(ctx.resume_len);
         ctx.open_mode = "ab";
     } else if (req_start) {
@@ -129,7 +137,10 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
     std::optional<long long> range_end;
     if (ctx.chunk_size) {
         // range_start is always set when chunk_size is set (see above).
-        long long chunk_aware_end = *range_start + ctx.chunk_size - 1;
+        long long chunk_aware_end =
+            *range_start > LLONG_MAX - (ctx.chunk_size - 1)
+                ? LLONG_MAX
+                : *range_start + ctx.chunk_size - 1;
         range_end = req_end ? std::min(chunk_aware_end, *req_end) : chunk_aware_end;
     } else if (req_end) {
         range_end = req_end;
@@ -144,7 +155,8 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
     }
     // try_call(lambda: range_end >= ctx.content_len): skipped on the
     // first call (content_len unknown), like Python's AttributeError.
-    if (range_end && ctx.content_len && *range_end >= *ctx.content_len) {
+    if (range_end && ctx.content_len && *ctx.content_len > 0 &&
+        *range_end >= *ctx.content_len) {
         range_end = *ctx.content_len - 1;
     }
 
@@ -161,15 +173,25 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
             std::optional<long long> cr_start = std::get<0>(cr);
             std::optional<long long> cr_end = std::get<1>(cr);
             std::optional<long long> content_len = std::get<2>(cr);
-            if (range_start == cr_start &&
+            bool cr_sane = cr_start && cr_end && *cr_end >= *cr_start &&
+                           (!content_len || *content_len > *cr_end);
+            if (cr_sane && range_start == cr_start &&
                 (!ctx.chunk_size || cr_end == range_end ||
-                 (content_len && range_end && *content_len < *range_end))) {
+                 // File ends inside the chunk: total == range_end is
+                 // the boundary (cr_end == total-1 < range_end).
+                 (content_len && range_end && *content_len <= *range_end))) {
                 ctx.content_len = content_len;
                 if ((content_len && *content_len != 0) || (req_end && *req_end != 0)) {
-                    auto a = or_else(content_len, req_end);
-                    auto b = or_else(req_end, content_len);
-                    // Both are non-null here (guarded by the `if`).
-                    ctx.data_len = std::min(*a, *b) - (req_start ? *req_start : 0);
+                    // Inclusive req_end: bytes are [req_start, end_excl).
+                    long long end_excl;
+                    if (content_len && req_end)
+                        end_excl = std::min(*content_len, *req_end == LLONG_MAX
+                                                               ? LLONG_MAX
+                                                               : *req_end + 1);
+                    else
+                        end_excl = content_len ? *content_len : *req_end + 1;
+                    ctx.data_len = end_excl - (req_start ? *req_start : 0);
+                    if (ctx.data_len && *ctx.data_len < 0) ctx.data_len = std::nullopt;
                 }
                 return;
             }
@@ -182,13 +204,26 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
     } catch (const HTTPError& err) {
         if (err.status == 416) {
             try {
-                ctx.data = urlopen_request(Request(url, request_data, headers));
-                auto content_length = ctx.data->get_header("Content-Length");
-                if (!content_length) throw std::runtime_error("missing Content-Length header");
-                long long cl = std::stoll(*content_length);
-                if (ctx.resume_len - 100 < cl && cl < ctx.resume_len + 100) {
+                // Preserve proxies/extensions on the retry (only the
+                // Range header is dropped, via the original headers).
+                ctx.data = urlopen_request(Request(url, request_data, headers,
+                                                   request.proxies(), {}, std::nullopt,
+                                                   extensions));
+                auto cl_opt = parse_ll_opt(ctx.data->get_header("Content-Length"));
+                if (cl_opt && ctx.resume_len - 100 < *cl_opt &&
+                    *cl_opt < ctx.resume_len + 100) {
                     hooks_.report_file_already_downloaded(ctx.filename);
                     try_rename(ctx.tmpfilename, ctx.filename);
+                    // try_rename swallows failures (report only), so
+                    // verify the postcondition before claiming success.
+                    {
+                        std::error_code ec;
+                        if (ctx.tmpfilename != ctx.filename &&
+                            std::filesystem::exists(ctx.tmpfilename, ec)) {
+                            report_error("unable to rename downloaded file");
+                            throw DownloadError("unable to rename downloaded file");
+                        }
+                    }
                     Value status = Value::object({
                         {"filename", Value(ctx.filename)},
                         {"status", Value("finished")},
@@ -230,7 +265,8 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
     if (data_len) *data_len += ctx.resume_len;
 
     if (data_len) {
-        long long total = *data_len + ctx.resume_len;
+        // data_len already includes resume_len (added above).
+        long long total = *data_len;
         auto min_filesize = param_opt_number("min_filesize");
         auto max_filesize = param_opt_number("max_filesize");
         if (min_filesize && total < (long long)*min_filesize) {
@@ -364,6 +400,17 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
     }
 
     try_rename(ctx.tmpfilename, ctx.filename);
+    if (ctx.tmpfilename != "-" && ctx.tmpfilename != ctx.filename) {
+        // try_rename swallows failures (report only): a leftover
+        // .part means the rename did not happen -- do not report
+        // "finished" for a file that is not at its destination.
+        std::error_code ec;
+        if (std::filesystem::exists(ctx.tmpfilename, ec)) {
+            hooks_.to_stderr("\n");
+            report_error("unable to rename downloaded file");
+            return false;
+        }
+    }
 
     if (param_bool("updatetime", false)) {
         // try_utime returns the filetime; Python stores it in info_dict

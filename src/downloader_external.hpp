@@ -49,6 +49,8 @@ public:
                UrlOpener urlopen = nullptr, ProcessRunner runner = default_process_runner(),
                std::shared_ptr<YoutubeDLCookieJar> cookiejar = nullptr,
                std::string exe_name = "");
+    // Removes the temporary cookies file (0600, O_EXCL) if one was made.
+    ~ExternalFD() override;
 
     // Python: cls.__name__[:-2].lower() ('curl', 'axel', 'wget',
     // 'aria2c', 'http', 'ffmpeg', 'external').
@@ -232,8 +234,9 @@ public:
 // _BY_NAME / list_external_downloaders / get_external_downloader.
 std::vector<std::string> list_external_downloaders();
 // Name -> basename ('curl', 'axel', 'wget', 'aria2c', 'httpie',
-// 'ffmpeg'), or nullopt when unsupported.  Matches Python's
-// get_external_downloader (by basename, then by EXE_NAME substring).
+// 'ffmpeg'), or nullopt when unsupported.  Exact basename/EXE_NAME,
+// else a token-boundary match ("my-curl-thing"); bare substrings
+// ("mycurlfoo") do not match, unlike Python's substring fallback.
 std::optional<std::string> get_external_downloader_name(const std::string& external_downloader);
 
 }  // namespace ytdlp

@@ -2,12 +2,17 @@
 // deliberate differences from Python.
 #include "cache.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -107,7 +112,15 @@ std::vector<long long> version_tuple_strict(const std::string& v) {
                 throw std::invalid_argument("invalid version part: '" + part + "'");
             }
         }
-        out.push_back(std::stoll(t));
+        try {
+            out.push_back(std::stoll(t));
+        } catch (const std::out_of_range&) {
+            // A version component with too many digits (corrupt cache
+            // file / bogus min_ver) must take load()'s warning path,
+            // which only catches invalid_argument; stoll's
+            // out_of_range would otherwise escape load().
+            throw std::invalid_argument("version part out of range: '" + part + "'");
+        }
         if (end == std::string::npos) break;
         start = end + 1;
     }
@@ -206,7 +219,11 @@ std::string parse_json_string(const std::string& s, size_t& i) {
     throw std::invalid_argument("unterminated JSON string");
 }
 
-void skip_json_value(const std::string& s, size_t& i);
+// Recursion cap for skip_json_value: a corrupt/hostile cache file of
+// deeply nested '[' / '{' must not overflow the stack. 128 levels is
+// far beyond any real cache payload.
+constexpr int kMaxJsonDepth = 128;
+void skip_json_value(const std::string& s, size_t& i, int depth = 0);
 
 void skip_json_number(const std::string& s, size_t& i) {
     size_t start = i;
@@ -237,7 +254,8 @@ void skip_json_number(const std::string& s, size_t& i) {
     (void)start;
 }
 
-void skip_json_value(const std::string& s, size_t& i) {
+void skip_json_value(const std::string& s, size_t& i, int depth) {
+    if (depth > kMaxJsonDepth) throw std::invalid_argument("JSON nesting too deep");
     skip_ws(s, i);
     if (i >= s.size()) throw std::invalid_argument("unexpected end of JSON");
     char c = s[i];
@@ -256,7 +274,7 @@ void skip_json_value(const std::string& s, size_t& i) {
             skip_ws(s, i);
             if (i >= s.size() || s[i] != ':') throw std::invalid_argument("expected ':' in object");
             ++i;
-            skip_json_value(s, i);
+            skip_json_value(s, i, depth + 1);
             skip_ws(s, i);
             if (i < s.size() && s[i] == ',') {
                 ++i;
@@ -276,7 +294,7 @@ void skip_json_value(const std::string& s, size_t& i) {
             return;
         }
         while (true) {
-            skip_json_value(s, i);
+            skip_json_value(s, i, depth + 1);
             skip_ws(s, i);
             if (i < s.size() && s[i] == ',') {
                 ++i;
@@ -367,6 +385,10 @@ std::string quote_key(const std::string& key) {
 
 bool valid_section(const std::string& section) {
     if (section.empty()) return false;
+    // "." and ".." pass the character whitelist below but are path
+    // traversal: section=".." would write one level above the cache
+    // root. ("..."/"..foo" are ordinary names and stay valid.)
+    if (section == "." || section == "..") return false;
     for (unsigned char c : section) {
         bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' || c >= 0x80;
@@ -381,30 +403,72 @@ std::string read_file(const std::string& path) {
     return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
-// Atomic JSON write: temp file in the same dir + rename, mode 0666 & ~umask.
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+
+// Atomic JSON write: uniquely named temp file in the same dir + rename.
+// The temp file is created with O_CREAT|O_EXCL|O_NOFOLLOW so a
+// pre-planted file/symlink at a predictable name (the old name was
+// "<file>.<pid>.tmp") is never followed or truncated; on collision a
+// fresh random name is tried. Mode 0666 is passed to open() and the
+// kernel applies the process umask, so no umask() call is needed --
+// umask() is process-global and thread-unsafe (the old code also
+// chmod()ed after close, a symlink race). This keeps the previous
+// effective permissions (0666 & ~umask) without either hazard.
 void write_json_file_atomic(const std::string& content, const std::string& fn) {
     std::filesystem::path p(fn);
     std::string dir = p.parent_path().string();
-    std::string tmp = (std::filesystem::path(dir) /
-                       (p.filename().string() + "." + std::to_string(::getpid()) + ".tmp"))
-                          .string();
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("cannot create temp file: " + tmp);
-        out << content;
-        out.flush();
-        if (!out) {
-            std::remove(tmp.c_str());
-            throw std::runtime_error("cannot write temp file: " + tmp);
-        }
+    if (dir.empty()) dir = ".";
+    static std::atomic<unsigned long long> counter{0};
+    std::random_device rd;
+    std::string tmp;
+    int fd = -1;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        unsigned long long uniq =
+            (static_cast<unsigned long long>(rd()) << 32) ^ rd() ^
+            counter.fetch_add(1, std::memory_order_relaxed);
+        tmp = (std::filesystem::path(dir) /
+               (p.filename().string() + "." + std::to_string(::getpid()) + "." +
+                std::to_string(uniq) + ".tmp"))
+                  .string();
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
     }
-    mode_t mask = ::umask(0);
-    ::umask(mask);
-    ::chmod(tmp.c_str(), 0666 & ~mask);
-    if (::rename(tmp.c_str(), fn.c_str()) != 0) {
-        std::remove(tmp.c_str());
-        throw std::runtime_error(std::string("cannot rename temp file to ") + fn + ": " +
+    if (fd < 0) {
+        throw std::runtime_error("cannot create temp file in " + dir + ": " +
                                  std::strerror(errno));
+    }
+    auto fail = [&](const std::string& what) {
+        int e = errno;
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        throw std::runtime_error(what + ": " + std::strerror(e));
+    };
+    size_t off = 0;
+    while (off < content.size()) {
+        ssize_t n = ::write(fd, content.data() + off, content.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            fail("cannot write temp file " + tmp);
+        }
+        if (n == 0) {
+            errno = EIO;
+            fail("cannot write temp file " + tmp);
+        }
+        off += static_cast<size_t>(n);
+    }
+    if (::close(fd) != 0) {
+        int e = errno;
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("cannot close temp file " + tmp + ": " + std::strerror(e));
+    }
+    // rename() replaces the destination itself, never a symlink target.
+    if (::rename(tmp.c_str(), fn.c_str()) != 0) {
+        int e = errno;
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("cannot rename temp file to " + fn + ": " + std::strerror(e));
     }
 }
 
@@ -439,6 +503,12 @@ std::string Cache::cache_filename(const std::string& section, const std::string&
                                   const std::string& dtype) const {
     if (!valid_section(section)) {
         throw std::invalid_argument("invalid section '" + section + "'");
+    }
+    // dtype becomes a filename suffix; apply the same whitelist so it
+    // cannot smuggle '/' or ".." into the path. (store()/load() only
+    // ever pass "json", but cache_filename is public.)
+    if (!valid_section(dtype)) {
+        throw std::invalid_argument("invalid dtype '" + dtype + "'");
     }
     std::string qkey = quote_key(key);
     return (std::filesystem::path(root_dir()) / section / (qkey + "." + dtype)).string();
@@ -552,16 +622,85 @@ void Cache::remove() {
         return;
     }
     std::string cachedir = root_dir();
-    if (cachedir.find("cache") == std::string::npos &&
-        cachedir.find("tmp") == std::string::npos) {
+    // Strict "is this safe to recursively delete" check. The old test
+    // (substring "cache"/"tmp" anywhere) accepted "/tmp" itself,
+    // "/var/cache", a symlink named *cache* pointing elsewhere, and
+    // "$HOME" when the username contains "cache". Now:
+    //  - the path is made absolute and lexically normalised, so
+    //    "/tmp/../etc" is judged as "/etc";
+    //  - "/" , shallow/system dirs, $HOME, ancestors of $HOME and a
+    //    bare ".cache" dir are refused;
+    //  - some path COMPONENT must contain "cache", or be exactly
+    //    "tmp" with a yt-dlp/cache-ish final component (so
+    //    "/home/user/tmp_backup" no longer qualifies);
+    //  - an existing root that is a symlink or not a directory is
+    //    refused rather than followed/deleted.
+    // Residual risk: TOCTOU between this check and remove_all if an
+    // attacker can swap components of the path concurrently; closing
+    // that needs fd-relative deletion (openat/unlinkat), not done here.
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    // Refuse a symlinked root before canonicalisation resolves it to
+    // its target (which remove_all would then delete). Intermediate
+    // symlinks (e.g. /tmp -> /private/tmp) are resolved and judged by
+    // their real path instead.
+    fs::path lexical = fs::absolute(fs::path(cachedir), ec).lexically_normal();
+    if (!ec) {
+        auto lst = fs::symlink_status(lexical, ec);
+        if (!ec && fs::is_symlink(lst)) {
+            throw std::runtime_error("Not removing directory " + cachedir +
+                                     " - this does not look like a cache dir");
+        }
+        ec.clear();
+    }
+    fs::path abs = fs::weakly_canonical(fs::absolute(fs::path(cachedir), ec), ec);
+    auto refuse = [&]() {
         throw std::runtime_error("Not removing directory " + cachedir +
                                  " - this does not look like a cache dir");
+    };
+    if (ec || abs.empty() || abs == abs.root_path()) refuse();
+    std::vector<std::string> comps;
+    for (const auto& part : abs) {
+        std::string c = part.string();
+        if (!c.empty() && c != "/") comps.push_back(c);
     }
+    if (comps.size() < 2) refuse();
+    static const char* kSystemDirs[] = {"/tmp",     "/var/tmp", "/var/cache",
+                                        "/private/tmp", "/home", "/root",
+                                        "/etc",     "/usr",     "/var",
+                                        "/private", "/opt",     "/srv"};
+    for (const char* sys : kSystemDirs) {
+        if (abs == fs::path(sys)) refuse();
+    }
+    if (!comps.empty() && comps.back() == ".cache") refuse();
+    if (const char* home_env = std::getenv("HOME"); home_env && *home_env) {
+        fs::path home = fs::weakly_canonical(fs::absolute(fs::path(home_env), ec), ec);
+        if (!ec) {
+            // Refuse $HOME itself and any ancestor of it.
+            std::string a = abs.string(), h = home.string();
+            if (a == h || (h.size() > a.size() && h.compare(0, a.size(), a) == 0 &&
+                           (a == "/" || h[a.size()] == '/'))) {
+                refuse();
+            }
+        }
+    }
+    bool cacheish = false;
+    for (const std::string& c : comps) {
+        if (c.find("cache") != std::string::npos) cacheish = true;
+    }
+    if (!cacheish) {
+        bool has_tmp = std::find(comps.begin(), comps.end(), "tmp") != comps.end();
+        const std::string& last = comps.back();
+        cacheish = has_tmp && (last.find("yt-dlp") != std::string::npos ||
+                               last.find("cache") != std::string::npos);
+    }
+    if (!cacheish) refuse();
+    auto st = fs::symlink_status(abs, ec);
+    if (!ec && fs::exists(st) && !fs::is_directory(st)) refuse();  // symlink/file/etc.
     cb_.to_screen("Removing cache dir " + cachedir + " .");
-    std::error_code ec;
-    if (std::filesystem::exists(cachedir, ec)) {
+    if (fs::exists(abs, ec)) {
         cb_.to_screen(".");
-        std::filesystem::remove_all(cachedir, ec);
+        fs::remove_all(abs, ec);
         if (ec) throw std::runtime_error("cannot remove " + cachedir + ": " + ec.message());
     }
     cb_.to_screen(".");

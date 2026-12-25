@@ -221,6 +221,54 @@ std::string strip_substitutes(const std::string& s) {
 
 }  // namespace
 
+namespace {
+
+// ---- Path-component hardening (beyond yt-dlp upstream) ----
+// sanitize_filename() output and sanitize_path() components may come
+// from untrusted metadata (titles, uploaders, ids), so a single
+// component must never be able to traverse directories or name a
+// Windows device, even though sanitize_path() as a whole keeps a
+// user-specified root / leading ".." for yt-dlp compatibility.
+
+bool is_control_char(unsigned char c) { return c < 0x20 || c == 0x7F; }
+
+// Replace control characters (0x00-0x1F, 0x7F) with '#', the same
+// substitute sanitize_path_parts uses for other invalid characters.
+std::string replace_control_chars(const std::string& s) {
+    std::string out = s;
+    for (char& c : out)
+        if (is_control_char((unsigned char)c)) c = '#';
+    return out;
+}
+
+// Windows reserved device names: CON/PRN/AUX/NUL, COM1-9, LPT1-9 (and
+// the console devices CONIN$/CONOUT$), with any extension and any
+// trailing spaces/dots in the stem ("CON.txt", "con ", "CON .txt" all
+// name the device, because Win32 strips trailing spaces/dots).
+bool is_reserved_stem(const std::string& stem) {
+    std::string up;
+    for (char c : stem) up += (char)std::toupper((unsigned char)c);
+    while (!up.empty() && (up.back() == ' ' || up.back() == '.')) up.pop_back();
+    static const char* const reserved[] = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"};
+    for (const char* r : reserved)
+        if (up == r) return true;
+    return up.size() == 4 && (up.compare(0, 3, "COM") == 0 || up.compare(0, 3, "LPT") == 0) &&
+           up[3] >= '1' && up[3] <= '9';
+}
+
+// If `component` names a reserved device, insert `marker` after the
+// stem ("CON.txt" -> "CON_.txt" / "CON#.txt", "CON" -> "CON_"/"CON#").
+std::string neutralize_reserved_name(const std::string& component, char marker) {
+    size_t dot = component.find('.');
+    std::string stem = component.substr(0, dot);
+    if (!is_reserved_stem(stem)) return component;
+    size_t insert = stem.size();
+    while (insert > 0 && (component[insert - 1] == ' ' || component[insert - 1] == '.')) --insert;
+    return component.substr(0, insert) + marker + component.substr(insert);
+}
+
+}  // namespace
+
 std::string sanitize_filename(const std::string& s, bool restricted, std::optional<bool> is_id) {
     if (s.empty()) return "";
     std::string work = s;
@@ -307,29 +355,58 @@ std::string sanitize_filename(const std::string& s, bool restricted, std::option
             if (result.empty()) result = "_";
         }
     }
-    return result;
+    // Hardening: a component of only dots/spaces (".", "..", "...",
+    // ". .", ".. ..") is "." or ".." once Win32 strips trailing
+    // spaces/dots, i.e. a traversal component when the value comes
+    // from untrusted metadata. Control characters are already dropped
+    // above; reserved device names get a '_' after the stem.
+    if (result.find_first_not_of(". ") == std::string::npos) return "_";
+    return neutralize_reserved_name(result, '_');
 }
 
-std::vector<std::string> sanitize_path_parts(const std::vector<std::string>& parts) {
+namespace {
+
+// rooted: the path has an absolute root ("/", "C:\", "\\server\share\",
+// "\") that ".." must not climb above; excess ".." is dropped instead
+// of being passed through. A relative path keeps leading ".." (the
+// user may legitimately target a parent directory, as in yt-dlp).
+std::vector<std::string> sanitize_path_parts_impl(const std::vector<std::string>& parts, bool rooted) {
     std::vector<std::string> out;
     for (const std::string& part : parts) {
         if (part.empty() || part == ".") continue;
         if (part == "..") {
             if (!out.empty() && out.back() != "..") out.pop_back();
-            else out.push_back("..");
+            else if (!rooted) out.push_back("..");
             continue;
         }
         std::string p = part;
-        // Replace invalid chars and a trailing space/dot with '#'.
-        static const std::regex bad(R"([/<>:\"\\|?*])");
-        p = std::regex_replace(p, bad, "#");
+        // Replace invalid chars (incl. control characters) and a
+        // trailing space/dot with '#', then neutralize reserved
+        // device names ("CON.txt" -> "CON#.txt").
+        for (char& c : p)
+            if (is_control_char((unsigned char)c) ||
+                std::string("/<>:\"\\|?*").find(c) != std::string::npos)
+                c = '#';
         if (!p.empty() && (p.back() == ' ' || p.back() == '.')) p.back() = '#';
-        out.push_back(p);
+        out.push_back(neutralize_reserved_name(p, '#'));
     }
     return out;
 }
 
-std::string sanitize_path(const std::string& s, bool force, bool windows) {
+}  // namespace
+
+std::vector<std::string> sanitize_path_parts(const std::vector<std::string>& parts) {
+    return sanitize_path_parts_impl(parts, false);
+}
+
+std::string sanitize_path(const std::string& s_in, bool force, bool windows) {
+    // Control characters are never valid in a path component and can
+    // smuggle terminal/log escapes; neutralize them even on the
+    // otherwise pass-through POSIX path. Everything else about a
+    // user-specified whole path -- absolute root, leading ".." -- is
+    // preserved for yt-dlp compatibility; untrusted components are
+    // neutralized by sanitize_filename / sanitize_path_parts.
+    std::string s = replace_control_chars(s_in);
     if (!windows) {
         if (!force) return s;
         std::string root = (!s.empty() && s[0] == '/') ? "/" : "";
@@ -337,7 +414,7 @@ std::string sanitize_path(const std::string& s, bool force, bool windows) {
         std::stringstream ss(s);
         std::string seg;
         while (std::getline(ss, seg, '/')) parts.push_back(seg);
-        auto clean = sanitize_path_parts(parts);
+        auto clean = sanitize_path_parts_impl(parts, !root.empty());
         std::string path;
         for (size_t i = 0; i < clean.size(); ++i) { if (i) path += "/"; path += clean[i]; }
         std::string out = root + path;
@@ -356,21 +433,38 @@ std::string sanitize_path(const std::string& s, bool force, bool windows) {
         if (!t.empty() && t.back() == '\\') v.push_back("");
         return v;
     };
-    if (normed.rfind("\\\\", 0) == 0) {
+    bool rooted = false;
+    if (normed.rfind("\\\\.\\", 0) == 0 || normed == "\\\\.") {
+        // Device namespace (\\.\CON, \\.\PhysicalDrive0, ...): never a
+        // download target. Break the prefix and let the remainder go
+        // through component sanitization like any other path. (The
+        // \\?\ extended-length prefix is kept: existing yt-dlp
+        // behavior, needed for long paths, and its components are
+        // still sanitized below.)
+        root = "\\\\#\\";
+        rooted = true;
+        parts = split_bs(normed.size() > 4 ? normed.substr(4) : "");
+    } else if (normed.rfind("\\\\", 0) == 0) {
         auto all = split_bs(normed);
-        root = all.size() > 0 ? all[0] : "";
-        for (size_t i = 1; i < 4 && i < all.size(); ++i) root += "\\" + all[i];
-        root += "\\";
+        // "\\server\share\" / "\\?\UNC\" / "\\?\C:\" -- keep both
+        // leading backslashes (the old construction dropped one).
+        root = "\\\\";
+        for (size_t i = 2; i < 4 && i < all.size(); ++i) {
+            if (!all[i].empty() || i + 1 < all.size()) root += all[i] + "\\";
+        }
         parts.assign(all.begin() + std::min<size_t>(4, all.size()), all.end());
+        rooted = true;
     } else if (normed.size() >= 2 && normed[1] == ':') {
         size_t offset = (normed.size() >= 3 && normed[2] == '\\') ? 3 : 2;
         root = normed.substr(0, offset);
         parts = split_bs(normed.substr(offset));
+        rooted = offset == 3;  // "C:\..." is rooted, "C:..." is drive-relative
     } else {
         root = (!normed.empty() && normed[0] == '\\') ? "\\" : "";
         parts = split_bs(normed);
+        rooted = !root.empty();
     }
-    auto clean = sanitize_path_parts(parts);
+    auto clean = sanitize_path_parts_impl(parts, rooted);
     std::string path;
     for (size_t i = 0; i < clean.size(); ++i) { if (i) path += "\\"; path += clean[i]; }
     std::string out = root + path;

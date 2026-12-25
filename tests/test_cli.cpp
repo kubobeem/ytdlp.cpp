@@ -162,6 +162,38 @@ int main() {
         CHECK_EQ(sanitize_filename_component("a/b:c*d?e\"f<g>h|i"), "a_b_c_d_e_f_g_h_i");
         CHECK_EQ(sanitize_filename_component("name...  "), "name");
         CHECK_EQ(sanitize_filename_component(".."), "_");
+        CHECK_EQ(sanitize_filename_component("CON"), "_CON");
+        CHECK_EQ(sanitize_filename_component("con.txt"), "_con.txt");
+        // Metadata separators are neutralized at expansion time:
+        // a hostile title cannot create directory structure.
+        Value evil = Value::object(
+            {{"title", Value("../../etc/passwd")}, {"id", Value("x")}});
+        CHECK_EQ(expand_output_template("%(title)s.%(ext)s", evil, format),
+                 ".._.._etc_passwd.mp4");
+        evil.set("title", Value("..\\..\\evil"));
+        CHECK_EQ(expand_output_template("%(title)s.%(ext)s", evil, format),
+                 ".._.._evil.mp4");
+        evil.set("title", Value(".."));
+        CHECK_EQ(expand_output_template("%(title)s/%(id)s", evil, format),
+                 "_/x");
+        evil.set("title", Value("/abs/path"));
+        CHECK_EQ(expand_output_template("%(title)s", evil, format),
+                 "_abs_path");
+        // Template width/precision DoS: capped, no overflow.
+        CHECK_EQ(expand_output_template("%(id)99999999s", info, format).size(),
+                 1024u);
+        CHECK_EQ(expand_output_template("%(id)99999999999999999999999d",
+                                        info, format)
+                     .size(),
+                 1024u);
+        CHECK_EQ(expand_output_template("%(title).999999999s", info, format),
+                 "Hello: World?");
+        // Protocol inference is case-insensitive.
+        Value upper = Value::object(
+            {{"url", Value("HTTP://example.com/v.mp4")}});
+        CHECK_EQ(format_protocol(upper), "http");
+        upper.set("url", Value("HtTpS://example.com/v.M3U8"));
+        CHECK_EQ(format_protocol(upper), "m3u8_native");
     }
 
     // ---- format selection ----
@@ -270,6 +302,327 @@ int main() {
     // ---- run_cli end to end (fixtures) ----
     namespace fs = std::filesystem;
     fs::path tmp = fs::temp_directory_path() / "ytdlp-cpp-test-cli";
+
+    // ---- stream backpressure: slow head chunk ----
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Range server where offset 0 stalls; every later chunk is
+        // instant. With a 2 MiB stream buffer limit the workers
+        // must stop claiming/fetching far-ahead chunks while the
+        // head is missing (pending_ counts toward the limit), so
+        // distinct bytes requested stay bounded well below the
+        // 16 MiB total. Without pending_ in the limit the whole
+        // file piles into the assembler.
+        struct SlowHeadServer {
+            std::atomic<bool> stop{false};
+            std::mutex mu;
+            std::map<std::int64_t, int> requests;
+            int listen_fd = -1;
+            int port = 0;
+        };
+        auto srv = std::make_shared<SlowHeadServer>();
+        const std::int64_t total = 16 << 20;
+        srv->listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(srv->listen_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(::bind(srv->listen_fd,
+                     reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(::listen(srv->listen_fd, 32) == 0);
+        socklen_t alen = sizeof(addr);
+        ::getsockname(srv->listen_fd,
+                      reinterpret_cast<sockaddr*>(&addr), &alen);
+        srv->port = ntohs(addr.sin_port);
+        std::signal(SIGPIPE, SIG_IGN);
+        std::thread accept_thread([srv, total]() {
+            while (!srv->stop.load()) {
+                fd_set rf;
+                FD_ZERO(&rf);
+                FD_SET(srv->listen_fd, &rf);
+                timeval tv{0, 100000};
+                if (::select(srv->listen_fd + 1, &rf, nullptr, nullptr,
+                             &tv) <= 0)
+                    continue;
+                int fd = ::accept(srv->listen_fd, nullptr, nullptr);
+                if (fd < 0) continue;
+                std::thread([srv, fd, total]() {
+                    std::string req;
+                    char buf[4096];
+                    while (req.find("\r\n\r\n") == std::string::npos) {
+                        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                        if (n <= 0) { ::close(fd); return; }
+                        req.append(buf, static_cast<size_t>(n));
+                    }
+                    std::int64_t begin = 0;
+                    std::int64_t end = total - 1;
+                    size_t rp = req.find("bytes=");
+                    if (rp != std::string::npos) {
+                        begin = std::atoll(req.c_str() + rp + 6);
+                        size_t dash = req.find('-', rp);
+                        if (dash != std::string::npos)
+                            end = std::atoll(req.c_str() + dash + 1);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(srv->mu);
+                        srv->requests[begin]++;
+                    }
+                    if (begin == 0)
+                        std::this_thread::sleep_for(
+                            std::chrono::milliseconds(2500));
+                    if (end >= total) end = total - 1;
+                    std::string body(
+                        static_cast<size_t>(end - begin + 1), '\0');
+                    for (std::int64_t i = 0; i < end - begin + 1; ++i)
+                        body[static_cast<size_t>(i)] =
+                            static_cast<char>(((begin + i) * 31 + 7) & 0xff);
+                    std::string head =
+                        "HTTP/1.1 206 Partial Content\r\n"
+                        "Content-Length: " +
+                        std::to_string(body.size()) +
+                        "\r\nContent-Range: bytes " +
+                        std::to_string(begin) + "-" +
+                        std::to_string(end) + "/" +
+                        std::to_string(total) +
+                        "\r\nConnection: close\r\n\r\n";
+                    auto send_all = [&](const std::string& s) {
+                        size_t sent = 0;
+                        while (sent < s.size()) {
+                            ssize_t n = ::send(fd, s.data() + sent,
+                                               s.size() - sent,
+                                               MSG_NOSIGNAL);
+                            if (n <= 0) return;
+                            sent += static_cast<size_t>(n);
+                        }
+                    };
+                    send_all(head);
+                    send_all(body);
+                    ::close(fd);
+                }).detach();
+            }
+        });
+        std::string url = "http://127.0.0.1:" +
+                          std::to_string(srv->port) + "/file.bin";
+        setenv("YTDLP_CPP_CHUNK_SIZE", "524288", 1);
+        setenv("YTDLP_CPP_PARALLEL", "4", 1);
+        setenv("YTDLP_CPP_HEDGE_MS", "0", 1);
+        setenv("YTDLP_CPP_STREAM_BUFFER_BYTES", "2097152", 1);
+        std::int64_t got_bytes = 0;
+        std::uint64_t got_sum = 0;
+        std::optional<std::int64_t> result;
+        std::thread dl_thread([&]() {
+            HttpSession session;
+            result = session.download_stream(
+                url, {},
+                [&](const char* d, size_t n) {
+                    for (size_t i = 0; i < n; ++i)
+                        got_sum += static_cast<unsigned char>(d[i]);
+                    got_bytes += static_cast<std::int64_t>(n);
+                    return true;
+                },
+                nullptr, total);
+        });
+        // Head chunk stalls 2.5s; sample requested offsets midway.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        std::int64_t distinct_requested = 0;
+        {
+            std::lock_guard<std::mutex> lock(srv->mu);
+            distinct_requested =
+                static_cast<std::int64_t>(srv->requests.size()) *
+                (512 << 10);
+        }
+        // Limit 2 MiB + in-flight chunks (4 workers x 512 KiB)
+        // + slack; far below the 16 MiB total.
+        CHECK(distinct_requested <= (6 << 20));
+        CHECK(distinct_requested < total);
+        dl_thread.join();
+        CHECK(result && *result == total);
+        CHECK_EQ(got_bytes, total);
+        std::uint64_t want_sum = 0;
+        for (std::int64_t i = 0; i < total; ++i)
+            want_sum += static_cast<unsigned char>((i * 31 + 7) & 0xff);
+        CHECK_EQ(got_sum, want_sum);
+        unsetenv("YTDLP_CPP_CHUNK_SIZE");
+        unsetenv("YTDLP_CPP_PARALLEL");
+        unsetenv("YTDLP_CPP_HEDGE_MS");
+        unsetenv("YTDLP_CPP_STREAM_BUFFER_BYTES");
+        srv->stop = true;
+        accept_thread.join();
+        ::close(srv->listen_fd);
+    }
+#endif
+
+
+    // ---- cancellation latency + failure cleanup ----
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Chunks at >=2 MiB stall 4s. The sink cancels after
+        // 1 MiB; download_stream must return promptly (in-flight
+        // HTTP aborted, not waited out), and a later download on
+        // the same session machinery must still work. A 500 in
+        // file mode must leave no partial file behind.
+        struct CancelServer {
+            std::atomic<bool> stop{false};
+            int listen_fd = -1;
+            int port = 0;
+        };
+        auto srv = std::make_shared<CancelServer>();
+        const std::int64_t total = 8 << 20;
+        srv->listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(srv->listen_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(::bind(srv->listen_fd,
+                     reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(::listen(srv->listen_fd, 32) == 0);
+        socklen_t alen = sizeof(addr);
+        ::getsockname(srv->listen_fd,
+                      reinterpret_cast<sockaddr*>(&addr), &alen);
+        srv->port = ntohs(addr.sin_port);
+        std::signal(SIGPIPE, SIG_IGN);
+        std::thread accept_thread([srv, total]() {
+            while (!srv->stop.load()) {
+                fd_set rf;
+                FD_ZERO(&rf);
+                FD_SET(srv->listen_fd, &rf);
+                timeval tv{0, 100000};
+                if (::select(srv->listen_fd + 1, &rf, nullptr, nullptr,
+                             &tv) <= 0)
+                    continue;
+                int fd = ::accept(srv->listen_fd, nullptr, nullptr);
+                if (fd < 0) continue;
+                std::thread([srv, fd, total]() {
+                    std::string req;
+                    char buf[4096];
+                    while (req.find("\r\n\r\n") == std::string::npos) {
+                        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                        if (n <= 0) { ::close(fd); return; }
+                        req.append(buf, static_cast<size_t>(n));
+                    }
+                    auto send_all = [&](const std::string& s) {
+                        size_t sent = 0;
+                        while (sent < s.size()) {
+                            ssize_t n = ::send(fd, s.data() + sent,
+                                               s.size() - sent,
+                                               MSG_NOSIGNAL);
+                            if (n <= 0) return;
+                            sent += static_cast<size_t>(n);
+                        }
+                    };
+                    if (req.find("/fail") != std::string::npos) {
+                        send_all("HTTP/1.1 500 Internal Server Error\r\n"
+                                 "Content-Length: 0\r\n"
+                                 "Connection: close\r\n\r\n");
+                        ::close(fd);
+                        return;
+                    }
+                    // /small is a 1 MiB file: the cleanup download
+                    // below passes expected_size=1MiB, and the
+                    // server's Content-Range total must agree or
+                    // it (correctly) wins over the hint.
+                    const std::int64_t req_total =
+                        req.find("/small") != std::string::npos
+                            ? (1 << 20)
+                            : total;
+                    std::int64_t begin = 0;
+                    std::int64_t end = req_total - 1;
+                    size_t rp = req.find("bytes=");
+                    if (rp != std::string::npos) {
+                        begin = std::atoll(req.c_str() + rp + 6);
+                        size_t dash = req.find('-', rp);
+                        if (dash != std::string::npos)
+                            end = std::atoll(req.c_str() + dash + 1);
+                    }
+                    if (end >= req_total) end = req_total - 1;
+                    std::string body(
+                        static_cast<size_t>(end - begin + 1), 'x');
+                    std::string head =
+                        "HTTP/1.1 206 Partial Content\r\n"
+                        "Content-Length: " +
+                        std::to_string(body.size()) +
+                        "\r\nContent-Range: bytes " +
+                        std::to_string(begin) + "-" +
+                        std::to_string(end) + "/" +
+                        std::to_string(req_total) +
+                        "\r\nConnection: close\r\n\r\n";
+                    send_all(head);
+                    if (begin >= (2 << 20))
+                        std::this_thread::sleep_for(
+                            std::chrono::milliseconds(4000));
+                    send_all(body);
+                    ::close(fd);
+                }).detach();
+            }
+        });
+        std::string base = "http://127.0.0.1:" +
+                           std::to_string(srv->port);
+        setenv("YTDLP_CPP_CHUNK_SIZE", "524288", 1);
+        setenv("YTDLP_CPP_PARALLEL", "4", 1);
+        setenv("YTDLP_CPP_HEDGE_MS", "0", 1);
+        {
+            std::int64_t received = 0;
+            auto cancel_at = std::chrono::steady_clock::now();
+            bool cancelled = false;
+            HttpSession session;
+            auto result = session.download_stream(
+                base + "/file.bin", {},
+                [&](const char*, size_t n) {
+                    received += static_cast<std::int64_t>(n);
+                    if (received >= (1 << 20) && !cancelled) {
+                        cancelled = true;
+                        cancel_at = std::chrono::steady_clock::now();
+                        return false;
+                    }
+                    return true;
+                },
+                nullptr, total);
+            double after_cancel = std::chrono::duration<double>(
+                                      std::chrono::steady_clock::now() -
+                                      cancel_at)
+                                      .count();
+            CHECK(cancelled);
+            CHECK(!result);
+            // Stalled chunks sleep 4s server-side; abort must land
+            // well before that.
+            CHECK(after_cancel < 2.0);
+        }
+        {
+            // Cleanup: a fresh small download still works.
+            // (/small: server total is 1 MiB, matching the hint.)
+            std::string got;
+            HttpSession session;
+            auto result = session.download_stream(
+                base + "/small", {},
+                [&](const char* d, size_t n) {
+                    got.append(d, n);
+                    return true;
+                },
+                nullptr, 1 << 20);
+            CHECK(result && *result == (1 << 20));
+            CHECK_EQ(got.size(), static_cast<size_t>(1 << 20));
+        }
+        {
+            // Failure cleanup: no partial file left behind.
+            std::string path = (tmp / "fail.bin").string();
+            HttpSession session;
+            auto result =
+                session.download_file(base + "/fail", {}, path, nullptr,
+                                      1 << 20);
+            CHECK(!result);
+            CHECK(!fs::exists(path));
+        }
+        unsetenv("YTDLP_CPP_CHUNK_SIZE");
+        unsetenv("YTDLP_CPP_PARALLEL");
+        unsetenv("YTDLP_CPP_HEDGE_MS");
+        srv->stop = true;
+        accept_thread.join();
+        ::close(srv->listen_fd);
+    }
+#endif
+
     fs::remove_all(tmp);
     fs::create_directories(tmp);
     {
@@ -284,6 +637,17 @@ int main() {
         CHECK_EQ(run_cli({"--bogus"}, fixture_deps(), out, err), 2);
         CHECK_EQ(run_cli({"not a url"}, fixture_deps(), out, err), 1);
         CHECK_EQ(run_cli({"ftp://example.com/x"}, fixture_deps(), out, err), 1);
+        // file: URLs are rejected, never rewritten to https or
+        // handed to extractors (any case, with or without //).
+        CHECK_EQ(run_cli({"file:///etc/passwd"}, fixture_deps(), out, err), 1);
+        CHECK_EQ(run_cli({"FILE:///etc/passwd"}, fixture_deps(), out, err), 1);
+        CHECK_EQ(run_cli({"file:video.mp4"}, fixture_deps(), out, err), 1);
+        CHECK_EQ(run_cli({"https:\\\\evil.example/x"}, fixture_deps(), out, err), 1);
+        // --audio-format is a whitelist, not a path fragment.
+        CHECK_EQ(run_cli({"-x", "--audio-format", "../../evil",
+                          "https://example.com/video.mp4"},
+                         fixture_deps(), out, err),
+                 1);
         CHECK_EQ(run_cli({"https://example.com/missing-page"}, fixture_deps(),
                          out, err),
                  1);  // fetcher fails -> explicit error, no crash
@@ -349,6 +713,18 @@ int main() {
         CHECK(found);
     }
     {
+        // Final-path containment: a template whose expanded path
+        // escapes its literal base directory is refused before
+        // any download/write.
+        std::string tmpl = (tmp / "%(id)s/../../evil.%(ext)s").string();
+        std::ostringstream out, err;
+        int rc = run_cli({"-o", tmpl, "https://example.com/video.mp4"},
+                         fixture_deps(), out, err);
+        CHECK_EQ(rc, 1);
+        CHECK(err.str().find("escapes") != std::string::npos);
+        CHECK(!fs::exists(tmp.parent_path() / "evil.mp4"));
+    }
+    {
         std::ostringstream out, err;
         int rc = run_cli({"-f", "no-such-format",
                           "https://example.com/video.mp4"},
@@ -382,7 +758,11 @@ int main() {
         // Out-of-order chunks are delivered strictly in order.
         OrderedChunkAssembler a(4, 10);
         CHECK(a.push(4, "EFGH").empty());
+        CHECK_EQ(a.pending_bytes(), 4);
+        CHECK(a.push(4, "EFGH").empty());  // duplicate: not counted
+        CHECK_EQ(a.pending_bytes(), 4);
         auto ready = a.push(0, "ABCD");
+        CHECK_EQ(a.pending_bytes(), 0);
         CHECK_EQ(ready.size(), 2u);
         CHECK_EQ(ready[0], "ABCD");
         CHECK_EQ(ready[1], "EFGH");
@@ -467,7 +847,7 @@ int main() {
 
     // ---- update check ----
     {
-        CHECK_EQ(cli_version(), "0.1.1");
+        CHECK_EQ(cli_version(), "0.1.2");
         CHECK(compare_versions("0.1.1", "0.1.1") == 0);
         CHECK(compare_versions("v0.1.1", "0.1.1") == 0);
         CHECK(compare_versions("0.1.2", "0.1.1") > 0);

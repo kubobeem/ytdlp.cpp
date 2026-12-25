@@ -5,12 +5,36 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <chrono>
 #include <cstring>
+#include <limits>
 #include <regex>
 
 namespace ytdlp {
 namespace {
 
+// Caps for untrusted JS / regex inputs (generous vs. real player code).
+constexpr size_t kMaxCodeSize = 16u << 20;      // whole JS source
+constexpr size_t kMaxRegexExprSize = 256u << 10;  // expr fed to backtracking regexes
+constexpr size_t kMaxStringSize = 16u << 20;    // concat/join result
+constexpr size_t kMaxArraySize = 1000000;
+constexpr size_t kMaxNameSize = 256;            // function/object name in a pattern
+bool valid_js_name(const std::string& n) {
+    if (n.empty() || n.size() > kMaxNameSize) return false;
+    for (size_t i = 0; i < n.size(); ++i) {
+        char c = n[i];
+        bool ok = std::isalpha((unsigned char)c) || c == '_' || c == '$' ||
+                  (i > 0 && std::isdigit((unsigned char)c));
+        if (!ok) return false;
+    }
+    return true;
+}
+// Bounds self-referential / deeply nested JSValue recursion.
+struct RecursionGuard {
+    int& depth; bool ok;
+    explicit RecursionGuard(int& d) : depth(d), ok(++d <= 100) {}
+    ~RecursionGuard() { --depth; }
+};
 std::string trim_str(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
     return a == std::string::npos ? "" : s.substr(a, b - a + 1);
@@ -31,6 +55,7 @@ std::string py_float_str(double v) {
     return s;
 }
 std::string utf8_encode(unsigned long cp) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
     std::string out;
     if (cp < 0x80) out += (char)cp;
     else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
@@ -95,7 +120,12 @@ long long js_to_int(const JSValue& v) {
         try { return std::stoll(v.str_); } catch (...) { return 0; }
     }
     if (v.is_bool()) return v.bool_ ? 1 : 0;
-    if (v.is_number()) return (long long)v.num_;
+    if (v.is_number()) {
+        if (std::isnan(v.num_)) return 0;
+        if (v.num_ >= 9.223372036854776e18) return std::numeric_limits<long long>::max();
+        if (v.num_ <= -9.223372036854776e18) return std::numeric_limits<long long>::min();
+        return (long long)v.num_;
+    }
     return 0;
 }
 double js_to_double(const JSValue& v) {
@@ -201,11 +231,14 @@ bool JSValue::python_truthy() const {
     }
 }
 std::string JSValue::js_str() const {
+    static thread_local int depth = 0;
+    RecursionGuard guard(depth);
+    if (!guard.ok) return "...";
     switch (type) {
         case Type::Undefined: return "undefined";
         case Type::Null: return "None";
         case Type::Bool: return bool_ ? "True" : "False";
-        case Type::Number: return is_int_ ? std::to_string((long long)num_) : py_float_str(num_);
+        case Type::Number: return is_int_ && std::fabs(num_) < 9e15 ? std::to_string((long long)num_) : py_float_str(num_);
         case Type::String: return str_;
         case Type::Array: {
             std::string s = "[";
@@ -229,11 +262,14 @@ std::string JSValue::js_str() const {
     return "";
 }
 std::string JSValue::dump_json() const {
+    static thread_local int depth = 0;
+    RecursionGuard guard(depth);
+    if (!guard.ok) return "";
     switch (type) {
         case Type::Undefined: case Type::Function: case Type::TypeTag: return "";
         case Type::Null: return "null";
         case Type::Bool: return bool_ ? "true" : "false";
-        case Type::Number: return is_int_ ? std::to_string((long long)num_) : py_float_str(num_);
+        case Type::Number: return is_int_ && std::fabs(num_) < 9e15 ? std::to_string((long long)num_) : py_float_str(num_);
         case Type::String: return json_escape(str_);
         case Type::Array: {
             std::string s = "[";
@@ -259,6 +295,9 @@ std::string JSValue::dump_json() const {
     return "";
 }
 bool JSValue::equals(const JSValue& o) const {
+    static thread_local int depth = 0;
+    RecursionGuard guard(depth);
+    if (!guard.ok) return false;
     if (type == Type::Number && o.type == Type::Number) {
         if (std::isnan(num_) || std::isnan(o.num_)) return false;
         return num_ == o.num_;
@@ -397,7 +436,19 @@ std::vector<std::string> JSInterpreter::separate(const std::string& expr, const 
 }
 
 JSInterpreter::JSInterpreter(std::string code, std::map<std::string, JSValue> objects)
-    : code_(std::move(code)), objects_(std::move(objects)) {}
+    : code_(std::move(code)), objects_(std::move(objects)) {
+    if (code_.size() > kMaxCodeSize) throw Exception("JS code too large");
+}
+void JSInterpreter::check_loop_budget() {
+    if (++loop_iterations_ > max_loop_iterations_)
+        throw Exception("Loop iteration limit exceeded");
+    if (max_loop_seconds_ > 0 && (loop_iterations_ & 0x3FF) == 0) {
+        double elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - budget_start_).count();
+        if (elapsed > max_loop_seconds_)
+            throw Exception("Loop time limit exceeded");
+    }
+}
 
 std::string JSInterpreter::named_object(LocalNameSpace& ns, JSValue obj) {
     named_object_counter_ += 1;
@@ -446,8 +497,11 @@ JSValue or_zero(const JSValue& v) {
 long long zeroise(const JSValue& v) {
     if (v.is_null() || v.is_undefined()) return 0;
     double d = js_to_double(v);
-    if (std::isnan(d)) return 0;
-    return (long long)d;
+    if (std::isnan(d) || std::isinf(d)) return 0;
+    double m = std::fmod(std::trunc(d), 4294967296.0);  // ToInt32 wrap
+    if (m >= 2147483648.0) m -= 4294967296.0;
+    if (m < -2147483648.0) m += 4294967296.0;
+    return (long long)m;
 }
 bool both_nullish(const JSValue& a, const JSValue& b) {
     auto n = [](const JSValue& v) { return v.is_null() || v.is_undefined(); };
@@ -470,18 +524,25 @@ JSValue JSInterpreter::op(const std::string& op, const JSValue& left, const std:
     static const std::set<std::string> known = {"?", "??", "||", "&&", "|", "^", "&", "===", "!==",
                                                 "==", "!=", "<=", ">=", "<", ">", ">>", "<<", "+", "-", "*", "%", "/", "**"};
     if (op.empty() || !known.count(op)) return right;
-    if (op == "+" && (left.is_string() || right.is_string()))
-        return JSValue::string(left.js_str() + right.js_str());
+    if (op == "+" && (left.is_string() || right.is_string())) {
+        std::string a = left.js_str(), b = right.js_str();
+        if (a.size() + b.size() > kMaxStringSize)
+            throw Exception("String size limit exceeded", expr);
+        return JSValue::string(a + b);
+    }
     try {
         if (op == "|" || op == "^" || op == "&" || op == ">>" || op == "<<") {
-            long long a = int_to_int32(zeroise(left)), b = int_to_int32(zeroise(right));
-            long long r = 0;
+            uint32_t a = (uint32_t)int_to_int32(zeroise(left));
+            uint32_t b = (uint32_t)int_to_int32(zeroise(right));
+            uint32_t shift = b & 31u;
+            uint32_t r = 0;
             if (op == "|") r = a | b;
             else if (op == "^") r = a ^ b;
             else if (op == "&") r = a & b;
-            else if (op == ">>") r = a >> (b & 31);
-            else r = a << (b & 31);
-            return JSValue::integer(int_to_int32(r));
+            else if (op == ">>")  // arithmetic shift, sign-extended manually
+                r = (a & 0x80000000u) ? ~(~a >> shift) : (a >> shift);
+            else r = a << shift;
+            return JSValue::integer(int_to_int32((long long)r));
         }
         if (op == "===" || op == "!==") {
             bool eq = false;
@@ -579,6 +640,20 @@ JSValue JSInterpreter::interpret_expression(const std::string& expr, LocalNameSp
 std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& stmt_in, LocalNameSpace& local_vars,
                                                             int allow_recursion, bool is_var_declaration) {
     if (allow_recursion < 0) throw Exception("Recursion limit reached");
+    // Outermost evaluation starts a fresh loop/time budget; nested
+    // statements and JS function calls share the same budget, so a
+    // try/catch inside the JS cannot reset it.
+    struct DepthGuard {
+        JSInterpreter& self;
+        explicit DepthGuard(JSInterpreter& s) : self(s) {
+            if (self.statement_depth_ == 0) {
+                self.loop_iterations_ = 0;
+                self.budget_start_ = std::chrono::steady_clock::now();
+            }
+            ++self.statement_depth_;
+        }
+        ~DepthGuard() { --self.statement_depth_; }
+    } depth_guard(*this);
     allow_recursion -= 1;
     bool should_return = false;
     auto sub_statements = separate(stmt_in, ";");
@@ -780,6 +855,7 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
         std::string increment = parts.size() > 2 ? parts[2] : "";
         (void)interpret_expression(start, local_vars, allow_recursion);
         while (true) {
+            check_loop_budget();  // outside the body try/catch below
             if (!js_ternary(interpret_expression(cndn, local_vars, allow_recursion))) break;
             try {
                 auto [ret, should_abort] = interpret_statement(body, local_vars, allow_recursion);
@@ -851,7 +927,7 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
 
     static const std::string NESTED = R"([^\[\]]+(?:\[[^\]]+(?:\[[^\]]+\])?\])?)";
     static const std::regex assign_re("^(" + NAME_RE + ")(?:\\[(" + NESTED + ")\\])?\\s*(\\?\\?|\\|\\||&&|\\*\\*|>>|<<|\\||\\^|&|\\+|-|\\*|%|/|\\?)?=(?!=)([\\s\\S]*)$");
-    {
+    if (expr.size() <= kMaxRegexExprSize) {
         std::smatch m;
         if (std::regex_match(expr, m, assign_re)) {
             std::string out = m[1].str();
@@ -882,7 +958,8 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
 
     static const std::regex incdec_re(R"((\+\+|--)([a-zA-Z_$][\w$]*)|([a-zA-Z_$][\w$]*)(\+\+|--))");
     // ++/-- : loop until no more matches, rewriting expr each time (like Python's finditer+rewrite, but sequential).
-    while (true) {
+    for (size_t incdec_guard = 0;; ++incdec_guard) {
+        if (incdec_guard > kMaxArraySize) throw Exception("Loop iteration limit exceeded", expr);
         std::smatch m;
         if (!std::regex_search(expr, m, incdec_re)) break;
         std::string var = m[2].matched ? m[2].str() : m[3].str();
@@ -898,9 +975,18 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
     static const std::regex final_re(
         R"((?:(?!if|return|true|false|null|undefined|NaN)([a-zA-Z_$][\w$]*)$|([a-zA-Z_$][\w$]*)(?:(\?)?\.([^(]+)|\[([^\[\]]+(?:\[[^\]]+(?:\[[^\]]+\])?\])?)\])\s*|([a-zA-Z_$][\w$]*)\[(.+)\]$|([a-zA-Z_$][\w$]*)\((.*)\)$))");
     std::smatch fm;
-    bool has_final = std::regex_search(expr, fm, final_re, std::regex_constants::match_continuous);
+    bool has_final = expr.size() <= kMaxRegexExprSize &&
+        std::regex_search(expr, fm, final_re, std::regex_constants::match_continuous);
 
-    if (is_digit_str(expr)) return {JSValue::integer(std::stoll(expr)), should_return};
+    if (is_digit_str(expr)) {
+        try { return {JSValue::integer(std::stoll(expr)), should_return}; }
+        catch (const std::out_of_range&) {
+            try { return {JSValue::number(std::stod(expr)), should_return}; }
+            catch (const std::out_of_range&) {
+                return {JSValue::number(std::numeric_limits<double>::infinity()), should_return};
+            }
+        }
+    }
     if (expr == "break") throw JSBreak();
     if (expr == "continue") throw JSContinue();
     if (expr == "undefined") return {JSValue::undefined(), should_return};
@@ -1017,7 +1103,7 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
                 if (member == "fromCharCode") {
                     if (argvals.empty()) throw Exception("fromCharCode takes one or more arguments", expr);
                     std::string s;
-                    for (auto& a : argvals) s += utf8_encode((unsigned long)js_to_int(a));
+                    for (auto& a : argvals) s += utf8_encode((unsigned long)(js_to_int(a) & 0xFFFF));
                     return JSValue::string(s);
                 }
                 throw Exception("Unsupported String method " + member, expr);
@@ -1047,7 +1133,13 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
                 need(obj.is_array(), "must be applied on a list");
                 need(argvals.size() == 1, "takes exactly one argument");
                 std::string sep = argvals[0].js_str(), out;
-                for (size_t i = 0; i < obj.arr_->size(); ++i) { if (i) out += sep; out += (*obj.arr_)[i].js_str(); }
+                for (size_t i = 0; i < obj.arr_->size(); ++i) {
+                    std::string piece = (*obj.arr_)[i].js_str();
+                    if (out.size() + sep.size() + piece.size() > kMaxStringSize)
+                        throw Exception("String size limit exceeded", expr);
+                    if (i) out += sep;
+                    out += piece;
+                }
                 return JSValue::string(out);
             } else if (member == "reverse") {
                 need(argvals.empty(), "does not take any arguments");
@@ -1066,6 +1158,10 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
                 long long idx2 = argvals.size() > 0 ? js_to_int(argvals[0]) : 0;
                 long long how_many = argvals.size() > 1 ? js_to_int(argvals[1]) : (long long)obj.arr_->size();
                 if (idx2 < 0) idx2 += (long long)obj.arr_->size();
+                idx2 = std::max<long long>(0, std::min<long long>(idx2, (long long)obj.arr_->size()));
+                how_many = std::max<long long>(0, how_many);
+                if (obj.arr_->size() + argvals.size() > kMaxArraySize)
+                    throw Exception("Array size limit exceeded", expr);
                 std::vector<JSValue> res;
                 for (long long i = idx2; i < std::min(idx2 + how_many, (long long)obj.arr_->size()); ++i)
                     res.push_back((*obj.arr_)[(size_t)idx2]), obj.arr_->erase(obj.arr_->begin() + idx2);
@@ -1076,6 +1172,8 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
             } else if (member == "unshift") {
                 need(obj.is_array(), "must be applied on a list");
                 need(!argvals.empty(), "takes one or more arguments");
+                if (obj.arr_->size() + argvals.size() > kMaxArraySize)
+                    throw Exception("Array size limit exceeded", expr);
                 for (auto it = argvals.rbegin(); it != argvals.rend(); ++it) obj.arr_->insert(obj.arr_->begin(), *it);
                 return obj;
             } else if (member == "pop") {
@@ -1086,6 +1184,8 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
             } else if (member == "push") {
                 need(!argvals.empty(), "takes one or more arguments");
                 if (!obj.is_array()) throw Exception("push must be applied on a list", expr);
+                if (obj.arr_->size() + argvals.size() > kMaxArraySize)
+                    throw Exception("Array size limit exceeded", expr);
                 for (auto& a : argvals) obj.arr_->push_back(a);
                 return obj;
             } else if (member == "forEach") {
@@ -1095,7 +1195,9 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
                 JSValue this_v = argvals.size() > 1 ? argvals[1] : JSValue::string("");
                 if (!f.is_function()) throw Exception("forEach callback is not a function", expr);
                 std::vector<JSValue> results;
-                for (size_t i = 0; i < obj.arr_->size(); ++i) {
+                size_t foreach_n = obj.arr_->size();
+                for (size_t i = 0; i < foreach_n && i < obj.arr_->size(); ++i) {
+                    check_loop_budget();
                     std::vector<JSValue> cb_args = {(*obj.arr_)[i], JSValue::integer((long long)i), obj};
                     std::map<std::string, JSValue> kwargs = {{"this", this_v}};
                     results.push_back(f.fn_->call(cb_args, kwargs, allow_recursion));
@@ -1120,7 +1222,7 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
                 need(obj.is_string(), "must be applied on a string");
                 need(argvals.size() == 1, "takes exactly one argument");
                 long long idx2 = argvals[0].is_number() ? (long long)argvals[0].num_ : 0;
-                if (idx2 >= (long long)obj.str_.size()) return JSValue::null();
+                if (idx2 < 0 || idx2 >= (long long)obj.str_.size()) return JSValue::null();
                 return JSValue::integer((unsigned char)obj.str_[(size_t)idx2]);
             }
             // Generic member call: obj[member](argvals)
@@ -1130,7 +1232,11 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
                 if (!v) throw Exception("Cannot get index " + member, expr);
                 callee = *v;
             } else if (obj.is_array() && is_digit_str(member)) {
-                callee = (*obj.arr_)[(size_t)std::stoul(member)];
+                unsigned long long midx = 0;
+                try { midx = std::stoull(member); }
+                catch (const std::out_of_range&) { throw Exception("Cannot get index " + member, expr); }
+                if (midx >= obj.arr_->size()) throw Exception("Cannot get index " + member, expr);
+                callee = (*obj.arr_)[(size_t)midx];
             } else throw Exception("Cannot get index " + member, expr);
             if (!callee.is_function()) throw Exception(member + " is not a function", expr);
             return callee.fn_->call(argvals, {}, allow_recursion);
@@ -1181,6 +1287,7 @@ std::vector<std::string> split_comma(const std::string& s) {
 }  // namespace
 
 std::pair<std::vector<std::string>, std::string> JSInterpreter::extract_function_code(const std::string& funcname) {
+    if (!valid_js_name(funcname)) throw Exception("Invalid JS function name");
     std::string pat = R"((?:function\s+)" + regex_escape(funcname) +
         R"(|[{;,]\s*)" + regex_escape(funcname) + R"(\s*=\s*function|(?:var|const|let)\s+)" +
         regex_escape(funcname) + R"(\s*=\s*function)\s*\(([^)]*)\)\s*(\{[\s\S]+\}))";
@@ -1220,7 +1327,8 @@ std::shared_ptr<JSFunction> JSInterpreter::extract_function_from_code(const std:
     auto local_vars = std::make_shared<LocalNameSpace::Scope>();
     std::string code2 = code;
     static const std::regex nested_re(R"(function\(([^)]*)\)\s*\{)");
-    while (true) {
+    for (size_t nested_guard = 0;; ++nested_guard) {
+        if (nested_guard > 10000) throw Exception("Too many nested JS functions");
         std::smatch m;
         if (!std::regex_search(code2, m, nested_re)) break;
         size_t start = (size_t)m.position();
@@ -1276,6 +1384,7 @@ JSValue JSInterpreter::extract_object(const std::string& objname) {
 }
 JSValue JSInterpreter::extract_object(const std::string& objname,
                                       const std::vector<LocalNameSpace::ScopePtr>& global_stack) {
+    if (!valid_js_name(objname)) throw Exception("Invalid JS object name");
     std::string pat = regex_escape(objname) + R"(\s*=\s*\{)";
     std::regex re(pat);
     std::smatch m;
@@ -1303,6 +1412,7 @@ JSValue JSInterpreter::extract_object(const std::string& objname,
         else if (code_[end] == '}') { --depth; if (depth == 0) break; }
     }
     std::string fields = code_.substr(brace + 1, end - brace - 1);
+    if (fields.size() > (4u << 20)) throw Exception("JS object too large");
     static const std::string KEY = R"((?:[a-zA-Z$0-9]+|"[a-zA-Z$0-9]+"|'[a-zA-Z$0-9]+'))";
     std::regex field_re("(" + KEY + R"()\s*:\s*function\s*\(([^)]*)\)\{([^}]+)\})");
     std::vector<std::pair<std::string, JSValue>> obj;
