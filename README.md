@@ -50,3 +50,15 @@ ctest --test-dir build --output-on-failure
 ## License
 
 yt-dlp 本体と同じく Unlicense。原本は https://github.com/yt-dlp/yt-dlp
+
+## Benchmark
+
+`ytdlp-cpp -F` vs `yt-dlp -F` on the same YouTube video (median of 3):
+
+| | ytdlp.cpp | yt-dlp |
+|---|---|---|
+| `-F` (format list) | 1.12s | 3.89s |
+| `--help` (startup) | 0.01s | 0.59s |
+
+Measured with an -O0 build, so a Release build should be faster still.
+Past this point the bottleneck is the network either way.
