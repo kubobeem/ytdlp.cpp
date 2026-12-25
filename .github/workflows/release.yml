@@ -40,7 +40,7 @@ jobs:
   windows:
     runs-on: windows-latest
     env:
-      CCACHE_DIR: ${{ runner.temp }}/.ccache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
     defaults:
       run:
         shell: msys2 {0}
@@ -68,7 +68,7 @@ jobs:
       - uses: actions/cache/restore@v4
         id: ccache-restore
         with:
-          path: ${{ runner.temp }}/.ccache
+          path: ${{ github.workspace }}/.ccache
           key: ccache-windows-${{ github.sha }}
           restore-keys: ccache-windows-
 
@@ -84,7 +84,7 @@ jobs:
       - uses: actions/cache/save@v4
         if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
-          path: ${{ runner.temp }}/.ccache
+          path: ${{ github.workspace }}/.ccache
           key: ccache-windows-${{ github.sha }}
 
       - name: Test
