@@ -389,9 +389,10 @@ int main() {
         // Host-only cookie + default path from request directory.
         CHECK(add_set_cookie_header(jar, "https://example.com/a/b/page",
                                     "B=2"));
-        auto h = jar.get_cookie_header("https://example.com/a/other");
+        auto h = jar.get_cookie_header("https://example.com/a/b/other");
         CHECK(h && h->find("B=2") != std::string::npos);
-        CHECK(!jar.get_cookie_header("https://sub.example.com/a/other"));
+        CHECK(!jar.get_cookie_header("https://example.com/a/other"));
+        CHECK(!jar.get_cookie_header("https://sub.example.com/a/b/other"));
         // Expires date parsing + Max-Age deletion.
         CHECK(add_set_cookie_header(
             jar, "https://example.com/",

@@ -103,6 +103,7 @@ static size_t parse_safari_cookies_record(const Bytes& data, YoutubeDLCookieJar&
     cookie.name = name; cookie.value = value; cookie.domain = domain;
     cookie.domain_specified = !domain.empty();
     cookie.domain_initial_dot = !domain.empty() && domain[0] == '.';
+    cookie.host_only = !cookie.domain_initial_dot;
     cookie.path = path; cookie.path_specified = !path.empty();
     cookie.secure = is_secure; cookie.expires = expiration; cookie.discard = false;
     jar.set_cookie(cookie);

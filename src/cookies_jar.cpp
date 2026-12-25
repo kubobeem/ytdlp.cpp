@@ -559,6 +559,7 @@ void YoutubeDLCookieJar::load_from_string(const std::string& content,
         c.expires = e.expires;
         c.discard = !e.expires.has_value();
         c.httponly = e.httponly;
+        c.host_only = !e.domain_specified && !c.domain_initial_dot;
         if (!ignore_discard && c.discard) continue;
         if (!ignore_expires && c.is_expired(now)) continue;
         set_cookie(c);
@@ -647,6 +648,13 @@ std::vector<Cookie> YoutubeDLCookieJar::get_cookies_for_url(
         // path_return_ok(), then policy return_ok() (version 0: secure,
         // expires, domain).
         if (!domain_return_ok(cookie.domain, u.host, erhn)) continue;
+        // Host-only cookies must not leak to subdomains (RFC 6265),
+        // unlike the liberal Netscape v0 domain check above.
+        if (cookie.host_only) {
+            std::string bare = cookie.domain;
+            if (!bare.empty() && bare[0] == '.') bare.erase(0, 1);
+            if (u.host != bare) continue;
+        }
         if (!path_return_ok(cookie.path, u.path)) continue;
         if (cookie.secure && u.scheme != "https" && u.scheme != "wss") continue;
         if (cookie.is_expired(now)) continue;
@@ -772,6 +780,7 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
         c.value = value;
     }
     c.domain = u.host;
+    c.host_only = true;  // cleared by a Domain attribute below
     // Default path: directory of the request path (RFC 6265 5.1.4).
     c.path = "/";
     if (u.path.size() > 1) {
@@ -791,9 +800,12 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
             if (!domain.empty() && domain[0] == '.') domain.erase(0, 1);
             // A server may only set cookies for its own domain suffix.
             if (!host_suffix_match(u.host, domain)) return false;
-            c.domain = domain;
+            // Keep the leading dot (browser/Netscape convention) so
+            // save/reload preserves subdomain matching.
+            c.domain = "." + domain;
             c.domain_specified = true;
             c.domain_initial_dot = true;
+            c.host_only = false;
         } else if (key == "path" && !val.empty() && val[0] == '/') {
             c.path = val;
             c.path_specified = true;

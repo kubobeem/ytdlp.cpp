@@ -207,6 +207,11 @@ struct Cookie {
     std::optional<int64_t> expires;  // nullopt = session cookie
     bool discard = false;
     bool httponly = false;  // from rest / #HttpOnly_ prefix
+    // RFC 6265 host-only cookie (Set-Cookie without Domain, browser
+    // host_key without leading dot, cookies.txt include-subdomains
+    // FALSE): sent only to the exact host, never subdomains. The
+    // liberal Netscape v0 matching otherwise applies.
+    bool host_only = false;
     bool is_expired(int64_t now) const {
         return expires.has_value() && *expires <= now;
     }

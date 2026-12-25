@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <utility>
 
@@ -1369,7 +1370,14 @@ std::optional<std::shared_ptr<YoutubeDLCookieJar>> load_cli_cookies(
         }
         BrowserSpec spec = parse_browser_specification(
             lower(browser), profile, keyring, container);
-        Logger logger;  // silent: never log cookie values
+        // Counts only (incl. undecryptable cookies); never values.
+        Logger logger;
+        logger.info_fn = [](const std::string& m) {
+            std::cerr << "[cookies] " << m << "\n";
+        };
+        logger.warning_fn = [](const std::string& m) {
+            std::cerr << "WARNING: " << m << "\n";
+        };
         YoutubeDLCookieJar browser_jar = extract_cookies_from_browser(
             lower(spec.browser_name), spec.profile, logger, spec.keyring,
             spec.container);

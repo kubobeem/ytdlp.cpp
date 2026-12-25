@@ -194,6 +194,7 @@ Cookie make_cookie(const std::string& domain, const std::string& name,
     c.domain = domain;
     c.domain_specified = !domain.empty();
     c.domain_initial_dot = !domain.empty() && domain[0] == '.';
+    c.host_only = !c.domain_initial_dot;
     c.path = path;
     c.path_specified = !path.empty();
     c.secure = secure;
