@@ -8,6 +8,14 @@
 // running the `curl` command-line tool (no shell, argv + stdin).
 // Set YTDLP_CPP_FORCE_CURL_CLI=1 to force the subprocess backend.
 //
+// TLS verification: an explicit CA bundle is passed to both
+// backends (CURLOPT_CAINFO / --cacert) when one is found, in
+// order: $YTDLP_CPP_CA_BUNDLE, $CURL_CA_BUNDLE, $SSL_CERT_FILE,
+// then ca-bundle.crt next to the executable (the Windows zip
+// ships one there; its MSYS2 libcurl otherwise looks for
+// /usr/ssl/certs/ca-bundle.crt, absent outside MSYS2). With
+// none of those, the backend's built-in default is used.
+//
 // Both backends: redirect following (max 10, done manually so the
 // Cookie header is recomputed per hop and Set-Cookie is stored per
 // hop), default User-Agent, Accept-Encoding decompression, POST

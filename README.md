@@ -83,6 +83,29 @@ median of 6 interleaved runs, 2.65s (best 2.31s, worst 5.86s),
 against 7.47s median with hedging disabled in the same sweep.
 The other download rows predate hedging and are due a re-run.
 
+Windows, measured on a real Windows machine (2026-12-25,
+packaged zip vs yt-dlp on the same machine):
+
+| | ytdlp.cpp | yt-dlp | vs yt-dlp |
+|---|---|---|---|
+| startup | | | 54x faster |
+| `-F` (format list) | | | 19x faster |
+| m4a | | | 12x faster |
+| mp4 | | | 4.9x faster |
+| mp3 (`-x --audio-format mp3`) | 2.61s | 12.66s | 4.9x faster |
+| wav (`-x --audio-format wav`) | 1.00s | 11.10s | 11x faster |
+
+Note on the `-x` rows (both tables): when they were measured,
+ytdlp.cpp's bestaudio picked format 140 (m4a, 44.1 kHz) while
+yt-dlp picked 251 (opus, 48 kHz), so the conversion inputs
+differed. Format selection has since been fixed to prefer 251
+like upstream. Re-measured on Linux under matched conditions
+(both 251, median of 3 interleaved runs, 2026-12-25): mp3
+5.36s vs 13.10s, wav 3.66s vs 5.48s. The Windows mp3/wav rows
+above predate the fix and are due a re-run. No resampling is
+forced either way: mp3/wav output keeps the source sample
+rate (48 kHz from 251).
+
 Download times are bimodal: googlevideo throttles individual
 connections at random, so a run either lands near the best case
 (mp4 5.8s, m4a 2.5s, mp3 3.6s, wav 2.4s in these runs) or waits on

@@ -185,6 +185,34 @@ int main() {
         CHECK(!select_format({}, "best", &err));
     }
     {
+        // bestaudio: YouTube 251 (opus 48 kHz, ~128k average)
+        // beats 140 (mp4a 44.1 kHz, ~129k average) like upstream,
+        // even though plain tbr is 1k higher for 140.
+        Value a140 = fmt("140", "m4a", 0, "none", "mp4a.40.2", 129);
+        a140.set("asr", Value(44100));
+        a140.set("quality", Value(3));
+        Value a251 = fmt("251", "webm", 0, "none", "opus", 128);
+        a251.set("asr", Value(48000));
+        a251.set("quality", Value(3));
+        CHECK_EQ(select_format({a140, a251}, "bestaudio")
+                     ->get_string("format_id"),
+                 "251");
+        // ...but a much higher-bitrate AAC still beats low opus,
+        // and a higher quality tier beats codec preference.
+        Value opus_low = fmt("250", "webm", 0, "none", "opus", 64);
+        Value aac_high = fmt("141", "m4a", 0, "none", "mp4a.40.2", 256);
+        CHECK_EQ(select_format({opus_low, aac_high}, "bestaudio")
+                     ->get_string("format_id"),
+                 "141");
+        Value opus_med = fmt("251", "webm", 0, "none", "opus", 128);
+        opus_med.set("quality", Value(3));
+        Value aac_hq = fmt("141", "m4a", 0, "none", "mp4a.40.2", 256);
+        aac_hq.set("quality", Value(4));
+        CHECK_EQ(select_format({opus_med, aac_hq}, "bestaudio")
+                     ->get_string("format_id"),
+                 "141");
+    }
+    {
         // info without formats but with url -> synthesized format.
         Value info = Value::object(
             {{"id", Value("x")}, {"url", Value("https://cdn.example.com/a.webm")}});

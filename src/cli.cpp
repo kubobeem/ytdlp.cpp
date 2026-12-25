@@ -583,6 +583,45 @@ bool has_audio(const Value& f) {
     return true;  // absent acodec: assume muxed (common in extractors)
 }
 
+// Audio bitrate adjusted for codec efficiency, so bestaudio
+// matches upstream's acodec preference (opus > vorbis > aac >
+// mp4a > mp3 at equal quality; see format_sorter.cpp) without
+// letting a low-bitrate opus beat a high-bitrate AAC. This is
+// what makes YouTube 251 (opus, 48 kHz, ~128k average) win
+// over 140 (mp4a.40.2, 44.1 kHz, ~129k average) like yt-dlp,
+// where a plain tbr comparison picked 140 by 1k. Lossless with
+// no stated bitrate counts as very high.
+double audio_weighted_bitrate(const Value& f) {
+    double br = std::max(fnum(f, "abr"), fnum(f, "tbr"));
+    std::string a = lower(fstr(f, "acodec"));
+    auto has = [&](const char* s) { return a.find(s) != std::string::npos; };
+    double factor = 1.0;
+    if (has("opus")) factor = 1.25;
+    else if (has("vorbis")) factor = 1.1;
+    else if (has("mp3")) factor = 0.85;
+    else if (has("ac-3") || has("ac3") || has("ec-3") || has("eac3"))
+        factor = 0.9;
+    if (br <= 0 && (has("flac") || has("alac") || has("wav") ||
+                    has("aiff") || has("pcm")))
+        br = 1000;
+    return br * factor;
+}
+
+// Higher is better, mirroring upstream's format-sort order for
+// audio: preference, language, quality, channels, then
+// codec-weighted bitrate, sample rate, size.
+double audio_score(const Value& f) {
+    double score = 0;
+    score += fnum(f, "preference") * 1e12;
+    score += fnum(f, "language_preference", -1) * 1e10;
+    score += fnum(f, "quality", -1) * 1e8;
+    score += std::min(fnum(f, "audio_channels"), 16.0) * 1e6;
+    score += std::min(audio_weighted_bitrate(f), 1e5) * 10;
+    score += std::min(fnum(f, "asr"), 192000.0) / 1e6;
+    score += std::min(fnum(f, "filesize"), 1e12) / 1e15;
+    return score;
+}
+
 // Higher is better. Muxed > video-only > audio-only for plain "best"
 // (a single downloadable file is what a CLI user wants); then
 // resolution, bitrate, fps, size.
@@ -592,9 +631,16 @@ double format_score(const Value& f) {
     score += (v && a) ? 3e12 : v ? 2e12 : a ? 1e12 : 0;
     double h = fnum(f, "height"), w = fnum(f, "width");
     score += h * 1e7 + w * 1e3;
-    score += std::min(fnum(f, "tbr"), 1e5) * 10;
-    score += std::min(fnum(f, "vbr"), 1e5) * 5;
-    score += std::min(fnum(f, "abr"), 1e5) * 5;
+    if (!v && a) {
+        // Audio-only: same codec-weighted ranking as bestaudio,
+        // so -F lists 251 above 140 like upstream.
+        score += std::min(audio_weighted_bitrate(f), 1e5) * 10;
+        score += fnum(f, "quality", -1) * 1e5;
+    } else {
+        score += std::min(fnum(f, "tbr"), 1e5) * 10;
+        score += std::min(fnum(f, "vbr"), 1e5) * 5;
+        score += std::min(fnum(f, "abr"), 1e5) * 5;
+    }
     score += std::min(fnum(f, "fps"), 240.0);
     score += std::min(fnum(f, "filesize"), 1e12) / 1e9;
     score += fnum(f, "preference") * 1e6;
@@ -734,12 +780,9 @@ std::optional<Value> select_format(const std::vector<Value>& formats,
             for (const auto& f : pool)
                 if (has_audio(f)) v.push_back(f);
         if (v.empty()) return fail("no audio format matches '" + spec_in + "'");
-        // For audio, bitrate matters more than the muxed bonus.
         return *std::max_element(v.begin(), v.end(),
                                  [](const Value& x, const Value& y) {
-                                     double sx = fnum(x, "abr") + fnum(x, "tbr");
-                                     double sy = fnum(y, "abr") + fnum(y, "tbr");
-                                     return sx < sy;
+                                     return audio_score(x) < audio_score(y);
                                  });
     }
     // Exact format_id.
@@ -1482,7 +1525,17 @@ int process_video(const Value& info_in, const std::string& extractor,
         }
         selected = {*format};
         std::string b = lower(spec);
-        if (b.empty()) {
+        if (b.empty() && opts.extract_audio) {
+            // -x with no -f: yt-dlp's default format becomes
+            // bestaudio/best, so take the audio-only format
+            // directly (251 opus on YouTube) instead of going
+            // through the bestvideo+bestaudio merge path below
+            // and discarding the video part.
+            std::string audio_err;
+            if (auto audio = select_format(formats, "bestaudio", &audio_err);
+                audio && has_audio(*audio))
+                selected = {*audio};
+        } else if (b.empty()) {
             // No -f given: yt-dlp's default is bestvideo+bestaudio.
             // When a video-only format beats the best muxed one
             // (YouTube: 2160p video-only vs 360p muxed), merge it
@@ -1499,7 +1552,7 @@ int process_video(const Value& info_in, const std::string& extractor,
         // Plain "best" landing on a video-only format (no muxed
         // format exists, e.g. niconico): pair it with best audio and
         // merge, like yt-dlp's bestvideo+bestaudio default.
-        if (selected.size() == 1 &&
+        if (selected.size() == 1 && !opts.extract_audio &&
             (b.empty() || b == "best" || b == "b") &&
             has_video(*format) && !has_audio(*format)) {
             std::string audio_err;

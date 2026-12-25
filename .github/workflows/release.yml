@@ -107,8 +107,51 @@ jobs:
               cp -n "$dll" dist/ || true
             done
           done
+          # CA bundle next to the exe: the bundled MSYS2 libcurl
+          # defaults to /usr/ssl/certs/ca-bundle.crt, which does
+          # not exist outside MSYS2 and broke all HTTPS in the
+          # zip. http_fetcher points CURLOPT_CAINFO / --cacert at
+          # this copy (exe-relative). Fail the package step if it
+          # is missing rather than ship a zip without it.
+          cp /usr/ssl/certs/ca-bundle.crt dist/ca-bundle.crt
+          test -s dist/ca-bundle.crt
           ls -la dist
           (cd dist && zip -r "../ytdlp-cpp-${GITHUB_REF_NAME}-windows-x86_64.zip" .)
+
+      # Unpack the zip somewhere else and run it the way a user
+      # would: no MSYS2 on PATH, no TMP/TEMP, no CA env vars.
+      # This is the regression test for "HTTPS dead in the
+      # Windows zip" (missing CA bundle); -F needs real HTTPS
+      # to YouTube, so retry a few times and show the output
+      # on failure instead of failing on one network hiccup.
+      - name: Smoke test packaged zip (HTTPS without MSYS2)
+        run: |
+          rm -rf smoke && mkdir smoke
+          python -m zipfile -e ytdlp-cpp-*-windows-x86_64.zip smoke
+          ls -la smoke
+          test -s smoke/ca-bundle.crt
+          grep -q "BEGIN CERTIFICATE" smoke/ca-bundle.crt
+          ok=0
+          for attempt in 1 2 3; do
+            echo "--- smoke attempt $attempt"
+            if env -u TMP -u TEMP -u TMPDIR \
+                   -u CURL_CA_BUNDLE -u SSL_CERT_FILE \
+                   -u YTDLP_CPP_CA_BUNDLE \
+                   PATH="/c/Windows/System32:/c/Windows" \
+                   YTDLP_CPP_NO_UPDATE_CHECK=1 \
+                   ./smoke/ytdlp-cpp.exe -F \
+                     "https://www.youtube.com/watch?v=dQw4w9WgXcQ" \
+                     > smoke-out.txt 2>&1 \
+               && grep -q "Available formats for dQw4w9WgXcQ" smoke-out.txt; then
+              ok=1
+              break
+            fi
+            echo "attempt $attempt failed; output was:"
+            cat smoke-out.txt
+            sleep 10
+          done
+          cat smoke-out.txt
+          test "$ok" = 1
 
       - uses: actions/upload-artifact@v4
         with:

@@ -26,6 +26,15 @@
 #include <unistd.h>
 #define YTDLP_POSIX 1
 #endif
+#if defined(_WIN32) || defined(__CYGWIN__)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace ytdlp {
 namespace {
@@ -44,6 +53,130 @@ bool http_debug() {
     static bool on = std::getenv("YTDLP_CPP_HTTP_DEBUG") != nullptr;
     return on;
 }
+
+bool file_readable(const std::string& path) {
+    if (path.empty()) return false;
+    std::FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    std::fclose(fp);
+    return true;
+}
+
+// Directory containing the running executable ("" when unknown).
+// The Windows zip ships ca-bundle.crt next to the exe and the
+// MSYS2 libcurl in it only knows its build-time default
+// (/usr/ssl/certs/ca-bundle.crt, which does not exist outside
+// MSYS2), so HTTPS verification needs the bundle found relative
+// to the exe, not relative to the cwd or PATH.
+std::string executable_dir() {
+#if defined(_WIN32) || defined(__CYGWIN__)
+    std::vector<char> buf(1024);
+    for (;;) {
+        DWORD n = GetModuleFileNameA(nullptr, buf.data(),
+                                     static_cast<DWORD>(buf.size()));
+        if (n == 0) return "";
+        if (n < buf.size()) {
+            std::string path(buf.data(), n);
+            for (char& c : path)
+                if (c == '\\') c = '/';
+            size_t slash = path.rfind('/');
+            return slash == std::string::npos ? "" : path.substr(0, slash);
+        }
+        buf.resize(buf.size() * 2);  // truncated; retry bigger
+    }
+#elif defined(__APPLE__)
+    std::vector<char> buf(1024);
+    uint32_t size = static_cast<uint32_t>(buf.size());
+    if (_NSGetExecutablePath(buf.data(), &size) != 0) {
+        buf.resize(size);
+        if (_NSGetExecutablePath(buf.data(), &size) != 0) return "";
+    }
+    std::string path(buf.data());
+    size_t slash = path.rfind('/');
+    return slash == std::string::npos ? "" : path.substr(0, slash);
+#elif defined(YTDLP_POSIX)
+    std::vector<char> buf(1024);
+    for (;;) {
+        ssize_t n = readlink("/proc/self/exe", buf.data(), buf.size());
+        if (n < 0) return "";
+        if (static_cast<size_t>(n) < buf.size()) {
+            std::string path(buf.data(), static_cast<size_t>(n));
+            size_t slash = path.rfind('/');
+            return slash == std::string::npos ? "" : path.substr(0, slash);
+        }
+        buf.resize(buf.size() * 2);
+    }
+#else
+    return "";
+#endif
+}
+
+// CA bundle to hand libcurl / curl CLI explicitly, or "" to keep
+// the backend's built-in default. libcurl itself ignores the
+// CURL_CA_BUNDLE / SSL_CERT_FILE environment variables (only the
+// curl tool honors the former), so honor them here, in order:
+// YTDLP_CPP_CA_BUNDLE, CURL_CA_BUNDLE, SSL_CERT_FILE, then the
+// ca-bundle.crt shipped next to the executable (Windows zip).
+// A candidate that does not exist is skipped rather than passed
+// on, since CAINFO pointing at a missing file fails every
+// HTTPS request instead of falling back.
+const std::string& ca_bundle_path() {
+    static const std::string path = [] {
+        std::string found;
+        for (const char* var :
+             {"YTDLP_CPP_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"}) {
+            if (const char* v = std::getenv(var); v && *v && file_readable(v)) {
+                found = v;
+                break;
+            }
+        }
+        if (found.empty()) {
+            std::string dir = executable_dir();
+            if (!dir.empty() && file_readable(dir + "/ca-bundle.crt"))
+                found = dir + "/ca-bundle.crt";
+        }
+        if (http_debug())
+            std::fprintf(stderr, "[http] CA bundle: %s\n",
+                         found.empty() ? "(backend default)"
+                                       : found.c_str());
+        return found;
+    }();
+    return path;
+}
+
+#ifdef YTDLP_POSIX
+// Create a temp file "ytdlp-cpp-<name>-XXXXXX" and return its
+// path (empty on failure). /tmp does not exist when the Windows
+// zip runs outside MSYS2 (the MSYS runtime maps it under a root
+// that is not there) and TMP/TEMP may be unset, so try, in
+// order: TMPDIR, TMP, TEMP, /tmp, next to the exe, then the cwd.
+// mkstemp is O_EXCL, so even the cwd fallback cannot be
+// pre-planted as a symlink.
+std::string make_temp_file(const char* name) {
+    std::vector<std::string> dirs;
+    for (const char* var : {"TMPDIR", "TMP", "TEMP"}) {
+        if (const char* v = std::getenv(var); v && *v) dirs.emplace_back(v);
+    }
+    dirs.emplace_back("/tmp");
+    std::string exe_dir = executable_dir();
+    if (!exe_dir.empty()) dirs.push_back(exe_dir);
+    dirs.emplace_back(".");
+    for (std::string dir : dirs) {
+        for (char& c : dir)
+            if (c == '\\') c = '/';
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        std::string tmpl = dir + "/ytdlp-cpp-" + name + "-XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        int fd = mkstemp(buf.data());
+        if (fd >= 0) {
+            close(fd);
+            return std::string(buf.data());
+        }
+    }
+    return "";
+}
+#endif  // YTDLP_POSIX
 
 // 64-bit file positioning: long is 32-bit on Windows, so plain
 // fseek/ftell break past 2 GiB there.
@@ -300,6 +433,7 @@ constexpr int kOptBufferSize = 98;
 constexpr int kOptTcpNoDelay = 121;
 constexpr int kOptHttpVersion = 84;
 constexpr int kOptShare = 10100;
+constexpr int kOptCaInfo = 10065;  // CURLOPT_CAINFO
 constexpr int kOptTcpFastOpen = 244;
 constexpr long kHttpVersion2Tls = 4;  // CURL_HTTP_VERSION_2TLS
 constexpr int kInfoResponseCode = 0x200002;   // CURLINFO_RESPONSE_CODE
@@ -392,6 +526,13 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     ProgressCtx pctx{progress, abort_flag};
 
     api.easy_setopt(curl, kOptUrl, p.url.c_str());
+    // Explicit CA bundle (env override or ca-bundle.crt next to
+    // the exe): the MSYS2 libcurl in the Windows zip defaults to
+    // /usr/ssl/certs/ca-bundle.crt, which is absent outside
+    // MSYS2 and made every HTTPS request fail verification.
+    // easy_reset above clears it, so set it on every request.
+    if (!ca_bundle_path().empty())
+        api.easy_setopt(curl, kOptCaInfo, ca_bundle_path().c_str());
     api.easy_setopt(curl, kOptFollowLocation, 0L);  // manual: per-hop cookies
     api.easy_setopt(curl, kOptMaxRedirs, opts.max_redirects);
     api.easy_setopt(curl, kOptNoSignal, 1L);
@@ -471,23 +612,20 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
                                           const HttpOptions& opts,
                                           const std::string& body_path,
                                           bool show_progress) {
-    std::string meta_path = body_path.empty()
-        ? std::string("/tmp/ytdlp-cpp-body-XXXXXX")
-        : body_path;
-    int body_fd = -1;
+    std::string meta_path = body_path;
     if (body_path.empty()) {
-        std::vector<char> tmpl(meta_path.begin(), meta_path.end());
-        tmpl.push_back('\0');
-        body_fd = mkstemp(tmpl.data());
-        if (body_fd < 0) return std::nullopt;
-        meta_path = tmpl.data();
-        close(body_fd);
+        meta_path = make_temp_file("body");
+        if (meta_path.empty()) return std::nullopt;
     }
+    auto cleanup_temps = [&] {
+        if (body_path.empty()) std::remove(meta_path.c_str());
+    };
     int out_pipe[2];
     int in_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) != 0) return std::nullopt;
+    if (pipe(out_pipe) != 0) { cleanup_temps(); return std::nullopt; }
     if (p.data && pipe(in_pipe) != 0) {
         close(out_pipe[0]); close(out_pipe[1]);
+        cleanup_temps();
         return std::nullopt;
     }
     std::vector<std::string> args = {
@@ -498,18 +636,21 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         "-D", "-",  // headers to stdout before the -w trailer? No:
     };
     // -D - would mix headers into stdout; use a header temp file.
-    std::string hdr_tmpl = "/tmp/ytdlp-cpp-hdr-XXXXXX";
-    std::vector<char> htmpl(hdr_tmpl.begin(), hdr_tmpl.end());
-    htmpl.push_back('\0');
-    int hdr_fd = mkstemp(htmpl.data());
-    if (hdr_fd < 0) {
+    std::string hdr_path = make_temp_file("hdr");
+    if (hdr_path.empty()) {
         close(out_pipe[0]); close(out_pipe[1]);
         if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+        cleanup_temps();
         return std::nullopt;
     }
-    std::string hdr_path = htmpl.data();
-    close(hdr_fd);
     args.back() = hdr_path;
+    // Same explicit CA bundle as the libcurl path: a curl found
+    // next to the exe (or an MSYS2 curl) may default to a bundle
+    // path that does not exist outside its install tree.
+    if (!ca_bundle_path().empty()) {
+        args.push_back("--cacert");
+        args.push_back(ca_bundle_path());
+    }
     if (show_progress) args.push_back("--progress-bar");
     if (opts.timeout_sec > 0) {
         args.push_back("--max-time");
@@ -531,7 +672,13 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     args.push_back(p.url);
 
     pid_t pid = fork();
-    if (pid < 0) return std::nullopt;
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+        std::remove(hdr_path.c_str());
+        cleanup_temps();
+        return std::nullopt;
+    }
     if (pid == 0) {
         dup2(out_pipe[1], STDOUT_FILENO);
         close(out_pipe[0]); close(out_pipe[1]);
@@ -1561,13 +1708,8 @@ struct ChunkedDownload {
 #ifdef YTDLP_POSIX
         // Stream: go through a temp file so redirects/retries keep
         // the file semantics, then feed the sink.
-        std::string tmpl = "/tmp/ytdlp-cpp-stream-XXXXXX";
-        std::vector<char> buf(tmpl.begin(), tmpl.end());
-        buf.push_back('\0');
-        int fd = mkstemp(buf.data());
-        if (fd < 0) return std::nullopt;
-        close(fd);
-        std::string tmp = buf.data();
+        std::string tmp = make_temp_file("stream");
+        if (tmp.empty()) return std::nullopt;
         std::string saved_path = path;
         path = tmp;
         auto size = plain_get();
