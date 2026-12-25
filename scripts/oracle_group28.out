@@ -1,0 +1,2075 @@
+[EpidemicSound] Extracting URL: https://www.epidemicsound.com/track/mj8GTTwsZd/
+=== epidemicsound ===
+{
+ "age_limit": 18,
+ "alt_title": "Noplace (old)",
+ "categories": [
+  "drum and bass",
+  "energetic genre"
+ ],
+ "display_id": "mj8GTTwsZd",
+ "duration": 237.0,
+ "formats": [
+  {
+   "format": "full",
+   "format_id": "full",
+   "format_note": "track ID 111",
+   "url": "https://cdn.example.com/epidemic/full.mp3"
+  },
+  {
+   "format": "vocals",
+   "format_id": "vocals",
+   "format_note": "track ID 222",
+   "preference": -2,
+   "url": "https://cdn.example.com/epidemic/vocals.mp3"
+  }
+ ],
+ "id": "148700",
+ "release_timestamp": 1700560800,
+ "tags": [
+  "liquid drum n bass",
+  "energetic"
+ ],
+ "thumbnails": [
+  {
+   "height": 360,
+   "url": "https://cdn.example.com/epidemic/cover.jpg?width=640&height=360",
+   "width": 640
+  },
+  {
+   "height": 300,
+   "url": "https://cdn.example.com/epidemic/art/300x300.jpg",
+   "width": 300
+  },
+  {
+   "height": 3000,
+   "url": "https://cdn.example.com/epidemic/art/3000x3000.jpg",
+   "width": 3000
+  }
+ ],
+ "timestamp": 1694426400,
+ "title": "Noplace"
+}
+[EpidemicSound] Extracting URL: https://www.epidemicsound.com/sound-effects/tracks/2f02f54b-9faa-4daf-abac-1cfe9e9cef69/
+=== epidemicsound-sfx ===
+{
+ "categories": [
+  "appliance"
+ ],
+ "display_id": "6b2NXLURPr",
+ "duration": 1.0,
+ "formats": [
+  {
+   "format": "full",
+   "format_id": "full",
+   "format_note": "track ID 444",
+   "url": "https://cdn.example.com/epidemic/sfx.mp3"
+  }
+ ],
+ "id": "208931",
+ "thumbnails": [
+  {
+   "url": "https://cdn.example.com/epidemic/sfx-cover.jpg"
+  }
+ ],
+ "timestamp": 1717408800,
+ "title": "Oven, Grill, Door Open 01"
+}
+[MedalTV] Extracting URL: https://medal.tv/games/valorant/clips/jTBFnLKdLy15K
+=== medaltv ===
+{
+ "comment_count": 9,
+ "description": "A clutch.",
+ "duration": 13,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/medal/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/medal/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/medal/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/medal/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  },
+  {
+   "ext": "mp4",
+   "format_id": "http-source",
+   "quality": 1,
+   "url": "https://cdn.example.com/medal/source.mp4"
+  }
+ ],
+ "id": "jTBFnLKdLy15K",
+ "like_count": 678,
+ "tags": [
+  "headshot",
+  "valorant"
+ ],
+ "thumbnail": "https://cdn.example.com/medal/thumb.jpg",
+ "timestamp": 1651628243,
+ "title": "Mornu's clutch",
+ "uploader": "Aciel",
+ "uploader_id": "19335460",
+ "uploader_url": "https://medal.tv/users/19335460",
+ "view_count": 12345
+}
+[MedalTV] Extracting URL: https://medal.tv/games/cod-cold-war/clips/2um24TWdty0NA
+=== medaltv-social ===
+{
+ "comment_count": 0,
+ "description": "",
+ "duration": 9,
+ "formats": [
+  {
+   "ext": "mp4",
+   "format_id": "social-video",
+   "quality": -1,
+   "url": "https://cdn.example.com/medal/social-private.mp4"
+  }
+ ],
+ "id": "2um24TWdty0NA",
+ "like_count": 1,
+ "thumbnail": "https://cdn.example.com/medal/private.png",
+ "timestamp": 1605580939,
+ "title": "Private clip",
+ "uploader": "zahl",
+ "uploader_id": "5156321",
+ "uploader_url": "https://medal.tv/users/5156321",
+ "view_count": 10
+}
+[Skeb] Extracting URL: https://skeb.jp/@riiru_wm/works/10
+=== skeb ===
+{
+ "_type": "playlist",
+ "age_limit": 18,
+ "description": "Hello world",
+ "entries": [
+  {
+   "age_limit": 18,
+   "description": "Hello world",
+   "duration": 313,
+   "ext": "mp4",
+   "fps": 30,
+   "genres": [
+    "video"
+   ],
+   "height": 720,
+   "id": "466853",
+   "subtitles": {
+    "ja": [
+     {
+      "ext": "vtt",
+      "url": "https://cdn.example.com/skeb/subs.vtt"
+     }
+    ]
+   },
+   "tags": [
+    "tag1",
+    "tag2"
+   ],
+   "thumbnail": "https://cdn.example.com/skeb/poster.jpg",
+   "title": "10-1",
+   "uploader": "Creator Name",
+   "uploader_id": "riiru_wm",
+   "url": "https://cdn.example.com/skeb/movie.mp4",
+   "vcodec": null,
+   "width": 1280
+  },
+  {
+   "age_limit": 18,
+   "description": "Hello world",
+   "duration": 98,
+   "ext": "mp3",
+   "genres": [
+    "video"
+   ],
+   "id": "466855",
+   "subtitles": null,
+   "tags": [
+    "tag1",
+    "tag2"
+   ],
+   "thumbnail": "https://cdn.example.com/skeb/poster3.jpg",
+   "title": "10-3",
+   "uploader": "Creator Name",
+   "uploader_id": "riiru_wm",
+   "url": "https://cdn.example.com/skeb/voice.mp3",
+   "vcodec": "none"
+  }
+ ],
+ "genres": [
+  "video"
+ ],
+ "id": "10",
+ "tags": [
+  "tag1",
+  "tag2"
+ ],
+ "uploader": "Creator Name",
+ "uploader_id": "riiru_wm"
+}
+[Skeb] Extracting URL: https://skeb.jp/@Yossshy_Music/works/13
+=== skeb-wav ===
+{
+ "_type": "playlist",
+ "description": "Plain body text",
+ "entries": [
+  {
+   "description": "Plain body text",
+   "duration": 336,
+   "ext": "wav",
+   "id": "5566495",
+   "subtitles": null,
+   "thumbnail": "https://cdn.example.com/skeb/song.jpg",
+   "title": "13-1",
+   "uploader": "Musician",
+   "uploader_id": "Yossshy_Music",
+   "url": "https://cdn.example.com/skeb/song.wav",
+   "vcodec": "none"
+  }
+ ],
+ "id": "13",
+ "uploader": "Musician",
+ "uploader_id": "Yossshy_Music"
+}
+[Eporner] Extracting URL: http://www.eporner.com/hd-porn/95008/Infamous-Tiffany-Teen-Strip-Tease-Video/
+=== eporner ===
+{
+ "age_limit": 18,
+ "description": "JSON-LD description.",
+ "display_id": "Infamous-Tiffany-Teen-Strip-Tease-Video",
+ "duration": 1838,
+ "formats": [
+  {
+   "format_id": "720p60fps",
+   "fps": 60,
+   "height": 720,
+   "url": "https://cdn.example.com/eporner/720.mp4"
+  },
+  {
+   "format_id": "av1-720p60fps",
+   "fps": 60,
+   "height": 720,
+   "url": "https://cdn.example.com/eporner/720-av1.mp4",
+   "vcodec": "av1"
+  },
+  {
+   "format_id": "360p",
+   "fps": null,
+   "height": 360,
+   "url": "https://cdn.example.com/eporner/360.mp4"
+  },
+  {
+   "format_id": "av1-360p",
+   "fps": null,
+   "height": 360,
+   "url": "https://cdn.example.com/eporner/360-av1.mp4",
+   "vcodec": "av1"
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/eporner/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/eporner/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/eporner/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/eporner/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "qlDUmNsj6VS",
+ "thumbnails": [
+  {
+   "url": "https://cdn.example.com/eporner/thumb.jpg"
+  }
+ ],
+ "timestamp": 1232532000,
+ "title": "JSON-LD Title",
+ "view_count": 1234567
+}
+[Eporner] Extracting URL: http://www.eporner.com/embed/3YRUtzMcWn0
+=== eporner-embed ===
+{
+ "age_limit": 18,
+ "display_id": "3YRUtzMcWn0",
+ "formats": [
+  {
+   "format_id": "480p",
+   "fps": null,
+   "height": 480,
+   "url": "https://cdn.example.com/eporner/embed.mp4"
+  }
+ ],
+ "id": "3YRUtzMcWn0",
+ "title": "Embed Title"
+}
+[Eporner] Extracting URL: https://www.eporner.com/video-FJsA19J3H/one-of-the-greats/
+=== eporner-unavailable: ERROR ExtractorError: [Eporner] FJsA19J3H: Eporner said: This video is unavailable.
+[RudoVideo] Extracting URL: https://rudo.video/vod/bN5AaJ
+=== rudovideo-vod ===
+{
+ "creator": "La Tercera",
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/rudo/master.m3u8?auth-token=tok123",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/rudo/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/rudo/master.m3u8?auth-token=tok123",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/rudo/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "bN5AaJ",
+ "is_live": false,
+ "thumbnail": "https://cdn.example.com/rudo/poster.jpg",
+ "title": "Rudo VOD Title"
+}
+[RudoVideo] Extracting URL: https://rudo.video/live/bbtv
+=== rudovideo-live ===
+{
+ "creator": null,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/rudo/live-master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/rudo/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/rudo/live-master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/rudo/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "bbtv",
+ "is_live": true,
+ "thumbnail": "https://cdn.example.com/rudo/live.jpg",
+ "title": "Live OG Title"
+}
+[RudoVideo] Extracting URL: https://rudo.video/podcast/b42ZUznHX0
+=== rudovideo-podcast ===
+{
+ "creator": "Podcast Author",
+ "formats": [
+  {
+   "url": "https://cdn.example.com/rudo/episode.mp3",
+   "vcodec": "none"
+  }
+ ],
+ "id": "b42ZUznHX0",
+ "is_live": false,
+ "thumbnail": "https://cdn.example.com/rudo/podcast.jpg",
+ "title": "Podcast Title"
+}
+[RudoVideo] Extracting URL: https://rudo.video/vod/ytcase1
+=== rudovideo-youtube ===
+{
+ "_type": "url",
+ "ie_key": "Youtube",
+ "url": "https://www.youtube.com/watch?v=abc123xyz"
+}
+[RudoVideo] Extracting URL: https://rudo.video/live/c13
+=== rudovideo-geo: ERROR GeoRestrictedError: [RudoVideo] c13: This video is not available from your location due to geo restriction
+[KukuluLive] Extracting URL: https://live.erinn.biz/live.php?h111111111
+=== kukululive-live ===
+{
+ "description": "Kukulu live description.",
+ "formats": [
+  {
+   "ext": "mp4",
+   "format_id": "high",
+   "quality": 2,
+   "url": "https://cdn.example.com/kukulu/high.m3u8",
+   "vcodec": "HEVC"
+  },
+  {
+   "ext": "m4a",
+   "format_id": "high-audioonly",
+   "quality": 2,
+   "url": "https://cdn.example.com/kukulu/high-audio.m3u8",
+   "vcodec": "none"
+  },
+  {
+   "ext": "mp4",
+   "format_id": "h264",
+   "quality": 1,
+   "url": "https://cdn.example.com/kukulu/h264.m3u8",
+   "vcodec": "h264"
+  },
+  {
+   "ext": "mp4",
+   "format_id": "low",
+   "quality": 0,
+   "url": "https://cdn.example.com/kukulu/low.m3u8",
+   "vcodec": "h264"
+  },
+  {
+   "ext": "m4a",
+   "format_id": "low-audioonly",
+   "quality": 0,
+   "url": "https://cdn.example.com/kukulu/low-audio.m3u8",
+   "vcodec": "none"
+  }
+ ],
+ "id": "111111111",
+ "is_live": true,
+ "thumbnail": "https://cdn.example.com/kukulu/live-thumb.jpg",
+ "title": "Kukulu Live Title"
+}
+[KukuluLive] Extracting URL: https://live.erinn.biz/live.php?h222222222
+=== kukululive-vod-multi ===
+{
+ "_type": "multi_video",
+ "description": "Kukulu VOD description.",
+ "entries": [
+  {
+   "description": "Kukulu VOD description.",
+   "formats": [
+    {
+     "ext": "mp4",
+     "protocol": "m3u8_native",
+     "url": "https://live.erinn.biz/vod/part1.m3u8"
+    }
+   ],
+   "id": "222222222_1",
+   "thumbnail": "https://cdn.example.com/kukulu/vod-thumb.jpg",
+   "timestamp": 1702689148,
+   "title": "Kukulu VOD Title (Part 1)"
+  },
+  {
+   "description": "Kukulu VOD description.",
+   "formats": [
+    {
+     "ext": "mp4",
+     "protocol": "m3u8_native",
+     "url": "https://cdn.example.com/kukulu/part2.m3u8"
+    }
+   ],
+   "id": "222222222_2",
+   "thumbnail": "https://cdn.example.com/kukulu/vod-thumb.jpg",
+   "timestamp": 1702692748,
+   "title": "Kukulu VOD Title (Part 2)"
+  }
+ ],
+ "id": "222222222",
+ "title": "Kukulu VOD Title"
+}
+[KukuluLive] Extracting URL: https://live.erinn.biz/live.php?h333333333
+=== kukululive-vod-single ===
+{
+ "description": "Kukulu single description.",
+ "formats": [
+  {
+   "ext": "mp4",
+   "protocol": "m3u8_native",
+   "url": "https://live.erinn.biz/vod/only.m3u8"
+  }
+ ],
+ "id": "333333333",
+ "thumbnail": "https://cdn.example.com/kukulu/single-thumb.jpg",
+ "timestamp": 1704603118,
+ "title": "Kukulu Single Title"
+}
+[KukuluLive] Extracting URL: https://live.erinn.biz/live.php?h444444444
+=== kukululive-expired: ERROR ExtractorError: [KukuluLive] 444444444: This stream has expired
+[LEGO] Extracting URL: https://www.lego.com/nl-nl/kids/videos/classic/creative-storytelling-the-little-puppy-aa24f27c7d5242bc86102ebdc0f24cba
+=== lego ===
+{
+ "__x_forwarded_for_ip": "145.107.16.198",
+ "age_limit": 1,
+ "description": "Lego description.",
+ "duration": 123,
+ "episode_number": 3,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "M3U8-800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/lego/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/lego/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "M3U8-2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/lego/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/lego/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  },
+  {
+   "ext": null,
+   "format_id": "F4M-800",
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/lego//low.mp4",
+   "preference": null,
+   "protocol": "f4m",
+   "quality": null,
+   "tbr": 800,
+   "url": "https://cdn.example.com/lego//low.mp4",
+   "vcodec": null,
+   "width": 640
+  },
+  {
+   "ext": null,
+   "format_id": "F4M-2500",
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/lego//high.mp4",
+   "preference": null,
+   "protocol": "f4m",
+   "quality": null,
+   "tbr": 2500,
+   "url": "https://cdn.example.com/lego//high.mp4",
+   "vcodec": null,
+   "width": 1280
+  },
+  {
+   "abr": 128,
+   "format_id": "MP4-Highest",
+   "height": 720,
+   "quality": 4,
+   "url": "https://cdn.example.com/lego/highest.mp4",
+   "width": 1280
+  },
+  {
+   "abr": 64,
+   "format_id": "MP4-Low",
+   "height": 270,
+   "quality": 1,
+   "url": "https://cdn.example.com/lego/low.mp4",
+   "width": 480
+  }
+ ],
+ "id": "aa24f27c-7d52-42bc-8610-2ebdc0f24cba_nl-NL",
+ "season": "Season Title",
+ "season_number": 2,
+ "subtitles": {
+  "nl": [
+   {
+    "url": "https://lc-mediaplayerns-live-s.legocdn.com/public/path/to/inv123_file456_nl-nl_v2_sub.srt"
+   }
+  ]
+ },
+ "thumbnail": "https://cdn.example.com/lego/cover.jpg",
+ "title": "De kleine puppy"
+}
+[LEGO] Extracting URL: http://www.lego.com/en-us/videos/themes/club/blocumentary-kawaguchi-55492d823b1b4d5e985787fa8c2973b1
+=== lego-en ===
+{
+ "__x_forwarded_for_ip": "6.41.178.90",
+ "age_limit": 5,
+ "description": "Blocumentary description.",
+ "duration": 90,
+ "episode_number": null,
+ "formats": [
+  {
+   "abr": 96,
+   "format_id": "MP4-Medium",
+   "height": 360,
+   "quality": 2,
+   "url": "https://cdn.example.com/lego/medium.mp4",
+   "width": 640
+  },
+  {
+   "format_id": "MP4-Ultra",
+   "quality": -1,
+   "url": "https://cdn.example.com/lego/ultra.mp4"
+  }
+ ],
+ "id": "55492d82-3b1b-4d5e-9857-87fa8c2973b1_en-US",
+ "season": null,
+ "season_number": null,
+ "subtitles": {},
+ "thumbnail": "https://cdn.example.com/lego/en-thumb.jpg",
+ "title": "Blocumentary Kawaguchi"
+}
+[LEGO] Extracting URL: http://www.lego.com/nl-nl/videos/themes/nexoknights/episode-20-kingdom-of-heroes-13bdc2299ab24d9685701a915b3d71e7
+=== lego-geo: ERROR GeoRestrictedError: [LEGO] 13bdc2299ab24d9685701a915b3d71e7: This video is not available from your location due to geo restriction
+[9now.com.au] Extracting URL: https://www.9now.com.au/today/season-2025/clip-abc123
+=== ninenow-clip ===
+{
+ "_type": "url_transparent",
+ "description": "Clip description.",
+ "duration": 197.376,
+ "id": "6370295582112",
+ "ie_key": "BrightcoveNew",
+ "release_timestamp": 1742464803,
+ "season_number": 2025,
+ "series": "TODAY",
+ "tags": [
+  "flights",
+  "Karl"
+ ],
+ "thumbnails": [
+  {
+   "id": "1920",
+   "url": "https://cdn.example.com/9now/1920x0/clip.jpg",
+   "width": 1920
+  },
+  {
+   "id": "640",
+   "url": "https://cdn.example.com/9now/640x0/clip.jpg",
+   "width": 640
+  }
+ ],
+ "title": "Clip Title",
+ "url": "http://players.brightcove.net/4460760524001/default_default/index.html?videoId=6370295582112"
+}
+[9now.com.au] Extracting URL: https://www.9now.com.au/lego-masters/season-3/episode-3
+=== ninenow-episode ===
+{
+ "_type": "url_transparent",
+ "description": "Episode description.",
+ "duration": 3574.085,
+ "episode_number": 3,
+ "id": "ref:ep-ref-123",
+ "ie_key": "BrightcoveNew",
+ "release_timestamp": 1618999200,
+ "season_number": 3,
+ "series": "Lego Masters",
+ "tags": [
+  "episode"
+ ],
+ "thumbnails": [
+  {
+   "id": "1920",
+   "url": "https://cdn.example.com/9now/1920x0/ep.jpg",
+   "width": 1920
+  }
+ ],
+ "timestamp": 1618999200,
+ "title": "Episode 3",
+ "url": "http://players.brightcove.net/4460760524001/default_default/index.html?videoId=ref:ep-ref-123"
+}
+[9now.com.au] Extracting URL: https://www.9now.com.au/drm-show/season-1/episode-1
+=== ninenow-drm: ERROR ExtractorError: [9now.com.au] episode-1: This video is DRM protected
+[9now.com.au] Extracting URL: https://www.9now.com.au/noid-show/season-1/clip-xyz789
+=== ninenow-noid: ERROR ExtractorError: [9now.com.au] clip-xyz789: Unable to extract brightcove ID; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U
+[9gag] Extracting URL: https://9gag.com/gag/ae5Ag7B
+=== ninegag ===
+{
+ "age_limit": 18,
+ "categories": [
+  "Awesome"
+ ],
+ "comment_count": 78,
+ "dislike_count": 56,
+ "duration": 44,
+ "formats": [
+  {
+   "acodec": "none",
+   "format_id": "460sv-vp9",
+   "height": 258,
+   "url": "https://img-9gag-fun.9cache.com/photo/ae5Ag7B_460svvp9.webm",
+   "vcodec": "vp9",
+   "width": 460
+  },
+  {
+   "acodec": "none",
+   "format_id": "460sv-h265",
+   "height": 258,
+   "url": "https://img-9gag-fun.9cache.com/photo/ae5Ag7B_460svh265.mp4",
+   "vcodec": "h265",
+   "width": 460
+  },
+  {
+   "acodec": "none",
+   "ext": "webm",
+   "format_id": "460sv",
+   "height": 258,
+   "url": "https://img-9gag-fun.9cache.com/photo/ae5Ag7B_460sv.webm",
+   "width": 460
+  }
+ ],
+ "id": "ae5Ag7B",
+ "like_count": 1234,
+ "tags": [
+  "capybara",
+  "cute"
+ ],
+ "thumbnails": [
+  {
+   "height": 258,
+   "id": "460-webp",
+   "url": "https://img-9gag-fun.9cache.com/photo/ae5Ag7B_460s.webp",
+   "width": 460
+  },
+  {
+   "ext": "jpg",
+   "height": 258,
+   "id": "460",
+   "url": "https://img-9gag-fun.9cache.com/photo/ae5Ag7B_460s.jpg",
+   "width": 460
+  },
+  {
+   "ext": "jpg",
+   "height": 394,
+   "id": "700",
+   "url": "https://img-9gag-fun.9cache.com/photo/ae5Ag7B_700b.jpg",
+   "width": 700
+  }
+ ],
+ "timestamp": 1573237208,
+ "title": "Capybara & Friends",
+ "uploader": "Peter Klaus",
+ "uploader_id": "peterklaus12",
+ "uploader_url": "https://9gag.com/u/peterklaus12"
+}
+[9gag] Extracting URL: https://9gag.com/gag/ajgp66G
+=== ninegag-plain ===
+{
+ "age_limit": null,
+ "categories": null,
+ "comment_count": null,
+ "dislike_count": null,
+ "duration": 26,
+ "formats": [
+  {
+   "acodec": null,
+   "ext": "mp4",
+   "format_id": "460sv",
+   "height": 460,
+   "url": "https://img-9gag-fun.9cache.com/photo/ajgp66G_460sv.mp4",
+   "width": 460
+  }
+ ],
+ "id": "ajgp66G",
+ "like_count": null,
+ "tags": null,
+ "thumbnails": [],
+ "timestamp": 1659803411,
+ "title": "Plain Post",
+ "uploader": null,
+ "uploader_id": null,
+ "uploader_url": null
+}
+[9gag] Extracting URL: https://9gag.com/gag/photo123
+=== ninegag-photo: ERROR ExtractorError: [9gag] photo123: The given url does not contain a video
+[Chaturbate] Extracting URL: https://www.chaturbate.com/alice/
+=== chaturbate-api ===
+{
+ "age_limit": 18,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/cb/api/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/cb/api/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/cb/api/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/cb/api/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "alice",
+ "is_live": true,
+ "thumbnail": "https://roomimg.stream.highwebmedia.com/ri/alice.jpg",
+ "title": "alice"
+}
+[Chaturbate] Extracting URL: https://chaturbate.com/bob/
+=== chaturbate-offline: ERROR ExtractorError: [Chaturbate] bob: Room is currently offline
+[Chaturbate] Extracting URL: https://chaturbate.com/carol/
+=== chaturbate-html ===
+{
+ "age_limit": 18,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "fast",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/cb/room_fast.m3u8",
+   "preference": -10,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/cb/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "fast",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/cb/room_fast.m3u8",
+   "preference": -10,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/cb/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/cb/room.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/cb/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/cb/room.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/cb/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "carol",
+ "is_live": true,
+ "thumbnail": "https://roomimg.stream.highwebmedia.com/ri/carol.jpg",
+ "title": "carol"
+}
+[Chaturbate] Extracting URL: https://chaturbate.com/dave/
+=== chaturbate-html-error: ERROR ExtractorError: [Chaturbate] dave: Room is currently offline
+[Chaturbate] Extracting URL: https://chaturbate.com/erin/
+=== chaturbate-geo: ERROR GeoRestrictedError: [Chaturbate] erin: This video is not available from your location due to geo restriction
+[Servus] Extracting URL: https://www.servustv.com/natur/v/aa-test123/
+=== servus ===
+{
+ "description": "Product desc",
+ "duration": 2824,
+ "episode": "Episode 8 - Klettersteige",
+ "episode_number": 8,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/servus/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/servus/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/servus/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/servus/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "AA-TEST123",
+ "season": "Season 11",
+ "season_number": 11,
+ "series": "Bergwelten",
+ "subtitles": {},
+ "thumbnail": "https://cdn.example.com/servus/poster.jpg",
+ "timestamp": 1655719533,
+ "title": "Product Title"
+}
+[Servus] Extracting URL: https://www.servustv.com/natur/v/aa-mpd123/
+=== servus-mpd ===
+{
+ "description": "MPD desc",
+ "duration": 60.0,
+ "episode": null,
+ "episode_number": null,
+ "formats": [
+  {
+   "acodec": "none",
+   "aspect_ratio": 1.78,
+   "asr": null,
+   "container": "mp4_dash",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "filesize": null,
+   "format_id": "dash-v720",
+   "format_note": "DASH video",
+   "fps": 30,
+   "fragment_base_url": "https://cdn.example.com/servus/",
+   "fragments": [
+    {
+     "path": "init-2500000.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-1.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-2.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-3.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-4.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-5.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-6.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-7.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-8.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-9.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-10.m4s"
+    }
+   ],
+   "height": 720,
+   "is_dash_periods": true,
+   "language": null,
+   "manifest_stream_number": 0,
+   "manifest_url": "https://cdn.example.com/servus/manifest.mpd",
+   "protocol": "http_dash_segments",
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/servus/manifest.mpd",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  },
+  {
+   "acodec": "none",
+   "aspect_ratio": 1.78,
+   "asr": null,
+   "container": "mp4_dash",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "filesize": null,
+   "format_id": "dash-v360",
+   "format_note": "DASH video",
+   "fps": null,
+   "fragment_base_url": "https://cdn.example.com/servus/",
+   "fragments": [
+    {
+     "path": "init-800000.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-1.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-2.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-3.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-4.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-5.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-6.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-7.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-8.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-9.m4s"
+    },
+    {
+     "duration": 6.0,
+     "path": "seg-10.m4s"
+    }
+   ],
+   "height": 360,
+   "is_dash_periods": true,
+   "language": null,
+   "manifest_stream_number": 1,
+   "manifest_url": "https://cdn.example.com/servus/manifest.mpd",
+   "protocol": "http_dash_segments",
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/servus/manifest.mpd",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  }
+ ],
+ "id": "AA-MPD123",
+ "season": null,
+ "season_number": null,
+ "series": "Series X",
+ "subtitles": {},
+ "thumbnail": "https://cdn.example.com/servus/og.jpg",
+ "timestamp": 1655805600,
+ "title": "Servus MPD Title"
+}
+[Servus] Extracting URL: https://www.servustv.com/natur/v/aa-fsk123/
+=== servus-fsk: ERROR ExtractorError: [Servus] aa-fsk123: Only available from 22:00 to 06:00 (Minimum age 18)
+[Servus] Extracting URL: https://www.servustv.com/natur/v/aa-soon123/
+=== servus-soon: ERROR ExtractorError: [Servus] aa-soon123: Only available from 2026-01-01T00:00:00Z
+[JTBC] Extracting URL: https://tv.jtbc.co.kr/replay/pr10011629/pm10067930/ep20216321/view
+=== jtbc-ep ===
+{
+ "__x_forwarded_for_ip": "175.231.35.161",
+ "age_limit": 15,
+ "description": "JTBC description",
+ "display_id": "ep20216321",
+ "duration": 3770,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/jtbc/playlist.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/jtbc/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/jtbc/playlist.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/jtbc/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "VO10721192",
+ "release_date": "20231008",
+ "series": "JTBC Series",
+ "subtitles": {
+  "ko": [
+   {
+    "url": "https://cdn.example.com/jtbc/ko.vtt"
+   },
+   {
+    "url": "https://cdn.example.com/jtbc/ko2.vtt"
+   }
+  ],
+  "und": [
+   {
+    "url": "https://cdn.example.com/jtbc/und.vtt"
+   }
+  ]
+ },
+ "thumbnail": "https://cdn.example.com/jtbc/thumb.jpg",
+ "title": "JTBC Title"
+}
+[JTBC] Extracting URL: https://vod.jtbc.co.kr/player/clip/vo10721270
+=== jtbc-vo ===
+{
+ "__x_forwarded_for_ip": "175.213.39.222",
+ "display_id": "vo10721270",
+ "duration": 46,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/jtbc/clip/playlist.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/jtbc/clip/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/jtbc/clip/playlist.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/jtbc/clip/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "VO10721270",
+ "subtitles": {}
+}
+[JTBC:program] Extracting URL: https://tv.jtbc.co.kr/replay/pr10010392/pm10032710
+=== jtbc-program ===
+{
+ "_type": "playlist",
+ "entries": [
+  {
+   "_type": "url",
+   "id": "ep111",
+   "ie_key": "JTBC",
+   "url": "https://vod.jtbc.co.kr/player/program/ep111"
+  },
+  {
+   "_type": "url",
+   "id": "ep222",
+   "ie_key": "JTBC",
+   "url": "https://vod.jtbc.co.kr/player/program/ep222"
+  }
+ ],
+ "id": "pr10010392"
+}
+[Substack] Extracting URL: https://haleynahman.substack.com/p/i-made-a-vlog
+=== substack-video ===
+{
+ "description": "Video desc",
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://www.example.com/api/v1/video/upload/vid123/src?type=hls",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://www.example.com/api/v1/video/upload/vid123/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://www.example.com/api/v1/video/upload/vid123/src?type=hls",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://www.example.com/api/v1/video/upload/vid123/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  },
+  {
+   "ext": "mp4",
+   "url": "https://www.example.com/api/v1/video/upload/vid123/src?type=mp4"
+  }
+ ],
+ "id": "47660949",
+ "subtitles": {},
+ "thumbnail": "https://cdn.example.com/sub/cover.jpg",
+ "title": "Substack Video",
+ "uploader": "Maybe Baby",
+ "uploader_id": "33628",
+ "webpage_url": "https://www.example.com/p/i-made-a-vlog"
+}
+[Substack] Extracting URL: https://haleynahman.substack.com/p/podcast-ep
+=== substack-podcast ===
+{
+ "description": "Podcast desc",
+ "formats": [
+  {
+   "url": "https://cdn.example.com/sub/ep.mp3"
+  }
+ ],
+ "id": "51045592",
+ "subtitles": {},
+ "thumbnail": "https://cdn.example.com/sub/pod.jpg",
+ "title": "Substack Podcast",
+ "uploader": "Maybe Baby",
+ "uploader_id": "33628",
+ "webpage_url": "https://haleynahman.substack.com/p/podcast-ep"
+}
+[Substack] Extracting URL: https://persuasion1.substack.com/p/summers
+=== substack-podcast-resolve ===
+{
+ "description": "Resolve desc",
+ "formats": [
+  {
+   "ext": "mp3",
+   "url": "https://cdn.example.com/sub/download"
+  }
+ ],
+ "id": "141970405",
+ "subtitles": {},
+ "thumbnail": "https://cdn.example.com/sub/resolve.jpg",
+ "title": "Resolve Podcast",
+ "uploader": "Persuasion",
+ "uploader_id": "61579",
+ "webpage_url": "https://persuasion1.substack.com/p/summers"
+}
+[Substack] Extracting URL: https://textpub.substack.com/p/text-post
+=== substack-text: ERROR ExtractorError: [Substack] text-post: Page type "text" is not supported; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U
+[Loco] Extracting URL: https://loco.com/streamers/teuzinfps
+=== loco-live ===
+{
+ "channel": "teuzinfps",
+ "channel_follower_count": 500,
+ "comment_count": 3,
+ "concurrent_view_count": 42,
+ "description": "bom e novo",
+ "duration": 3600,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/loco/live/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/loco/live/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/loco/live/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/loco/live/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "teuzinfps",
+ "is_live": true,
+ "like_count": 7,
+ "modified_timestamp": 1750948439,
+ "series": "Tibia",
+ "tags": [
+  "MMORPG",
+  "Gameplay"
+ ],
+ "thumbnail": "https://cdn.example.com/loco/thumb.jpg",
+ "timestamp": 1740612872,
+ "title": "Loco Live",
+ "uploader_id": "RLUVE3S9JU",
+ "view_count": 1000
+}
+[Loco] Extracting URL: https://loco.com/stream/c64916eb-10fb-46a9-9a19-8c4b7ed064e7
+=== loco-vod ===
+{
+ "channel": "paulinholokobr",
+ "channel_follower_count": 600,
+ "comment_count": 4,
+ "concurrent_view_count": 0,
+ "description": "live on na loco",
+ "duration": 14491,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/loco/vod/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/loco/vod/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/loco/vod/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/loco/vod/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "c64916eb-10fb-46a9-9a19-8c4b7ed064e7",
+ "is_live": false,
+ "like_count": 9,
+ "modified_timestamp": 1750948439,
+ "series": "GTA 5",
+ "tags": [
+  "Gameplay"
+ ],
+ "thumbnail": "https://cdn.example.com/loco/vod.jpg",
+ "timestamp": 1740612872,
+ "title": "Loco VOD",
+ "uploader_id": "2MDO7Z1DPM",
+ "view_count": 2000
+}
+[Murrtube] Extracting URL: https://murrtube.net/videos/test-title-148b6f2a-fdcc-4902-affe-9c0f41aaaca0
+=== murrtube ===
+{
+ "age_limit": 18,
+ "comment_count": 7,
+ "description": "Test description.",
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/murr/abc123def456/index.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/murr/abc123def456/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/murr/abc123def456/index.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/murr/abc123def456/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "abc123def456",
+ "like_count": 56,
+ "thumbnail": "https://cdn.example.com/murr/thumb.jpg",
+ "title": "Test Title",
+ "uploader": "Uploader Name",
+ "view_count": 1234
+}
+[Murrtube] Extracting URL: https://murrtube.net/v/0J2Q
+=== murrtube-short ===
+{
+ "age_limit": 18,
+ "comment_count": 7,
+ "description": "Test description.",
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/murr/abc123def456/index.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/murr/abc123def456/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/murr/abc123def456/index.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/murr/abc123def456/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "abc123def456",
+ "like_count": 56,
+ "thumbnail": "https://cdn.example.com/murr/thumb.jpg",
+ "title": "Test Title",
+ "uploader": "Uploader Name",
+ "view_count": 1234
+}
+[MurrtubeUser] Extracting URL: https://murrtube.net/stormy
+=== murrtube-user ===
+{
+ "_type": "playlist",
+ "entries": [
+  {
+   "_type": "url",
+   "ie_key": "Murrtube",
+   "url": "murrtube:AAAA1111"
+  },
+  {
+   "_type": "url",
+   "ie_key": "Murrtube",
+   "url": "murrtube:BBBB2222"
+  },
+  {
+   "_type": "url",
+   "ie_key": "Murrtube",
+   "url": "murrtube:CCCC3333"
+  }
+ ],
+ "id": "stormy"
+}
+[onsen] Extracting URL: https://www.onsen.ag/program/testprog
+=== onsen-playlist ===
+{
+ "_type": "playlist",
+ "entries": [
+  {
+   "_type": "url",
+   "id": "10462",
+   "ie_key": "Onsen",
+   "url": "https://www.onsen.ag/program/testprog?c=MTA0NjI%3D"
+  },
+  {
+   "_type": "url",
+   "id": "10463",
+   "ie_key": "Onsen",
+   "url": "https://www.onsen.ag/program/testprog?c=MTA0NjM%3D"
+  }
+ ],
+ "id": "testprog",
+ "title": "Test Series"
+}
+[onsen] Extracting URL: https://share.onsen.ag/program/testprog?p=90&c=MTA0NjI&t=30
+=== onsen ===
+{
+ "cast": [
+  "Performer A",
+  "Performer B",
+  "Guest A"
+ ],
+ "description": "Series description.",
+ "display_id": "MTA0NjI=",
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/onsen/testprog220627.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/onsen/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/onsen/testprog220627.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/onsen/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "http_headers": {
+  "Referer": "https://www.onsen.ag/"
+ },
+ "id": "10462",
+ "media_type": "sound",
+ "section_start": 30,
+ "series": "Test Series",
+ "series_id": "testprog",
+ "tags": [
+  "tag1",
+  "tag2"
+ ],
+ "thumbnail": "https://cdn.example.com/onsen/poster.jpg",
+ "title": "Episode 1",
+ "upload_date": "20220627",
+ "webpage_url": "https://www.onsen.ag/program/testprog?c=MTA0NjI="
+}
+[onsen] Extracting URL: https://www.onsen.ag/program/testprog?c=MTA0NjM
+=== onsen-premium: ERROR ExtractorError: [onsen] 10463: This program is only available for premium supporters. Use --cookies, --cookies-from-browser, --username and --password, --netrc-cmd, or --netrc (onsen) to provide account credentials. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies
+[onsen] Extracting URL: https://www.onsen.ag/program/testprog?c=OTk5OTk
+=== onsen-gone: ERROR ExtractorError: [onsen] 99999: This program is no longer available
+[onsen] Extracting URL: https://www.onsen.ag/program/missing
+=== onsen-notfound: ERROR ExtractorError: [onsen] missing: Invalid URL
+[SBS] Extracting URL: https://www.sbs.com.au/ondemand/video/320403011771/Dingo-Conservation
+=== sbs ===
+{
+ "__x_forwarded_for_ip": "1.130.207.218",
+ "age_limit": 15,
+ "categories": [
+  "Series Name"
+ ],
+ "channel": "SBS Channel",
+ "description": "SBS description.",
+ "duration": 308,
+ "episode": "Catalogue Title",
+ "episode_number": 3,
+ "formats": [
+  {
+   "ext": "mp4",
+   "filesize": null,
+   "format_id": "http-2500",
+   "height": 720,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/sbs/720.mp4",
+   "width": 1280
+  },
+  {
+   "ext": "mp4",
+   "filesize": null,
+   "format_id": "http-800",
+   "height": 360,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/sbs/360.mp4",
+   "width": 640
+  }
+ ],
+ "id": "320403011771",
+ "is_live": false,
+ "release_year": 2024,
+ "season_number": 2,
+ "series": "Series Name",
+ "series_id": "series-uuid",
+ "subtitles": {
+  "en": [
+   {
+    "ext": "vtt",
+    "url": "en.vtt"
+   }
+  ],
+  "en-forced": [
+   {
+    "ext": "vtt",
+    "url": "en_fe.vtt"
+   }
+  ]
+ },
+ "tags": [
+  "Violence",
+  "Language"
+ ],
+ "thumbnails": [
+  {
+   "height": 360,
+   "id": "thumb1",
+   "url": "https://cdn.example.com/sbs/thumb.jpg",
+   "width": 640
+  }
+ ],
+ "timestamp": 1704164645,
+ "title": "SBS Title",
+ "uploader": "SBSC"
+}
+[SBS] Extracting URL: https://www.sbs.com.au/ondemand/watch/999
+=== sbs-noformats: ERROR ExtractorError: [SBS] 999: No formats are available; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U
+[picarto] Extracting URL: https://picarto.tv/Setz
+=== picarto ===
+{
+ "age_limit": 18,
+ "channel": "Setz",
+ "channel_id": 12345,
+ "channel_url": "https://picarto.tv/Setz",
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/picarto/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/picarto/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/picarto/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/picarto/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  },
+  {
+   "url": "https://cdn.example.com/picarto/direct.mp4"
+  }
+ ],
+ "id": "Setz",
+ "is_live": true,
+ "title": "Live Title"
+}
+[picarto] Extracting URL: https://picarto.tv/OfflineChan
+=== picarto-offline: ERROR ExtractorError: [picarto] OfflineChan: Stream is offline
+[picarto:vod] Extracting URL: https://picarto.tv/ArtofZod/videos/771008
+=== picarto-vod ===
+{
+ "age_limit": 18,
+ "channel": "ArtofZod",
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://images.example.com/stream/hls/vodfile/index.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://images.example.com/stream/hls/vodfile/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "hls-2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://images.example.com/stream/hls/vodfile/index.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://images.example.com/stream/hls/vodfile/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "771008",
+ "thumbnail": "https://images.example.com/picarto/thumb.jpg",
+ "title": "Vod Title"
+}
+[QDance] Extracting URL: https://www.q-dance.com/network/library/146542138
+=== qdance ===
+{
+ "artist": [
+  "Act A",
+  "Act B"
+ ],
+ "availability": "premium_only",
+ "channel_id": "qdancenetwork.video_146542138",
+ "description": "QDance description.",
+ "display_id": "qdance-title",
+ "duration": 1829,
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/qdance/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/qdance/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/qdance/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/qdance/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "146542138",
+ "is_live": false,
+ "season": "Festival 2022",
+ "season_id": "31840632",
+ "series": "Defqon.1",
+ "series_id": "31840378",
+ "thumbnail": "https://cdn.example.com/qdance/thumb.jpg",
+ "title": "QDance Title"
+}
+[QDance] Extracting URL: https://www.q-dance.com/network/live/149170353
+=== qdance-live ===
+{
+ "artist": [
+  "Live Act"
+ ],
+ "availability": "subscriber_only",
+ "channel_id": "qdancenetwork.video_149170353",
+ "description": "Live description.",
+ "display_id": "qdance-live",
+ "formats": [
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/qdance/live-master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/qdance/low.m3u8",
+   "vcodec": "avc1.4d401e",
+   "width": 640
+  },
+  {
+   "acodec": "mp4a.40.2",
+   "dynamic_range": null,
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/qdance/live-master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/qdance/high.m3u8",
+   "vcodec": "avc1.64001f",
+   "width": 1280
+  }
+ ],
+ "id": "149170353",
+ "is_live": true,
+ "season": "Festival 2023",
+ "season_id": "141735599",
+ "series": "Defqon.1",
+ "series_id": "31840378",
+ "thumbnail": "https://cdn.example.com/qdance/live.jpg",
+ "title": "QDance Live"
+}
+[QDance] Extracting URL: https://www.q-dance.com/network/library/111
+=== qdance-unauthorized: ERROR ExtractorError: [QDance] 111: Your account does not have access to this content

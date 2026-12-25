@@ -1,0 +1,320 @@
+[IndavideoEmbed] Extracting URL: https://indavideo.hu/player/video/1bdc3c6d80/
+=== indavideo ===
+{
+ "age_limit": 0,
+ "description": "",
+ "duration": 72,
+ "formats": [
+  {
+   "height": 720,
+   "url": "https://cdn.example.com/v.720.mp4?token=tok720"
+  }
+ ],
+ "id": 1837039,
+ "tags": [
+  "cat",
+  "dance"
+ ],
+ "thumbnails": [
+  {
+   "url": "https://pics.example.com/t.jpg"
+  }
+ ],
+ "timestamp": 1439200826,
+ "title": "Cat Dance",
+ "uploader": "cukiajanlo",
+ "uploader_id": 83729
+}
+[NFHSNetwork] Extracting URL: https://www.nfhsnetwork.com/events/test/gam123
+=== nfhsnetwork ===
+{
+ "_format_sort_fields": [
+  "res",
+  "tbr"
+ ],
+ "description": "Game desc",
+ "formats": [
+  {
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/nfhs/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/nfhs/low.m3u8",
+   "width": 640
+  },
+  {
+   "ext": "mp4",
+   "format_id": "",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/nfhs/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/nfhs/high.m3u8",
+   "width": 1280
+  }
+ ],
+ "id": "gam123",
+ "is_live": true,
+ "location": "Town, State",
+ "timestamp": 1704103200,
+ "title": "NFHS Title",
+ "upload_date": "20240101",
+ "uploader": "School Name",
+ "uploader_id": "pub1",
+ "uploader_url": "https://www.nfhsnetwork.com/schools/school-slug"
+}
+[LeFigaroVideoEmbed] Extracting URL: https://video.lefigaro.fr/embed/x/abc
+=== lefigaroembed ===
+{
+ "_type": "url",
+ "description": "Figaro desc",
+ "thumbnail": "https://cdn.example.com/poster.jpg",
+ "title": "Figaro Title",
+ "url": "jwplatform:vid123"
+}
+[LeFigaroVideoSection] Extracting URL: https://video.lefigaro.fr/figaro/section1
+=== lefigarosection ===
+{
+ "_type": "playlist",
+ "entries": [
+  {
+   "_type": "url",
+   "description": "Desc A",
+   "ie_key": "LeFigaroVideoEmbed",
+   "thumbnail": "https://cdn.example.com/a.jpg",
+   "title": "Video A",
+   "url": "https://video.lefigaro.fr/embed/x/abc"
+  },
+  {
+   "_type": "url",
+   "ie_key": "LeFigaroVideoEmbed",
+   "title": "Video B",
+   "url": "https://video.lefigaro.fr/embed/x/def"
+  }
+ ],
+ "id": "section1",
+ "title": "Section Title"
+}
+[MDR] Extracting URL: https://www.mdr.de/nachrichten/video-123.html
+=== mdr ===
+{
+ "__x_forwarded_for_ip": "53.172.60.195",
+ "description": "MDR desc",
+ "duration": 90,
+ "formats": [
+  {
+   "abr": 128,
+   "filesize": 123456,
+   "format_id": "MP4-2500",
+   "height": 720,
+   "url": "https://cdn.example.com/mdr.mp4",
+   "vbr": 2500,
+   "width": 1280
+  },
+  {
+   "ext": "mp4",
+   "format_id": "HLS-800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/mdr/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": 1,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/mdr/low.m3u8",
+   "width": 640
+  },
+  {
+   "ext": "mp4",
+   "format_id": "HLS-2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/mdr/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": 1,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/mdr/high.m3u8",
+   "width": 1280
+  }
+ ],
+ "id": "123",
+ "timestamp": 1704164645,
+ "title": "MDR Title",
+ "uploader": "MDR"
+}
+[loc] Extracting URL: https://www.loc.gov/item/12345
+=== loc ===
+{
+ "duration": 90.5,
+ "formats": [
+  {
+   "ext": "mp4",
+   "format_id": "hls",
+   "protocol": "m3u8_native",
+   "quality": 1,
+   "url": "https://cdn.example.com/hls-vod/media/movie.mp4.m3u8"
+  },
+  {
+   "format_id": "http",
+   "quality": 1,
+   "url": "https://cdn.example.com/movie.mp4"
+  },
+  {
+   "filesize_approx": 10485760,
+   "format_id": "mp4",
+   "url": "https://cdn.example.com/dl.mp4"
+  }
+ ],
+ "id": "12345",
+ "subtitles": {
+  "en": [
+   {
+    "ext": "ttml",
+    "url": "https://cdn.example.com/cc.ttml"
+   }
+  ]
+ },
+ "thumbnail": "https://cdn.example.com/og.jpg",
+ "title": "LOC Title",
+ "view_count": 1234
+}
+[OlympicsReplay] Extracting URL: https://www.olympics.com/en/replay/test-video
+=== olympics ===
+{
+ "formats": [
+  {
+   "ext": "mp4",
+   "format_id": "hls-800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/oly/tokenized.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/oly/low.m3u8",
+   "width": 640
+  },
+  {
+   "ext": "mp4",
+   "format_id": "hls-2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/oly/tokenized.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/oly/high.m3u8",
+   "width": 1280
+  }
+ ],
+ "id": "oly1",
+ "is_live": false,
+ "subtitles": {},
+ "timestamp": 1721952000,
+ "title": "Olympics Title"
+}
+[Kakao] Extracting URL: https://tv.kakao.com/channel/1/cliplink/12345
+=== kakao ===
+{
+ "comment_count": 2,
+ "description": "Kakao desc",
+ "duration": 120,
+ "formats": [
+  {
+   "filesize": 12345,
+   "format_id": "HIGH",
+   "format_note": "720p",
+   "height": 720,
+   "tbr": 2500,
+   "url": "https://cdn.example.com/kakao.mp4",
+   "width": 1280
+  }
+ ],
+ "id": "12345",
+ "like_count": 10,
+ "tags": [
+  "tag1"
+ ],
+ "thumbnails": [
+  {
+   "id": "0",
+   "preference": -1,
+   "url": "https://cdn.example.com/ch.jpg"
+  },
+  {
+   "preference": 10,
+   "url": "https://cdn.example.com/top.jpg"
+  }
+ ],
+ "timestamp": 1704103200,
+ "title": "Kakao Title",
+ "uploader": "Kakao Channel",
+ "uploader_id": "999",
+ "view_count": 1000
+}
+[Medici] Extracting URL: https://www.medici.tv/en/concert/abc
+=== medici ===
+{
+ "description": "Medici desc",
+ "display_id": "abc",
+ "formats": [
+  {
+   "ext": "mp4",
+   "format_id": "800",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 360,
+   "manifest_url": "https://cdn.example.com/medici/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 800.0,
+   "url": "https://cdn.example.com/medici/low.m3u8",
+   "width": 640
+  },
+  {
+   "ext": "mp4",
+   "format_id": "2500",
+   "format_index": null,
+   "fps": null,
+   "has_drm": false,
+   "height": 720,
+   "manifest_url": "https://cdn.example.com/medici/master.m3u8",
+   "preference": null,
+   "protocol": "m3u8_native",
+   "quality": null,
+   "tbr": 2500.0,
+   "url": "https://cdn.example.com/medici/high.m3u8",
+   "width": 1280
+  }
+ ],
+ "id": "42",
+ "subtitles": {},
+ "thumbnail": "https://cdn.example.com/pic.jpg",
+ "timestamp": 1704067200,
+ "title": "Medici Title"
+}

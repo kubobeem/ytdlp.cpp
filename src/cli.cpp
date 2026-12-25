@@ -1,0 +1,1568 @@
+// ytdlp-cpp CLI implementation. See cli.hpp.
+#include "cli.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <utility>
+
+#include <openssl/evp.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#include "extractor_base.hpp"
+#include "http_fetcher.hpp"
+#include "utils_errors.hpp"
+
+namespace ytdlp {
+namespace {
+
+std::string lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+std::string trim(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
+}
+bool starts_with(const std::string& s, const std::string& p) {
+    return s.rfind(p, 0) == 0;
+}
+bool contains_ci(const std::string& s, const std::string& sub) {
+    return lower(s).find(lower(sub)) != std::string::npos;
+}
+
+// Value field helpers (missing/wrong type -> empty/0).
+std::string fstr(const Value& v, const std::string& key) {
+    const Value* f = v.find(key);
+    if (!f) return "";
+    if (f->is_string()) return f->as_string();
+    if (f->is_number()) {
+        double d = f->as_number();
+        if (d == std::floor(d) && std::fabs(d) < 1e15)
+            return std::to_string(static_cast<long long>(d));
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%g", d);
+        return buf;
+    }
+    if (f->is_bool()) return f->as_bool() ? "true" : "false";
+    return "";
+}
+double fnum(const Value& v, const std::string& key, double def = 0) {
+    const Value* f = v.find(key);
+    if (f && f->is_number()) return f->as_number();
+    if (f && f->is_string()) {
+        try { return std::stod(f->as_string()); } catch (...) {}
+    }
+    return def;
+}
+bool fhas(const Value& v, const std::string& key) {
+    const Value* f = v.find(key);
+    return f && f->truthy();
+}
+
+std::string human_bytes(double n) {
+    if (n <= 0) return "";
+    const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    int u = 0;
+    while (n >= 1024 && u < 4) { n /= 1024; ++u; }
+    char buf[64];
+    if (u == 0) std::snprintf(buf, sizeof(buf), "%.0fB", n);
+    else std::snprintf(buf, sizeof(buf), "%.2f%s", n, units[u]);
+    return buf;
+}
+std::string human_duration(double sec) {
+    if (sec <= 0) return "";
+    long long s = static_cast<long long>(sec + 0.5);
+    char buf[32];
+    if (s >= 3600)
+        std::snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld", s / 3600,
+                      (s % 3600) / 60, s % 60);
+    else
+        std::snprintf(buf, sizeof(buf), "%lld:%02lld", s / 60, s % 60);
+    return buf;
+}
+
+}  // namespace
+
+std::string cli_version_text() { return "ytdlp-cpp 0.1.0 (yt-dlp C++ port)"; }
+
+std::string cli_help_text() {
+    return
+        "Usage: ytdlp-cpp [OPTIONS] URL [URL...]\n"
+        "\n"
+        "Download videos / extract info using the yt-dlp C++ port.\n"
+        "With no options, prints an info summary and downloads the best\n"
+        "format to the current directory.\n"
+        "\n"
+        "Options:\n"
+        "  -F, --list-formats      List available formats and exit\n"
+        "  -j, --dump-json         Print the info dict as JSON and exit\n"
+        "  -f, --format SPEC       Format selection: a format_id (see -F),\n"
+        "                          best (default), worst, bestvideo,\n"
+        "                          bestaudio, or an extension (mp4, m4a).\n"
+        "                          Filters: best[height<=720], best[ext=mp4].\n"
+        "                          Merge: bestvideo+bestaudio (needs ffmpeg)\n"
+        "  -o, --output TEMPLATE   Output filename template, e.g.\n"
+        "                          '%(title)s [%(id)s].%(ext)s' (default)\n"
+        "  -s, --simulate          Show info, do not download\n"
+        "  -g, --get-url           Print the selected format URL and exit\n"
+        "      --user-agent UA     Override the HTTP User-Agent\n"
+        "      --cookies FILE      Netscape cookies.txt to read cookies\n"
+        "                          from and save the updated jar back to\n"
+        "      --cookies-from-browser BROWSER[:PROFILE]\n"
+        "                          Load cookies from a browser profile\n"
+        "                          (chrome, chromium, firefox, brave,\n"
+        "                          edge, opera, vivaldi, whale, safari)\n"
+        "      --force-overwrites  Re-download even if the file exists\n"
+        "  -h, --help              Show this help\n"
+        "      --version           Show version\n"
+        "\n"
+        "Direct HTTP(S) files and HLS (VOD, incl. AES-128) are downloaded\n"
+        "natively. DASH/RTMP and live streams are not supported yet and\n"
+        "fail with an explicit error. Cookies (--cookies /\n"
+        "--cookies-from-browser) are sent on extraction, downloads and\n"
+        "redirects; use them for login/age-restricted content.\n";
+}
+
+CliParseResult parse_cli_args(const std::vector<std::string>& args) {
+    CliOptions o;
+    bool no_more_opts = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if (no_more_opts || a.empty() || a[0] != '-' || a == "-") {
+            o.urls.push_back(a);
+            continue;
+        }
+        if (a == "--") { no_more_opts = true; continue; }
+        auto take_value = [&](const std::string& opt,
+                              const std::string& inline_val) -> std::optional<std::string> {
+            if (!inline_val.empty()) return inline_val;
+            if (i + 1 < args.size()) return args[++i];
+            return std::nullopt;
+            (void)opt;
+        };
+        if (starts_with(a, "--")) {
+            std::string name = a, inline_val;
+            size_t eq = a.find('=');
+            if (eq != std::string::npos) {
+                name = a.substr(0, eq);
+                inline_val = a.substr(eq + 1);
+            }
+            if (name == "--help") o.help = true;
+            else if (name == "--version") o.version = true;
+            else if (name == "--list-formats") o.list_formats = true;
+            else if (name == "--dump-json") o.dump_json = true;
+            else if (name == "--simulate") o.simulate = true;
+            else if (name == "--get-url") o.get_url = true;
+            else if (name == "--force-overwrites") o.force_overwrites = true;
+            else if (name == "--format" || name == "--output" ||
+                     name == "--user-agent" || name == "--cookies" ||
+                     name == "--cookies-from-browser") {
+                auto v = take_value(name, inline_val);
+                if (!v) return {std::nullopt, "option " + name + " requires a value"};
+                if (name == "--format") o.format_spec = *v;
+                else if (name == "--output") o.output_template = *v;
+                else if (name == "--cookies") o.cookies_file = *v;
+                else if (name == "--cookies-from-browser")
+                    o.cookies_from_browser = *v;
+                else o.user_agent = *v;
+            } else {
+                return {std::nullopt, "unknown option: " + name};
+            }
+            continue;
+        }
+        // Short options, possibly combined (-Fj) or with attached
+        // value (-fbest, -oFILE).
+        for (size_t j = 1; j < a.size(); ++j) {
+            char c = a[j];
+            if (c == 'h') o.help = true;
+            else if (c == 'F') o.list_formats = true;
+            else if (c == 'j') o.dump_json = true;
+            else if (c == 's') o.simulate = true;
+            else if (c == 'g') o.get_url = true;
+            else if (c == 'f' || c == 'o') {
+                std::string inline_val = a.substr(j + 1);
+                auto v = take_value(std::string("-") + c, inline_val);
+                if (!v)
+                    return {std::nullopt,
+                            std::string("option -") + c + " requires a value"};
+                if (c == 'f') o.format_spec = *v;
+                else o.output_template = *v;
+                break;  // rest of arg was the value
+            } else {
+                return {std::nullopt, std::string("unknown option: -") + c};
+            }
+        }
+    }
+    return {o, ""};
+}
+
+// ---------------- output template ----------------
+
+std::string sanitize_filename_component(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' ||
+            c == '*' || c == '?' || c == '"' || c == '<' || c == '>' ||
+            c == '|')
+            out += '_';
+        else
+            out += static_cast<char>(c);
+    }
+    if (out == "." || out == "..") return "_";
+    // Trim trailing dots/spaces (Windows-hostile) and leading spaces.
+    while (!out.empty() && (out.back() == '.' || out.back() == ' '))
+        out.pop_back();
+    if (out.empty()) return "_";
+    size_t b = out.find_first_not_of(' ');
+    if (b == std::string::npos) return out.empty() ? out : "_";
+    out = out.substr(b);
+    if (out == "." || out == "..") return "_";
+    // Cap component length (bytes), not splitting a UTF-8 sequence.
+    if (out.size() > 200) {
+        size_t cut = 200;
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80)
+            --cut;
+        out = out.substr(0, cut);
+        while (!out.empty() && (out.back() == '.' || out.back() == ' '))
+            out.pop_back();
+    }
+    return out;
+}
+
+std::string expand_output_template(const std::string& tmpl, const Value& info,
+                                   const Value& format) {
+    std::string out;
+    for (size_t i = 0; i < tmpl.size();) {
+        if (tmpl[i] != '%') { out += tmpl[i++]; continue; }
+        if (i + 1 < tmpl.size() && tmpl[i + 1] == '%') {
+            out += '%';
+            i += 2;
+            continue;
+        }
+        if (i + 1 >= tmpl.size() || tmpl[i + 1] != '(') {
+            out += tmpl[i++];
+            continue;
+        }
+        size_t close = tmpl.find(')', i + 2);
+        if (close == std::string::npos) { out += tmpl.substr(i); break; }
+        std::string field = tmpl.substr(i + 2, close - (i + 2));
+        size_t j = close + 1;
+        // Flags/width/precision: [0][width][.precision] then s|d|f
+        bool zero_pad = false;
+        long width = 0;
+        long precision = -1;
+        if (j < tmpl.size() && tmpl[j] == '0') { zero_pad = true; ++j; }
+        while (j < tmpl.size() && std::isdigit(static_cast<unsigned char>(tmpl[j])))
+            width = width * 10 + (tmpl[j++] - '0');
+        if (j < tmpl.size() && tmpl[j] == '.') {
+            ++j;
+            precision = 0;
+            while (j < tmpl.size() &&
+                   std::isdigit(static_cast<unsigned char>(tmpl[j])))
+                precision = precision * 10 + (tmpl[j++] - '0');
+        }
+        char conv = (j < tmpl.size()) ? tmpl[j] : 's';
+        if (conv != 's' && conv != 'd' && conv != 'f') conv = 's';
+        else ++j;
+        // Format fields win over info fields (ext, height, ...).
+        std::string val = fstr(format, field);
+        bool present = format.find(field) && format.find(field)->truthy();
+        if (!present) {
+            val = fstr(info, field);
+            present = info.find(field) && info.find(field)->truthy();
+        }
+        if (!present) val = "NA";
+        if (conv == 'd' || conv == 'f') {
+            double num = fnum(format, field, fnum(info, field, 0));
+            if (!present) {
+                val = "NA";
+            } else {
+                char buf[64];
+                if (conv == 'd')
+                    std::snprintf(buf, sizeof(buf), "%lld",
+                                  static_cast<long long>(num));
+                else
+                    std::snprintf(buf, sizeof(buf), "%g", num);
+                val = buf;
+            }
+        }
+        if (precision >= 0 && conv == 's' &&
+            static_cast<long>(val.size()) > precision)
+            val = val.substr(0, static_cast<size_t>(precision));
+        if (static_cast<long>(val.size()) < width) {
+            char pad = (zero_pad && conv != 's') ? '0' : ' ';
+            val = std::string(static_cast<size_t>(width) - val.size(), pad) + val;
+        }
+        out += val;
+        i = j;
+    }
+    return out;
+}
+
+namespace {
+// Expand + sanitize each path component; append .ext when the
+// template has no %(ext)s (yt-dlp does the same).
+std::string output_path_for(const std::string& tmpl, const Value& info,
+                            const Value& format) {
+    std::string expanded = expand_output_template(tmpl, info, format);
+    std::string ext = fstr(format, "ext");
+    if (ext.empty()) ext = fstr(info, "ext");
+    if (tmpl.find("%(ext)s") == std::string::npos && !ext.empty()) {
+        std::string suffix = "." + ext;
+        if (expanded.size() < suffix.size() ||
+            lower(expanded.substr(expanded.size() - suffix.size())) != lower(suffix))
+            expanded += suffix;
+    }
+    // Sanitize components, preserving directory separators.
+    std::string out;
+    size_t pos = 0;
+    bool first = true;
+    while (pos <= expanded.size()) {
+        size_t slash = expanded.find('/', pos);
+        std::string comp = expanded.substr(pos, slash - pos);
+        if (!first) out += '/';
+        first = false;
+        out += (comp.empty() || comp == "." || comp == "..")
+                   ? comp
+                   : sanitize_filename_component(comp);
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    if (out.empty() || out.back() == '/') out += "video";
+    return out;
+}
+}  // namespace
+
+// ---------------- format selection ----------------
+
+std::string format_protocol(const Value& format) {
+    std::string p = lower(fstr(format, "protocol"));
+    if (!p.empty()) return p;
+    std::string url = lower(fstr(format, "url"));
+    std::string path = url.substr(0, url.find_first_of("?#"));
+    auto ends = [&](const std::string& suf) {
+        return path.size() >= suf.size() &&
+               path.compare(path.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    if (ends(".m3u8")) return "m3u8_native";
+    if (ends(".mpd")) return "http_dash_segments";
+    if (starts_with(url, "rtmp")) return "rtmp";
+    if (starts_with(url, "https://")) return "https";
+    if (starts_with(url, "http://")) return "http";
+    return "";
+}
+
+std::vector<Value> info_formats(const Value& info) {
+    std::vector<Value> out;
+    const Value* formats = info.find("formats");
+    if (formats && formats->is_array()) {
+        for (const auto& f : formats->as_array()) {
+            if (!f.is_object() || fstr(f, "url").empty()) continue;
+            Value fmt = f;
+            if (fstr(fmt, "format_id").empty()) {
+                // Some extractors omit format_id (e.g. ArchiveOrg);
+                // synthesize a stable one so -F / -f still work.
+                std::string id = fstr(fmt, "ext");
+                if (fnum(fmt, "height") > 0)
+                    id += "-" + std::to_string(
+                                    static_cast<long long>(fnum(fmt, "height")));
+                if (id.empty() || id[0] == '-')
+                    id = std::to_string(out.size());
+                fmt.set("format_id", Value(id));
+            }
+            out.push_back(fmt);
+        }
+    }
+    if (out.empty() && !fstr(info, "url").empty()) {
+        Value f = Value::object({});
+        f.set("format_id", Value(fstr(info, "format_id").empty()
+                                     ? std::string("0")
+                                     : fstr(info, "format_id")));
+        f.set("url", Value(fstr(info, "url")));
+        std::string ext = fstr(info, "ext");
+        if (ext.empty()) {
+            std::string path = fstr(info, "url");
+            path = path.substr(0, path.find_first_of("?#"));
+            size_t dot = path.rfind('.');
+            size_t slash = path.rfind('/');
+            if (dot != std::string::npos &&
+                (slash == std::string::npos || dot > slash) &&
+                path.size() - dot <= 6)
+                ext = lower(path.substr(dot + 1));
+            if (ext.empty()) ext = "mp4";
+        }
+        f.set("ext", Value(ext));
+        for (const char* k : {"protocol", "width", "height", "vcodec",
+                              "acodec", "tbr", "filesize", "http_headers",
+                              "fragments", "format_note"})
+            if (const Value* v = info.find(k)) f.set(k, *v);
+        out.push_back(f);
+    }
+    return out;
+}
+
+namespace {
+
+bool has_video(const Value& f) {
+    std::string v = lower(fstr(f, "vcodec"));
+    if (v == "none") return false;
+    if (!v.empty()) return true;
+    // vcodec absent: audio-only is usually signalled via acodec+ext.
+    std::string ext = lower(fstr(f, "ext"));
+    static const char* audio_exts[] = {"m4a", "mp3", "opus", "ogg",
+                                       "wav", "flac", "aac", "weba"};
+    for (const char* e : audio_exts)
+        if (ext == e && fnum(f, "height") == 0) return false;
+    return true;
+}
+bool has_audio(const Value& f) {
+    std::string a = lower(fstr(f, "acodec"));
+    if (a == "none") return false;
+    return true;  // absent acodec: assume muxed (common in extractors)
+}
+
+// Higher is better. Muxed > video-only > audio-only for plain "best"
+// (a single downloadable file is what a CLI user wants); then
+// resolution, bitrate, fps, size.
+double format_score(const Value& f) {
+    double score = 0;
+    bool v = has_video(f), a = has_audio(f);
+    score += (v && a) ? 3e12 : v ? 2e12 : a ? 1e12 : 0;
+    double h = fnum(f, "height"), w = fnum(f, "width");
+    score += h * 1e7 + w * 1e3;
+    score += std::min(fnum(f, "tbr"), 1e5) * 10;
+    score += std::min(fnum(f, "vbr"), 1e5) * 5;
+    score += std::min(fnum(f, "abr"), 1e5) * 5;
+    score += std::min(fnum(f, "fps"), 240.0);
+    score += std::min(fnum(f, "filesize"), 1e12) / 1e9;
+    score += fnum(f, "preference") * 1e6;
+    // Prefer direct files over manifests at equal quality.
+    std::string p = format_protocol(f);
+    if (p == "https" || p == "http") score += 5e5;
+    return score;
+}
+
+bool passes_filters(const Value& f,
+                    const std::vector<std::string>& filters) {
+    for (const std::string& cond : filters) {
+        // field<op>value, op in <= >= != < > =
+        size_t op_pos = std::string::npos;
+        std::string op;
+        for (const char* cand : {"<=", ">=", "!=", "<", ">", "="}) {
+            size_t p = cond.find(cand);
+            if (p != std::string::npos) { op_pos = p; op = cand; break; }
+        }
+        if (op_pos == std::string::npos) return false;
+        std::string field = trim(cond.substr(0, op_pos));
+        std::string want = trim(cond.substr(op_pos + op.size()));
+        static const char* numeric[] = {"height", "width", "tbr", "vbr",
+                                        "abr", "fps", "filesize", "asr"};
+        bool is_numeric = false;
+        for (const char* n : numeric) is_numeric |= field == n;
+        if (is_numeric) {
+            double have = fnum(f, field, -1);
+            double w = 0;
+            try { w = std::stod(want); } catch (...) { return false; }
+            if (have < 0) return false;  // unknown does not pass a filter
+            if (op == "<=" && !(have <= w)) return false;
+            if (op == ">=" && !(have >= w)) return false;
+            if (op == "<" && !(have < w)) return false;
+            if (op == ">" && !(have > w)) return false;
+            if (op == "=" && have != w) return false;
+            if (op == "!=" && have == w) return false;
+        } else {
+            std::string have = lower(fstr(f, field));
+            std::string w = lower(want);
+            if (op == "=" && have != w) return false;
+            if (op == "!=" && have == w) return false;
+            if (op != "=" && op != "!=") return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+std::optional<Value> select_format(const std::vector<Value>& formats,
+                                   const std::string& spec_in,
+                                   std::string* error) {
+    auto fail = [&](const std::string& msg) -> std::optional<Value> {
+        if (error) *error = msg;
+        return std::nullopt;
+    };
+    if (formats.empty()) return fail("no downloadable formats found");
+    std::string spec = trim(spec_in);
+    if (spec.empty()) spec = "best";
+    if (spec.find('+') != std::string::npos)
+        return fail("merging formats with '+' is handled by the CLI "
+                    "layer, not select_format");
+    if (spec.find('/') != std::string::npos) {
+        // Fallback chain a/b/c: first that selects wins.
+        size_t pos = 0;
+        std::string last_err;
+        while (pos <= spec.size()) {
+            size_t slash = spec.find('/', pos);
+            std::string part = spec.substr(pos, slash - pos);
+            std::string err;
+            auto got = select_format(formats, part, &err);
+            if (got) return got;
+            last_err = err;
+            if (slash == std::string::npos) break;
+            pos = slash + 1;
+        }
+        return fail(last_err);
+    }
+    // Split base[filter][filter]...
+    std::string base = spec;
+    std::vector<std::string> filters;
+    size_t bracket = spec.find('[');
+    if (bracket != std::string::npos) {
+        base = trim(spec.substr(0, bracket));
+        size_t pos = bracket;
+        while (pos < spec.size() && spec[pos] == '[') {
+            size_t close = spec.find(']', pos);
+            if (close == std::string::npos)
+                return fail("malformed format spec: " + spec_in);
+            filters.push_back(spec.substr(pos + 1, close - pos - 1));
+            pos = close + 1;
+        }
+    }
+    std::vector<Value> pool;
+    for (const auto& f : formats)
+        if (passes_filters(f, filters)) pool.push_back(f);
+    if (pool.empty())
+        return fail("no format matches '" + spec_in + "' (see -F)");
+
+    std::string b = lower(base);
+    if (!b.empty() && b.back() == '*') b.pop_back();
+    auto best_of = [&](const std::vector<Value>& v) {
+        return *std::max_element(v.begin(), v.end(), [](const Value& x,
+                                                         const Value& y) {
+            return format_score(x) < format_score(y);
+        });
+    };
+    auto worst_of = [&](const std::vector<Value>& v) {
+        return *std::min_element(v.begin(), v.end(), [](const Value& x,
+                                                         const Value& y) {
+            return format_score(x) < format_score(y);
+        });
+    };
+    if (b == "best" || b == "b") return best_of(pool);
+    if (b == "worst" || b == "w") {
+        std::vector<Value> muxed;
+        for (const auto& f : pool)
+            if (has_video(f) && has_audio(f)) muxed.push_back(f);
+        return worst_of(muxed.empty() ? pool : muxed);
+    }
+    if (b == "bestvideo" || b == "bv") {
+        std::vector<Value> v;
+        for (const auto& f : pool)
+            if (has_video(f) && !has_audio(f)) v.push_back(f);
+        if (v.empty())
+            for (const auto& f : pool)
+                if (has_video(f)) v.push_back(f);
+        if (v.empty()) return fail("no video format matches '" + spec_in + "'");
+        return best_of(v);
+    }
+    if (b == "bestaudio" || b == "ba") {
+        std::vector<Value> v;
+        for (const auto& f : pool)
+            if (has_audio(f) && !has_video(f)) v.push_back(f);
+        if (v.empty())
+            for (const auto& f : pool)
+                if (has_audio(f)) v.push_back(f);
+        if (v.empty()) return fail("no audio format matches '" + spec_in + "'");
+        // For audio, bitrate matters more than the muxed bonus.
+        return *std::max_element(v.begin(), v.end(),
+                                 [](const Value& x, const Value& y) {
+                                     double sx = fnum(x, "abr") + fnum(x, "tbr");
+                                     double sy = fnum(y, "abr") + fnum(y, "tbr");
+                                     return sx < sy;
+                                 });
+    }
+    // Exact format_id.
+    for (const auto& f : pool)
+        if (fstr(f, "format_id") == base) return f;
+    // Extension (mp4, m4a, webm, ...): best with that ext.
+    std::vector<Value> by_ext;
+    for (const auto& f : pool)
+        if (lower(fstr(f, "ext")) == b) by_ext.push_back(f);
+    if (!by_ext.empty()) return best_of(by_ext);
+    return fail("format '" + spec_in + "' is not available (see -F)");
+}
+
+// ---------------- display ----------------
+
+std::string format_info_summary(const Value& info,
+                                const std::string& extractor) {
+    std::string out;
+    std::string id = fstr(info, "id");
+    std::string title = fstr(info, "title");
+    out += "[" + (extractor.empty() ? std::string("Generic") : extractor) + "] ";
+    if (!id.empty()) out += id + ": ";
+    out += title.empty() ? "(no title)" : title;
+    out += "\n";
+    auto line = [&](const char* label, const std::string& val) {
+        if (!val.empty()) out += std::string("  ") + label + ": " + val + "\n";
+    };
+    line("Uploader", fstr(info, "uploader").empty()
+                         ? fstr(info, "channel")
+                         : fstr(info, "uploader"));
+    line("Duration", human_duration(fnum(info, "duration")));
+    std::string date = fstr(info, "upload_date");
+    if (date.size() == 8)
+        date = date.substr(0, 4) + "-" + date.substr(4, 2) + "-" + date.substr(6, 2);
+    line("Upload date", date);
+    if (fnum(info, "view_count") > 0)
+        line("Views", std::to_string(static_cast<long long>(fnum(info, "view_count"))));
+    line("Webpage", fstr(info, "webpage_url"));
+    auto formats = info_formats(info);
+    if (!formats.empty()) {
+        std::string err;
+        auto best = select_format(formats, "best", &err);
+        std::string desc = std::to_string(formats.size()) + " available";
+        if (best) {
+            desc += ", best: " + fstr(*best, "format_id") + " " +
+                    fstr(*best, "ext");
+            if (fnum(*best, "height") > 0)
+                desc += " " + std::to_string(static_cast<long long>(fnum(*best, "width"))) +
+                        "x" + std::to_string(static_cast<long long>(fnum(*best, "height")));
+            std::string sz = human_bytes(fnum(*best, "filesize"));
+            if (!sz.empty()) desc += " " + sz;
+        }
+        line("Formats", desc);
+    }
+    return out;
+}
+
+std::string format_format_table(const Value& info) {
+    auto formats = info_formats(info);
+    std::string out = "Available formats for " + fstr(info, "id") + ":\n";
+    if (formats.empty()) return out + "  (none)\n";
+    struct Row { std::vector<std::string> cells; };
+    std::vector<Row> rows;
+    rows.push_back({{"ID", "EXT", "RESOLUTION", "FPS", "FILESIZE", "TBR",
+                     "PROTO", "VCODEC", "ACODEC", "MORE INFO"}});
+    // yt-dlp lists worst -> best.
+    std::sort(formats.begin(), formats.end(),
+              [](const Value& x, const Value& y) {
+                  return format_score(x) < format_score(y);
+              });
+    for (const auto& f : formats) {
+        std::string res;
+        if (fnum(f, "width") > 0 && fnum(f, "height") > 0)
+            res = std::to_string(static_cast<long long>(fnum(f, "width"))) + "x" +
+                  std::to_string(static_cast<long long>(fnum(f, "height")));
+        else if (fnum(f, "height") > 0)
+            res = std::to_string(static_cast<long long>(fnum(f, "height"))) + "p";
+        else if (!has_video(f))
+            res = "audio only";
+        std::string fps = fnum(f, "fps") > 0
+                              ? std::to_string(static_cast<long long>(fnum(f, "fps")))
+                              : "";
+        std::string size = human_bytes(fnum(f, "filesize"));
+        if (size.empty() && fnum(f, "filesize_approx") > 0)
+            size = "~" + human_bytes(fnum(f, "filesize_approx"));
+        std::string tbr = fnum(f, "tbr") > 0
+                              ? std::to_string(static_cast<long long>(fnum(f, "tbr"))) + "k"
+                              : "";
+        rows.push_back({{fstr(f, "format_id"), fstr(f, "ext"), res, fps, size,
+                         tbr, format_protocol(f), fstr(f, "vcodec"),
+                         fstr(f, "acodec"), fstr(f, "format_note")}});
+    }
+    size_t cols = rows[0].cells.size();
+    std::vector<size_t> width(cols, 0);
+    for (const auto& r : rows)
+        for (size_t c = 0; c < cols; ++c)
+            width[c] = std::max(width[c], r.cells[c].size());
+    for (const auto& r : rows) {
+        for (size_t c = 0; c < cols; ++c) {
+            if (c) out += "  ";
+            out += r.cells[c];
+            if (c + 1 < cols)
+                out += std::string(width[c] - r.cells[c].size(), ' ');
+        }
+        out += "\n";
+    }
+    return out;
+}
+
+// ---------------- HLS ----------------
+
+namespace {
+std::map<std::string, std::string> parse_hls_attrs(const std::string& s) {
+    std::map<std::string, std::string> out;
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t eq = s.find('=', pos);
+        if (eq == std::string::npos) break;
+        std::string key = trim(s.substr(pos, eq - pos));
+        std::string val;
+        size_t vpos = eq + 1;
+        if (vpos < s.size() && s[vpos] == '"') {
+            size_t close = s.find('"', vpos + 1);
+            if (close == std::string::npos) close = s.size();
+            val = s.substr(vpos + 1, close - vpos - 1);
+            pos = close + 1;
+            if (pos < s.size() && s[pos] == ',') ++pos;
+        } else {
+            size_t comma = s.find(',', vpos);
+            if (comma == std::string::npos) comma = s.size();
+            val = trim(s.substr(vpos, comma - vpos));
+            pos = comma + 1;
+        }
+        out[key] = val;
+    }
+    return out;
+}
+}  // namespace
+
+HlsPlaylist parse_hls_playlist(const std::string& text,
+                               const std::string& base_url) {
+    HlsPlaylist pl;
+    std::optional<HlsPlaylist::Variant> pending_variant;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t eol = text.find('\n', pos);
+        std::string line = trim(text.substr(pos, eol - pos));
+        if (eol == std::string::npos) pos = text.size() + 1;
+        else pos = eol + 1;
+        if (line.empty()) continue;
+        if (line[0] != '#') {
+            std::string url = resolve_url(base_url, line);
+            if (pending_variant) {
+                pending_variant->url = url;
+                pl.variants.push_back(*pending_variant);
+                pending_variant.reset();
+                pl.is_master = true;
+            } else {
+                pl.segments.push_back({url});
+            }
+            continue;
+        }
+        if (starts_with(line, "#EXT-X-STREAM-INF:")) {
+            auto attrs = parse_hls_attrs(line.substr(18));
+            HlsPlaylist::Variant v;
+            try { v.bandwidth = std::stoll(attrs["BANDWIDTH"]); } catch (...) {}
+            std::string res = attrs["RESOLUTION"];
+            size_t x = res.find('x');
+            if (x != std::string::npos) {
+                try { v.height = std::stoll(res.substr(x + 1)); } catch (...) {}
+            }
+            pending_variant = v;
+        } else if (starts_with(line, "#EXT-X-KEY:")) {
+            auto attrs = parse_hls_attrs(line.substr(11));
+            pl.key_method = attrs["METHOD"];
+            if (!attrs["URI"].empty())
+                pl.key_url = resolve_url(base_url, attrs["URI"]);
+            else
+                pl.key_url.reset();
+            if (!attrs["IV"].empty()) pl.key_iv_hex = attrs["IV"];
+            else pl.key_iv_hex.reset();
+        } else if (starts_with(line, "#EXT-X-MAP:")) {
+            auto attrs = parse_hls_attrs(line.substr(11));
+            if (!attrs["URI"].empty())
+                pl.init_url = resolve_url(base_url, attrs["URI"]);
+        } else if (starts_with(line, "#EXT-X-MEDIA-SEQUENCE:")) {
+            try { pl.media_sequence = std::stoll(trim(line.substr(22))); } catch (...) {}
+        } else if (line == "#EXT-X-ENDLIST") {
+            pl.ended = true;
+        }
+    }
+    return pl;
+}
+
+namespace {
+
+// AES-128-CBC decrypt one HLS segment (PKCS#7 padding via EVP).
+std::optional<std::string> aes128_cbc_decrypt(const std::string& data,
+                                              const std::string& key,
+                                              const unsigned char iv[16]) {
+    if (key.size() != 16) return std::nullopt;
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return std::nullopt;
+    std::string out(data.size() + 16, '\0');
+    int out_len = 0, final_len = 0;
+    bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr,
+                                 reinterpret_cast<const unsigned char*>(key.data()),
+                                 iv) == 1 &&
+              EVP_DecryptUpdate(ctx,
+                                reinterpret_cast<unsigned char*>(&out[0]),
+                                &out_len,
+                                reinterpret_cast<const unsigned char*>(data.data()),
+                                static_cast<int>(data.size())) == 1 &&
+              EVP_DecryptFinal_ex(
+                  ctx,
+                  reinterpret_cast<unsigned char*>(&out[0]) + out_len,
+                  &final_len) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok) return std::nullopt;
+    out.resize(static_cast<size_t>(out_len + final_len));
+    return out;
+}
+
+std::optional<std::array<unsigned char, 16>> parse_iv_hex(std::string hex) {
+    if (starts_with(lower(hex), "0x")) hex = hex.substr(2);
+    if (hex.size() % 2) hex = "0" + hex;
+    if (hex.size() > 32) return std::nullopt;
+    hex = std::string(32 - hex.size(), '0') + hex;
+    std::array<unsigned char, 16> iv{};
+    for (int i = 0; i < 16; ++i) {
+        try {
+            iv[static_cast<size_t>(i)] = static_cast<unsigned char>(
+                std::stoi(hex.substr(static_cast<size_t>(i) * 2, 2), nullptr, 16));
+        } catch (...) { return std::nullopt; }
+    }
+    return iv;
+}
+
+// Download an HLS VOD playlist (following one master level) to path.
+std::optional<std::int64_t> download_hls(
+    const std::string& url,
+    const std::map<std::string, std::string>& headers,
+    const std::string& path, const CliDeps& deps, std::ostream& err,
+    std::string* error) {
+    auto fail = [&](const std::string& msg) -> std::optional<std::int64_t> {
+        if (error) *error = msg;
+        return std::nullopt;
+    };
+    auto text = deps.get_bytes(url, headers);
+    if (!text) return fail("failed to fetch HLS playlist: " + url);
+    HlsPlaylist pl = parse_hls_playlist(*text, url);
+    std::string media_url = url;
+    if (pl.is_master) {
+        if (pl.variants.empty()) return fail("HLS master playlist has no variants");
+        auto best = std::max_element(
+            pl.variants.begin(), pl.variants.end(),
+            [](const HlsPlaylist::Variant& a, const HlsPlaylist::Variant& b) {
+                if (a.height != b.height) return a.height < b.height;
+                return a.bandwidth < b.bandwidth;
+            });
+        media_url = best->url;
+        text = deps.get_bytes(media_url, headers);
+        if (!text) return fail("failed to fetch HLS media playlist: " + media_url);
+        pl = parse_hls_playlist(*text, media_url);
+    }
+    if (pl.segments.empty()) return fail("HLS playlist has no segments");
+    if (!pl.ended)
+        return fail("live HLS streams are not supported yet");
+    if (!pl.key_method.empty() && pl.key_method != "NONE" &&
+        pl.key_method != "AES-128")
+        return fail("unsupported HLS encryption: " + pl.key_method);
+    std::optional<std::string> key;
+    if (pl.key_method == "AES-128") {
+        if (!pl.key_url) return fail("HLS AES-128 key URI missing");
+        key = deps.get_bytes(*pl.key_url, headers);
+        if (!key || key->size() != 16)
+            return fail("failed to fetch HLS AES-128 key");
+    }
+    std::ofstream fp(path, std::ios::binary | std::ios::trunc);
+    if (!fp) return fail("cannot open output file: " + path);
+    std::int64_t total = 0;
+    auto write = [&](const std::string& data) {
+        fp.write(data.data(), static_cast<std::streamsize>(data.size()));
+        total += static_cast<std::int64_t>(data.size());
+        return fp.good();
+    };
+    if (pl.init_url) {
+        auto init = deps.get_bytes(*pl.init_url, headers);
+        if (!init || !write(*init))
+            return fail("failed to download HLS init segment");
+    }
+    for (size_t i = 0; i < pl.segments.size(); ++i) {
+        auto seg = deps.get_bytes(pl.segments[i].url, headers);
+        if (!seg)
+            return fail("failed to download HLS segment " +
+                        std::to_string(i + 1) + "/" +
+                        std::to_string(pl.segments.size()));
+        if (key) {
+            std::array<unsigned char, 16> iv{};
+            if (pl.key_iv_hex) {
+                auto parsed = parse_iv_hex(*pl.key_iv_hex);
+                if (!parsed) return fail("invalid HLS IV: " + *pl.key_iv_hex);
+                iv = *parsed;
+            } else {
+                long long seq = pl.media_sequence + static_cast<long long>(i);
+                for (int b = 15; b >= 8; --b) {
+                    iv[static_cast<size_t>(b)] =
+                        static_cast<unsigned char>(seq & 0xff);
+                    seq >>= 8;
+                }
+            }
+            auto plain = aes128_cbc_decrypt(*seg, *key, iv.data());
+            if (!plain) return fail("HLS segment decryption failed");
+            seg = plain;
+        }
+        if (!write(*seg)) return fail("failed writing to " + path);
+        err << "\r[download] HLS segment " << (i + 1) << "/"
+            << pl.segments.size() << " (" << human_bytes(static_cast<double>(total))
+            << ")   " << std::flush;
+    }
+    err << "\n";
+    fp.close();
+    if (!fp) return fail("failed writing to " + path);
+    return total;
+}
+
+std::map<std::string, std::string> merge_headers(const Value& info,
+                                                 const Value& format) {
+    std::map<std::string, std::string> out;
+    for (const Value* src : {&info, &format}) {
+        const Value* h = src->find("http_headers");
+        if (h && h->is_object())
+            for (const auto& [k, v] : h->as_object())
+                if (v.is_string()) out[k] = v.as_string();
+    }
+    return out;
+}
+
+// Resolve url_result chains; returns final info + extractor key used.
+struct Resolved {
+    Value info;
+    std::string extractor;
+};
+Resolved resolve_info(Value info, ExtractContext& ctx,
+                      const std::string& fallback_extractor, int depth = 0) {
+    std::string extractor = fallback_extractor;
+    for (int hop = 0; hop < 8; ++hop) {
+        std::string type = fstr(info, "_type");
+        std::string url = fstr(info, "url");
+        if ((type != "url" && type != "url_transparent") || url.empty())
+            break;
+        std::string ie_key = fstr(info, "ie_key");
+        InfoExtractor* ie = nullptr;
+        if (!ie_key.empty()) {
+            for (const auto& e : all_extractors())
+                if (lower(e->ie_key()) == lower(ie_key)) { ie = e.get(); break; }
+        }
+        if (ie) {
+            extractor = ie->ie_key();
+            info = ie->real_extract(url, ctx);
+        } else {
+            if (InfoExtractor* found = find_extractor(url))
+                extractor = found->ie_key();
+            info = extract_url(url, ctx);
+        }
+        (void)depth;
+    }
+    if (fstr(info, "extractor").empty() && !extractor.empty())
+        info.set("extractor", Value(extractor));
+    if (fstr(info, "extractor_key").empty() && !extractor.empty())
+        info.set("extractor_key", Value(extractor));
+    return {info, extractor};
+}
+
+bool is_playlist(const Value& info) {
+    std::string type = fstr(info, "_type");
+    if (type == "playlist" || type == "multi_video") return true;
+    const Value* entries = info.find("entries");
+    return entries && entries->is_array() && !fhas(info, "formats") &&
+           !fhas(info, "url");
+}
+
+// Validate/normalize a user URL. Returns nullopt + error when hopeless.
+std::optional<std::string> normalize_url(const std::string& in,
+                                         std::string* error) {
+    std::string url = trim(in);
+    if (url.empty()) {
+        *error = "empty URL";
+        return std::nullopt;
+    }
+    if (url.find_first_of(" \t\r\n") != std::string::npos) {
+        *error = "invalid URL (contains spaces): " + in;
+        return std::nullopt;
+    }
+    size_t scheme_end = url.find("://");
+    if (scheme_end == std::string::npos) {
+        // Search prefixes (ytsearch:...) go to the extractors as-is.
+        size_t colon = url.find(':');
+        if (colon != std::string::npos && colon > 1 &&
+            url.find('.') > colon)
+            return url;
+        if (url.find('.') == std::string::npos) {
+            *error = "invalid URL: " + in;
+            return std::nullopt;
+        }
+        url = "https://" + url;  // bare host/path, like yt-dlp
+        scheme_end = 5;
+    }
+    std::string scheme = lower(url.substr(0, scheme_end));
+    if (scheme != "http" && scheme != "https") {
+        *error = "unsupported URL scheme '" + scheme + "': " + in;
+        return std::nullopt;
+    }
+    std::string rest = url.substr(scheme_end + 3);
+    std::string host = rest.substr(0, rest.find_first_of("/?#"));
+    if (host.empty() || host.find_first_of("!#$%^&*()[]{}|<>\"'") !=
+                             std::string::npos) {
+        *error = "invalid URL: " + in;
+        return std::nullopt;
+    }
+    return url;
+}
+
+// Download one format to an exact path. Returns bytes or nullopt+error.
+std::optional<std::int64_t> download_format_to(
+    const Value& info, const Value& fmt, const std::string& path,
+    const CliDeps& deps, std::ostream& err, std::string* error) {
+    std::string protocol = format_protocol(fmt);
+    bool is_hls = protocol == "m3u8" || protocol == "m3u8_native";
+    auto headers = merge_headers(info, fmt);
+    std::string url = fstr(fmt, "url");
+    std::string dl_error;
+    std::optional<std::int64_t> bytes;
+    const Value* fragments = fmt.find("fragments");
+    if (is_hls) {
+        bytes = download_hls(url, headers, path, deps, err, &dl_error);
+    } else if (fragments && fragments->is_array() &&
+               !fragments->as_array().empty()) {
+        std::ofstream fp(path, std::ios::binary | std::ios::trunc);
+        if (!fp) dl_error = "cannot open output file: " + path;
+        std::int64_t total = 0;
+        size_t n = fragments->as_array().size();
+        for (size_t i = 0; fp && i < n; ++i) {
+            const Value& frag = fragments->as_array()[i];
+            std::string furl = fstr(frag, "url");
+            if (furl.empty()) furl = resolve_url(url, fstr(frag, "path"));
+            auto data = deps.get_bytes(furl, headers);
+            if (!data) {
+                dl_error = "failed to download fragment " +
+                           std::to_string(i + 1) + "/" + std::to_string(n);
+                break;
+            }
+            fp.write(data->data(), static_cast<std::streamsize>(data->size()));
+            total += static_cast<std::int64_t>(data->size());
+            err << "\r[download] fragment " << (i + 1) << "/" << n << "   "
+                << std::flush;
+        }
+        if (fp && dl_error.empty()) {
+            err << "\n";
+            fp.close();
+            if (fp) bytes = total;
+        }
+    } else if (protocol == "https" || protocol == "http" ||
+               protocol.empty()) {
+        std::int64_t last_shown = -1;
+        auto progress = [&](std::int64_t done, std::int64_t total) {
+            if (done != total && last_shown >= 0 &&
+                done - last_shown < 256 * 1024)
+                return;
+            last_shown = done;
+            err << "\r[download] "
+                << (done == 0 ? std::string("0B")
+                              : human_bytes(static_cast<double>(done)));
+            if (total > 0) {
+                char pct[32];
+                std::snprintf(pct, sizeof(pct), "%.1f",
+                              100.0 * static_cast<double>(done) /
+                                  static_cast<double>(total));
+                err << " / " << human_bytes(static_cast<double>(total))
+                    << " (" << pct << "%)";
+            }
+            err << "   " << std::flush;
+        };
+        bytes = deps.download_file(url, headers, path, progress);
+        err << "\n";
+        if (!bytes) dl_error = "download failed: " + url;
+    } else {
+        dl_error = "protocol '" + protocol +
+                   "' is not supported for download yet (format " +
+                   fstr(fmt, "format_id") + "); try another format with -F";
+    }
+    if (!bytes && error) *error = dl_error;
+    return bytes;
+}
+
+// Mux video+audio files with ffmpeg (-c copy, re-encode audio as a
+// fallback). False when ffmpeg is missing or muxing fails.
+bool mux_with_ffmpeg(const std::string& video_path,
+                     const std::string& audio_path,
+                     const std::string& out_path) {
+#if defined(__unix__) || defined(__APPLE__)
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        pid_t pid = fork();
+        if (pid < 0) return false;
+        if (pid == 0) {
+            std::vector<std::string> args = {
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-i", video_path, "-i", audio_path,
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy",
+                "-c:a", attempt == 0 ? "copy" : "aac",
+                out_path};
+            std::vector<char*> argv;
+            for (auto& a : args) argv.push_back(a.data());
+            argv.push_back(nullptr);
+            execvp("ffmpeg", argv.data());
+            _exit(127);
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        std::error_code ec;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+            std::filesystem::exists(out_path) &&
+            std::filesystem::file_size(out_path, ec) > 0)
+            return true;
+        std::filesystem::remove(out_path, ec);
+    }
+    return false;
+#else
+    (void)video_path; (void)audio_path; (void)out_path;
+    return false;
+#endif
+}
+
+int process_video(const Value& info_in, const std::string& extractor,
+                  const CliOptions& opts, const CliDeps& deps,
+                  std::ostream& out, std::ostream& err) {
+    const Value& info = info_in;
+    if (opts.dump_json) {
+        out << info.dump() << "\n";
+        return 0;
+    }
+    if (!opts.get_url) out << format_info_summary(info, extractor);
+    auto formats = info_formats(info);
+    if (opts.list_formats) {
+        out << format_format_table(info);
+        if (formats.empty()) {
+            err << "ERROR: no downloadable formats found\n";
+            return 1;
+        }
+        return 0;
+    }
+    // Format selection, including "video+audio" merge specs.
+    std::vector<Value> selected;
+    std::string spec = trim(opts.format_spec);
+    size_t plus = spec.find('+');
+    std::string sel_error;
+    if (plus != std::string::npos) {
+        auto v = select_format(formats, spec.substr(0, plus), &sel_error);
+        auto a = v ? select_format(formats, spec.substr(plus + 1), &sel_error)
+                   : std::nullopt;
+        if (!v || !a) {
+            err << "ERROR: " << sel_error << "\n";
+            return 1;
+        }
+        selected = {*v, *a};
+    } else {
+        auto format = select_format(formats, spec, &sel_error);
+        if (!format) {
+            err << "ERROR: " << sel_error << "\n";
+            return 1;
+        }
+        selected = {*format};
+        std::string b = lower(spec);
+        if (b.empty()) {
+            // No -f given: yt-dlp's default is bestvideo+bestaudio.
+            // When a video-only format beats the best muxed one
+            // (YouTube: 2160p video-only vs 360p muxed), merge it
+            // with best audio instead of settling for low-res muxed.
+            // Explicit "-f best" keeps the single-file muxed choice.
+            std::string verr, aerr;
+            auto video = select_format(formats, "bestvideo", &verr);
+            auto audio = select_format(formats, "bestaudio", &aerr);
+            if (video && audio && !has_audio(*video) &&
+                !has_video(*audio) &&
+                fnum(*video, "height") > fnum(*format, "height"))
+                selected = {*video, *audio};
+        }
+        // Plain "best" landing on a video-only format (no muxed
+        // format exists, e.g. niconico): pair it with best audio and
+        // merge, like yt-dlp's bestvideo+bestaudio default.
+        if (selected.size() == 1 &&
+            (b.empty() || b == "best" || b == "b") &&
+            has_video(*format) && !has_audio(*format)) {
+            std::string audio_err;
+            if (auto audio = select_format(formats, "bestaudio", &audio_err);
+                audio && !has_video(*audio))
+                selected.push_back(*audio);
+        }
+    }
+    if (opts.get_url) {
+        for (const auto& f : selected) out << fstr(f, "url") << "\n";
+        return 0;
+    }
+    if (opts.simulate) {
+        out << "  Selected format:";
+        for (size_t i = 0; i < selected.size(); ++i)
+            out << (i ? " + " : " ") << fstr(selected[i], "format_id") << " "
+                << fstr(selected[i], "ext") << " ("
+                << format_protocol(selected[i]) << ")";
+        out << "\n";
+        return 0;
+    }
+    // Output path (ext adjusted for HLS concatenation / merging).
+    Value fmt = selected[0];
+    bool merging = selected.size() > 1;
+    std::string protocol = format_protocol(fmt);
+    bool is_hls = protocol == "m3u8" || protocol == "m3u8_native";
+    if (merging) {
+        std::string vext = lower(fstr(fmt, "ext"));
+        fmt.set("ext", Value(vext == "webm" ? "mkv" : "mp4"));
+    } else if (is_hls) {
+        // Concatenated TS unless the playlist carries an fMP4 init;
+        // we cannot know before fetching, so name it .ts (playable
+        // everywhere; remux with ffmpeg if mp4 is needed).
+        if (lower(fstr(fmt, "ext")) != "ts") fmt.set("ext", Value("ts"));
+    }
+    std::string path = output_path_for(opts.output_template, info, fmt);
+    std::error_code ec;
+    std::filesystem::path fpath(path);
+    if (fpath.has_parent_path())
+        std::filesystem::create_directories(fpath.parent_path(), ec);
+    if (std::filesystem::exists(fpath) && !opts.force_overwrites) {
+        out << "[download] " << path
+            << " has already been downloaded (use --force-overwrites)\n";
+        return 0;
+    }
+    err << "[download] Destination: " << path << "\n";
+    if (!merging) {
+        std::string dl_error;
+        auto bytes = download_format_to(info, selected[0], path, deps, err,
+                                        &dl_error);
+        if (!bytes) {
+            std::filesystem::remove(fpath, ec);
+            err << "ERROR: " << dl_error << "\n";
+            return 1;
+        }
+        out << "[download] 100% of " << human_bytes(static_cast<double>(*bytes))
+            << " in " << path << "\n";
+        return 0;
+    }
+    // Merge: download both parts, mux with ffmpeg.
+    auto part_ext = [](const Value& f) {
+        std::string p = format_protocol(f);
+        if (p == "m3u8" || p == "m3u8_native") return std::string("ts");
+        std::string e = lower(fstr(f, "ext"));
+        return e.empty() ? std::string("bin") : e;
+    };
+    std::string video_part = path + ".part-video." + part_ext(selected[0]);
+    std::string audio_part = path + ".part-audio." + part_ext(selected[1]);
+    std::string dl_error;
+    auto vbytes = download_format_to(info, selected[0], video_part, deps, err,
+                                     &dl_error);
+    auto abytes = vbytes ? download_format_to(info, selected[1], audio_part,
+                                              deps, err, &dl_error)
+                         : std::nullopt;
+    if (!vbytes || !abytes) {
+        std::filesystem::remove(video_part, ec);
+        std::filesystem::remove(audio_part, ec);
+        err << "ERROR: " << dl_error << "\n";
+        return 1;
+    }
+    err << "[Merger] Merging formats into \"" << path << "\"\n";
+    if (mux_with_ffmpeg(video_part, audio_part, path)) {
+        std::filesystem::remove(video_part, ec);
+        std::filesystem::remove(audio_part, ec);
+        auto size = std::filesystem::file_size(fpath, ec);
+        out << "[download] 100% of "
+            << human_bytes(static_cast<double>(size)) << " in " << path
+            << "\n";
+        return 0;
+    }
+    // No ffmpeg / mux failed: keep the video part rather than lose it.
+    err << "WARNING: ffmpeg muxing failed (is ffmpeg installed?); "
+           "keeping video-only file\n";
+    std::filesystem::remove(audio_part, ec);
+    std::filesystem::rename(video_part, fpath, ec);
+    if (ec) {
+        err << "ERROR: could not move " << video_part << " to " << path
+            << "\n";
+        return 1;
+    }
+    out << "[download] 100% (video only) in " << path << "\n";
+    return 0;
+}
+
+int process_info(Value info, const std::string& extractor,
+                 const std::string& webpage_url, const CliOptions& opts,
+                 const CliDeps& deps, ExtractContext& ctx, std::ostream& out,
+                 std::ostream& err, int depth) {
+    Resolved r = resolve_info(std::move(info), ctx, extractor);
+    if (fstr(r.info, "webpage_url").empty() && !webpage_url.empty())
+        r.info.set("webpage_url", Value(webpage_url));
+    if (is_playlist(r.info) && !opts.dump_json) {
+        const Value* entries = r.info.find("entries");
+        std::string title = fstr(r.info, "title");
+        out << "[" << r.extractor << "] playlist"
+            << (title.empty() ? "" : ": " + title) << " ("
+            << (entries ? entries->as_array().size() : 0) << " entries)\n";
+        if (!entries || entries->as_array().empty()) {
+            err << "ERROR: playlist has no entries\n";
+            return 1;
+        }
+        if (depth > 3) {
+            err << "ERROR: playlist nesting too deep\n";
+            return 1;
+        }
+        int rc = 0;
+        size_t idx = 0;
+        for (const auto& entry : entries->as_array()) {
+            ++idx;
+            out << "[download] Processing item " << idx << " of "
+                << entries->as_array().size() << "\n";
+            try {
+                Value e = entry;
+                // Flat entries carry only a URL: extract it.
+                if (!fhas(e, "formats") && fstr(e, "_type").empty() &&
+                    (!fstr(e, "url").empty() ||
+                     !fstr(e, "webpage_url").empty())) {
+                    std::string eurl = fstr(e, "url").empty()
+                                           ? fstr(e, "webpage_url")
+                                           : fstr(e, "url");
+                    std::string ie_key = fstr(e, "ie_key");
+                    Value url_result = Value::object(
+                        {{"_type", Value("url")}, {"url", Value(eurl)}});
+                    if (!ie_key.empty())
+                        url_result.set("ie_key", Value(ie_key));
+                    e = url_result;
+                }
+                rc |= process_info(e, r.extractor, "", opts, deps, ctx, out,
+                                   err, depth + 1);
+            } catch (const std::exception& ex) {
+                err << "ERROR: " << ex.what() << "\n";
+                rc = 1;
+            }
+        }
+        return rc;
+    }
+    return process_video(r.info, r.extractor, opts, deps, out, err);
+}
+
+}  // namespace
+
+std::optional<std::shared_ptr<YoutubeDLCookieJar>> load_cli_cookies(
+    const CliOptions& opts) {
+    if (opts.cookies_file.empty() && opts.cookies_from_browser.empty())
+        return std::nullopt;
+    auto jar = std::make_shared<YoutubeDLCookieJar>();
+    if (!opts.cookies_from_browser.empty()) {
+        // SPEC: BROWSER[+KEYRING][:PROFILE][::CONTAINER] (yt-dlp syntax).
+        std::string spec_str = opts.cookies_from_browser;
+        std::optional<std::string> profile, keyring, container;
+        if (size_t p = spec_str.find("::"); p != std::string::npos) {
+            container = spec_str.substr(p + 2);
+            spec_str = spec_str.substr(0, p);
+        }
+        std::string browser = spec_str;
+        if (size_t p = spec_str.find(':'); p != std::string::npos) {
+            browser = spec_str.substr(0, p);
+            profile = spec_str.substr(p + 1);
+        }
+        if (size_t p = browser.find('+'); p != std::string::npos) {
+            keyring = browser.substr(p + 1);
+            browser = browser.substr(0, p);
+        }
+        BrowserSpec spec = parse_browser_specification(
+            lower(browser), profile, keyring, container);
+        Logger logger;  // silent: never log cookie values
+        YoutubeDLCookieJar browser_jar = extract_cookies_from_browser(
+            lower(spec.browser_name), spec.profile, logger, spec.keyring,
+            spec.container);
+        for (const auto& cookie : browser_jar.cookies())
+            jar->set_cookie(cookie);
+    }
+    if (!opts.cookies_file.empty()) {
+        jar->set_filename(opts.cookies_file);
+        std::error_code ec;
+        if (std::filesystem::exists(opts.cookies_file, ec)) {
+            try {
+                jar->load(opts.cookies_file);
+            } catch (const std::exception& ex) {
+                throw std::runtime_error("could not load cookies from '" +
+                                         opts.cookies_file + "': " + ex.what());
+            }
+        }
+        // Missing file: start empty, save_cli_cookies creates it
+        // (yt-dlp --cookies behaviour).
+    }
+    return jar;
+}
+
+void save_cli_cookies(const CliOptions& opts,
+                      const std::shared_ptr<YoutubeDLCookieJar>& jar) {
+    if (opts.cookies_file.empty() || !jar) return;
+    try {
+        jar->save(opts.cookies_file);
+    } catch (const std::exception& ex) {
+        throw std::runtime_error("could not save cookies to '" +
+                                 opts.cookies_file + "': " + ex.what());
+    }
+}
+
+CliDeps make_default_cli_deps(
+    const std::string& user_agent,
+    std::shared_ptr<YoutubeDLCookieJar> cookie_jar) {
+    HttpOptions http_opts;
+    http_opts.user_agent = user_agent;
+    http_opts.cookie_jar = cookie_jar;
+    // One session so cookies set during extraction reach downloads.
+    auto session = std::make_shared<HttpSession>(http_opts);
+    CliDeps deps;
+    deps.cookie_jar = session->cookie_jar();
+    deps.fetch = session->fetcher();
+    deps.download_file = [session](
+                             const std::string& url,
+                             const std::map<std::string, std::string>& headers,
+                             const std::string& path,
+                             const std::function<void(std::int64_t,
+                                                      std::int64_t)>& progress) {
+        return session->download_file(url, headers, path, progress);
+    };
+    deps.get_bytes = [session](
+                         const std::string& url,
+                         const std::map<std::string, std::string>& headers) {
+        return session->get_bytes(url, headers);
+    };
+    return deps;
+}
+
+namespace {
+int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
+                  std::ostream& out, std::ostream& err);
+}  // namespace
+
+int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
+            std::ostream& out, std::ostream& err) {
+#if defined(__unix__) || defined(__APPLE__)
+    // libstdc++ std::regex matching is recursive and stack-overflows
+    // (segfault) on large pages with greedy patterns -- observed on a
+    // 439 KiB TikTok page. Run the whole CLI on a thread with a large
+    // (virtual) stack so extractors get the headroom Python has.
+    static thread_local bool in_worker = false;
+    if (!in_worker && !std::getenv("YTDLP_CPP_NO_BIG_STACK")) {
+        struct Job {
+            const std::vector<std::string>* args;
+            const CliDeps* deps;
+            std::ostream* out;
+            std::ostream* err;
+            int rc = 1;
+        } job{&args, &deps, &out, &err, 1};
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) == 0) {
+            pthread_attr_setstacksize(&attr, size_t(512) << 20);
+            pthread_t thread;
+            auto entry = [](void* p) -> void* {
+                in_worker = true;
+                auto* job = static_cast<Job*>(p);
+                try {
+                    job->rc = run_cli_inner(*job->args, *job->deps, *job->out,
+                                            *job->err);
+                } catch (...) {
+                    job->rc = 1;
+                }
+                return nullptr;
+            };
+            if (pthread_create(&thread, &attr, entry, &job) == 0) {
+                pthread_join(thread, nullptr);
+                pthread_attr_destroy(&attr);
+                return job.rc;
+            }
+            pthread_attr_destroy(&attr);
+        }
+    }
+#endif
+    return run_cli_inner(args, deps, out, err);
+}
+
+namespace {
+int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
+                  std::ostream& out, std::ostream& err) {
+    CliParseResult parsed = parse_cli_args(args);
+    if (!parsed.options) {
+        err << "ERROR: " << parsed.error << "\n\n" << cli_help_text();
+        return 2;
+    }
+    const CliOptions& opts = *parsed.options;
+    if (opts.help) {
+        out << cli_help_text();
+        return 0;
+    }
+    if (opts.version) {
+        out << cli_version_text() << "\n";
+        return 0;
+    }
+    if (opts.urls.empty()) {
+        err << "ERROR: no URL given\n\n" << cli_help_text();
+        return 2;
+    }
+    int rc = 0;
+    for (const std::string& raw_url : opts.urls) {
+        std::string url_error;
+        auto url = normalize_url(raw_url, &url_error);
+        if (!url) {
+            err << "ERROR: " << url_error << "\n";
+            rc = 1;
+            continue;
+        }
+        try {
+            ExtractContext ctx = make_context(
+                deps.fetch, Value::object({}),
+                [&err](const std::string& msg) {
+                    err << "WARNING: " << msg << "\n";
+                },
+                [&err](const std::string& msg) { err << msg << "\n"; });
+            std::string extractor;
+            if (InfoExtractor* ie = find_extractor(*url))
+                extractor = ie->ie_key();
+            Value info = extract_url(*url, ctx);
+            rc |= process_info(info, extractor, *url, opts, deps, ctx, out,
+                               err, 0);
+        } catch (const UnsupportedError& ex) {
+            err << "ERROR: " << ex.what() << "\n";
+            rc = 1;
+        } catch (const std::exception& ex) {
+            std::string msg = ex.what();
+            err << "ERROR: " << (msg.empty() ? "extraction failed" : msg)
+                << "\n";
+            // Login/age/bot restrictions: point at the cookie options
+            // (or at stale cookies when they were already supplied).
+            std::string low = lower(msg);
+            bool restricted =
+                low.find("sign in") != std::string::npos ||
+                low.find("age") != std::string::npos ||
+                low.find("private video") != std::string::npos ||
+                low.find("members-only") != std::string::npos ||
+                low.find("members only") != std::string::npos ||
+                low.find("not a bot") != std::string::npos ||
+                low.find("login") != std::string::npos;
+            if (restricted) {
+                if (opts.cookies_file.empty() &&
+                    opts.cookies_from_browser.empty())
+                    err << "Hint: this content may require a logged-in "
+                           "session. Pass cookies from your browser with "
+                           "--cookies-from-browser chrome (or firefox), "
+                           "or a Netscape cookies.txt with --cookies "
+                           "FILE.\n";
+                else
+                    err << "Hint: cookies were supplied but the site "
+                           "still refused; they may be expired or from "
+                           "an account without access. Re-export fresh "
+                           "cookies and retry.\n";
+            }
+            rc = 1;
+        } catch (...) {
+            err << "ERROR: unknown extraction failure for " << raw_url << "\n";
+            rc = 1;
+        }
+    }
+    return rc;
+}
+
+}  // namespace
+
+}  // namespace ytdlp

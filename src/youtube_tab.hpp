@@ -1,0 +1,72 @@
+// YouTube tab renderer parsing (2026-12-25): pure parts of
+// yt_dlp/extractor/youtube/_tab.py (YoutubeTabBaseInfoExtractor).
+// Network/tab fetching (_entries, _extract_data, YoutubeTabIE,
+// YoutubePlaylistIE) is NOT here yet. Deviations: approximate_date
+// and "now" are caller-injected (config/clock in Python); the
+// accessibility-label duration fallback regex is simplified to a
+// scan for "<n> <unit>" after "ago"; _grid_entries omits the generic
+// endpoint-URL branch (needs suitable() of Tab/Playlist/Video).
+// _shelf_entries shelf_url is always emitted when endpoint present
+// (urljoin of empty in Python is falsy only for missing endpoint);
+// shortsLockup accessibilityText title fallback is simplified to a
+// ", ... views - play Short" suffix strip.
+#pragma once
+#include <optional>
+#include <string>
+#include <vector>
+#include "extractor_common.hpp"
+namespace ytdlp {
+
+// _extract_basic_item_renderer: nullopt when no known renderer.
+std::optional<Value> youtube_extract_basic_item_renderer(const Value& item);
+
+// _extract_video
+Value youtube_extract_video_renderer(const Value& renderer,
+                                     bool approximate_date = false,
+                                     long long now = 0);
+// _extract_channel_renderer
+Value youtube_extract_channel_renderer(const Value& renderer);
+// _grid_entries (playlist/video/channel only; see header note)
+std::vector<Value> youtube_grid_entries(const Value& grid_renderer,
+                                        bool approximate_date = false,
+                                        long long now = 0);
+// _extract_lockup_view_model: nullopt for missing/unsupported type.
+std::optional<Value> youtube_extract_lockup_view_model(
+    const Value& view_model, bool approximate_date = false,
+    long long now = 0);
+// _rich_entries / _shelf_entries / _playlist_entries
+std::vector<Value> youtube_rich_entries(const Value& rich_grid_renderer,
+                                        bool approximate_date = false,
+                                        long long now = 0);
+std::vector<Value> youtube_shelf_entries(const Value& shelf_renderer,
+                                         bool skip_channels = false,
+                                         bool approximate_date = false,
+                                         long long now = 0);
+std::vector<Value> youtube_playlist_entries(const Value& video_list_renderer,
+                                            bool approximate_date = false,
+                                            long long now = 0);
+// _music_reponsive_list_entry (upstream spelling)
+std::optional<Value> youtube_music_responsive_list_entry(
+    const Value& renderer);
+// _video_entry / _hashtag_tile_entry / _post_thread_entries /
+// _post_thread_continuation_entries / _report_history_entries.
+// Deviation: YoutubeIE.suitable/_match_id are reduced to the common
+// watch/youtu.be/shorts/live/embed URL shapes.
+std::optional<Value> youtube_video_entry(const Value& renderer,
+                                         bool approximate_date = false,
+                                         long long now = 0);
+std::optional<Value> youtube_hashtag_tile_entry(const Value& renderer);
+std::vector<Value> youtube_post_thread_entries(const Value& renderer,
+                                               bool approximate_date = false,
+                                               long long now = 0);
+std::vector<Value> youtube_post_thread_continuation_entries(
+    const Value& continuation, bool approximate_date = false,
+    long long now = 0);
+std::vector<Value> youtube_report_history_entries(const Value& renderer);
+// _extract_entries: continuation is reset, then set from the last
+// renderer that carries one (Python continuation_list[0]).
+std::vector<Value> youtube_extract_entries(const Value& parent_renderer,
+                                           std::optional<Value>& continuation,
+                                           bool approximate_date = false,
+                                           long long now = 0);
+}  // namespace ytdlp

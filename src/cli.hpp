@@ -1,0 +1,159 @@
+// Command-line interface for the yt-dlp C++ port (ytdlp-cpp).
+//
+// Deliberately a thin layer over extract_url() + the injected
+// WebpageFetcher: when another extractor (e.g. YoutubeIE) lands in
+// the registry, the CLI picks it up with no changes here.
+//
+// Supported (yt-dlp-compatible subset):
+//   ytdlp-cpp [OPTIONS] URL...
+//     -F, --list-formats     list available formats, do not download
+//     -j, --dump-json        print the info dict as JSON
+//     -f, --format SPEC      format_id, best/worst, bestvideo,
+//                            bestaudio, an extension (mp4, m4a, ...),
+//                            optionally with [field<=value] filters
+//     -o, --output TEMPLATE  %(title)s %(id)s %(ext)s ... template
+//     -s, --simulate         show info, do not download
+//     -g, --get-url          print the selected format URL
+//         --user-agent UA    override the HTTP User-Agent
+//         --cookies FILE     Netscape cookies.txt: read cookies from
+//                            it and save the updated jar back to it
+//         --cookies-from-browser BROWSER[:PROFILE]
+//                            load cookies from a browser profile
+//                            (chrome/chromium/firefox/brave/edge/...)
+//         --force-overwrites re-download even if the file exists
+//     -h, --help / --version
+//   Bare URL = info summary + download best format (like yt-dlp).
+//   Direct HTTP(S) files and HLS (VOD, incl. AES-128) download
+//   natively; DASH/RTMP/etc. fail with an explicit error.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <string>
+#include <vector>
+
+#include "cookies.hpp"
+#include "extractor_net.hpp"
+#include "infodict.hpp"
+
+namespace ytdlp {
+
+struct CliOptions {
+    std::vector<std::string> urls;
+    bool list_formats = false;
+    bool dump_json = false;
+    bool simulate = false;
+    bool get_url = false;
+    bool force_overwrites = false;
+    bool help = false;
+    bool version = false;
+    std::string format_spec;  // empty = best
+    std::string output_template = "%(title)s [%(id)s].%(ext)s";
+    std::string user_agent;
+    std::string cookies_file;         // --cookies FILE (load + save back)
+    std::string cookies_from_browser; // --cookies-from-browser SPEC
+};
+
+struct CliParseResult {
+    std::optional<CliOptions> options;  // nullopt on error
+    std::string error;
+};
+CliParseResult parse_cli_args(const std::vector<std::string>& args);
+std::string cli_help_text();
+std::string cli_version_text();
+
+// ---- output template ----
+// Expand %(field)s / %(field)d / %(field)05d / %(field).20s against
+// info merged with the selected format (format fields win). Missing
+// fields become "NA" (yt-dlp behaviour). %% is a literal %.
+std::string expand_output_template(const std::string& tmpl, const Value& info,
+                                   const Value& format);
+// Replace characters that are illegal/problematic in file names.
+std::string sanitize_filename_component(const std::string& s);
+
+// ---- format selection ----
+// All formats of an info dict; synthesizes one from info["url"] when
+// there is no formats list.
+std::vector<Value> info_formats(const Value& info);
+// Pick a format for a -f spec (empty = best). On failure returns
+// nullopt and sets *error (when given) to a human-readable reason.
+std::optional<Value> select_format(const std::vector<Value>& formats,
+                                   const std::string& spec,
+                                   std::string* error = nullptr);
+// Protocol of a format ("https", "m3u8_native", "http_dash_segments",
+// ...), inferred from the URL when the field is absent.
+std::string format_protocol(const Value& format);
+
+// ---- display ----
+std::string format_info_summary(const Value& info, const std::string& extractor);
+std::string format_format_table(const Value& info);
+
+// ---- HLS (exposed for tests) ----
+struct HlsSegment {
+    std::string url;  // resolved absolute
+};
+struct HlsPlaylist {
+    bool is_master = false;
+    // master: variant playlist URLs with bandwidth/height (0 = unknown)
+    struct Variant { std::string url; long long bandwidth = 0; long long height = 0; };
+    std::vector<Variant> variants;
+    // media playlist:
+    std::vector<HlsSegment> segments;
+    std::optional<std::string> init_url;    // EXT-X-MAP
+    std::optional<std::string> key_url;     // EXT-X-KEY AES-128
+    std::optional<std::string> key_iv_hex;  // explicit IV, if any
+    std::string key_method;                 // "", "NONE", "AES-128", ...
+    long long media_sequence = 0;
+    bool ended = false;  // EXT-X-ENDLIST present (VOD)
+};
+HlsPlaylist parse_hls_playlist(const std::string& text, const std::string& base_url);
+
+// ---- runner (injectable for tests) ----
+struct CliDeps {
+    WebpageFetcher fetch;  // extraction fetcher
+    // Session cookie jar shared with the HTTP layer (initial cookies
+    // + Set-Cookie updates). Null when no cookies are configured.
+    std::shared_ptr<YoutubeDLCookieJar> cookie_jar;
+    // Download url to path; returns bytes written or nullopt.
+    std::function<std::optional<std::int64_t>(
+        const std::string& url,
+        const std::map<std::string, std::string>& headers,
+        const std::string& path,
+        const std::function<void(std::int64_t, std::int64_t)>& progress)>
+        download_file;
+    // Fetch bytes (HLS playlists/segments/keys).
+    std::function<std::optional<std::string>(
+        const std::string& url,
+        const std::map<std::string, std::string>& headers)>
+        get_bytes;
+};
+// Real-HTTP deps (libcurl/curl via http_fetcher). cookie_jar, when
+// given, seeds the session and receives Set-Cookie updates.
+CliDeps make_default_cli_deps(
+    const std::string& user_agent = "",
+    std::shared_ptr<YoutubeDLCookieJar> cookie_jar = nullptr);
+
+// Load cookies for --cookies / --cookies-from-browser into one jar.
+// --cookies: an existing file is loaded (Netscape format); a missing
+// file starts empty and is written back by save_cli_cookies().
+// Throws std::runtime_error with a user-facing message on failure
+// (bad file, unknown browser, profile/database not found, ...).
+// Returns nullopt when neither option is set. Cookie values are
+// never logged.
+std::optional<std::shared_ptr<YoutubeDLCookieJar>> load_cli_cookies(
+    const CliOptions& opts);
+// Save the jar back to --cookies FILE (yt-dlp behaviour). No-op when
+// --cookies was not given. Throws std::runtime_error on write failure.
+void save_cli_cookies(const CliOptions& opts,
+                      const std::shared_ptr<YoutubeDLCookieJar>& jar);
+
+// Returns a process exit code: 0 ok, 1 extraction/download failure,
+// 2 usage error. Never throws.
+int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
+            std::ostream& out, std::ostream& err);
+
+}  // namespace ytdlp

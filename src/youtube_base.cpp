@@ -1,0 +1,396 @@
+// See youtube_base.hpp for scope/deviations.
+#include "youtube_base.hpp"
+#include <algorithm>
+#include <cctype>
+#include <ctime>
+#include <regex>
+#include "utils_date.hpp"
+#include "utils_parse.hpp"
+#include "utils_url.hpp"
+namespace ytdlp {
+namespace {
+std::string lower(std::string s) {
+  for (auto& c : s) c = std::tolower((unsigned char)c);
+  return s;
+}
+const Value* dig(const Value* v, const std::vector<std::string>& ks) {
+  for (auto& k : ks) {
+    if (!v) return nullptr;
+    v = v->find(k);
+  }
+  return v;
+}
+std::string digs(const Value* v, const std::vector<std::string>& ks) {
+  auto p = dig(v, ks);
+  return p && p->is_string() ? p->as_string() : "";
+}
+bool word_char(char c) {
+  return std::isalnum((unsigned char)c) || c == '_';
+}
+}  // namespace
+
+InnertubeClientSplit youtube_split_innertube_client(const std::string& name) {
+  auto dot = name.rfind('.');
+  if (dot != std::string::npos)
+    return {name.substr(0, dot), name.substr(dot + 1), name.substr(0, dot)};
+  auto us = name.find('_');
+  if (us == std::string::npos) return {name, name, std::nullopt};
+  return {name, name.substr(0, us), name.substr(us + 1)};
+}
+
+std::string youtube_short_client_name(const std::string& name) {
+  std::string first = youtube_split_innertube_client(name).first;
+  std::vector<std::string> parts;
+  size_t pos = 0;
+  while (true) {
+    auto us = first.find('_', pos);
+    parts.push_back(first.substr(pos, us == std::string::npos
+                                          ? std::string::npos
+                                          : us - pos));
+    if (us == std::string::npos) break;
+    pos = us + 1;
+  }
+  std::string out = parts[0].substr(0, 4);
+  std::string initials;
+  for (size_t i = 1; i < parts.size(); i++)
+    if (!parts[i].empty()) initials += parts[i][0];
+  if (!initials.empty()) out += "-" + initials;  // join_nonempty default delim
+  return [&] {
+    for (auto& c : out) c = std::toupper((unsigned char)c);
+    return out;
+  }();
+}
+
+std::optional<std::string> youtube_ucid_or_none(const std::string& ucid) {
+  if (ucid.size() != 24 || ucid.rfind("UC", 0) != 0) return std::nullopt;
+  for (size_t i = 2; i < ucid.size(); i++)
+    if (!word_char(ucid[i]) && ucid[i] != '-') return std::nullopt;
+  return ucid;
+}
+std::optional<std::string> youtube_handle_or_none(const std::string& handle) {
+  std::string h = url_unquote(handle);
+  if (h.size() < 4 || h.size() > 31 || h[0] != '@') return std::nullopt;
+  for (size_t i = 1; i < h.size(); i++)
+    if (!word_char(h[i]) && h[i] != '.' && h[i] != '-') return std::nullopt;
+  return h;
+}
+namespace {
+std::optional<std::string> from_url(const std::string& url, bool handle) {
+  std::string u = handle ? url_unquote(url) : url;
+  std::string rest = u;
+  for (auto prefix : {"https://www.youtube.com", "http://www.youtube.com",
+                      "https://youtube.com", "http://youtube.com"})
+    if (rest.rfind(prefix, 0) == 0) rest = rest.substr(std::string(prefix).size());
+  if (rest.empty() || rest[0] != '/') return std::nullopt;
+  rest = rest.substr(1);
+  // take the longest valid token at the start (regex is not anchored at end)
+  if (handle) {
+    size_t n = 0;
+    while (n < rest.size() &&
+           (word_char(rest[n]) || rest[n] == '.' || rest[n] == '-' ||
+            rest[n] == '@'))
+      n++;
+    // regex @[\w.-]{3,30} is greedy but capped at 30 after @
+    std::string cand = rest.substr(0, std::min<size_t>(n, 31));
+    if (cand.size() >= 4 && cand[0] == '@') return cand;
+    return std::nullopt;
+  }
+  if (rest.size() >= 24) return youtube_ucid_or_none(rest.substr(0, 24));
+  return std::nullopt;
+}
+}  // namespace
+std::optional<std::string> youtube_handle_from_url(const std::string& url) {
+  return from_url(url, true);
+}
+std::optional<std::string> youtube_ucid_from_url(const std::string& url) {
+  return from_url(url, false);
+}
+bool youtube_is_music_url(const std::string& url) {
+  return std::regex_search(
+      url, std::regex(R"(^(https?://)?music\.youtube\.com/)"));
+}
+
+std::optional<std::string> youtube_get_text(
+    const Value& data, const std::vector<std::vector<std::string>>& paths,
+    std::optional<size_t> max_runs) {
+  std::vector<const Value*> items;
+  if (paths.empty()) items.push_back(&data);
+  for (auto& p : paths)
+    if (auto v = dig(&data, p)) items.push_back(v);
+  for (auto item : items) {
+    if (auto t = item->find("simpleText"); t && t->is_string() &&
+                                             !t->as_string().empty())
+      return t->as_string();
+    const Value* runs = item->find("runs");
+    std::vector<Value> run_list;
+    if (runs && runs->is_array()) run_list = runs->as_array();
+    else if (item->is_array()) run_list = item->as_array();
+    size_t n = run_list.size();
+    if (max_runs) n = std::min(n, *max_runs);
+    std::string text;
+    for (size_t i = 0; i < n; i++) text += run_list[i].get_string("text");
+    if (!text.empty()) return text;
+  }
+  return std::nullopt;
+}
+
+std::optional<long long> youtube_get_count(
+    const Value& data, const std::vector<std::vector<std::string>>& paths) {
+  std::string text = youtube_get_text(data, paths).value_or("");
+  if (lower(text).rfind("no ", 0) == 0) return 0;
+  if (auto c = parse_count(text)) return c;
+  std::string nospace;
+  for (char c : text)
+    if (!std::isspace((unsigned char)c)) nospace += c;
+  std::smatch m;
+  if (std::regex_search(nospace, m, std::regex(R"(^([\d,]+))")))
+    return str_to_int(m[1].str());
+  return std::nullopt;
+}
+
+Value youtube_extract_thumbnails(
+    const Value& data, const std::vector<std::vector<std::string>>& paths,
+    const std::string& final_key) {
+  Value out = Value::array({});
+  std::vector<const Value*> roots;
+  if (paths.empty()) roots.push_back(&data);
+  for (auto& p : paths)
+    if (auto v = dig(&data, p)) roots.push_back(v);
+  for (auto root : roots) {
+    auto list = root->find(final_key);
+    if (!list || !list->is_array()) continue;
+    for (auto& thumb : list->as_array()) {
+      auto url = url_or_none(thumb.get_string("url"));
+      if (!url) continue;
+      if (url->find("maxresdefault") != std::string::npos)
+        *url = url->substr(0, url->find('?'));
+      Value t = Value::object({});
+      t.set("url", Value(*url));
+      auto h = thumb.find("height") ? int_or_none(*thumb.find("height"))
+                                    : std::nullopt;
+      auto w = thumb.find("width") ? int_or_none(*thumb.find("width"))
+                                   : std::nullopt;
+      t.set("height", h ? Value(*h) : Value());
+      t.set("width", w ? Value(*w) : Value());
+      out.as_array().push_back(t);
+    }
+  }
+  return out;
+}
+
+namespace {
+void collect_badges(const Value& v, std::vector<const Value*>& out) {
+  if (v.is_object()) {
+    for (auto& [k, val] : v.as_object()) {
+      bool is_badge = k.size() >= 13 &&
+                      (k.compare(k.size() - 13, 13, "badgeRenderer") == 0 ||
+                       k.compare(k.size() - 13, 13, "BadgeRenderer") == 0);
+      if (is_badge && val.is_object()) out.push_back(&val);
+      collect_badges(val, out);
+    }
+  } else if (v.is_array()) {
+    for (auto& e : v.as_array()) collect_badges(e, out);
+  }
+}
+}  // namespace
+
+std::vector<std::string> youtube_extract_badges(const Value& badge_list) {
+  static const std::vector<std::pair<std::string, std::string>> kIcon = {
+      {"PRIVACY_UNLISTED", "AVAILABILITY_UNLISTED"},
+      {"PRIVACY_PRIVATE", "AVAILABILITY_PRIVATE"},
+      {"PRIVACY_PUBLIC", "AVAILABILITY_PUBLIC"},
+      {"CHECK_CIRCLE_THICK", "VERIFIED"},
+      {"OFFICIAL_ARTIST_BADGE", "VERIFIED"},
+      {"CHECK", "VERIFIED"}};
+  static const std::vector<std::pair<std::string, std::string>> kStyle = {
+      {"BADGE_STYLE_TYPE_MEMBERS_ONLY", "AVAILABILITY_SUBSCRIPTION"},
+      {"BADGE_STYLE_TYPE_PREMIUM", "AVAILABILITY_PREMIUM"},
+      {"BADGE_STYLE_TYPE_LIVE_NOW", "LIVE_NOW"},
+      {"BADGE_STYLE_TYPE_VERIFIED", "VERIFIED"},
+      {"BADGE_STYLE_TYPE_VERIFIED_ARTIST", "VERIFIED"}};
+  static const std::vector<std::pair<std::string, std::string>> kLabel = {
+      {"unlisted", "AVAILABILITY_UNLISTED"},
+      {"private", "AVAILABILITY_PRIVATE"},
+      {"members only", "AVAILABILITY_SUBSCRIPTION"},
+      {"live", "LIVE_NOW"},
+      {"premium", "AVAILABILITY_PREMIUM"},
+      {"verified", "VERIFIED"},
+      {"official artist channel", "VERIFIED"}};
+  std::vector<const Value*> badges;
+  collect_badges(badge_list, badges);
+  std::vector<std::string> out;
+  for (auto badge : badges) {
+    std::string type;
+    std::string icon = digs(badge, {"icon", "iconType"});
+    for (auto& [k, v] : kIcon)
+      if (k == icon) type = v;
+    if (type.empty()) {
+      std::string style = badge->get_string("style");
+      for (auto& [k, v] : kStyle)
+        if (k == style) type = v;
+    }
+    if (!type.empty()) {
+      out.push_back(type);
+      continue;
+    }
+    std::string label = badge->get_string("label");
+    if (label.empty()) label = digs(badge, {"accessibilityData", "label"});
+    if (label.empty()) label = badge->get_string("tooltip");
+    if (label.empty()) label = badge->get_string("iconTooltip");
+    label = lower(label);
+    for (auto& [k, v] : kLabel)
+      if (label.find(k) != std::string::npos) {
+        out.push_back(v);
+        break;
+      }
+  }
+  return out;
+}
+bool youtube_has_badge(const std::vector<std::string>& badges,
+                       const std::string& badge_type) {
+  return std::find(badges.begin(), badges.end(), badge_type) != badges.end();
+}
+
+std::vector<std::pair<std::string, std::string>> youtube_extract_alerts(
+    const Value& data) {
+  std::vector<std::pair<std::string, std::string>> out;
+  auto alerts = data.find("alerts");
+  if (!alerts || !alerts->is_array()) return out;
+  for (auto& alert_dict : alerts->as_array()) {
+    if (!alert_dict.is_object()) continue;
+    for (auto& [_, alert] : alert_dict.as_object()) {
+      if (!alert.is_object()) continue;
+      std::string type = alert.get_string("type");
+      if (type.empty()) continue;
+      auto message = youtube_get_text(alert, {{"text"}});
+      if (message) out.emplace_back(type, *message);
+    }
+  }
+  return out;
+}
+
+Value youtube_build_api_continuation_query(
+    const std::string& continuation, const std::optional<std::string>& ctp) {
+  Value q = Value::object({});
+  q.set("continuation", Value(continuation));
+  if (ctp) {
+    Value ct = Value::object({});
+    ct.set("clickTrackingParams", Value(*ctp));
+    q.set("clickTracking", ct);
+  }
+  return q;
+}
+
+std::optional<Value> youtube_extract_next_continuation_data(
+    const Value& renderer) {
+  const Value* next = dig(&renderer, {"continuations"});
+  const Value* data = nullptr;
+  if (next && next->is_array() && !next->as_array().empty())
+    data = next->as_array()[0].find("nextContinuationData");
+  if (!data || !data->is_object())
+    data = dig(&renderer, {"continuation", "reloadContinuationData"});
+  if (!data || !data->is_object()) return std::nullopt;
+  std::string cont = data->get_string("continuation");
+  if (cont.empty()) return std::nullopt;
+  std::string ctp = data->get_string("clickTrackingParams");
+  return youtube_build_api_continuation_query(
+      cont, ctp.empty() ? std::nullopt : std::optional<std::string>(ctp));
+}
+
+std::optional<Value> youtube_extract_continuation_ep_data(
+    const Value& continuation_ep) {
+  std::vector<const Value*> commands;
+  if (auto cmds = dig(&continuation_ep, {"commandExecutorCommand", "commands"});
+      cmds && cmds->is_array())
+    for (auto& c : cmds->as_array())
+      if (c.is_object()) commands.push_back(&c);
+  commands.push_back(&continuation_ep);
+  for (auto cmd : commands) {
+    std::string token = digs(cmd, {"continuationCommand", "token"});
+    if (token.empty()) continue;
+    std::string ctp = cmd->get_string("clickTrackingParams");
+    return youtube_build_api_continuation_query(
+        token, ctp.empty() ? std::nullopt : std::optional<std::string>(ctp));
+  }
+  return std::nullopt;
+}
+
+namespace {
+std::optional<Value> find_continuation_ep(const Value& v) {
+  if (v.is_object()) {
+    if (auto r = v.find("continuationItemRenderer")) {
+      if (auto ep = dig(r, {"continuationEndpoint"})) {
+        if (auto q = youtube_extract_continuation_ep_data(*ep)) return q;
+        // button/buttonRenderer/command alternate path
+        if (auto cmd = dig(ep, {"button", "buttonRenderer", "command"}))
+          if (auto q = youtube_extract_continuation_ep_data(*cmd)) return q;
+      }
+    }
+    if (auto r = v.find("continuationItemViewModel")) {
+      if (auto cmd = dig(r, {"continuationCommand", "innertubeCommand"}))
+        if (auto q = youtube_extract_continuation_ep_data(*cmd)) return q;
+    }
+    for (auto& [_, val] : v.as_object())
+      if (auto q = find_continuation_ep(val)) return q;
+  } else if (v.is_array()) {
+    for (auto& e : v.as_array())
+      if (auto q = find_continuation_ep(e)) return q;
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+std::optional<Value> youtube_extract_continuation(const Value& renderer) {
+  if (auto q = youtube_extract_next_continuation_data(renderer)) return q;
+  // Upstream only searches contents/items/rows/subThreads subtrees;
+  // searching the whole renderer is a superset (deviation, harmless
+  // for well-formed renderers).
+  return find_continuation_ep(renderer);
+}
+
+std::optional<long long> youtube_extract_relative_time(
+    const std::string& text, long long now) {
+  std::smatch m;
+  static const std::regex re(
+      R"((today|yesterday|now)|(\d+)\s*(second|minute|hour|month|year|week|day|sec|min|hr|wk|mo|yr|s|h|d|w|y)s?\s*ago)");
+  if (!std::regex_search(text, m, re)) return std::nullopt;
+  if (m[1].matched) {
+    if (m[1].str() == "yesterday") return now - 86400;
+    return now;  // today / now: datetime_from_str gives start-of-day for
+                 // 'today'; deviation noted in header (now-based).
+  }
+  long long n = std::stoll(m[2].str());
+  std::string unit = m[3].str();
+  auto secs = [&](long long s) { return now - n * s; };
+  if (unit == "s" || unit == "sec" || unit == "second") return secs(1);
+  if (unit == "min" || unit == "minute") return secs(60);
+  if (unit == "h" || unit == "hr" || unit == "hour") return secs(3600);
+  if (unit == "d" || unit == "day") return secs(86400);
+  if (unit == "w" || unit == "wk" || unit == "week") return secs(604800);
+  // month/year: calendar arithmetic like dateutil relativedelta
+  std::time_t t = (std::time_t)now;
+  std::tm tmv{};
+  gmtime_r(&t, &tmv);
+  if (unit == "mo" || unit == "month") tmv.tm_mon -= (int)n;
+  else tmv.tm_year -= (int)n;
+  return (long long)timegm(&tmv);
+}
+
+std::optional<long long> youtube_parse_time_text(const std::string& text,
+                                                 long long now) {
+  if (text.empty()) return std::nullopt;
+  if (auto ts = youtube_extract_relative_time(text, now)) return ts;
+  if (auto ts = unified_timestamp(text)) return ts;
+  std::string low = lower(text);
+  std::smatch m;
+  if (std::regex_search(low, m,
+                        std::regex(R"(([a-z]+\s*\d{1,2},?\s*20\d{2}))")))
+    if (auto ts = unified_timestamp(m[1].str())) return ts;
+  if (std::regex_search(
+          low, m,
+          std::regex(
+              R"((?:.+|^)(?:live|premieres|ed|ing)(?:\s*(?:on|for))?\s*(.+\d))")))
+    if (auto ts = unified_timestamp(m[1].str())) return ts;
+  return std::nullopt;
+}
+}  // namespace ytdlp
