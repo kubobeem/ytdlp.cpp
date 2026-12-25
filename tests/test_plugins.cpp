@@ -18,6 +18,8 @@ using namespace ytdlp;
 namespace {
 
 fs::path testdata_dir() {
+    fs::path local = fs::absolute(__FILE__).parent_path() / "testdata";
+    if (fs::is_directory(local / "yt_dlp_plugins")) return local.lexically_normal();
     fs::path p = fs::absolute(__FILE__).parent_path() / ".." / ".." / "yt-dlp-src" / "test" /
                  "testdata";
     return p.lexically_normal();
