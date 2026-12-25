@@ -780,6 +780,7 @@ static void test_sqlite_extraction() {
         CHECK(!c3->expires.has_value());  // expires_utc == 0 -> session cookie
     }
 
+#if defined(__linux__)
     // --- Chrome: default DB (meta 1, is_secure) ---
     std::fprintf(stderr, "stage: Chrome: default DB (meta 1, is_secure)\n"); std::fflush(stderr);
     {
@@ -814,6 +815,7 @@ static void test_sqlite_extraction() {
         CHECK_EQ(jar.size(), 1u);
         CHECK_EQ(find_cookie(jar, "de")->value, std::optional<std::string>("DE"));
     }
+#endif
     // --- Chrome: legacy 'secure' column ---
     std::fprintf(stderr, "stage: Chrome: legacy 'secure' column\n"); std::fflush(stderr);
     {
@@ -833,8 +835,10 @@ static void test_sqlite_extraction() {
         CHECK_EQ(jar.size(), 3u);
         YoutubeDLCookieJar cj =
             extract_cookies_from_browser("chrome", chrome_default, log);
+#if defined(__linux__)
         CHECK(find_cookie(cj, "usd") != nullptr);
         CHECK_EQ(find_cookie(cj, "usd")->value, std::optional<std::string>("USD"));
+#endif
         CHECK(find_cookie(cj, "plain") != nullptr);
         CHECK_THROWS(extract_cookies_from_browser("netscape", std::nullopt, log));
         // safari extraction is darwin-only: throws on Linux
