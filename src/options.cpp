@@ -493,8 +493,9 @@ std::string get_executable_path(const Env& env, const std::string& override_path
     // os.path.dirname(os.path.abspath(exe))
     std::string abs = exe;
     if (abs.empty() || abs[0] != '/') {
-        char cwd[4096];
-        if (::getcwd(cwd, sizeof(cwd))) abs = std::string(cwd) + "/" + abs;
+        std::error_code ec;
+        auto cwd = std::filesystem::current_path(ec);
+        if (!ec) abs = cwd.string() + "/" + abs;
     }
     // lexically normalize '.' and '..'
     std::vector<std::string> parts;
