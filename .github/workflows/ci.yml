@@ -51,7 +51,6 @@ jobs:
             libcurl-devel
             curl
             sqlite3
-            ffmpeg
             zip
 
       - name: Configure
