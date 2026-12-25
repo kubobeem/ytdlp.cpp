@@ -11,7 +11,12 @@
 #include <openssl/evp.h>
 #include <sstream>
 #include <sys/stat.h>
-#if defined(_WIN32) || defined(__CYGWIN__)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__CYGWIN__)
 #include <dlfcn.h>
 #endif
 
@@ -162,13 +167,30 @@ Bytes decrypt_windows_dpapi(const Bytes& data, const Logger& logger) {
 #if defined(_WIN32) || defined(__CYGWIN__)
     // Python uses ctypes CryptUnprotectData; load crypt32 at runtime so
     // there is no link-time dependency.
+#if defined(_M_IX86) || defined(__i386__)
+#define YTDLP_WINAPI __stdcall
+#else
+#define YTDLP_WINAPI
+#endif
     struct DataBlob {
-        unsigned long cbData;
+        uint32_t cbData;  // DWORD; MSYS unsigned long is 64-bit, Windows' is not
         unsigned char* pbData;
     };
-    using CryptUnprotectDataFn = int (*)(DataBlob*, void**, DataBlob*, void*,
-                                         void*, unsigned long, DataBlob*);
-    using LocalFreeFn = void* (*)(void*);
+#if defined(_WIN32)
+    using CryptUnprotectDataFn = int(YTDLP_WINAPI*)(DataBlob*, void**, DataBlob*, void*,
+                                                 void*, unsigned long, DataBlob*);
+    using LocalFreeFn = void*(YTDLP_WINAPI*)(void*);
+    static HMODULE lib = LoadLibraryA("crypt32.dll");
+    static auto crypt_unprotect =
+        lib ? reinterpret_cast<CryptUnprotectDataFn>(GetProcAddress(lib, "CryptUnprotectData"))
+            : nullptr;
+    static HMODULE kernel32 = LoadLibraryA("kernel32.dll");
+    static auto local_free =
+        kernel32 ? reinterpret_cast<LocalFreeFn>(GetProcAddress(kernel32, "LocalFree")) : nullptr;
+#else
+    using CryptUnprotectDataFn = int(YTDLP_WINAPI*)(DataBlob*, void**, DataBlob*, void*,
+                                                 void*, unsigned long, DataBlob*);
+    using LocalFreeFn = void*(YTDLP_WINAPI*)(void*);
     static void* lib = dlopen("crypt32.dll", RTLD_NOW | RTLD_LOCAL);
     static auto crypt_unprotect = lib ? reinterpret_cast<CryptUnprotectDataFn>(
                                             dlsym(lib, "CryptUnprotectData"))
@@ -177,8 +199,9 @@ Bytes decrypt_windows_dpapi(const Bytes& data, const Logger& logger) {
     static auto local_free = kernel32
                                  ? reinterpret_cast<LocalFreeFn>(dlsym(kernel32, "LocalFree"))
                                  : nullptr;
+#endif
     if (crypt_unprotect) {
-        DataBlob in{static_cast<unsigned long>(data.size()),
+        DataBlob in{static_cast<uint32_t>(data.size()),
                     const_cast<unsigned char*>(data.data())};
         DataBlob out{0, nullptr};
         if (crypt_unprotect(&in, nullptr, nullptr, nullptr, nullptr, 0, &out)) {

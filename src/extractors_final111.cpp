@@ -2059,9 +2059,9 @@ public:
             if (!stream_url) continue;
             auto rate_id = g111_int(*data, "rate");
             const Value* rates = g111_get(*data, "multirates");
-            const Value* rate_info = nullptr;
+            std::optional<Value> rate_info;
             if (rates) for (auto& mr : g111_items(*rates))
-                if (g111_int(mr, "rate") == rate_id) { rate_info = &mr; break; }
+                if (g111_int(mr, "rate") == rate_id) { rate_info = mr; break; }
             auto ext = determine_ext(*stream_url);
             Value f = Value::object({
                 {"url", Value(*stream_url)},

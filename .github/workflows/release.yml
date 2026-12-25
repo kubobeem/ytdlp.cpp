@@ -60,11 +60,19 @@ jobs:
             git
             python
             mingw-w64-x86_64-ffmpeg
+            ccache
             zip
+
+      - uses: actions/cache@v4
+        with:
+          path: D:\a\.ccache
+          key: ccache-windows-${{ github.sha }}
+          restore-keys: ccache-windows-
 
       - name: Build
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          export CCACHE_DIR=/d/a/.ccache
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build -j"$(nproc)" -- -k 0
 
       - name: Test

@@ -1179,8 +1179,9 @@ std::optional<std::string> YoutubeFormatProcessor::transform_manifest_url(
     static const std::regex kSuffix(R"RE((.+)(/(?:file|playlist)/index\.m3u8))RE");
     std::smatch m;
     if (std::regex_match(path, m, kSuffix)) {
-      path = m[1].str();
+      std::string head = m[1].str();
       suffix = m[2].str();
+      path = head;
     }
   }
   bool solved_n = false;
