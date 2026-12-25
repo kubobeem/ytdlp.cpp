@@ -1,7 +1,9 @@
 # ytdlp.cpp
 
-yt-dlp の C++17 移植。Python 版の抽出器・ダウンローダ・ユーティリティを
-そのまま C++ に持ってきたもので、単体の CLI として使える。
+English | [日本語](README.ja.md)
+
+A C++17 port of yt-dlp. The extractors, downloaders and utilities from the
+Python version, brought over as-is, usable as a standalone CLI.
 
 ## Build
 
@@ -11,45 +13,47 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-依存は OpenSSL のみ。実 HTTP 取得は libcurl を dlopen するので、
-ビルド時のリンクは不要（無ければ curl コマンドにフォールバックする）。
+OpenSSL is the only build dependency. Real HTTP fetching dlopens libcurl,
+so there is no link-time dependency on it (it falls back to the curl
+command when libcurl is absent).
 
 ## Usage
 
 ```sh
-# 情報表示 + ベストフォーマットをダウンロード
+# Show info and download the best format
 ./build/ytdlp-cpp 'https://www.youtube.com/watch?v=...'
 
-# フォーマット一覧
+# List formats
 ./build/ytdlp-cpp -F URL
 
-# フォーマット指定（マージは ffmpeg が必要）
+# Pick a format (merging needs ffmpeg)
 ./build/ytdlp-cpp -f 'bestvideo[height<=720]+bestaudio' URL
 
-# JSON 出力 / URL のみ / シミュレーション
+# JSON output / URL only / simulate
 ./build/ytdlp-cpp -j URL
 ./build/ytdlp-cpp -g URL
 ./build/ytdlp-cpp -s URL
 
-# 出力ファイル名テンプレート
+# Output filename template
 ./build/ytdlp-cpp -o '%(title)s [%(id)s].%(ext)s' URL
 ```
 
 ## Status
 
-- 抽出器 1,769 件登録（upstream のほぼ全クラス）
-- YouTube は Innertube 経由でフォーマット取得・ダウンロード可
-- テストは fixture + Python 版との突き合わせ（oracle）で、実サイトには触らない
+- 1,769 extractors registered (nearly every upstream class)
+- YouTube works through Innertube: format listing and downloads
+- Tests run against fixtures and the Python version as an oracle;
+  they never touch real sites
 
 ## Limitations
 
-- signature / n チャレンジ解決と PO token が必須のフォーマットは落とす
-- 字幕・サムネイルの後処理、ログインは未対応
-- 一部サイトは upstream と挙動が違う（各抽出器のコメント参照）
+- Formats that need signature / n-challenge solving or a PO token are dropped
+- No subtitle/thumbnail post-processing, no login
+- Some sites differ from upstream (see the comments in each extractor)
 
 ## License
 
-yt-dlp 本体と同じく Unlicense。原本は https://github.com/yt-dlp/yt-dlp
+Unlicense, same as yt-dlp itself. Upstream: https://github.com/yt-dlp/yt-dlp
 
 ## Benchmark
 
