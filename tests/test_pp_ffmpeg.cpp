@@ -72,6 +72,7 @@ struct FakeRunner {
         "Bitstream filters:\n aac_adtstoasc\n setts\n";
     std::string ffmpeg_i_stderr;  // for get_audio_codec ffmpeg -i fallback
     int ffmpeg_i_rc = 0;
+    bool fail_bsfs = false;  // -bsfs probe fails outright (rc -1)
     bool fail_conversion = false;  // conversion runs write partial output, rc=1
     std::string last_concat_spec;  // spec file content seen by a concat run
     // Symlink targets the spec entries pointed at during the run.
@@ -108,6 +109,10 @@ struct FakeRunner {
                 return r;
             }
             if (has_arg(argv, "-bsfs")) {
+                if (fail_bsfs) {
+                    r.returncode = -1;
+                    return r;
+                }
                 r.stdout_text = ffmpeg_bsfs;
                 return r;
             }
@@ -318,6 +323,42 @@ int main() {
         FFmpegPostProcessor pp(&ydl, fake.as_runner(), bindir + "/ffmpeg");
         CHECK_EQ(pp.version().value_or(""), "9.1~rc1");
         CHECK_EQ(pp.features().lavf_runtime.value_or(""), "60.16.100");
+    }
+    {
+        // A failed -bsfs probe falls back to -version for
+        // both the banner version and the libavformat
+        // runtime; without a runtime from either probe the
+        // scoped-cookie gate would fall back to unscoped.
+        std::string dir = tmpdir("bsfsfailffmpeg");
+        std::string bindir = dir + "/bsfsfailbin";
+        fs::create_directories(bindir);
+        write_file(bindir + "/ffmpeg", "x");
+        write_file(bindir + "/ffprobe", "x");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.fail_bsfs = true;
+        fake.ffmpeg_version =
+            "ffmpeg version 9.1 Copyright\n"
+            "  libavformat    63. 16.100 /  63. 16.100\n";
+        FFmpegPostProcessor pp(&ydl, fake.as_runner(), bindir + "/ffmpeg");
+        CHECK_EQ(pp.version().value_or(""), "9.1");
+        CHECK_EQ(pp.features().lavf_runtime.value_or(""), "63.16.100");
+    }
+    {
+        // No libavformat line in either probe: the runtime
+        // stays missing (unscoped), it is not invented.
+        std::string dir = tmpdir("nolavffmpeg");
+        std::string bindir = dir + "/nolavfbin";
+        fs::create_directories(bindir);
+        write_file(bindir + "/ffmpeg", "x");
+        write_file(bindir + "/ffprobe", "x");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.fail_bsfs = true;
+        fake.ffmpeg_version = "ffmpeg version 9.1 Copyright\n";
+        FFmpegPostProcessor pp(&ydl, fake.as_runner(), bindir + "/ffmpeg");
+        CHECK_EQ(pp.version().value_or(""), "9.1");
+        CHECK(!pp.features().lavf_runtime.has_value());
     }
     {
         // Missing ffmpeg: location does not exist -> available() false.
@@ -848,6 +889,30 @@ int main() {
         CHECK(tmp3.path.find('%', pct_dir.size()) ==
               std::string::npos);
         fs::remove(tmp3.path, ec);
+        // A destination stem near NAME_MAX still claims a temp
+        // (stem truncated to fit the random suffix).
+        {
+            std::string long_dest =
+                dir + "/" + std::string(250, 'a') + ".mp4";
+            ClaimedTempFile tmp4 = claim_temp_file(long_dest, "tmp");
+            CHECK(!tmp4.path.empty());
+            std::string base =
+                tmp4.path.substr(tmp4.path.rfind('/') + 1);
+            CHECK(base.size() <= 255);
+            fs::remove(tmp4.path, ec);
+        }
+#if !defined(_WIN32) && !defined(__CYGWIN__)
+        // A backslash is a filename character on POSIX:
+        // "img%03d\\out.jpg" is one pattern basename and the
+        // temp must not carry the pattern.
+        {
+            ClaimedTempFile tmp5 =
+                claim_temp_file(dir + "/img%03d\\out.jpg", "tmp");
+            CHECK(!tmp5.path.empty());
+            CHECK(tmp5.path.find('%') == std::string::npos);
+            fs::remove(tmp5.path, ec);
+        }
+#endif
         // A general media input under a pattern directory is
         // refused (the demuxer expands any component), and an
         // image output under one is refused (the muxer would
@@ -1356,6 +1421,21 @@ int main() {
         check("ws_concat.mp4", pad + "ffconcat version 1.0\n", true);
         check("ws_sdp.mp4", pad + "v=0\nm=video 5004 RTP/AVP 96\n",
               true);
+        // SDP without the v=0 line (ffmpeg's probe accepts the
+        // o=/s=/c=/m= body), and v=0 with trailing blanks.
+        check("sdp_no_v.mp4",
+              "o=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\n"
+              "t=0 0\nm=video 5004 RTP/AVP 96\n",
+              true);
+        check("sdp_m_c.mp4",
+              "m=video 5004 RTP/AVP 96\nc=IN IP4 127.0.0.1\n", true);
+        check("sdp_v_space.mp4",
+              "v=0 \no=- 0 0 IN IP4 127.0.0.1\ns=x\n"
+              "c=IN IP4 127.0.0.1\nm=video 5004 RTP/AVP 96\n",
+              true);
+        // Ordinary text starting with a field-like line is not
+        // SDP without the m=/c= combination.
+        check("field_text.mp4", "s=hello\nplain text\n", false);
         // Padding past the cap is undecidable and refused, even
         // with nothing after it; a short all-whitespace file and
         // padded ordinary content are not playlists.

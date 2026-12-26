@@ -137,16 +137,25 @@ public:
     // budget, when given, is a step allowance shared across
     // calls (a findall/subn loop): the call deducts the steps
     // it used and stops when the allowance is exhausted. Both
-    // engines charge it -- the Pike VM per scanned position
-    // (plus the match copy), the backtracking VM per step --
-    // so a loop that rescans the text per match is bounded in
-    // total, not per search. deadline, when given, is checked
-    // periodically inside the scan as well, so one search over
-    // a huge text cannot run far past a loop's deadline.
+    // engines charge it for the work they actually do -- the
+    // Pike VM per live thread per position, per epsilon-closure
+    // visit and per capture-slot copy, the backtracking VM per
+    // step -- so a loop that rescans the text per match is
+    // bounded in total, not per search. deadline, when given,
+    // is checked periodically inside the scan as well, so one
+    // search over a huge text cannot run far past a loop's
+    // deadline.
+    // forbid_empty_at_start is the Python scanner rule after an
+    // empty match in findall/subn: the next match may not be
+    // another empty match at the same offset, but a non-empty
+    // match starting there (a lower-priority alternative the
+    // empty match beat, as in |a) still counts, as does any
+    // match starting later.
     using Deadline = std::chrono::steady_clock::time_point;
     bool search(const std::string& text, size_t start, RegexMatch& m,
                 size_t* budget = nullptr,
-                const Deadline* deadline = nullptr) const;
+                const Deadline* deadline = nullptr,
+                bool forbid_empty_at_start = false) const;
     // Anchored at `start`, must consume through the end of text
     // (Python re.fullmatch / std::regex_match).
     bool fullmatch(const std::string& text, size_t start, RegexMatch& m,
@@ -207,10 +216,12 @@ public:
     enum Mode { kSearch, kFull, kAt };
     bool run(const std::string& text, size_t start, Mode mode,
              RegexMatch& m, size_t* budget,
-             const Deadline* deadline) const;
+             const Deadline* deadline,
+             bool forbid_empty_at_start = false) const;
     bool run_backtrack(const std::string& text, size_t start, Mode mode,
                        RegexMatch& m, size_t* budget,
-                       const Deadline* deadline) const;
+                       const Deadline* deadline,
+                       bool forbid_empty_at_start = false) const;
 };
 
 }  // namespace ytdlp

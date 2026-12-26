@@ -43,6 +43,9 @@ struct ProcessResult {
     // as the payload must fail on this instead of reporting a
     // truncated success.
     bool output_limit_exceeded = false;
+    // Captured stderr grew past its cap and the excess was
+    // drained and discarded (never kills the child by itself).
+    bool stderr_limit_exceeded = false;
     // The watchdog predicate fired and the process tree was
     // killed (POSIX process group / Windows job object).
     bool watchdog_killed = false;
@@ -92,12 +95,22 @@ struct ProcessOptions {
     // then SIGKILL after a short grace, then the signal is
     // re-raised here), and any grandchild still alive when the
     // direct child exits is killed instead of being orphaned
-    // -- including one that called setsid itself (Linux: the
-    // descendant list is taken from /proc, with a per-run
-    // environment token catching double-forked daemons that
-    // were reparented to us as subreaper).  After the child
-    // exits, captured pipes are drained for a short grace
-    // period only, never until a grandchild closes them.
+    // -- including one that called setsid itself.  On Linux
+    // the child is additionally placed in a fresh cgroup v2
+    // child of our own cgroup when that cgroup is writable
+    // (the usual delegated systemd user slice), and teardown
+    // kills the whole cgroup, so even a daemon that scrubbed
+    // its environment (env -i / unset) and double-forked is
+    // caught.  Without a writable cgroup, teardown falls
+    // back to /proc: descendants by ppid, session/process-
+    // group members, and a per-run environment token catching
+    // double-forked daemons reparented to us as subreaper --
+    // a daemon that both setsids and scrubs the token can
+    // escape that fallback (it cannot escape the cgroup
+    // unless it can write another cgroup's cgroup.procs).
+    // After the child exits, captured pipes are drained for
+    // a short grace period only, never until a grandchild
+    // closes them.
     // Used to stop an external
     // downloader the moment its output file grows past
     // --max-filesize instead of letting it fill the disk and
@@ -180,9 +193,14 @@ public:
     // on POSIX signal death, -1 when the child could not be reaped.
     // Idempotent: later calls return the same code.
     int wait();
+    // The timeout expired (or the watchdog fired) and the
+    // tree was killed.  Valid after write_stdin()/wait().
+    bool timed_out() const;
+    bool watchdog_killed() const;
 
 private:
     struct Impl;
+    bool check_limits();  // deadline/watchdog; kills the tree
     std::unique_ptr<Impl> impl_;
     friend std::optional<StreamingChild> spawn_streaming_child(
         const std::vector<std::string>& cmd, const ProcessOptions& opts);

@@ -377,6 +377,21 @@ struct ConsoleGuard {
     }
 };
 
+// A child that could not be put in a job object runs
+// unjailed: watchdog/timeout/Ctrl-C then kill only the
+// direct child and a grandchild can be orphaned.  That must
+// not be silent, but warning per spawn would spam probes, so
+// warn once per process.
+void warn_job_unavailable(const char* what) {
+    static std::atomic<bool> warned{false};
+    if (warned.exchange(true)) return;
+    std::fprintf(stderr,
+                 "WARNING: could not %s a Windows job object "
+                 "(error %lu); child processes will not be "
+                 "tree-killed\n",
+                 what, static_cast<unsigned long>(GetLastError()));
+}
+
 // CreateProcess with exactly `std_handles` inheritable. On
 // success pi holds the process/thread handles (caller closes).
 // When job_out is non-null the child is created suspended,
@@ -425,6 +440,7 @@ bool create_child(const std::vector<std::string>& cmd,
     HANDLE job = nullptr;
     if (job_out) {
         job = CreateJobObjectW(nullptr, nullptr);
+        if (!job) warn_job_unavailable("create");
         if (job) {
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
             limits.BasicLimitInformation.LimitFlags =
@@ -432,6 +448,7 @@ bool create_child(const std::vector<std::string>& cmd,
             if (!SetInformationJobObject(
                     job, JobObjectExtendedLimitInformation, &limits,
                     sizeof(limits))) {
+                warn_job_unavailable("configure");
                 CloseHandle(job);
                 job = nullptr;
             }
@@ -455,6 +472,7 @@ bool create_child(const std::vector<std::string>& cmd,
         if (AssignProcessToJobObject(job, pi.hProcess)) {
             *job_out = job;
         } else {
+            warn_job_unavailable("assign the child to");
             CloseHandle(job);
         }
         ResumeThread(pi.hThread);
@@ -506,7 +524,8 @@ ProcessResult run_process_windows(const std::vector<std::string>& cmd,
     }
     if (opts.merge_stderr && opts.capture_stdout) {
         std_handles[2] = std_handles[1];  // same pipe; owned once
-    } else if (opts.capture_stderr && !opts.merge_stderr) {
+    } else if (opts.capture_stderr &&
+               !(opts.merge_stderr && opts.capture_stdout)) {
         if (!make_pipe(err_read, err_write)) {
             result.returncode = -1;
             return result;
@@ -547,6 +566,7 @@ ProcessResult run_process_windows(const std::vector<std::string>& cmd,
         std::string err;
         int pending = 0;
         bool exceeded = false;
+        bool err_exceeded = false;
     };
     auto state = std::make_shared<CaptureState>();
     auto tree_killed = std::make_shared<std::atomic<bool>>(false);
@@ -590,6 +610,8 @@ ProcessResult run_process_windows(const std::vector<std::string>& cmd,
                         if (is_stdout) {
                             state->exceeded = true;
                             exceeded_now = true;
+                        } else {
+                            state->err_exceeded = true;
                         }
                     }
                 }
@@ -736,6 +758,7 @@ ProcessResult run_process_windows(const std::vector<std::string>& cmd,
         result.stdout_text = state->out;
         result.stderr_text = state->err;
         result.output_limit_exceeded = state->exceeded;
+        result.stderr_limit_exceeded = state->err_exceeded;
     }
     result.watchdog_killed = watchdog_killed->load();
     DWORD code = 0;
@@ -958,6 +981,7 @@ struct ChildRegistry {
     bool installed[3] = {};
     bool subreaper_tried = false;
     bool subreaper_ok = false;
+    bool subreaper_set_by_us = false;
 };
 ChildRegistry& child_registry() {
     static ChildRegistry registry;
@@ -978,8 +1002,24 @@ struct InterruptGuard {
 #if defined(__linux__)
         if (!reg.subreaper_tried) {
             reg.subreaper_tried = true;
-            reg.subreaper_ok =
-                ::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0;
+            // Subreaper is process-wide state an embedder may
+            // have set (or deliberately not set) itself: only
+            // claim it when it is off, and hand it back when
+            // the last guard goes away (below), so orphans
+            // from unrelated children do not keep reparenting
+            // to us -- accumulating as zombies nobody waits
+            // for -- for the rest of the process lifetime.
+            int current = 0;
+            if (::prctl(PR_GET_CHILD_SUBREAPER,
+                        reinterpret_cast<unsigned long>(&current),
+                        0, 0, 0) == 0 &&
+                current == 1) {
+                reg.subreaper_ok = true;  // embedder's; leave it
+            } else if (::prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0,
+                               0) == 0) {
+                reg.subreaper_ok = true;
+                reg.subreaper_set_by_us = true;
+            }
         }
 #endif
         if (reg.active == 0) {
@@ -1015,10 +1055,30 @@ struct InterruptGuard {
             ChildRegistry& reg = child_registry();
             std::lock_guard<std::mutex> lock(reg.mutex);
             if (--reg.active == 0) {
-                for (int i = 0; i < 3; ++i)
-                    if (reg.installed[i])
+                for (int i = 0; i < 3; ++i) {
+                    if (!reg.installed[i]) continue;
+                    // Restore only if our handler is still the
+                    // installed one: a caller that installed
+                    // its own handler mid-run must not have it
+                    // silently replaced by the pre-run one.
+                    struct sigaction current {};
+                    if (::sigaction(kInterruptSignals[i], nullptr,
+                                    &current) == 0 &&
+                        current.sa_handler == interrupt_handler)
                         ::sigaction(kInterruptSignals[i],
                                     &reg.old_action[i], nullptr);
+                }
+#if defined(__linux__)
+                if (reg.subreaper_set_by_us) {
+                    // Tree teardown already ran (every caller
+                    // kills before releasing its guard), so no
+                    // tracked orphan still needs us as parent.
+                    ::prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0);
+                    reg.subreaper_set_by_us = false;
+                    reg.subreaper_ok = false;
+                    reg.subreaper_tried = false;
+                }
+#endif
                 sig = g_interrupt_signal;
                 g_interrupt_signal = 0;
             }
@@ -1053,8 +1113,50 @@ void unregister_child(pid_t pid) {
         if (slot == static_cast<sig_atomic_t>(pid)) slot = 0;
 }
 
+// SIGPIPE ignored while any run_process is active, restored
+// when the last one finishes.  A plain save/set/restore per
+// run races under concurrency: run A saves SIG_DFL, run B
+// saves SIG_IGN, A restores SIG_DFL and B dies writing to a
+// dead child's stdin.
+struct SigpipeGuard {
+    SigpipeGuard() {
+        static std::mutex mutex;
+        static int active = 0;
+        static struct sigaction old_action {};
+        std::lock_guard<std::mutex> lock(mutex);
+        if (active == 0) {
+            struct sigaction ignore {};
+            ignore.sa_handler = SIG_IGN;
+            sigemptyset(&ignore.sa_mask);
+            ::sigaction(SIGPIPE, &ignore, &old_action);
+        }
+        ++active;
+        mutex_ = &mutex;
+        active_ = &active;
+        old_ = &old_action;
+    }
+    ~SigpipeGuard() {
+        std::lock_guard<std::mutex> lock(*mutex_);
+        if (--*active_ == 0) {
+            // Restore only if SIG_IGN is still ours to undo
+            // (a caller may have installed a handler since).
+            struct sigaction current {};
+            if (::sigaction(SIGPIPE, nullptr, &current) == 0 &&
+                current.sa_handler == SIG_IGN)
+                ::sigaction(SIGPIPE, old_, nullptr);
+        }
+    }
+    SigpipeGuard(const SigpipeGuard&) = delete;
+    SigpipeGuard& operator=(const SigpipeGuard&) = delete;
+    std::mutex* mutex_ = nullptr;
+    int* active_ = nullptr;
+    struct sigaction* old_ = nullptr;
+};
+
 struct ProcInfo {
     pid_t ppid = 0;
+    pid_t pgrp = 0;
+    pid_t session = 0;
     unsigned long long start = 0;  // starttime; guards pid reuse
 };
 
@@ -1077,8 +1179,8 @@ std::map<pid_t, ProcInfo> scan_processes() {
         buf[n] = '\0';
         // comm is parenthesised and may contain spaces/parens;
         // the fields after the last ')' start at field 3
-        // (state), so ppid is token 1 and starttime (field 22)
-        // is token 19.
+        // (state), so ppid is token 1, pgrp token 2, session
+        // token 3 and starttime (field 22) is token 19.
         const char* p = std::strrchr(buf, ')');
         if (!p) continue;
         ProcInfo info;
@@ -1087,6 +1189,9 @@ std::map<pid_t, ProcInfo> scan_processes() {
             while (*s == ' ') ++s;
             if (!*s) break;
             if (token == 1) info.ppid = static_cast<pid_t>(std::atol(s));
+            if (token == 2) info.pgrp = static_cast<pid_t>(std::atol(s));
+            if (token == 3)
+                info.session = static_cast<pid_t>(std::atol(s));
             if (token == 19)
                 info.start = std::strtoull(s, nullptr, 10);
             while (*s && *s != ' ') ++s;
@@ -1109,7 +1214,21 @@ bool environ_has_token(pid_t pid, const std::string& token) {
            (n = ::read(fd, buf, sizeof(buf))) > 0)
         data.append(buf, static_cast<size_t>(n));
     ::close(fd);
-    return data.find(needle) != std::string::npos;
+    // Exact entry match, not a substring search: the needle
+    // appearing inside some other variable's value (a command
+    // line echoed into the environment, a longer token from
+    // another run sharing this prefix) must not get an
+    // unrelated process killed.
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t end = data.find('\0', pos);
+        if (end == std::string::npos) end = data.size();
+        if (end - pos == needle.size() &&
+            data.compare(pos, needle.size(), needle) == 0)
+            return true;
+        pos = end + 1;
+    }
+    return false;
 }
 #elif defined(__APPLE__)
 std::map<pid_t, ProcInfo> scan_processes() {
@@ -1192,6 +1311,27 @@ std::set<pid_t> tree_targets(pid_t root, unsigned long long root_start,
     bool root_alive = root_it != procs.end() &&
                       (root_start == 0 || root_it->second.start == root_start);
     if (root_alive) add_subtree(root);
+    // Session / process-group members: the child setsids, so
+    // its session id is its pid; a grandchild that double-
+    // forked (escaping the ppid chain) but did not setsid
+    // itself is still in that session even after the root
+    // died.  The starttime floor keeps a recycled pid that
+    // later became an unrelated session leader out -- such a
+    // process started after our root, though, so this only
+    // narrows, not eliminates, that window; it is why the
+    // cgroup (when available) is the primary mechanism.
+    if (root_start != 0) {
+        for (const auto& [pid, info] : procs) {
+            if (pid == root || pid == ::getpid() ||
+                targets.count(pid))
+                continue;
+            if ((info.session == root || info.pgrp == root) &&
+                info.start >= root_start) {
+                targets.insert(pid);
+                add_subtree(pid);
+            }
+        }
+    }
     bool need_token_scan = !child_registry().subreaper_ok;
     if (!need_token_scan) {
         std::lock_guard<std::mutex> lock(child_registry().mutex);
@@ -1219,6 +1359,137 @@ std::set<pid_t> tree_targets(pid_t root, unsigned long long root_start,
     return targets;
 }
 
+#if defined(__linux__)
+// ---- cgroup v2 containment (Linux, opportunistic) ----
+// When our own cgroup is writable -- the delegated systemd
+// user slice is the common case -- each run gets a fresh
+// child cgroup and the child moves itself into it before
+// exec, so every descendant, however it daemonizes or
+// scrubs its environment, stays in the cgroup and teardown
+// is one cgroup.kill.  No privileges are needed beyond the
+// delegation; when the cgroup is not writable (root slice,
+// container without delegation) this silently does nothing
+// and the /proc tracking above is the fallback, with the
+// escape hatch documented in process_runner.hpp.  A
+// descendant running as the same user could still move
+// itself out if it can write another cgroup's cgroup.procs;
+// nothing unprivileged can prevent that.
+std::atomic<int> g_cgroup_state{0};  // 0 unknown, 1 usable, 2 not
+std::string cgroup_base() {
+    static const std::string* base = new std::string([] {
+        int fd = ::open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return std::string();
+        char buf[4096];
+        ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        ::close(fd);
+        if (n <= 0) return std::string();
+        buf[n] = '\0';
+        // Unified hierarchy line: "0::/user.slice/...".
+        for (char* line = buf; line && *line;) {
+            char* eol = std::strchr(line, '\n');
+            if (eol) *eol = '\0';
+            if (std::strncmp(line, "0::", 3) == 0) {
+                std::string path = line + 3;
+                if (path.empty() || path[0] != '/') return std::string();
+                return std::string("/sys/fs/cgroup") +
+                       (path == "/" ? "" : path);
+            }
+            line = eol ? eol + 1 : nullptr;
+        }
+        return std::string();
+    }());
+    return *base;
+}
+
+// Create this run's child cgroup; "" when unavailable.
+std::string make_child_cgroup() {
+    if (g_cgroup_state.load() == 2) return "";
+    std::string base = cgroup_base();
+    if (base.empty()) {
+        g_cgroup_state.store(2);
+        return "";
+    }
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        std::string dir = base + "/ytdlp-" + make_child_token();
+        if (::mkdir(dir.c_str(), 0700) == 0) {
+            g_cgroup_state.store(1);
+            return dir;
+        }
+        if (errno == EEXIST) continue;
+        // EACCES/EROFS: not delegated.  Do not retry per run.
+        g_cgroup_state.store(2);
+        return "";
+    }
+    return "";
+}
+
+// Kill everything in the cgroup and remove it.  Safe on an
+// empty/missing cgroup and to call repeatedly.
+void kill_and_remove_cgroup(const std::string& dir) {
+    if (dir.empty()) return;
+    // cgroup.kill (kernel 5.14+) SIGKILLs every member.
+    std::string kill_path = dir + "/cgroup.kill";
+    int fd = ::open(kill_path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t ignored = ::write(fd, "1", 1);
+        (void)ignored;
+        ::close(fd);
+    } else {
+        // Older kernel: enumerate cgroup.procs and kill each.
+        std::string procs_path = dir + "/cgroup.procs";
+        int pfd = ::open(procs_path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (pfd >= 0) {
+            std::string data;
+            char buf[4096];
+            ssize_t n;
+            while ((n = ::read(pfd, buf, sizeof(buf))) > 0)
+                data.append(buf, static_cast<size_t>(n));
+            ::close(pfd);
+            const char* p = data.c_str();
+            while (*p) {
+                char* end = nullptr;
+                long pid = std::strtol(p, &end, 10);
+                if (end == p) break;
+                if (pid > 1 && pid != ::getpid()) {
+                    ::kill(static_cast<pid_t>(pid), SIGSTOP);
+                    ::kill(static_cast<pid_t>(pid), SIGKILL);
+                }
+                p = end;
+            }
+        }
+    }
+    // Removal needs the cgroup empty; members in uninterruptible
+    // sleep die on their own schedule, so retry briefly and
+    // then leave the (emptying) directory rather than block.
+    for (int i = 0; i < 40; ++i) {
+        if (::rmdir(dir.c_str()) == 0 || errno == ENOENT) return;
+        ::usleep(5000);
+    }
+}
+// The child joined before exec, so a live child that is
+// not in its cgroup means placement is being refused (a
+// populated parent cgroup with controllers enabled refuses
+// moves into children): stop creating a directory per run.
+void note_cgroup_placement(pid_t pid, const std::string& dir) {
+    if (dir.empty() || g_cgroup_state.load() != 1) return;
+    std::string path = "/proc/" + std::to_string(pid) + "/cgroup";
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;  // already exited: inconclusive
+    char buf[4096];
+    ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) return;
+    std::string content(buf, static_cast<size_t>(n));
+    std::string leaf = dir.substr(dir.rfind('/') + 1);
+    if (content.find(leaf) == std::string::npos)
+        g_cgroup_state.store(2);
+}
+#else
+std::string make_child_cgroup() { return ""; }
+void kill_and_remove_cgroup(const std::string&) {}
+void note_cgroup_placement(pid_t, const std::string&) {}
+#endif
+
 // Kill root's whole tree: group kill (root not yet reaped, so
 // its pid/pgid cannot have been reused) plus every descendant
 // / token-carrying daemon found in /proc, stopped first so
@@ -1226,7 +1497,13 @@ std::set<pid_t> tree_targets(pid_t root, unsigned long long root_start,
 // root was reaped (remaining grandchildren only) and more
 // than once.
 void kill_process_tree(pid_t root, unsigned long long root_start,
-                       const std::string& token, bool root_reaped) {
+                       const std::string& token, bool root_reaped,
+                       const std::string& cgroup_dir = "") {
+    // Cgroup first: it catches members no /proc scan can see
+    // (env-scrubbed, setsid, double-forked).  Members it
+    // kills may reparent further generations to us, which
+    // the scan loop below then reaps.
+    kill_and_remove_cgroup(cgroup_dir);
     for (int attempt = 0; attempt < 3; ++attempt) {
         auto procs = scan_processes();
         std::set<pid_t> targets =
@@ -1297,6 +1574,29 @@ std::vector<std::string> build_merged_env(const ProcessOptions& opts,
     return env_strings;
 }
 
+// Child side, pre-exec: move ourselves into the run's
+// cgroup (async-signal-safe only).  Failure is ignored: the
+// /proc tracking remains as fallback.  This must happen
+// before exec so no descendant can be forked outside it.
+void child_join_cgroup(const char* procs_path) {
+    if (!procs_path || !*procs_path) return;
+    int fd = ::open(procs_path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[24];
+    int len = 0;
+    long pid = static_cast<long>(::getpid());
+    char rev[24];
+    int rlen = 0;
+    while (pid > 0) {
+        rev[rlen++] = static_cast<char>('0' + pid % 10);
+        pid /= 10;
+    }
+    while (rlen > 0) buf[len++] = rev[--rlen];
+    ssize_t ignored = ::write(fd, buf, static_cast<size_t>(len));
+    (void)ignored;
+    ::close(fd);
+}
+
 ProcessResult run_process_posix(const std::vector<std::string>& cmd, const ProcessOptions& opts) {
     InterruptGuard interrupt_guard;
     ProcessResult result;
@@ -1318,13 +1618,20 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
     std::string path_env;
     std::vector<std::string> env_strings = build_merged_env(opts, path_env);
     const std::string child_token = make_child_token();
-    env_strings.push_back(std::string(kChildTokenEnv) + "=" + child_token);
+    // Token first: the environ scan reads a bounded prefix,
+    // and a huge inherited environment must not push the
+    // token past it.
+    env_strings.insert(env_strings.begin(),
+                       std::string(kChildTokenEnv) + "=" + child_token);
     std::vector<const char*> envp;
     envp.reserve(env_strings.size() + 1);
     for (const auto& s : env_strings) envp.push_back(s.c_str());
     envp.push_back(nullptr);
     const std::string exe = resolve_executable(cmd[0], path_env);
     const char* cwd = opts.cwd.empty() ? nullptr : opts.cwd.c_str();
+    const std::string cgroup_dir = make_child_cgroup();
+    const std::string cgroup_procs =
+        cgroup_dir.empty() ? "" : cgroup_dir + "/cgroup.procs";
 
     // Signal state prepared pre-fork for the child.
     sigset_t unblock;
@@ -1348,10 +1655,12 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
         close_fd(in_pipe[0]);  close_fd(in_pipe[1]);
         close_fd(exec_pipe[0]); close_fd(exec_pipe[1]);
     };
+    const bool merge_stderr = opts.merge_stderr && opts.capture_stdout;
     if ((opts.capture_stdout && !make_pipe(out_pipe)) ||
-        (opts.capture_stderr && !opts.merge_stderr && !make_pipe(err_pipe)) ||
+        (opts.capture_stderr && !merge_stderr && !make_pipe(err_pipe)) ||
         (opts.stdin_data && !make_pipe(in_pipe)) || !make_pipe(exec_pipe)) {
         close_all_pipes();
+        kill_and_remove_cgroup(cgroup_dir);
         result.returncode = -1;
         return result;
     }
@@ -1364,6 +1673,7 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
             int moved = ::fcntl(*fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
             if (moved < 0) {
                 close_all_pipes();
+                kill_and_remove_cgroup(cgroup_dir);
                 result.returncode = -1;
                 return result;
             }
@@ -1372,15 +1682,10 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
         }
     }
 
-    // Parent must not die on SIGPIPE when the child exits early.
-    struct sigaction old_pipe {};
-    struct sigaction ignore_pipe {};
-    ignore_pipe.sa_handler = SIG_IGN;
-    sigemptyset(&ignore_pipe.sa_mask);
-    bool pipe_ignored = ::sigaction(SIGPIPE, &ignore_pipe, &old_pipe) == 0;
-    auto restore_sigpipe = [&]() {
-        if (pipe_ignored) ::sigaction(SIGPIPE, &old_pipe, nullptr);
-    };
+    // Parent must not die on SIGPIPE when the child exits
+    // early (refcounted: concurrent runs share the ignore).
+    SigpipeGuard sigpipe_guard;
+    auto restore_sigpipe = []() {};
 
     pid_t pid;
     {
@@ -1390,6 +1695,7 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
     }
     if (pid < 0) {
         close_all_pipes();
+        kill_and_remove_cgroup(cgroup_dir);
         restore_sigpipe();
         result.returncode = -1;
         return result;
@@ -1426,6 +1732,7 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
         // setsid is async-signal-safe; failure (already a group
         // leader) just leaves the parent's kill(pid) fallback.
         (void)::setsid();
+        child_join_cgroup(cgroup_procs.c_str());
 
         auto dup_to = [&](int src, int dst) {
             if (src == dst) {
@@ -1438,7 +1745,7 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
         };
         if (opts.capture_stdout && !dup_to(out_pipe[1], STDOUT_FILENO))
             child_fail(exec_fd, errno);
-        if (opts.merge_stderr && opts.capture_stdout) {
+        if (merge_stderr) {
             if (!dup_to(out_pipe[1], STDERR_FILENO)) child_fail(exec_fd, errno);
         } else if (opts.capture_stderr && !dup_to(err_pipe[1], STDERR_FILENO)) {
             child_fail(exec_fd, errno);
@@ -1499,7 +1806,8 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
             result.timed_out =
                 !g_interrupt_signal &&
                 std::chrono::steady_clock::now() >= deadline;
-            kill_process_tree(pid, root_start, child_token, false);
+            kill_process_tree(pid, root_start, child_token, false,
+                              cgroup_dir);
             int status = 0;
             reap(pid, status);
             close_all_pipes();
@@ -1511,6 +1819,7 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
         if (got > 0) {
             int status = 0;
             reap(pid, status);
+            kill_and_remove_cgroup(cgroup_dir);
             close_all_pipes();
             restore_sigpipe();
             unregister_child(pid);
@@ -1518,6 +1827,7 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
             return result;
         }
     }
+    note_cgroup_placement(pid, cgroup_dir);
     close_fd(out_pipe[1]);
     close_fd(err_pipe[1]);
     close_fd(in_pipe[0]);
@@ -1525,7 +1835,7 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
     const std::string stdin_left = opts.stdin_data.value_or("");
     size_t stdin_off = 0;
     int out_fd = opts.capture_stdout ? out_pipe[0] : -1;
-    int err_fd = (opts.capture_stderr && !opts.merge_stderr) ? err_pipe[0] : -1;
+    int err_fd = (opts.capture_stderr && !merge_stderr) ? err_pipe[0] : -1;
     int in_fd = opts.stdin_data ? in_pipe[1] : -1;
     // Non-blocking pipe ends: drain everything available each
     // round instead of one 8 KiB read per poll, so a fast writer
@@ -1562,7 +1872,8 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
     auto kill_tree = [&]() {
         if (tree_killed) return;
         tree_killed = true;
-        kill_process_tree(pid, root_start, child_token, reaped);
+        kill_process_tree(pid, root_start, child_token, reaped,
+                          cgroup_dir);
     };
     while (out_fd >= 0 || err_fd >= 0 || in_fd >= 0 || !child_done) {
         // 10 ms cadence: watchdog, timeout and the interrupt
@@ -1619,6 +1930,8 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
                                 result.output_limit_exceeded = true;
                                 if (opts.kill_on_output_limit)
                                     kill_tree();
+                            } else {
+                                result.stderr_limit_exceeded = true;
                             }
                         }
                     }
@@ -1753,7 +2066,8 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
     // Ctrl-C -- no grandchild outlives the run still writing
     // to the output or holding the pipes.  (Already-killed
     // trees scan clean and return at once.)
-    kill_process_tree(pid, root_start, child_token, reaped);
+    kill_process_tree(pid, root_start, child_token, reaped,
+                          cgroup_dir);
     unregister_child(pid);
     restore_sigpipe();
 
@@ -1799,13 +2113,63 @@ struct StreamingChild::Impl {
     int stdin_fd = -1;
     unsigned long long root_start = 0;
     std::string child_token;
+    std::string cgroup_dir;
     std::unique_ptr<InterruptGuard> interrupt_guard;
     bool tree_killed = false;
 #endif
     int exit_code = -1;
     bool waited = false;
     bool write_broken = false;
+    // Deadline/watchdog, enforced from write_stdin()/wait()
+    // (no background thread; see spawn_streaming_child).
+    std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::time_point::max();
+    std::function<bool()> watchdog;
+    std::chrono::steady_clock::time_point last_watchdog_check{};
+    bool timed_out = false;
+    bool watchdog_killed = false;
+    bool limit_killed = false;
 };
+
+// True when the deadline/watchdog fired and the tree was
+// killed (once).  Shared by write_stdin() and wait().
+bool StreamingChild::check_limits() {
+    Impl& impl = *impl_;
+    if (impl.limit_killed) return true;
+    auto now = std::chrono::steady_clock::now();
+    bool fire = false;
+    if (now >= impl.deadline) {
+        impl.timed_out = true;
+        fire = true;
+    } else if (impl.watchdog &&
+               now - impl.last_watchdog_check >=
+                   std::chrono::milliseconds(10)) {
+        impl.last_watchdog_check = now;
+        bool stop = false;
+        try {
+            stop = impl.watchdog();
+        } catch (...) {
+            stop = false;
+        }
+        if (stop) {
+            impl.watchdog_killed = true;
+            fire = true;
+        }
+    }
+    if (!fire) return false;
+    impl.limit_killed = true;
+#if defined(_WIN32)
+    if (!impl.job || !TerminateJobObject(impl.job, 1))
+        if (impl.process) TerminateProcess(impl.process, 1);
+#else
+    if (!impl.tree_killed) {
+        impl.tree_killed = true;
+        kill_process_tree(impl.pid, impl.root_start,
+                          impl.child_token, false, impl.cgroup_dir);
+    }
+#endif
+    return true;
+}
 
 StreamingChild::StreamingChild() = default;
 StreamingChild::~StreamingChild() {
@@ -1832,12 +2196,31 @@ StreamingChild& StreamingChild::operator=(StreamingChild&& other) noexcept {
     return *this;
 }
 
+bool StreamingChild::timed_out() const {
+    return impl_ && impl_->timed_out;
+}
+bool StreamingChild::watchdog_killed() const {
+    return impl_ && impl_->watchdog_killed;
+}
+
 bool StreamingChild::write_stdin(const char* data, size_t size) {
     if (!impl_ || impl_->write_broken) return false;
+    if (check_limits()) {
+        impl_->write_broken = true;
+        return false;
+    }
 #if defined(_WIN32)
     if (!impl_->stdin_write) return false;
     size_t off = 0;
     while (off < size) {
+        // A blocking WriteFile cannot be interrupted by the
+        // deadline; it is checked between chunks (and in
+        // wait()), so a child that stops reading can still
+        // hold one chunk -- bounded by the pipe buffer.
+        if (check_limits()) {
+            impl_->write_broken = true;
+            return false;
+        }
         DWORD wrote = 0;
         DWORD chunk = static_cast<DWORD>(
             std::min<size_t>(size - off, 1u << 20));
@@ -1853,6 +2236,10 @@ bool StreamingChild::write_stdin(const char* data, size_t size) {
 #else
     if (impl_->stdin_fd < 0) return false;
     while (size > 0) {
+        if (check_limits()) {
+            impl_->write_broken = true;
+            return false;
+        }
         if (g_interrupt_signal) {
             // Ctrl-C was forwarded to the child's group; a
             // child that ignores it and stopped reading stdin
@@ -1860,7 +2247,8 @@ bool StreamingChild::write_stdin(const char* data, size_t size) {
             if (!impl_->tree_killed) {
                 impl_->tree_killed = true;
                 kill_process_tree(impl_->pid, impl_->root_start,
-                                  impl_->child_token, false);
+                                  impl_->child_token, false,
+                                  impl_->cgroup_dir);
             }
             impl_->write_broken = true;
             return false;
@@ -1913,6 +2301,7 @@ int StreamingChild::wait() {
         while (WaitForSingleObject(impl_->process, 10) ==
                WAIT_TIMEOUT) {
             auto now = std::chrono::steady_clock::now();
+            check_limits();
             if (g_console_signal.load() && !interrupt_deadline)
                 interrupt_deadline = now + std::chrono::seconds(2);
             if (interrupt_deadline && now >= *interrupt_deadline) {
@@ -1951,6 +2340,7 @@ int StreamingChild::wait() {
                 break;
             }
             if (w < 0) break;  // ECHILD
+            check_limits();
             auto now = std::chrono::steady_clock::now();
             if (g_interrupt_signal && !interrupt_deadline)
                 interrupt_deadline = now + std::chrono::seconds(2);
@@ -1958,13 +2348,15 @@ int StreamingChild::wait() {
                 !impl_->tree_killed) {
                 impl_->tree_killed = true;
                 kill_process_tree(impl_->pid, impl_->root_start,
-                                  impl_->child_token, false);
+                                  impl_->child_token, false,
+                                  impl_->cgroup_dir);
             }
             ::usleep(10000);
         }
         if (!reaped) reaped = reap(impl_->pid, status);
         kill_process_tree(impl_->pid, impl_->root_start,
-                          impl_->child_token, reaped);
+                          impl_->child_token, reaped,
+                          impl_->cgroup_dir);
         unregister_child(impl_->pid);
     }
     if (reaped && WIFEXITED(status))
@@ -2001,6 +2393,10 @@ std::optional<StreamingChild> spawn_streaming_child(
     child.impl_->job = job_handle;
     child.impl_->console_guard = std::move(console_guard);
     child.impl_->stdin_write = in_write.release();
+    if (opts.timeout.count() > 0)
+        child.impl_->deadline =
+            std::chrono::steady_clock::now() + opts.timeout;
+    child.impl_->watchdog = opts.watchdog;
     return child;
 #else
     auto interrupt_guard = std::make_unique<InterruptGuard>();
@@ -2011,13 +2407,24 @@ std::optional<StreamingChild> spawn_streaming_child(
     std::string path_env;
     std::vector<std::string> env_strings = build_merged_env(opts, path_env);
     const std::string child_token = make_child_token();
-    env_strings.push_back(std::string(kChildTokenEnv) + "=" + child_token);
+    // Token first: the environ scan reads a bounded prefix,
+    // and a huge inherited environment must not push the
+    // token past it.
+    env_strings.insert(env_strings.begin(),
+                       std::string(kChildTokenEnv) + "=" + child_token);
     std::vector<const char*> envp;
     envp.reserve(env_strings.size() + 1);
     for (const auto& s : env_strings) envp.push_back(s.c_str());
     envp.push_back(nullptr);
     const std::string exe = resolve_executable(cmd[0], path_env);
     const char* cwd = opts.cwd.empty() ? nullptr : opts.cwd.c_str();
+    const std::string cgroup_dir = make_child_cgroup();
+    const std::string cgroup_procs =
+        cgroup_dir.empty() ? "" : cgroup_dir + "/cgroup.procs";
+    const auto deadline =
+        opts.timeout.count() > 0
+            ? std::chrono::steady_clock::now() + opts.timeout
+            : std::chrono::steady_clock::time_point::max();
     sigset_t unblock;
     sigemptyset(&unblock);
     sigaddset(&unblock, SIGPIPE);
@@ -2030,6 +2437,7 @@ std::optional<StreamingChild> spawn_streaming_child(
         close_fd(in_pipe[1]);
         close_fd(exec_pipe[0]);
         close_fd(exec_pipe[1]);
+        kill_and_remove_cgroup(cgroup_dir);
         return std::nullopt;
     }
     // A dead child must not kill the writer with SIGPIPE. Unlike
@@ -2050,6 +2458,7 @@ std::optional<StreamingChild> spawn_streaming_child(
         close_fd(in_pipe[1]);
         close_fd(exec_pipe[0]);
         close_fd(exec_pipe[1]);
+        kill_and_remove_cgroup(cgroup_dir);
         return std::nullopt;
     }
     if (pid == 0) {
@@ -2063,6 +2472,7 @@ std::optional<StreamingChild> spawn_streaming_child(
                 ::sigaction(kInterruptSignals[i], &dfl, nullptr);
         ::sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
         (void)::setsid();  // own group; see run_process_posix
+        child_join_cgroup(cgroup_procs.c_str());
         if (in_pipe[0] == STDIN_FILENO) {
             ::fcntl(STDIN_FILENO, F_SETFD, 0);
         } else if (::dup2(in_pipe[0], STDIN_FILENO) < 0) {
@@ -2105,15 +2515,18 @@ std::optional<StreamingChild> spawn_streaming_child(
                 errno != EWOULDBLOCK)
                 break;
         }
-        if (g_interrupt_signal) {
+        if (g_interrupt_signal ||
+            std::chrono::steady_clock::now() >= deadline) {
             aborted = true;
             break;
         }
     }
     close_fd(exec_pipe[0]);
     if (aborted || got > 0) {
+        if (!aborted) kill_and_remove_cgroup(cgroup_dir);
         if (aborted)
-            kill_process_tree(pid, root_start, child_token, false);
+            kill_process_tree(pid, root_start, child_token, false,
+                              cgroup_dir);
         int status = 0;
         reap(pid, status);
         close_fd(in_pipe[1]);
@@ -2130,7 +2543,11 @@ std::optional<StreamingChild> spawn_streaming_child(
     child.impl_ = std::make_unique<StreamingChild::Impl>();
     child.impl_->pid = pid;
     child.impl_->stdin_fd = in_pipe[1];
+    note_cgroup_placement(pid, cgroup_dir);
     child.impl_->root_start = root_start;
+    child.impl_->cgroup_dir = cgroup_dir;
+    child.impl_->deadline = deadline;
+    child.impl_->watchdog = opts.watchdog;
     child.impl_->child_token = child_token;
     child.impl_->interrupt_guard = std::move(interrupt_guard);
     return child;

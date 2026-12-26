@@ -2,8 +2,10 @@
 // FFmpegPostProcessor is core and is NOT ported; ModifyChaptersPP here
 // inherits PostProcessor directly and the ffmpeg work (ffprobe duration,
 // force_keyframes, concat) goes through the injected FfmpegRunner.
-// _quote_for_ffmpeg / _concat_spec are small pure helpers from
-// ffmpeg.py (core) ported here because _make_concat_opts tests need them.
+// _quote_for_ffmpeg is a small pure helper from ffmpeg.py
+// (core) ported here.  The concat spec itself is built and
+// validated by FFmpegPostProcessor::concat_files, the only
+// production path; there is no second spec builder here.
 // Differences from Python (deliberate):
 //  - _get_supported_subs() uses FFmpegSubtitlesConvertorPP.SUPPORTED_EXTS
 //    = ('srt', 'vtt', 'ass', 'lrc') as a constant.
@@ -66,8 +68,6 @@ public:
     // ffmpeg.py pure helpers.
     static std::string quote_for_ffmpeg(const std::string& s);
     static std::string ffmpeg_filename_argument(const std::string& file);
-    static std::string concat_spec(const std::vector<std::string>& in_files,
-                                   const std::vector<ConcatOpts>& concat_opts);
 
     // remove_chapters(filename, ranges, concat_opts, force_keyframes):
     // returns the temp output file.

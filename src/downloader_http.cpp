@@ -364,7 +364,30 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
         }
         byte_counter += (long long)data_block.size();
         budget_peak_bytes_ = std::max(budget_peak_bytes_, byte_counter);
+        // Cumulative across internal retries, restarts
+        // included: judging each attempt by its peak file
+        // size alone let a Range-ignoring server re-transfer
+        // just under the limit on every retry (retries=inf
+        // never settled at all).  The allowance is what this
+        // attempt may newly receive; resume bytes already
+        // charged by an earlier attempt are not received
+        // again and do not consume it.
+        received_bytes_ =
+            received_bytes_ >
+                    LLONG_MAX - (long long)data_block.size()
+                ? LLONG_MAX
+                : received_bytes_ + (long long)data_block.size();
         if (data_block.empty()) break;
+        if (budget_allowance_ &&
+            received_bytes_ > *budget_allowance_) {
+            to_screen("\r[download] File is larger than max-filesize (" +
+                      std::to_string(received_bytes_) +
+                      " bytes received > " +
+                      std::to_string(*budget_allowance_) +
+                      " bytes). Aborting.");
+            close_stream(ctx);
+            return false;
+        }
         // max_filesize is enforced on the bytes actually received,
         // not only on a Content-Length header: chunked responses
         // have none, and a Content-Encoding body expands past its
@@ -504,41 +527,77 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
     // Shared max_filesize budget: reserve everything earlier
     // formats of the item left before transferring, so a
     // parallel format waits instead of also being handed the
-    // full remaining limit.  The reservation is written into
-    // params for the duration so download_inner's own limit
-    // checks enforce it; params are restored after.  The
-    // guard settles with the bytes actually produced or
-    // transferred -- on failure too, and for stdout too -- so
-    // a discarded over-limit attempt cannot be retried
-    // against a refilled budget.
+    // full remaining limit.  Resume bytes an earlier attempt
+    // already charged are taken back as credit: the inner
+    // file-size cap is reservation + credit (the partial
+    // file may be kept and completed), while the settle
+    // charges only this attempt's new bytes -- cumulative
+    // received across internal retries, or the growth of
+    // the file past the credit, whichever is larger.  The
+    // guard settles on failure and for stdout too, so a
+    // discarded attempt cannot be retried against a refilled
+    // budget, and notes the credit for whatever partial
+    // file it leaves behind.
+    std::string tmpfilename = temp_name(filename);
+    long long resume_len = 0;
+    if (param_bool("continuedl", true) && tmpfilename != "-") {
+        struct stat st {};
+        if (::stat(tmpfilename.c_str(), &st) == 0 &&
+            S_ISREG(st.st_mode))
+            resume_len = (long long)st.st_size;
+    }
+    received_bytes_ = 0;
+    budget_peak_bytes_ = 0;
     struct BudgetGuard {
         HttpFD* fd;
         std::string filename;
+        std::string tmpfilename;
         Value saved = Value();
-        bool active = false;
+        bool restore_params = false;
+        bool active = false;       // settle/charge on exit
+        bool reservation = false;  // active holds a reservation
         bool ok = false;
         long long reserved = 0;
+        long long credit = 0;
         ~BudgetGuard() {
-            if (!active) return;
-            fd->params_ = saved;
-            if (!fd->download_budget_) return;
-            long long actual = fd->budget_peak_bytes_;
+            if (restore_params) fd->params_ = saved;
+            fd->budget_allowance_.reset();
+            fd->budget_resume_credit_ = 0;
+            if (!active || !fd->download_budget_) return;
+            long long disk = 0;
             if (filename != "-") {
-                std::string path =
-                    ok ? filename : fd->temp_name(filename);
+                std::string path = ok ? filename : tmpfilename;
                 struct stat st {};
                 if (::stat(path.c_str(), &st) == 0 &&
                     S_ISREG(st.st_mode))
-                    actual = std::max(actual, (long long)st.st_size);
+                    disk = (long long)st.st_size;
             }
-            fd->download_budget_->settle_reservation(reserved, actual);
+            long long peak =
+                std::max(fd->budget_peak_bytes_, disk);
+            long long actual =
+                std::max({fd->received_bytes_, peak - credit, 0LL});
+            if (reservation)
+                fd->download_budget_->settle_reservation(reserved,
+                                                         actual);
+            else
+                fd->download_budget_->charge(actual);
+            if (!ok && disk > 0 && filename != "-")
+                fd->download_budget_->note_charged_resume(
+                    tmpfilename,
+                    std::min(disk, credit + actual));
+            else
+                fd->download_budget_->clear_charged_resume(
+                    tmpfilename);
         }
-    } budget_guard{this, filename};
+    } budget_guard{this, filename, tmpfilename};
     if (download_budget_) {
         if (auto limit = filesize_limit_param(params_, "max_filesize")) {
             auto reserved =
                 download_budget_->reserve_remaining(*limit);
             if (!reserved) {
+                // Budget already spent: refuse before any
+                // transfer, leaving the partial file and its
+                // resume credit untouched.
                 report_error("File is larger than max-filesize (" +
                              std::to_string(
                                  download_budget_->total_bytes()) +
@@ -546,12 +605,35 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
                              " bytes). Aborting.");
                 return false;
             }
-            budget_peak_bytes_ = 0;
+            long long credit = download_budget_->take_charged_resume(
+                tmpfilename, resume_len);
             budget_guard.saved = params_;
-            params_.set("max_filesize", Value((double)*reserved));
+            budget_guard.restore_params = true;
+            params_.set("max_filesize",
+                        Value((double)(*reserved + credit)));
             budget_guard.reserved = *reserved;
+            budget_guard.credit = credit;
             budget_guard.active = true;
+            budget_guard.reservation = true;
+            budget_allowance_ = *reserved;
+            budget_resume_credit_ = credit;
+        } else {
+            // No limit to reserve against, but keep the shared
+            // accounting (and resume credit) accurate for
+            // formats that do carry one.
+            long long credit = download_budget_->take_charged_resume(
+                tmpfilename, resume_len);
+            budget_guard.credit = credit;
+            budget_guard.active = true;
+            budget_resume_credit_ = credit;
         }
+    } else if (!budget_allowance_) {
+        // Plain max_filesize: cumulative received bytes are
+        // capped at the limit itself, so internal retries
+        // cannot re-transfer just under it without bound.
+        budget_allowance_ =
+            filesize_limit_param(params_, "max_filesize");
+        budget_resume_credit_ = 0;
     }
     std::string url = info_dict.get_string("url");
     std::optional<std::vector<uint8_t>> request_data;

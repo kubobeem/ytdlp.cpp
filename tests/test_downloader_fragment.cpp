@@ -949,5 +949,140 @@ int main() {
         CHECK_EQ(ft->calls.load(), calls);  // no refill, no transfer
     }
 
+    // 30. Fragment resume retry under a shared budget: limit
+    // 1000, the fragment is cut at 600 of 700 bytes, the
+    // retry of the whole download resumes the remaining
+    // 100.  The 600 already charged must not be judged
+    // against the 400-byte remainder, charged again, or
+    // deleted: the retry succeeds and committed is 700.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        std::string body(700, 'x');
+        int calls = 0;
+        auto transport = [&](const Request& req) {
+            ++calls;
+            auto range = parse_http_range(
+                req.headers().get("Range").value_or(""));
+            long long start = std::get<0>(range).value_or(0);
+            if (start == 0) {
+                return std::make_shared<Response>(
+                    bytes_of(body.substr(0, 600)), req.url(),
+                    std::vector<std::pair<std::string, std::string>>{
+                        {"Content-length", "700"}},
+                    200, std::string("OK"));
+            }
+            return std::make_shared<Response>(
+                bytes_of(body.substr((size_t)start)), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length",
+                     std::to_string(body.size() - (size_t)start)},
+                    {"Content-Range",
+                     "bytes " + std::to_string(start) + "-699/700"}},
+                200, std::string("OK"));
+        };
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(1000)},
+                                     {"retries", Value(0)}}),
+                      transport);
+        fd.set_download_budget(budget);
+        std::vector<Fragment> frags = {frag(1, "http://example.com/f1")};
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        CHECK(!fd.download_and_append_fragments(ctx, frags,
+                                                Value::object({})));
+        CHECK_EQ(budget->committed.load(), 600);
+        CHECK_EQ(read_file(fn + ".part-Frag1.part").size(), 600u);
+        FragCtx ctx2;
+        ctx2.filename = fn;
+        ctx2.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx2, Value::object({}));
+        CHECK(fd.download_and_append_fragments(ctx2, frags,
+                                               Value::object({})));
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 700);
+        CHECK_EQ(read_file(fn), body);
+    }
+
+    // 31. Fragment retries charge cumulative received bytes:
+    // limit 10000, each attempt transfers 9999 bytes of a
+    // promised 10000 and the server ignores Range on the
+    // retry, re-sending the same 9999.  The second attempt
+    // crosses the cumulative allowance and both transfers
+    // stay charged (19998), instead of the peak 9999.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        int calls = 0;
+        auto transport = [&](const Request& req) {
+            ++calls;
+            return std::make_shared<Response>(
+                bytes_of(std::string(9999, 'y')), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length", "10000"}},
+                200, std::string("OK"));
+        };
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(10000)},
+                                     {"retries", Value(0)},
+                                     {"buffersize", Value(9999)},
+                                     {"noresizebuffer", Value(true)}}),
+                      transport);
+        fd.set_download_budget(budget);
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        ctx.fragment_index = 1;
+        CHECK(!fd.download_fragment(ctx, "http://example.com/f1",
+                                    Value::object({})));
+        CHECK_EQ(budget->committed.load(), 9999);
+        CHECK_EQ(read_file(fn + ".part-Frag1.part").size(), 9999u);
+        ctx.fragment_index = 1;
+        CHECK_THROWS(fd.download_fragment(ctx, "http://example.com/f1",
+                                          Value::object({})));
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 19998);
+    }
+
+    // 32. Re-preparing a partial assembled file does not
+    // charge its resume length again: 600 bytes appended
+    // and charged, a fresh prepare of the same file under
+    // the same budget leaves committed at 600, and the
+    // remaining fragment completes the 700-byte file under
+    // the 1000-byte limit.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = std::make_shared<FakeTransport>();
+        ft->bodies["http://example.com/f1"] = std::string(100, 'z');
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(1000)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        fd.set_download_budget(budget);
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        fd.append_direct(ctx, bytes_of(std::string(600, 'a')));
+        CHECK_EQ(budget->committed.load(), 600);
+        if (ctx.dest_stream) ctx.dest_stream->close();
+        FragCtx ctx2;
+        ctx2.filename = fn;
+        ctx2.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx2, Value::object({}));
+        CHECK_EQ(budget->committed.load(), 600);
+        CHECK(fd.download_and_append_fragments(
+            ctx2, {frag(1, "http://example.com/f1")},
+            Value::object({})));
+        CHECK_EQ(budget->committed.load(), 700);
+        CHECK_EQ(read_file(fn).size(), 700u);
+    }
+
     return test_finish("downloader_fragment");
 }

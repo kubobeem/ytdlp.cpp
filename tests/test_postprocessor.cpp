@@ -619,6 +619,122 @@ int main() {
         fs::remove_all(dir);
     }
 #endif  // __linux__
+    {
+        // merge_stderr without capture_stdout: merge is
+        // ignored and stderr is still captured (this used to
+        // dup2 an uncreated pipe and fail the spawn).
+        ProcessOptions opts;
+        opts.capture_stdout = false;
+        opts.merge_stderr = true;
+        ProcessResult r = run_process(
+            {"/bin/sh", "-c", "echo out; echo err >&2"}, opts);
+        CHECK_EQ(r.returncode, 0);
+        CHECK(r.stderr_text.find("err") != std::string::npos);
+        // Stderr truncation is reported, not silent.
+        ProcessOptions cap;
+        cap.max_output_bytes = 1024;
+        cap.max_stderr_bytes = 4;
+        r = run_process(
+            {"/bin/sh", "-c", "printf 0123456789 >&2"}, cap);
+        CHECK_EQ(r.returncode, 0);
+        CHECK(r.stderr_limit_exceeded);
+        CHECK_EQ(r.stderr_text.size(), size_t(4));
+    }
+    {
+        // StreamingChild deadline: wait() kills a hung child
+        // instead of blocking forever, and reports it.
+        ProcessOptions opts;
+        opts.timeout = std::chrono::milliseconds(300);
+        auto child = spawn_streaming_child(
+            {"/bin/sh", "-c", "cat > /dev/null; sleep 10"}, opts);
+        CHECK(child.has_value());
+        auto t0 = std::chrono::steady_clock::now();
+        if (child) {
+            child->close_stdin();
+            CHECK_EQ(child->wait(), 128 + 9);
+            CHECK(child->timed_out());
+        }
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 3.0);
+        // Deadline during write: a child that never reads
+        // stdin cannot hold the writer past the timeout.
+        auto child2 = spawn_streaming_child(
+            {"/bin/sh", "-c", "sleep 10"}, opts);
+        CHECK(child2.has_value());
+        t0 = std::chrono::steady_clock::now();
+        if (child2) {
+            std::string payload(1 << 20, 'x');
+            CHECK(!child2->write_stdin(payload.data(),
+                                       payload.size()));
+            CHECK(child2->timed_out());
+            CHECK_EQ(child2->wait(), 128 + 9);
+        }
+        secs = std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+        CHECK(secs < 3.0);
+    }
+#if defined(__linux__)
+    {
+        // Env-scrubbed daemon that stays in the child's
+        // session (double-fork, no setsid, token unset):
+        // caught by the session scan even without a cgroup.
+        std::string dir = tmpdir("daemon_scrub_session");
+        std::string file = dir + "/out.bin";
+        write_file(file, "");
+        ProcessResult r = run_process(
+            {"/bin/sh", "-c",
+             "(env -i /bin/sh -c 'while :; do echo "
+             "xxxxxxxxxxxxxxxxxxxx >> \"$0\"; sleep 0.01; done' "
+             "\"$0\" &); echo done",
+             file});
+        CHECK_EQ(r.returncode, 0);
+        std::error_code ec;
+        auto size1 = fs::file_size(file, ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK_EQ(fs::file_size(file, ec), size1);
+        fs::remove_all(dir);
+    }
+    {
+        // Env-scrubbed setsid daemon: only cgroup containment
+        // can catch it, so assert the kill only where our
+        // cgroup is actually writable (delegated slice);
+        // elsewhere this is the documented fallback limit.
+        bool cgroup_writable = false;
+        {
+            std::ifstream cg("/proc/self/cgroup");
+            std::string line;
+            while (std::getline(cg, line)) {
+                if (line.rfind("0::", 0) == 0) {
+                    std::string base = "/sys/fs/cgroup" +
+                        (line.substr(3) == "/" ? "" : line.substr(3));
+                    cgroup_writable =
+                        ::access(base.c_str(), W_OK) == 0;
+                }
+            }
+        }
+        if (cgroup_writable) {
+            std::string dir = tmpdir("daemon_scrub_setsid");
+            std::string file = dir + "/out.bin";
+            write_file(file, "");
+            ProcessResult r = run_process(
+                {"/bin/sh", "-c",
+                 "(setsid env -i /bin/sh -c 'while :; do echo "
+                 "xxxxxxxxxxxxxxxxxxxx >> \"$0\"; sleep 0.01; "
+                 "done' \"$0\" &); echo done",
+                 file});
+            CHECK_EQ(r.returncode, 0);
+            std::error_code ec;
+            auto size1 = fs::file_size(file, ec);
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(300));
+            CHECK_EQ(fs::file_size(file, ec), size1);
+            fs::remove_all(dir);
+        }
+    }
+#endif  // __linux__
 #endif
 
     return test_finish("postprocessor");

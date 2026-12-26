@@ -6,7 +6,22 @@ reads a local copy with --input), converts every rule to punycode
 (A-label) form, and rewrites the kPublicSuffixRules blob plus the
 counts/version/hash in its comment. Run from anywhere; paths are
 resolved relative to this script. Use --check to verify the embedded
-list matches the downloaded one without writing.
+list matches the downloaded one without writing: the rule blob and
+the recorded counts, VERSION stamp and SHA256 must all agree with
+the input (only the retrieval date may differ), so a hand-edited
+blob or a stale provenance comment is reported, not passed over.
+
+The input is not trusted just because it parses. Deleting rules
+makes the deleted suffixes registrable again, and an exception
+rule (!city.kawasaki.jp) does the same for its target, so both
+directions are checked against the currently embedded list:
+exception rules are pinned to the known set below, wildcard
+deletions and mass deletions are rejected, and a legitimate
+update that trips a delta check needs an explicit
+--allow-large-delta after eyeballing the diff. Adding a genuinely
+new exception rule means adding it to KNOWN_EXCEPTIONS in the
+same commit. --expect-sha256 pins the input hash when it was
+obtained out of band.
 """
 
 import argparse
@@ -40,6 +55,41 @@ ALABEL_RE = re.compile(
     r"^(!|\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
     r"(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$")
 VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_UTC$")
+
+# Rules whose absence would mean the input is not the real list
+# (or has been cut down): common suffixes across regions plus
+# the private-section anchors the cookie code relies on.
+KNOWN_RULES = (
+    "com", "org", "net", "edu", "gov", "mil", "int", "info",
+    "biz", "io", "uk", "co.uk", "ac.uk", "gov.uk", "*.sch.uk",
+    "jp", "co.jp", "ac.jp", "ne.jp", "or.jp", "*.ck", "de",
+    "au", "com.au", "nz", "co.nz", "ca", "fr", "it", "es",
+    "nl", "se", "ch", "at", "be", "dk", "no", "fi", "pl",
+    "br", "com.br", "cn", "com.cn", "tw", "com.tw", "hk",
+    "com.hk", "kr", "co.kr", "in", "co.in", "sg", "com.sg",
+    "my", "com.my", "id", "co.id", "th", "co.th", "vn",
+    "com.vn", "ph", "com.ph", "co.za", "mx", "com.mx",
+    "ar", "com.ar", "cl", "pe", "ru", "su", "ua", "tr",
+    "com.tr", "il", "co.il", "github.io", "appspot.com",
+    "s3.amazonaws.com",
+)
+# The complete exception set of the real list. An exception
+# makes its target registrable again, so a new one is never
+# accepted from the input alone -- not even a single one under
+# an existing wildcard (!evil.sch.uk under *.sch.uk): it must
+# be pinned here first, in a reviewed commit. The cap is a
+# backstop at twice the current count.
+KNOWN_EXCEPTIONS = frozenset((
+    "!www.ck",
+    "!city.kawasaki.jp",
+    "!city.kitakyushu.jp",
+    "!city.kobe.jp",
+    "!city.nagoya.jp",
+    "!city.sapporo.jp",
+    "!city.sendai.jp",
+    "!city.yokohama.jp",
+))
+MAX_EXCEPTIONS = 16
 
 
 def parse_rules(text):
@@ -111,7 +161,8 @@ def parse_rules(text):
     return version, icann, private
 
 
-def validate_rules(icann, private, icann_rules, private_rules):
+def validate_rules(icann, private, icann_rules, private_rules,
+                   previous_rules=None, allow_large_delta=False):
     """Sanity-check counts and shape before anything is written.
 
     An empty file, an HTML error page, or a truncated download
@@ -122,6 +173,12 @@ def validate_rules(icann, private, icann_rules, private_rules):
     and the structural checks below are what a crafted list
     runs into. icann/private are the raw rules (for counts),
     icann_rules/private_rules their punycode forms.
+    previous_rules is the currently embedded list, when known:
+    deletions against it are budgeted (see below), because a
+    deleted suffix becomes registrable again. Without a
+    previous list the pinned known rules/exceptions and the
+    count floors are the only guard, which is why main()
+    always passes the embedded list.
     """
     if not 5000 <= len(icann) <= 20000:
         raise ValueError("implausible ICANN rule count: %d" % len(icann))
@@ -132,12 +189,27 @@ def validate_rules(icann, private, icann_rules, private_rules):
     if len(set(rules)) != len(rules):
         raise ValueError("duplicate rules after punycode conversion")
     wildcards = sum(r.startswith("*.") for r in rules)
-    exceptions = sum(r.startswith("!") for r in rules)
+    exception_rules = {r for r in rules if r.startswith("!")}
     if not 100 <= wildcards <= 2000:
         raise ValueError("implausible wildcard rule count: %d" % wildcards)
-    if not 1 <= exceptions <= 64:
+    if not 1 <= len(exception_rules) <= MAX_EXCEPTIONS:
         raise ValueError("implausible exception rule count: %d"
-                         % exceptions)
+                         % len(exception_rules))
+    # Pinned exceptions: every known one must still be there,
+    # and no other exception is accepted unless the embedded
+    # list already carries it (i.e. it was reviewed when it
+    # was embedded). One planted exception is already a
+    # registrable-domain hole, so there is no small-delta
+    # allowance here.
+    missing = KNOWN_EXCEPTIONS - exception_rules
+    if missing:
+        raise ValueError("known exception rule missing: %s"
+                         % ", ".join(sorted(missing)))
+    previous = set(previous_rules) if previous_rules else set()
+    unpinned = exception_rules - KNOWN_EXCEPTIONS - previous
+    if unpinned:
+        raise ValueError("unpinned exception rule: %s"
+                         % ", ".join(sorted(unpinned)))
     for rule in rules:
         if len(rule) > 253 or not ALABEL_RE.match(rule):
             raise ValueError("invalid rule after punycode: %r" % rule[:80])
@@ -147,10 +219,7 @@ def validate_rules(icann, private, icann_rules, private_rules):
                              % rule[:80])
         if labels[-1].isdigit() or len(labels[-1]) < 2:
             raise ValueError("invalid final label: %r" % rule[:80])
-    for known in ("com", "org", "net", "uk", "co.uk", "ac.uk",
-                  "jp", "co.jp", "de", "au", "com.au", "io",
-                  "github.io", "appspot.com", "s3.amazonaws.com",
-                  "*.sch.uk", "!city.kawasaki.jp"):
+    for known in KNOWN_RULES:
         if known not in rules:
             raise ValueError("expected rule missing: %s" % known)
     # Structural consistency, the part a crafted list abuses:
@@ -184,6 +253,34 @@ def validate_rules(icann, private, icann_rules, private_rules):
     for rule in plain:
         if "." in rule and rule.split(".", 1)[1] in wild_parents:
             raise ValueError("plain rule under a wildcard: %r" % rule)
+    # Delta against the embedded list. Additions only make
+    # scoping stricter, but every deletion makes a suffix
+    # registrable again, so deletions are budgeted: at most
+    # 2% of the previous list (and never more than the count
+    # floors above would already catch), and no wildcard
+    # deletion at all -- dropping *.sch.uk alone reopens
+    # every school domain under it. A genuine upstream
+    # cleanup that exceeds this is a maintainer decision
+    # (--allow-large-delta), not something a download gets
+    # to decide on its own. Exception deletions need no
+    # budget: the pinned set above must survive, and losing
+    # an unpinned one only makes scoping stricter.
+    if previous and not allow_large_delta:
+        deleted = previous - set(rules)
+        deleted_wild = sorted(r for r in deleted
+                              if r.startswith("*."))
+        if deleted_wild:
+            raise ValueError(
+                "wildcard rule deleted: %s (use "
+                "--allow-large-delta if this is a reviewed "
+                "upstream removal)" % ", ".join(deleted_wild[:5]))
+        limit = max(100, len(previous) // 50)
+        if len(deleted) > limit:
+            raise ValueError(
+                "%d rules deleted vs the embedded list "
+                "(limit %d); refusing a mass deletion "
+                "without --allow-large-delta"
+                % (len(deleted), limit))
 
 
 def to_alabel(rule):
@@ -222,11 +319,95 @@ def render_blob(rules):
     return "const char kPublicSuffixRules[] =\n" + body + ";"
 
 
+BLOB_RE = re.compile(
+    r"const char kPublicSuffixRules\[\] =\n(?:    R\"PSL\(.*?\)PSL\"\n?)+;",
+    re.S)
+COMMENT_RE = re.compile(
+    r"// Embedded public suffix list:.*?// itself is still allowed by the callers \(host-only\)\.",
+    re.S)
+METADATA_RE = re.compile(
+    r"// sections, (\d+) rules: (\d+) ICANN \+ (\d+) private, "
+    r"including (\d+)\n// wildcard rules and (\d+) exception "
+    r"rules\) from\n"
+    r"// https://publicsuffix\.org/list/public_suffix_list\.dat\n"
+    r"// \(VERSION: ([^,]+), retrieved [^,]+,\n"
+    r"// SHA256 of the \.dat file: ([0-9a-f]{64})\)\.")
+
+
+def embedded_rules(src):
+    """Rules in the embedded blob, or None if there is no blob."""
+    blob = BLOB_RE.search(src)
+    if not blob:
+        return None
+    rules = []
+    for chunk in re.findall(r'R"PSL\((.*?)\)PSL"', blob.group(0), re.S):
+        rules.extend(chunk.splitlines())
+    return rules
+
+
+def embedded_metadata(src):
+    """Counts/version/hash recorded in the blob comment, or None."""
+    m = METADATA_RE.search(src)
+    if not m:
+        return None
+    total, icann, private, wildcards, exceptions = (
+        int(m.group(i)) for i in range(1, 6))
+    return {
+        "total": total, "icann": icann, "private": private,
+        "wildcards": wildcards, "exceptions": exceptions,
+        "version": m.group(6), "sha256": m.group(7),
+    }
+
+
+def check_problems(src, rules, icann_count, private_count,
+                   version, digest):
+    """Ways the embedded list disagrees with a validated input.
+
+    The blob, the recorded counts and the recorded VERSION /
+    SHA256 must all match the input; the retrieval date is
+    the one field allowed to differ. A matching blob with a
+    mismatched hash means the comment's provenance is stale
+    or the blob was hand-edited, and either way --check must
+    not call the embedded list current.
+    """
+    problems = []
+    blob = BLOB_RE.search(src)
+    if not blob:
+        return ["kPublicSuffixRules blob not found"]
+    if blob.group(0) != render_blob(rules):
+        problems.append("embedded rule blob differs from input")
+    meta = embedded_metadata(src)
+    if meta is None:
+        problems.append("embedded PSL comment not found or "
+                        "malformed")
+        return problems
+    expected = {
+        "total": len(rules), "icann": icann_count,
+        "private": private_count,
+        "wildcards": sum(r.startswith("*.") for r in rules),
+        "exceptions": sum(r.startswith("!") for r in rules),
+        "version": version, "sha256": digest,
+    }
+    for key in ("total", "icann", "private", "wildcards",
+                "exceptions", "version", "sha256"):
+        if meta[key] != expected[key]:
+            problems.append(
+                "embedded %s %r does not match input %r"
+                % (key, meta[key], expected[key]))
+    return problems
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", help="local public_suffix_list.dat copy")
     ap.add_argument("--check", action="store_true",
                     help="exit non-zero if the embedded list is stale")
+    ap.add_argument("--allow-large-delta", action="store_true",
+                    help="accept wildcard/mass deletions vs the "
+                         "embedded list (reviewed upstream removal)")
+    ap.add_argument("--expect-sha256", metavar="HEX",
+                    help="refuse the input unless its SHA256 "
+                         "matches this out-of-band hash")
     args = ap.parse_args()
 
     # Read at most the size parse_rules accepts, plus one byte
@@ -238,13 +419,30 @@ def main():
         with urllib.request.urlopen(URL, timeout=30) as resp:
             raw = resp.read(4 * 1024 * 1024 + 1)
     digest = hashlib.sha256(raw).hexdigest()
+    if args.expect_sha256 is not None:
+        expected = args.expect_sha256.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            sys.exit("--expect-sha256 is not a SHA256 hex digest")
+        if digest != expected:
+            sys.exit("input SHA256 %s does not match "
+                     "--expect-sha256 %s; refusing it"
+                     % (digest, expected))
+    # The embedded list is the baseline for the deletion
+    # budget; without it there is nothing to diff against, so
+    # refuse rather than validate the input in isolation.
+    src = TARGET.read_text(encoding="utf-8")
+    previous_rules = embedded_rules(src)
+    if previous_rules is None:
+        sys.exit("kPublicSuffixRules blob not found in %s" % TARGET)
     # Validate everything before touching TARGET: on any error
     # the embedded list stays exactly as it was.
     try:
         version, icann, private = parse_rules(raw.decode("utf-8"))
         icann_rules = [to_alabel(r) for r in icann]
         private_rules = [to_alabel(r) for r in private]
-        validate_rules(icann, private, icann_rules, private_rules)
+        validate_rules(icann, private, icann_rules, private_rules,
+                       previous_rules=previous_rules,
+                       allow_large_delta=args.allow_large_delta)
         rules = icann_rules + private_rules
     except (ValueError, UnicodeError) as e:
         sys.exit("invalid public suffix list input: %s" % e)
@@ -253,17 +451,7 @@ def main():
     non_ascii = sum(any(ord(c) > 127 for c in r) for r in icann + private)
     today = datetime.date.today().isoformat()
 
-    src = TARGET.read_text(encoding="utf-8")
-    blob_re = re.compile(
-        r"const char kPublicSuffixRules\[\] =\n(?:    R\"PSL\(.*?\)PSL\"\n?)+;",
-        re.S)
-    if not blob_re.search(src):
-        sys.exit("kPublicSuffixRules blob not found in %s" % TARGET)
-    new_src = blob_re.sub(lambda m: render_blob(rules), src, count=1)
-
-    comment_re = re.compile(
-        r"// Embedded public suffix list:.*?// itself is still allowed by the callers \(host-only\)\.",
-        re.S)
+    new_src = BLOB_RE.sub(lambda m: render_blob(rules), src, count=1)
     comment = (
         "// Embedded public suffix list: the complete list (ICANN + private\n"
         "// sections, %d rules: %d ICANN + %d private, including %d\n"
@@ -283,16 +471,16 @@ def main():
         "// itself is still allowed by the callers (host-only)."
         % (len(rules), len(icann), len(private), wildcards, exceptions,
            version, today, digest, non_ascii))
-    if not comment_re.search(new_src):
+    if not COMMENT_RE.search(new_src):
         sys.exit("PSL comment block not found in %s" % TARGET)
-    new_src = comment_re.sub(lambda m: comment, new_src, count=1)
+    new_src = COMMENT_RE.sub(lambda m: comment, new_src, count=1)
 
     if args.check:
-        # The retrieved date and hash legitimately differ between
-        # runs; compare the rule blob only.
-        old_blob = blob_re.search(src).group(0)
-        if old_blob != render_blob(rules):
-            print("embedded PSL is stale (version %s)" % version)
+        problems = check_problems(src, rules, len(icann),
+                                  len(private), version, digest)
+        if problems:
+            for problem in problems:
+                print("embedded PSL is stale: %s" % problem)
             return 1
         print("embedded PSL is current (version %s, %d rules)"
               % (version, len(rules)))

@@ -58,6 +58,25 @@ public:
     // Filetime of the last finished download (updatetime path), for
     // FragmentFD::_download_fragment (Python mutates info_dict).
     std::optional<long long> last_filetime() const { return last_filetime_; }
+    // Bytes received by the last real_download, cumulative
+    // across its internal retries: a Range-ignoring server
+    // that restarts the body on every retry transfers the
+    // same bytes again each time, and every transfer counts
+    // against the budget, not just the peak file size.
+    long long received_bytes() const { return received_bytes_; }
+    // Budget allowance for one download driven by a caller
+    // that holds the reservation itself (FragmentFD): the
+    // download may newly receive `allowance` bytes on top of
+    // `resume_credit` partial-file bytes an earlier attempt
+    // already charged to the shared budget, so its file-size
+    // cap (params max_filesize) is allowance + resume_credit
+    // while cumulative received bytes are capped at the
+    // allowance alone.
+    void set_budget_allowance(long long allowance,
+                              long long resume_credit) {
+        budget_allowance_ = allowance;
+        budget_resume_credit_ = resume_credit;
+    }
 
 protected:
     // Throws DownloadError when no opener is injected.
@@ -91,10 +110,17 @@ protected:
     std::optional<long long> last_filetime_;
     // Peak byte_counter of the current download (resume bytes
     // plus everything received, including the block that
-    // crossed max_filesize and was not written).  The shared
-    // budget is settled with this on failure, so bytes that
-    // were transferred and then discarded still count.
+    // crossed max_filesize and was not written), and the
+    // cumulative bytes received across every internal retry.
+    // The budget settle charges the larger of cumulative
+    // received and peak minus resume credit: new transfers
+    // count in full however often they repeat, while resume
+    // bytes already charged by an earlier attempt are not
+    // charged again for being kept.
     long long budget_peak_bytes_ = 0;
+    long long received_bytes_ = 0;
+    std::optional<long long> budget_allowance_;
+    long long budget_resume_credit_ = 0;
 };
 
 }  // namespace ytdlp

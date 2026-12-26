@@ -19,25 +19,31 @@ spec.loader.exec_module(psl)
 
 def make_list(icann_extra=(), private_extra=()):
     """A synthetic list that passes validate_rules, plus extras."""
-    icann = ["com", "org", "net", "uk", "co.uk", "ac.uk", "jp",
-             "co.jp", "de", "au", "com.au", "io", "*.sch.uk",
-             "*.kawasaki.jp", "!city.kawasaki.jp"]
+    # Every pinned known rule/exception, plus the wildcard
+    # parents the pinned city exceptions hang off (*.ck is
+    # already a known rule, for !www.ck).
+    icann = list(psl.KNOWN_RULES) + sorted(psl.KNOWN_EXCEPTIONS)
+    icann += ["*.kawasaki.jp", "*.kitakyushu.jp", "*.kobe.jp",
+              "*.nagoya.jp", "*.sapporo.jp", "*.sendai.jp",
+              "*.yokohama.jp"]
     # Filler plain rules and wildcards with no parent/child
     # relationship to each other or to the known rules.
     icann += ["r%d.example" % i for i in range(5000)]
     icann += ["*.w%d.example" % i for i in range(100)]
     icann += list(icann_extra)
-    private = ["github.io", "appspot.com", "s3.amazonaws.com"]
-    private += ["p%d.example.net" % i for i in range(1000)]
+    private = ["p%d.example.net" % i for i in range(1000)]
     private += list(private_extra)
     return icann, private
 
 
-def validate(icann, private):
+def validate(icann, private, previous_rules=None,
+             allow_large_delta=False):
     psl.validate_rules(
         icann, private,
         [psl.to_alabel(r) for r in icann],
-        [psl.to_alabel(r) for r in private])
+        [psl.to_alabel(r) for r in private],
+        previous_rules=previous_rules,
+        allow_large_delta=allow_large_delta)
 
 
 def make_text(icann_lines, private_lines):
@@ -85,6 +91,75 @@ class ValidateRulesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(*make_list(icann_extra=extra))
 
+    def test_exception_cap_is_sixteen(self):
+        # 8 pinned + 9 planted = 17, one over the cap.
+        extra = []
+        for i in range(9):
+            extra += ["*.e%d.example" % i, "!x.e%d.example" % i]
+        with self.assertRaisesRegex(ValueError,
+                                    "exception rule count"):
+            validate(*make_list(icann_extra=extra))
+        # The audit case: 56 planted exceptions on top of the
+        # real 8 (the old cap of 64 let exactly that through).
+        extra = []
+        for i in range(56):
+            extra += ["*.e%d.example" % i, "!x.e%d.example" % i]
+        with self.assertRaises(ValueError):
+            validate(*make_list(icann_extra=extra))
+
+    def test_planted_exception_under_existing_wildcard_rejected(self):
+        # !evil.sch.uk is structurally consistent (*.sch.uk
+        # exists) and would make evil.sch.uk registrable; only
+        # the pin rejects it. One planted exception is enough.
+        with self.assertRaisesRegex(ValueError,
+                                    "unpinned exception"):
+            validate(*make_list(icann_extra=["!evil.sch.uk"]))
+        # Also when diffed against a previous list that does
+        # not carry it.
+        icann, private = make_list()
+        previous = icann + private
+        icann, private = make_list(icann_extra=["!evil.sch.uk"])
+        with self.assertRaisesRegex(ValueError,
+                                    "unpinned exception"):
+            validate(icann, private, previous_rules=previous)
+
+    def test_known_exception_missing_rejected(self):
+        icann, private = make_list()
+        icann.remove("!www.ck")
+        with self.assertRaisesRegex(ValueError,
+                                    "known exception"):
+            validate(icann, private)
+
+    def test_mass_deletion_rejected(self):
+        # The audit case: thousands of rules deleted at once
+        # while the count floors still pass.
+        icann, private = make_list()
+        previous = (icann + private
+                    + ["old%d.example.org" % i
+                       for i in range(4500)])
+        with self.assertRaisesRegex(ValueError, "mass deletion"):
+            validate(icann, private, previous_rules=previous)
+        # A reviewed upstream cleanup can override explicitly.
+        validate(icann, private, previous_rules=previous,
+                 allow_large_delta=True)
+
+    def test_small_deletion_passes(self):
+        icann, private = make_list()
+        previous = (icann + private
+                    + ["old%d.example.org" % i for i in range(10)])
+        validate(icann, private, previous_rules=previous)
+
+    def test_wildcard_deletion_rejected(self):
+        # Dropping one wildcard reopens every name under it,
+        # however small the total delta is.
+        icann, private = make_list()
+        previous = icann + private + ["*.gone.example"]
+        with self.assertRaisesRegex(ValueError,
+                                    "wildcard rule deleted"):
+            validate(icann, private, previous_rules=previous)
+        validate(icann, private, previous_rules=previous,
+                 allow_large_delta=True)
+
 
 class ParseRulesTest(unittest.TestCase):
     def parse(self, icann_lines, private_lines=("github.io",)):
@@ -120,6 +195,57 @@ class ParseRulesTest(unittest.TestCase):
                      "co_uk.example"):
             with self.assertRaises(ValueError, msg=rule):
                 self.parse([rule])
+
+
+class CheckProblemsTest(unittest.TestCase):
+    def make_src(self, rules, version="2026-01-01_00-00-00_UTC",
+                 digest="a" * 64):
+        wildcards = sum(r.startswith("*.") for r in rules)
+        exceptions = sum(r.startswith("!") for r in rules)
+        comment = (
+            "// Embedded public suffix list: the complete list "
+            "(ICANN + private\n"
+            "// sections, %d rules: %d ICANN + %d private, "
+            "including %d\n"
+            "// wildcard rules and %d exception rules) from\n"
+            "// https://publicsuffix.org/list/"
+            "public_suffix_list.dat\n"
+            "// (VERSION: %s, retrieved 2026-01-02,\n"
+            "// SHA256 of the .dat file: %s).\n"
+            "// itself is still allowed by the callers "
+            "(host-only)."
+            % (len(rules), len(rules) - 1, 1, wildcards,
+               exceptions, version, digest))
+        return comment + "\n" + psl.render_blob(rules) + "\n"
+
+    def test_matching_embedded_list_has_no_problems(self):
+        rules = ["com", "*.sch.uk", "!city.kawasaki.jp"]
+        src = self.make_src(rules)
+        self.assertEqual(psl.embedded_rules(src), rules)
+        self.assertEqual(
+            psl.check_problems(src, rules, 2, 1,
+                               "2026-01-01_00-00-00_UTC",
+                               "a" * 64),
+            [])
+
+    def test_hash_mismatch_reported_even_if_blob_matches(self):
+        rules = ["com", "*.sch.uk", "!city.kawasaki.jp"]
+        src = self.make_src(rules)
+        problems = psl.check_problems(
+            src, rules, 2, 1, "2026-01-01_00-00-00_UTC",
+            "b" * 64)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("sha256", problems[0])
+
+    def test_version_and_count_mismatch_reported(self):
+        rules = ["com", "*.sch.uk", "!city.kawasaki.jp"]
+        src = self.make_src(rules)
+        problems = psl.check_problems(
+            src, rules, 3, 0, "2026-02-01_00-00-00_UTC",
+            "a" * 64)
+        joined = "\n".join(problems)
+        self.assertIn("version", joined)
+        self.assertIn("icann", joined)
 
 
 class ToAlabelTest(unittest.TestCase):

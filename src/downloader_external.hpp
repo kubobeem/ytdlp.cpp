@@ -51,6 +51,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -123,16 +124,23 @@ public:
     // reserves the remaining budget for one download (waiting
     // for a parallel format's reservation instead of handing
     // both the full remainder) and rewrites
-    // params["max_filesize"] to the reservation, so native
-    // tool caps, the watchdog and the post checks all enforce
-    // it instead of the full limit per format; end settles
-    // the reservation with the bytes produced or transferred
-    // -- discarded over-limit output included -- and restores
+    // params["max_filesize"] to reservation + resume credit
+    // -- partial-file bytes an earlier attempt already
+    // charged, which the tool may keep and complete -- so
+    // native tool caps, the watchdog and the post checks all
+    // enforce it instead of the full limit per format; end
+    // settles the reservation with this attempt's new bytes
+    // (cumulative produced across internal retries, or the
+    // output's growth past the credit, whichever is larger;
+    // discarded over-limit output included) and restores
     // params.  begin returns false (active=false) when the
     // budget is already spent; when no budget/limit is set it
     // is a no-op with active=false.  Nested calls (real_
     // download -> call_downloader) apply it once.
-    bool begin_shared_budget(Value& saved_params, bool& active);
+    bool begin_shared_budget(Value& saved_params, bool& active,
+                             const std::string& filename,
+                             const std::string& tmpfilename,
+                             const Value& info_dict);
     void end_shared_budget(const Value& saved_params,
                            const std::string& filename,
                            const std::string& tmpfilename,
@@ -226,19 +234,79 @@ protected:
     bool stdout_size_cap_ = false;
     bool budget_applied_ = false;
     long long budget_reserved_ = 0;
-    // Peak output observed for the current download (watchdog
-    // polls, discarded over-limit output, stdout payload).
-    // Shared with the watchdog lambda, which may run on the
-    // runner's thread.  Settled into the budget at end even
-    // when the output was discarded, so a failed over-limit
-    // attempt does not refill the budget for a retry.
-    std::shared_ptr<std::atomic<std::uintmax_t>> budget_peak_ =
-        std::make_shared<std::atomic<std::uintmax_t>>(0);
+    long long budget_resume_credit_ = 0;
+    // Cumulative output accounting for the current download,
+    // shared with the watchdog lambda (which may run on the
+    // runner's thread): produced counts every observed
+    // growth of the output, so a tool that restarts and
+    // rewrites just under the limit on every internal retry
+    // is charged for each rewrite (a shrink re-arms the
+    // growth counter), not just for its peak size.  Peak is
+    // the largest output seen; stdout_cumulative sums the
+    // payload of every attempt in stdout mode.  Settled into
+    // the budget at end even when the output was discarded,
+    // so a failed attempt does not refill the budget.
+    struct BudgetState {
+        std::mutex mutex;
+        std::uintmax_t produced = 0;
+        std::uintmax_t last_observed = 0;
+        std::uintmax_t peak = 0;
+        std::uintmax_t stdout_cumulative = 0;
+        long long allowance = 0;  // new bytes this attempt may produce
+        bool allowance_set = false;
+    };
+    std::shared_ptr<BudgetState> budget_state_ =
+        std::make_shared<BudgetState>();
+    // Caller holds budget_state_->mutex.
+    void reset_budget_state_locked() const {
+        budget_state_->produced = 0;
+        budget_state_->last_observed = 0;
+        budget_state_->peak = 0;
+        budget_state_->stdout_cumulative = 0;
+        budget_state_->allowance = 0;
+        budget_state_->allowance_set = false;
+    }
+    void note_budget_output(std::uintmax_t total) const {
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        if (total > budget_state_->last_observed)
+            budget_state_->produced +=
+                total - budget_state_->last_observed;
+        budget_state_->last_observed = total;
+        if (total > budget_state_->peak)
+            budget_state_->peak = total;
+    }
     void note_budget_peak(std::uintmax_t bytes) const {
-        std::uintmax_t cur = budget_peak_->load();
-        while (bytes > cur &&
-               !budget_peak_->compare_exchange_weak(cur, bytes)) {
-        }
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        if (bytes > budget_state_->peak)
+            budget_state_->peak = bytes;
+    }
+    // Output was discarded/removed: the next growth counts
+    // from zero again.
+    void note_budget_output_removed() const {
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        budget_state_->last_observed = 0;
+    }
+    std::uintmax_t budget_produced() const {
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        return budget_state_->produced;
+    }
+    bool budget_allowance_exceeded() const {
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        return budget_state_->allowance_set &&
+               (budget_state_->produced >
+                    (std::uintmax_t)budget_state_->allowance ||
+                budget_state_->stdout_cumulative >
+                    (std::uintmax_t)budget_state_->allowance);
+    }
+    // The output was rewritten at the same size between
+    // watchdog polls (mtime moved, size did not): the whole
+    // output was produced again this attempt.
+    void note_budget_rewrite(std::uintmax_t total) const {
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        budget_state_->produced += total;
+        budget_state_->last_observed = total;
+        if (total > budget_state_->peak)
+            budget_state_->peak = total;
     }
     // nopart: the tool writes the final name directly, so a
     // pre-existing final file larger than the limit is not the
@@ -353,13 +421,18 @@ public:
 // for >= 9.1 releases and the 8.1.x line from 8.1.4 on (patch
 // parsed, not just major.minor). Pre-releases (9.1-rc1, 9.1~rc1,
 // 9.1rc1), git/snapshot builds and anything unparseable are
-// treated as unscoped. lavf_runtime (the libavformat runtime
-// version from the banner, when known) vetoes a scoped verdict
-// when its generation is older than the banner's line (8.x
+// treated as unscoped. The banner alone is not enough:
+// lavf_runtime (the libavformat runtime version from the
+// banner) must be present and prove the loaded library
+// carries the fix -- at least the banner's generation (8.x
 // ships libavformat 62, 9.x ships 63: a 62.x runtime under a
-// 9.1 banner is a swapped-in old libavformat and must not
-// inherit the banner's verdict); it never promotes an
-// unscoped verdict on its own.
+// 9.1 banner is a swapped-in old libavformat) and at least
+// the minor that first carried the fix in its generation
+// (63.16 for the 63 line, 62.3 for the 8.1.4 backport), so
+// a same-generation downgrade does not inherit the banner's
+// verdict either. A missing or unparseable runtime is
+// unscoped, never a pass; the runtime also never promotes
+// an unscoped banner on its own.
 bool ffmpeg_supports_scoped_cookies(
     const std::optional<std::string>& version,
     const std::optional<std::string>& lavf_runtime = std::nullopt);

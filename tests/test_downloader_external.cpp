@@ -841,11 +841,11 @@ int main() {
         CHECK(!ffmpeg_supports_scoped_cookies("N-118000-gabcdef"));
         CHECK(!ffmpeg_supports_scoped_cookies("unknown"));
         CHECK(!ffmpeg_supports_scoped_cookies("9"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1.1"));
-        CHECK(ffmpeg_supports_scoped_cookies("n9.1"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.2-0ubuntu1"));
-        CHECK(ffmpeg_supports_scoped_cookies("10.0"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1.1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("n9.1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.2-0ubuntu1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("10.0", "64.0.100"));
 
         auto mk = [](const char* name, const char* domain, bool specified,
                      bool host_only, bool secure,
@@ -908,28 +908,39 @@ int main() {
     {
         // Version gate: patch parsed, 8.1.4+ backport line,
         // pre-releases and distro suffixes, runtime veto.
-        CHECK(ffmpeg_supports_scoped_cookies("8.1.4"));
-        CHECK(ffmpeg_supports_scoped_cookies("8.1.5"));
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "62.3.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.5", "62.3.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("8.1.3"));
         CHECK(!ffmpeg_supports_scoped_cookies("8.1"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.0.3"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1-rc1"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1~rc1"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1+git20260101"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1-0ubuntu1"));
-        CHECK(ffmpeg_supports_scoped_cookies("7:9.1.1-1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-0ubuntu1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("7:9.1.1-1", "63.16.100"));
         // Distro revision shapes stay scoped; pre-release
         // spellings a denylist misses do not.
-        CHECK(ffmpeg_supports_scoped_cookies("9.1-1"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1.1-1ubuntu2.3"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1-2.fc42"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1-1.el9"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1-1.1"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1-1+deb13u1"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1-1~bpo13+1"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1+dfsg-1"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1_p1"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1-r1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1.1-1ubuntu2.3", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-2.fc42", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1.el9", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1.1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1+deb13u1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1~bpo13+1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1+dfsg-1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1_p1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-r1", "63.16.100"));
+        // Build-flavour tags of the static builds are release
+        // builds, not pre-releases; the exact tag only.
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-full_build", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies(
+            "9.1.1-essentials_build-www.gyan.dev", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-static", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1_1", "63.16.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies(
+            "9.1rc1-full_build", "63.16.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies(
+            "9.1-full_build-rc1", "63.16.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1~exp1"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1~snap20260101"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1~svn123"));
@@ -940,25 +951,52 @@ int main() {
         CHECK(!ffmpeg_supports_scoped_cookies("9.1~cr1"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1~trunk20260101"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1rc1"));
-        // Runtime veto by generation: 8.x ships libavformat
-        // 62, 9.x ships 63, 10.x ships 64. A runtime from an
-        // older generation than the banner vetoes, including
-        // 62.x under a 9.1 banner; same or newer passes.
+        // Runtime check, generation and minor floor: 8.x
+        // ships libavformat 62, 9.x ships 63, 10.x ships 64.
+        // A runtime from an older generation than the banner
+        // vetoes, and so does a same-generation downgrade
+        // below the minor that first carried the fix (63.16
+        // for the 63 line -- what 9.1 ships -- 62.3 for the
+        // 8.1.4 backport line).
         CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "62.3.100"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1", "63.1.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1", "63.16.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1", "63.16"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.2", "63.20.100"));
         CHECK(ffmpeg_supports_scoped_cookies("9.1", "64.0.100"));
         CHECK(ffmpeg_supports_scoped_cookies("10.0", "64.0.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.0.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.15.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.2", "63.15.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "62.0.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "62.2.100"));
+        // The pre-fix 63.0 does not become acceptable just
+        // because it is a newer generation than an 8.1.4
+        // banner; the fixed 63.16 does.
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "63.0.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "63.16.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "62.3.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.2", "62.99.100"));
-        CHECK(!ffmpeg_supports_scoped_cookies("10.0", "63.1.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("10.0", "63.16.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "60.16.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "61.7.100"));
-        // Absent runtime does not veto; a present but
-        // unparseable one does.
-        CHECK(ffmpeg_supports_scoped_cookies("9.1", ""));
+        // Missing runtime is unscoped, not a pass: no
+        // libavformat line in the probe, a failed -bsfs
+        // probe, empty, unparseable, or a bare major with
+        // no minor to check against the floor.
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", std::nullopt));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", ""));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "abc"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.x.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.16.x"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "630.1.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.9999.100"));
+        // A banner major of 46+ would need a runtime major
+        // over the 99 cap, so it can never pass.
+        CHECK(!ffmpeg_supports_scoped_cookies("46.0", "99.99.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("46.0", "100.0.100"));
 
         auto mk = [](const char* name, const char* domain, bool specified,
                      bool host_only, bool secure) {
@@ -1747,6 +1785,102 @@ int main() {
             CHECK(!fd.real_download(dir + "/f1.mp4", info));
         }
         CHECK_EQ(fake.calls.size(), calls);
+    }
+
+    {
+        // Resume retry under a shared budget: limit 1000,
+        // the tool is cut at 600 of 700 bytes, the retry
+        // resumes and appends the remaining 100.  The 600
+        // already charged must not be judged against the
+        // 400-byte remainder, charged again, or discarded:
+        // the retry succeeds and committed ends at 700.
+        std::string dir = tmpdir("ext_shared_budget_resume");
+        Value info = base_info("https://example.com/v.mp4");
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({{"max_filesize", Value(1000)}});
+        int calls = 0;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>& argv,
+                const ProcessOptions&) {
+                ++calls;
+                std::string out;
+                for (size_t i = 0; i + 1 < argv.size(); ++i)
+                    if (argv[i] == "-o") out = argv[i + 1];
+                ProcessResult r;
+                if (calls == 1) {
+                    write_file(out, std::string(600, 'x'));
+                    r.returncode = 1;
+                } else {
+                    std::ofstream f(out, std::ios::binary | std::ios::app);
+                    f << std::string(100, 'x');
+                    r.returncode = 0;
+                }
+                return r;
+            };
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            CurlFD fd(YdlHooks(), params, nullptr, runner);
+            fd.set_download_budget(budget);
+            bool ok = fd.real_download(dir + "/v.mp4", info);
+            CHECK(ok == (attempt == 1));
+            if (attempt == 0) {
+                CHECK_EQ(budget->committed.load(), 600);
+                CHECK_EQ(read_file(dir + "/v.mp4.part").size(), 600u);
+            }
+        }
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 700);
+        CHECK_EQ(read_file(dir + "/v.mp4").size(), 700u);
+    }
+    {
+        // Internal fragment retries charge cumulative
+        // production: limit 10000, fragment_retries=10, the
+        // tool rewrites the same 9999-byte fragment and
+        // fails on every attempt.  Peak-only accounting
+        // settled 9999 however many attempts ran; cumulative
+        // accounting stops after the second attempt and
+        // charges both rewrites.
+        std::string dir = tmpdir("ext_shared_budget_cumulative");
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("fragments",
+                 Value::array({Value::object(
+                     {{"url", Value("https://example.com/f0")}})}));
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({
+            {"max_filesize", Value(10000)},
+            {"fragment_retries", Value(10)},
+        });
+        int calls = 0;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions&) {
+                ++calls;
+                std::string frag = dir + "/v.mp4.part-Frag0";
+                write_file(frag, std::string(9999, 'y'));
+                // A rewrite at the same size moves the mtime;
+                // make that explicit so the test does not
+                // depend on timestamp granularity.
+                std::error_code ec;
+                auto t = fs::last_write_time(frag, ec);
+                if (!ec)
+                    fs::last_write_time(
+                        frag, t + std::chrono::seconds(1), ec);
+                ProcessResult r;
+                r.returncode = 1;
+                return r;
+            };
+        WgetFD fd(YdlHooks(), params, nullptr, runner);
+        fd.set_download_budget(budget);
+        CHECK(!fd.real_download(dir + "/v.mp4", info));
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 19998);
+        // Partial output is kept; a retry under the spent
+        // budget is refused before the tool runs again.
+        CHECK_EQ(read_file(dir + "/v.mp4.part-Frag0").size(), 9999u);
+        WgetFD fd2(YdlHooks(), params, nullptr, runner);
+        fd2.set_download_budget(budget);
+        CHECK(!fd2.real_download(dir + "/v.mp4", info));
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(read_file(dir + "/v.mp4.part-Frag0").size(), 9999u);
     }
 
     return test_finish("downloader_external");

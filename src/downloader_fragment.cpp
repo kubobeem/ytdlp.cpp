@@ -8,6 +8,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -342,7 +343,36 @@ void FragmentFD::prepare_frag_download(FragCtx& ctx) {
     if (!ctx.download_budget) ctx.download_budget = download_budget_;
     if (!ctx.download_budget)
         ctx.download_budget = std::make_shared<SharedDownloadBudget>();
-    ctx.download_budget->charge(resume_len);
+    // Charge only the resume bytes no earlier attempt has
+    // paid for: re-preparing a partial assembled file (a
+    // retry of the whole download) used to charge its whole
+    // length again on top of the fragments already counted,
+    // so the retry saw a spent budget and could never
+    // complete within the limit.  The uncredited part must
+    // fit the limit alongside everything else committed,
+    // waiting out a parallel format's reservation instead
+    // of slipping past it.
+    long long credit =
+        ctx.download_budget->take_charged_resume(ctx.tmpfilename,
+                                                 resume_len);
+    long long uncredited = resume_len - credit;
+    if (uncredited > 0) {
+        if (auto limit = max_filesize_from_params(params_);
+            limit &&
+            !ctx.download_budget->charge_within(*limit, uncredited)) {
+            ctx.download_budget->note_charged_resume(ctx.tmpfilename,
+                                                     credit);
+            throw DownloadError(
+                "File is larger than max-filesize (" +
+                std::to_string(ctx.download_budget->total_bytes()) +
+                " bytes >= " + std::to_string(*limit) +
+                " bytes). Aborting.");
+        }
+        if (!max_filesize_from_params(params_))
+            ctx.download_budget->charge(uncredited);
+    }
+    ctx.download_budget->note_charged_resume(ctx.tmpfilename,
+                                             resume_len);
 }
 
 double FragmentFD::start_frag_download(FragCtx& ctx, const Value& info_dict) {
@@ -454,6 +484,8 @@ bool FragmentFD::finish_frag_download(FragCtx& ctx, const Value& info_dict) {
     if (auto max_filesize = max_filesize_from_params(params_);
         max_filesize && downloaded_bytes > *max_filesize) {
         if (to_file) try_remove(ctx.tmpfilename);
+        if (ctx.download_budget)
+            ctx.download_budget->clear_charged_resume(ctx.tmpfilename);
         report_error("File is larger than max-filesize (" +
                      std::to_string(downloaded_bytes) + " bytes > " +
                      std::to_string(*max_filesize) + " bytes). Aborting.");
@@ -461,9 +493,13 @@ bool FragmentFD::finish_frag_download(FragCtx& ctx, const Value& info_dict) {
     }
     if (!downloaded_bytes) {
         if (to_file) try_remove(ctx.tmpfilename);
+        if (ctx.download_budget)
+            ctx.download_budget->clear_charged_resume(ctx.tmpfilename);
         report_error("The downloaded file is empty");
         return false;
     }
+    if (ctx.download_budget)
+        ctx.download_budget->clear_charged_resume(ctx.tmpfilename);
     if (to_file) {
         try_rename(ctx.tmpfilename, ctx.filename);
         if (param_bool("updatetime", false) && ctx.fragment_filetime) {
@@ -541,9 +577,10 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
                 "refusing to download fragment through non-regular file: " +
                 candidate);
     }
+    std::string fragment_part = ctx.dl->temp_name(fragment_filename);
     long long frag_resume_len = 0;
     if (ctx.dl->param_bool("continuedl", true)) {
-        frag_resume_len = filesize_or_none(ctx.dl->temp_name(fragment_filename));
+        frag_resume_len = filesize_or_none(fragment_part);
     }
     fragment_info_dict.set("frag_resume_len", Value((double)frag_resume_len));
     ctx.frag_resume_len = frag_resume_len;
@@ -560,30 +597,51 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
     // transferring, so parallel formats/workers wait for the
     // settle instead of each being handed the full remainder
     // and only being charged afterwards.  A fresh inner
-    // HttpFD carries the reservation as its max_filesize; its
-    // "larger than max-filesize" screen message is captured
-    // so the abort is not mistaken for a skippable fragment.
-    // The guard settles on every exit path with the bytes
-    // actually transferred -- a failed or discarded fragment
-    // stays charged, so retrying it cannot refill the budget.
+    // HttpFD carries reservation + resume credit as its
+    // file-size cap and the reservation alone as its
+    // cumulative-received allowance; its "larger than
+    // max-filesize" screen message is captured so the abort
+    // is not mistaken for a skippable fragment.  The guard
+    // settles on every exit path with this attempt's new
+    // bytes -- cumulative received across the inner retries,
+    // or the fragment's growth past the resume credit,
+    // whichever is larger -- so a failed or discarded
+    // fragment stays charged and retrying it cannot refill
+    // the budget, while resume bytes an earlier attempt
+    // already paid for are neither charged again nor judged
+    // against the bare reservation (that made a 600-byte
+    // partial under a 1000-byte limit abort against the
+    // 400-byte remainder and lose its .part file).
     std::shared_ptr<HttpFD> dl = ctx.dl;
     std::shared_ptr<std::string> max_exceeded_msg;
     std::optional<long long> max_filesize = max_filesize_from_params(params_);
-    long long credit = 0;
+    long long stripped_credit = 0;
+    long long resume_credit = 0;
     struct ReservationGuard {
         SharedDownloadBudgetPtr budget;
         long long reserved = 0;
         long long settle_bytes = 0;
-        bool active = false;
-        ~ReservationGuard() {
-            if (active) budget->settle_reservation(reserved, settle_bytes);
+        bool active = false;      // holds a reservation
+        bool charge_only = false; // no reservation, charge settle
+        bool done = false;
+        void flush() {
+            if (done || !budget) return;
+            done = true;
+            if (active)
+                budget->settle_reservation(reserved, settle_bytes);
+            else if (charge_only)
+                budget->charge(settle_bytes);
         }
+        ~ReservationGuard() { flush(); }
     } reservation;
     if (max_filesize) {
         if (!ctx.download_budget) {
             ctx.download_budget =
                 std::make_shared<SharedDownloadBudget>();
             ctx.download_budget->charge(ctx.appended_bytes);
+            if (ctx.tmpfilename != "-")
+                ctx.download_budget->note_charged_resume(
+                    ctx.tmpfilename, ctx.appended_bytes);
         }
         // The stripped-bytes credit (downloaded bytes that did
         // not reach the output, e.g. F4M box headers) is added
@@ -592,11 +650,14 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
         // credit a fragment whose stripped form fits the limit
         // exactly would be rejected at download time for its
         // box header.
-        credit = capped_stripped_credit(ctx.budget_stripped_credit,
-                                        *max_filesize);
+        stripped_credit = capped_stripped_credit(
+            ctx.budget_stripped_credit, *max_filesize);
         auto reserved = ctx.download_budget->reserve_remaining(
-            *max_filesize, credit);
+            *max_filesize, stripped_credit);
         if (!reserved)
+            // Nothing transferred, nothing discarded: the
+            // partial fragment and its resume credit stay
+            // for a retry under a budget that can fit it.
             throw std::runtime_error(
                 "File is larger than max-filesize (" +
                 std::to_string(ctx.download_budget->total_bytes()) +
@@ -605,6 +666,8 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
         reservation.budget = ctx.download_budget;
         reservation.reserved = *reserved;
         reservation.active = true;
+        resume_credit = ctx.download_budget->take_charged_resume(
+            fragment_part, frag_resume_len);
         YdlHooks quiet_hooks = hooks_;
         max_exceeded_msg = std::make_shared<std::string>();
         quiet_hooks.to_screen = [max_exceeded_msg](const std::string& m) {
@@ -613,64 +676,105 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
         };
         quiet_hooks.to_console_title = [](const std::string&) {};
         Value frag_params = params_.deep_copy();
-        frag_params.set("max_filesize", Value((double)*reserved));
+        frag_params.set(
+            "max_filesize",
+            Value((double)(*reserved + resume_credit)));
         frag_params.set("noprogress", Value(true));
         frag_params.set("test", Value(false));
         frag_params.set("sleep_interval", Value(0.0));
         frag_params.set("max_sleep_interval", Value(0.0));
         frag_params.set("sleep_interval_subtitles", Value(0.0));
         dl = std::make_shared<HttpFD>(quiet_hooks, frag_params, urlopen_);
+        dl->set_budget_allowance(*reserved, resume_credit);
         if (ctx.frag_progress_hook) dl->add_progress_hook(*ctx.frag_progress_hook);
+    } else if (ctx.download_budget) {
+        // No limit to reserve against, but keep the shared
+        // accounting (and resume credit) accurate.
+        reservation.budget = ctx.download_budget;
+        reservation.charge_only = true;
+        resume_credit = ctx.download_budget->take_charged_resume(
+            fragment_part, frag_resume_len);
+        dl->set_budget_allowance(
+            std::numeric_limits<long long>::max(), resume_credit);
     }
     auto disk_bytes = [&] {
-        long long bytes = filesize_or_none(fragment_filename) +
-                          filesize_or_none(fragment_filename + ".part");
-        if (reservation.active)
-            bytes = std::min(bytes, reservation.reserved);
+        long long bytes = filesize_or_none(fragment_filename);
+        if (fragment_part != fragment_filename)
+            bytes += filesize_or_none(fragment_part);
         return bytes;
+    };
+    auto settle_amount = [&] {
+        return std::max({dl->received_bytes(),
+                         disk_bytes() - resume_credit, 0LL});
+    };
+    auto note_leftover_credit = [&] {
+        if (!ctx.download_budget) return;
+        long long part = fragment_part == fragment_filename
+                             ? 0
+                             : filesize_or_none(fragment_part);
+        long long whole = filesize_or_none(fragment_filename);
+        long long charged = resume_credit + reservation.settle_bytes;
+        if (part > 0)
+            ctx.download_budget->note_charged_resume(
+                fragment_part, std::min(part, charged));
+        else if (whole > 0)
+            ctx.download_budget->note_charged_resume(
+                fragment_filename, std::min(whole, charged));
+        else {
+            ctx.download_budget->clear_charged_resume(fragment_part);
+            ctx.download_budget->clear_charged_resume(fragment_filename);
+        }
     };
     std::pair<bool, bool> result;
     try {
         result = dl->download(fragment_filename, fragment_info_dict);
     } catch (...) {
-        reservation.settle_bytes = disk_bytes();
+        reservation.settle_bytes = settle_amount();
+        note_leftover_credit();
         throw;
     }
     if (!result.first) {
         if (max_exceeded_msg && !max_exceeded_msg->empty()) {
-            // Discard the partial fragment; the assembled file
-            // would exceed the limit, so this is fatal, not a
-            // skippable unavailable fragment.  The whole
-            // reservation stays charged (the transfer crossed
-            // it), so a retry is refused up front instead of
-            // transferring up to the limit again.
-            reservation.settle_bytes = reservation.reserved;
+            // Truly over the allowance (file size past
+            // reservation + credit, or cumulative received
+            // past the reservation): discard the partial
+            // fragment; the assembled file would exceed the
+            // limit, so this is fatal, not a skippable
+            // unavailable fragment.  At least the whole
+            // reservation stays charged, so a retry is
+            // refused up front instead of transferring up to
+            // the limit again.
+            reservation.settle_bytes =
+                std::max(settle_amount(), reservation.reserved);
             try_remove(fragment_filename);
-            try_remove(fragment_filename + ".part");
+            try_remove(fragment_part);
+            if (ctx.download_budget) {
+                ctx.download_budget->clear_charged_resume(
+                    fragment_filename);
+                ctx.download_budget->clear_charged_resume(fragment_part);
+            }
             throw std::runtime_error(*max_exceeded_msg);
         }
-        reservation.settle_bytes = disk_bytes();
+        reservation.settle_bytes = settle_amount();
+        note_leftover_credit();
         return false;
     }
     {
         long long frag_bytes = filesize_or_none(fragment_filename);
         ctx.budget_inflight_bytes = frag_bytes;
-        reservation.settle_bytes = frag_bytes;
-        if (reservation.active) {
-            reservation.budget->settle_reservation(
-                reservation.reserved, reservation.settle_bytes);
-            reservation.active = false;
-        } else if (ctx.download_budget) {
-            ctx.download_budget->charge(frag_bytes);
-        }
+        reservation.settle_bytes = settle_amount();
+        reservation.flush();
+        note_leftover_credit();
         if (max_filesize && ctx.download_budget) {
             long long committed =
-                ctx.download_budget->committed_bytes() - credit;
+                ctx.download_budget->committed_bytes() - stripped_credit;
             if (committed > *max_filesize) {
                 // Discard the fragment file, but keep its
                 // charge: refunding it would let the same
                 // bytes be transferred again on every retry.
                 try_remove(fragment_filename);
+                ctx.download_budget->clear_charged_resume(
+                    fragment_filename);
                 ctx.budget_inflight_bytes = 0;
                 throw std::runtime_error(
                     "File is larger than max-filesize (" +
@@ -735,8 +839,12 @@ void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_
         // against a refilled budget.  The concurrent-path
         // marker (inflight < 0) is left alone.
         if (do_ytdl_file(ctx)) write_ytdl_file(ctx);
-        if (!param_bool("keep_fragments", false))
+        if (!param_bool("keep_fragments", false)) {
             try_remove(ctx.fragment_filename_sanitized);
+            if (ctx.download_budget)
+                ctx.download_budget->clear_charged_resume(
+                    ctx.fragment_filename_sanitized);
+        }
         if (ctx.budget_inflight_bytes > 0)
             ctx.budget_inflight_bytes = 0;
         ctx.fragment_filename_sanitized.clear();
@@ -773,11 +881,21 @@ void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_
                 delta, limit.value_or(kMaxStrippedCredit));
             ctx.budget_inflight_bytes = 0;
         }
+        // The assembled partial now holds appended_bytes
+        // already charged (net of stripped bytes): remember
+        // that, so re-preparing it on a retry does not charge
+        // the whole file again.
+        if (ctx.download_budget && ctx.tmpfilename != "-")
+            ctx.download_budget->note_charged_resume(
+                ctx.tmpfilename, ctx.appended_bytes);
     } catch (...) {
         // The finally block below still runs (Python try/finally).
         if (do_ytdl_file(ctx)) write_ytdl_file(ctx);
         if (!param_bool("keep_fragments", false)) {
             try_remove(ctx.fragment_filename_sanitized);
+            if (ctx.download_budget)
+                ctx.download_budget->clear_charged_resume(
+                    ctx.fragment_filename_sanitized);
         }
         ctx.fragment_filename_sanitized.clear();
         throw;
@@ -785,6 +903,9 @@ void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_
     if (do_ytdl_file(ctx)) write_ytdl_file(ctx);
     if (!param_bool("keep_fragments", false)) {
         try_remove(ctx.fragment_filename_sanitized);
+        if (ctx.download_budget)
+            ctx.download_budget->clear_charged_resume(
+                ctx.fragment_filename_sanitized);
     }
     ctx.fragment_filename_sanitized.clear();
 }
@@ -819,6 +940,9 @@ void FragmentFD::append_direct(FragCtx& ctx, const std::vector<uint8_t>& data) {
     auto lock = lock_ctx_io(ctx);
     ctx.dest_stream->write(data);
     ctx.appended_bytes += size;
+    if (ctx.download_budget && ctx.tmpfilename != "-")
+        ctx.download_budget->note_charged_resume(ctx.tmpfilename,
+                                                 ctx.appended_bytes);
     // Already charged to the shared budget above: the next
     // fragment's download cap must account for these header
     // bytes, or the assembled file only discovers the overage
@@ -992,6 +1116,9 @@ bool FragmentFD::append_one_fragment(FragCtx& ctx,
         // is left alone.
         if (ctx.budget_inflight_bytes > 0)
             ctx.budget_inflight_bytes = 0;
+        if (ctx.download_budget)
+            ctx.download_budget->clear_charged_resume(
+                ctx.fragment_filename_sanitized);
         report_skip_fragment(frag_index, "fragment not found");
     } else {
         auto lock = lock_ctx_io(ctx);
@@ -1019,7 +1146,11 @@ bool FragmentFD::download_and_append_fragments(FragCtx& ctx, std::vector<Fragmen
     // (failure return, exception, interrupt) unless keep_fragments.
     TempFragmentGuard guard;
     guard.keep = param_bool("keep_fragments", false);
-    guard.remove_fn = [this](const std::string& p) { try_remove(p); };
+    auto guard_budget = ctx.download_budget;
+    guard.remove_fn = [this, guard_budget](const std::string& p) {
+        try_remove(p);
+        if (guard_budget) guard_budget->clear_charged_resume(p);
+    };
 
     // max_progress<=0 was a division by zero; NaN/inf/huge
     // concurrent_fragment_downloads was UB in the cast and could
@@ -1158,7 +1289,7 @@ bool FragmentFD::download_and_append_fragments_multiple(
         if (!unified)
             unified = std::make_shared<SharedDownloadBudget>();
         for (const auto& b : distinct) {
-            if (b != unified) unified->charge(b->committed_bytes());
+            if (b != unified) unified->absorb(*b);
         }
         for (auto& [ctx, fragments, info_dict] : args) {
             (void)fragments;

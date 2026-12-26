@@ -105,14 +105,23 @@ public:
     // As above, deducting from a shared SearchBudget (make_budget)
     // so a findall-style loop is bounded in total, not per match.
     // Exhausting the budget reports no match.
+    // forbid_empty_at_start is the Python findall/subn scanner
+    // rule after an empty match (see LinearRegex::search); the
+    // std::regex fallback cannot express it and ignores it, so
+    // loops over a fallback pattern must advance past an empty
+    // match themselves (fallback() below).
     bool search_match_from(const std::string& text, size_t start,
-                           RegexMatch& m, SearchBudget* budget) const;
+                           RegexMatch& m, SearchBudget* budget,
+                           bool forbid_empty_at_start = false) const;
     // re.fullmatch with full positional groups (whole text must match).
     bool match(const std::string& text, RegexMatch& m) const;
     // True when this pattern runs on the linear-time engine
     // (false = backtracking VM, e.g. backreferences, or the
     // capped std::regex fallback).
     bool linear() const { return linear_.has_value(); }
+    // True when neither budgeted engine accepted the pattern
+    // and it runs on the capped std::regex fallback.
+    bool fallback() const { return re_.has_value(); }
     // re.subn: returns (new_string, number_of_substitutions).
     std::pair<std::string, int> subn(const std::string& replacement,
                                      const std::string& text) const;

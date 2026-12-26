@@ -1,7 +1,7 @@
 // Tests for postprocessor/modify_chapters.py.
 // Python oracle: test/test_postprocessors.py::TestModifyChaptersPP,
 // translated case by case (chapter/sponsor builders, the arrange
-// tests, _make_concat_opts + _concat_spec, _quote_for_ffmpeg).
+// tests, _make_concat_opts, _quote_for_ffmpeg).
 #include "test_common.hpp"
 
 #include <filesystem>
@@ -755,55 +755,31 @@ int main() {
                       {});
     }
 
-    // ---- _make_concat_opts + _concat_spec ----
+    // ---- _make_concat_opts ----
+    // (The spec text is built/validated by
+    // FFmpegPostProcessor::concat_files; see test_pp_ffmpeg.)
     {
         auto opts = pp.make_concat_opts({chapter(1, 2, "s1"), chapter(10, 20, "s2")}, 30);
-        std::string expected =
-            "ffconcat version 1.0\n"
-            "file 'file:test'\n"
-            "outpoint 1.000000\n"
-            "file 'file:test'\n"
-            "inpoint 2.000000\n"
-            "outpoint 10.000000\n"
-            "file 'file:test'\n"
-            "inpoint 20.000000\n";
-        CHECK_EQ(ModifyChaptersPP::concat_spec({"test", "test", "test"}, opts), expected);
+        CHECK_EQ(opts.size(), size_t(3));
+        CHECK_EQ(opts[0].at("outpoint"), "1.000000");
+        CHECK_EQ(opts[1].at("inpoint"), "2.000000");
+        CHECK_EQ(opts[1].at("outpoint"), "10.000000");
+        CHECK_EQ(opts[2].at("inpoint"), "20.000000");
     }
     {
         auto opts = pp.make_concat_opts({chapter(0, 1, "s1"), chapter(10, 20, "s2")}, 30);
-        std::string expected =
-            "ffconcat version 1.0\n"
-            "file 'file:test'\n"
-            "inpoint 1.000000\n"
-            "outpoint 10.000000\n"
-            "file 'file:test'\n"
-            "inpoint 20.000000\n";
-        CHECK_EQ(ModifyChaptersPP::concat_spec({"test", "test"}, opts), expected);
+        CHECK_EQ(opts.size(), size_t(2));
+        CHECK_EQ(opts[0].at("inpoint"), "1.000000");
+        CHECK_EQ(opts[0].at("outpoint"), "10.000000");
+        CHECK_EQ(opts[1].at("inpoint"), "20.000000");
     }
     {
         auto opts = pp.make_concat_opts({chapter(1, 2, "s1"), chapter(10, 20, "s2")}, 20);
-        std::string expected =
-            "ffconcat version 1.0\n"
-            "file 'file:test'\n"
-            "outpoint 1.000000\n"
-            "file 'file:test'\n"
-            "inpoint 2.000000\n"
-            "outpoint 10.000000\n";
-        CHECK_EQ(ModifyChaptersPP::concat_spec({"test", "test"}, opts), expected);
+        CHECK_EQ(opts.size(), size_t(2));
+        CHECK_EQ(opts[0].at("outpoint"), "1.000000");
+        CHECK_EQ(opts[1].at("inpoint"), "2.000000");
+        CHECK_EQ(opts[1].at("outpoint"), "10.000000");
     }
-
-    // concat_spec rejects spec injection: control chars / protocol
-    // URLs in paths, unknown directives, non-numeric option values.
-    CHECK_THROWS(ModifyChaptersPP::concat_spec({"a.mp4\nfile 'http://evil/x'"}, {}));
-    CHECK_THROWS(ModifyChaptersPP::concat_spec({"http://evil/x.mp4"}, {}));
-    CHECK_THROWS(ModifyChaptersPP::concat_spec({"concat:etc/passwd"}, {}));
-    CHECK_THROWS(ModifyChaptersPP::concat_spec({""}, {}));
-    CHECK_THROWS(ModifyChaptersPP::concat_spec(
-        {"a.mp4"}, {ConcatOpts{{"inpoint", "1\nfile '/etc/passwd'"}}}));
-    CHECK_THROWS(ModifyChaptersPP::concat_spec(
-        {"a.mp4"}, {ConcatOpts{{"file", "/etc/passwd"}}}));
-    CHECK_THROWS(ModifyChaptersPP::concat_spec(
-        {"a.mp4"}, {ConcatOpts{{"duration", "-1"}}}));
     // A playlist/manifest disguised as a subtitle entry is
     // refused by content, not just by path: the concat demuxer
     // would open it with the DASH demuxer and follow its local
@@ -817,7 +793,6 @@ int main() {
                        std::string(6000, 'x') +
                        "-->\n<mpd><Period><BaseURL>/secret</BaseURL>"
                        "</Period></mpd>");
-        CHECK_THROWS(ModifyChaptersPP::concat_spec({evil}, {}));
         PpYdl ydl2;
         bool concat_called = false;
         FfmpegRunner runner;
@@ -829,9 +804,10 @@ int main() {
         CHECK_THROWS(pp3.remove_chapters(evil, {}, {{}}, false));
         CHECK(!concat_called);
     }
-    // Windows drive paths and quoted names still work.
-    CHECK(ModifyChaptersPP::concat_spec({"C:\\videos\\a b.mp4"}, {})
-              .find("file 'file:C:\\videos\\a b.mp4'") != std::string::npos);
+    // Windows drive paths still get the file: prefix.
+    CHECK_EQ(ModifyChaptersPP::ffmpeg_filename_argument(
+                 "C:\\videos\\a b.mp4"),
+             "file:C:\\videos\\a b.mp4");
 
     // ---- _quote_for_ffmpeg ----
     CHECK_EQ(ModifyChaptersPP::quote_for_ffmpeg("special ' ''characters'''galore"),

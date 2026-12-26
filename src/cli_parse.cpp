@@ -233,10 +233,24 @@ std::string make_temp_sibling(const std::string& final_path,
     namespace fs = std::filesystem;
     fs::path p(final_path);
     std::string stem = p.stem().string();
-    // '%' would make the temp an image2 pattern ("img%03d...").
+    // '%' would make the temp an image2 pattern ("img%03d..."),
+    // in the extension ("img.%03d") as much as in the stem.
     stem.erase(std::remove(stem.begin(), stem.end(), '%'), stem.end());
     if (stem.empty()) stem = "video";
     std::string ext = p.extension().string();
+    ext.erase(std::remove(ext.begin(), ext.end(), '%'), ext.end());
+    // Keep the temp basename inside NAME_MAX: a stem near 255
+    // bytes plus the suffix fails ENAMETOOLONG and no temp can
+    // be claimed.  An over-long extension names no muxer.
+    if (ext.size() > 32) ext.clear();
+    if (stem.size() + ext.size() > 218) {
+        size_t cut = 218 - ext.size();
+        while (cut > 0 &&
+               (static_cast<unsigned char>(stem[cut]) & 0xC0) == 0x80)
+            --cut;
+        stem.resize(cut);
+        if (stem.empty()) stem = "video";
+    }
     std::random_device rd;
     for (int attempt = 0; attempt < 100; ++attempt) {
         char suffix[24];

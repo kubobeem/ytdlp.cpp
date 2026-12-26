@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cerrno>
 #include <filesystem>
 #ifndef _WIN32
@@ -228,7 +229,16 @@ std::string random_temp_sibling(const std::string& path,
     // directory), and left the extension untouched, so
     // "img.%03d" still claimed a temp that is itself an
     // image2 pattern.
+    // Only '/' separates on POSIX: a backslash there is a
+    // filename character, so "img%03d\\out.jpg" is one
+    // basename carrying a pattern, not a directory + file.
+    // Splitting on '\\' too left the pattern in the claimed
+    // temp's name.
+#if defined(_WIN32) || defined(__CYGWIN__)
     size_t slash = path.find_last_of("/\\");
+#else
+    size_t slash = path.find_last_of('/');
+#endif
     std::string dir = slash == std::string::npos
                           ? ""
                           : path.substr(0, slash + 1);
@@ -256,6 +266,21 @@ std::string random_temp_sibling(const std::string& path,
     std::string clean_ext;
     for (char c : ext)
         if (c != '%') clean_ext += c;
+    // Keep the temp basename inside NAME_MAX: a destination
+    // stem near 255 bytes plus the random suffix would fail
+    // with ENAMETOOLONG and no temp could be claimed at all.
+    // Truncate the stem (not splitting a UTF-8 sequence) and
+    // drop an over-long extension (it names no muxer).
+    if (clean_ext.size() > 32) clean_ext.clear();
+    size_t suffix_len = std::strlen(buf) + clean_ext.size();
+    if (clean.size() + suffix_len > 240) {
+        size_t cut = 240 - suffix_len;
+        while (cut > 0 &&
+               (static_cast<unsigned char>(clean[cut]) & 0xC0) == 0x80)
+            --cut;
+        clean.resize(cut);
+    }
+    if (clean.empty()) clean = "temp";
     return dir + clean + buf + clean_ext;
 }
 
@@ -844,7 +869,7 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
         } else {
             // HLS playlist / ffconcat spec: segment/file
             // references are followed as local paths under
-            // -protocol_whitelist file. SDP (v=0) names network
+            // -protocol_whitelist file. SDP names network
             // endpoints in m=/c= lines.
             static const char* const kMarkers[] = {
                 "#EXTM3U", "#EXT-X-", "#EXTINF", "ffconcat version",
@@ -857,11 +882,52 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
                     starts_with(m, stripped))
                     partial = true;
             }
-            if (starts_with(stripped, "v=0") &&
-                (stripped.size() == 3
-                     ? eof
-                     : stripped[3] == '\n' || stripped[3] == '\r'))
-                marker = true;
+            // SDP: ffmpeg's probe does not require the v=0
+            // line -- a body of o=/s=/c=/m= field lines is
+            // accepted as SDP and its m=/c= lines name RTP
+            // endpoints (measured against ffmpeg).  Flag a
+            // leading run of SDP field lines carrying an m=
+            // line plus any of o=/s=/c=, or o=+s=+c=, as
+            // well as the classic v=0 first line (trailing
+            // blanks included).
+            {
+                bool have_v = false, have_o = false, have_s = false,
+                     have_c = false, have_m = false;
+                size_t pos = 0;
+                for (int lines = 0; lines < 32; ++lines) {
+                    if (pos + 1 >= stripped.size() ||
+                        stripped[pos + 1] != '=' ||
+                        stripped[pos] < 'a' || stripped[pos] > 'z')
+                        break;
+                    char field = stripped[pos];
+                    size_t eol = stripped.find('\n', pos);
+                    std::string line = stripped.substr(
+                        pos, eol == std::string::npos
+                                 ? std::string::npos
+                                 : eol - pos);
+                    if (field == 'v' && line.size() >= 3 &&
+                        line[2] == '0' &&
+                        (line.size() == 3 || line[3] == ' ' ||
+                         line[3] == '\t' || line[3] == '\r'))
+                        have_v = true;
+                    have_o |= field == 'o';
+                    have_s |= field == 's';
+                    have_c |= field == 'c';
+                    have_m |= field == 'm';
+                    if (eol == std::string::npos) break;
+                    pos = eol + 1;
+                }
+                if (have_v || (have_m && (have_o || have_s || have_c)) ||
+                    (have_o && have_s && have_c))
+                    marker = true;
+                // Head ends inside the first field line: the
+                // next chunk may complete an SDP body.
+                if (!eof && stripped.size() >= 2 &&
+                    stripped[1] == '=' && stripped[0] >= 'a' &&
+                    stripped[0] <= 'z' &&
+                    stripped.find('\n') == std::string::npos)
+                    partial = true;
+            }
             if (stripped == "v" || stripped == "v=" ||
                 (stripped == "v=0" && !eof))
                 partial = true;
@@ -1167,6 +1233,56 @@ std::optional<std::string> ffmpeg_banner_version(const std::string& out) {
     }
     return std::nullopt;
 }
+
+// libavformat runtime version from a banner: the right-hand
+// side of "  libavformat    63. 16.100 /  63. 16.100" (the
+// loaded library, which may differ from the compiled-against
+// left-hand side when a different libavformat is swapped
+// in). Scanned by hand; std::regex has no (?m). Only a
+// clean major.minor[.micro] is returned -- anything else is
+// "missing", which the scoped-cookie gate treats as
+// unscoped rather than guessing.
+std::optional<std::string> lavf_runtime_version(
+    const std::string& out) {
+    for (const std::string& line : split_char(out, '\n')) {
+        std::string t = trim(line);
+        if (!starts_with(t, "libavformat")) continue;
+        size_t slash = t.find('/');
+        if (slash == std::string::npos) return std::nullopt;
+        // Parse major.minor[.micro] with the banner's padding
+        // spaces ("63. 16.100"); trailing junk after the
+        // version is not folded into it.
+        size_t i = slash + 1;
+        auto skip_spaces = [&] {
+            while (i < t.size() && (t[i] == ' ' || t[i] == '\t'))
+                ++i;
+        };
+        auto number = [&](std::string& part) {
+            skip_spaces();
+            size_t begin = i;
+            while (i < t.size() &&
+                   std::isdigit((unsigned char)t[i]))
+                ++i;
+            if (i == begin) return false;
+            part = t.substr(begin, i - begin);
+            return true;
+        };
+        std::string major, minor, micro;
+        if (!number(major)) return std::nullopt;
+        skip_spaces();
+        if (i >= t.size() || t[i] != '.') return std::nullopt;
+        ++i;
+        if (!number(minor)) return std::nullopt;
+        skip_spaces();
+        if (i < t.size() && t[i] == '.') {
+            ++i;
+            if (!number(micro)) return std::nullopt;
+        }
+        if (micro.empty()) return major + "." + minor;
+        return major + "." + minor + "." + micro;
+    }
+    return std::nullopt;
+}
 }  // namespace
 
 std::pair<std::optional<std::string>, FfmpegFeatures>
@@ -1184,10 +1300,15 @@ FFmpegPostProcessor::get_ffmpeg_version(const std::string& prog) {
     auto out = exe_version_output(path, {"-bsfs"});
     std::optional<std::string> ver;
     if (out) ver = ffmpeg_banner_version(*out);
+    std::optional<std::string> vout;
     if (!ver) {
         // The -bsfs banner normally carries the version; ask
-        // directly when it does not (trimmed builds, wrappers).
-        auto vout = exe_version_output(path, {"-version"});
+        // directly when it does not (trimmed builds, wrappers,
+        // a failed -bsfs probe). The -version output is kept:
+        // its banner carries the libavformat line too, and a
+        // runtime version missing from both probes means the
+        // scoped-cookie gate falls back to the safe form.
+        vout = exe_version_output(path, {"-version"});
         if (vout) ver = ffmpeg_banner_version(*vout);
     }
     if (ver) {
@@ -1211,33 +1332,20 @@ FFmpegPostProcessor::get_ffmpeg_version(const std::string& prog) {
     // it is installed/swapped in at the same path.
     if (ver) version_cache[cache_key] = ver;
     FfmpegFeatures feats;
-    if (prog == "ffmpeg" && out) {
-        // libavformat runtime version: scan lines by hand (std::regex
-        // has no (?m); the version line looks like
-        // "  libavformat    61.  7.100 /  61.  7.100").
+    if (prog == "ffmpeg" && (out || vout)) {
         std::optional<std::string> lavf_runtime;
-        for (const std::string& line : split_char(*out, '\n')) {
-            std::string t = trim(line);
-            if (starts_with(t, "libavformat")) {
-                size_t slash = t.find('/');
-                if (slash != std::string::npos) {
-                    std::string rt = trim(t.substr(slash + 1));
-                    std::string digits;
-                    for (char c : rt) {
-                        if (std::isdigit((unsigned char)c) || c == '.') digits += c;
-                    }
-                    if (!digits.empty()) lavf_runtime = digits;
-                }
-                break;
+        if (out) lavf_runtime = lavf_runtime_version(*out);
+        if (!lavf_runtime && vout)
+            lavf_runtime = lavf_runtime_version(*vout);
+        if (out) {
+            bool has_setts = false;
+            for (const std::string& l : split_char(*out, '\n')) {
+                if (trim(l) == "setts") has_setts = true;
             }
+            feats.fdk =
+                out->find("--enable-libfdk-aac") != std::string::npos;
+            feats.setts = has_setts;
         }
-        std::vector<std::string> lines = split_char(*out, '\n');
-        bool has_setts = false;
-        for (const auto& l : lines) {
-            if (trim(l) == "setts") has_setts = true;
-        }
-        feats.fdk = out->find("--enable-libfdk-aac") != std::string::npos;
-        feats.setts = has_setts;
         feats.lavf_runtime = lavf_runtime;
         feats.needs_adtstoasc =
             is_outdated_version(lavf_runtime.value_or(""), "57.56.100", false);
@@ -1645,7 +1753,8 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
         // rewritten, so refuse image outputs under one.
         static const char* const kImageExts[] = {
             "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif",
-            "tiff", "avif", "heic", "heif", "jxl",
+            "tiff", "avif", "heic", "heif", "jxl", "ppm", "pgm",
+            "pbm", "pam", "pnm", "qoi", "tga",
         };
         std::string dir = fs::path(*path).parent_path().string();
         if (!dir.empty() && has_image2_pattern(dir)) {

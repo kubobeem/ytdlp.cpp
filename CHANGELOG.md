@@ -225,6 +225,48 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   the `std::regex` fallback. Concat image2 patterns, `%` in
   temp stems/extensions, and truncate-before-validate in
   `sanitize_open` are closed.
+- Resuming a partial download no longer double-charges the
+  bytes already on disk: a retry that completes within
+  `--max-filesize` succeeds instead of aborting and deleting
+  the `.part` file (HTTP, fragment and external downloaders).
+  Internal retries are charged cumulatively for every byte
+  received across attempts, including Range-ignored restarts,
+  instead of only the peak attempt.
+- HLS `split_indices` fetches each variant playlist once
+  (cached by URL), caps and charges the discontinuity index
+  count, and sub-manifest fetches (F4M/SMIL and friends) draw
+  on a shared hop budget, so branching manifests cannot fan
+  out into unbounded fetches. DASH segment-template
+  preparation checks the budget before preparing and the
+  template cache is an LRU bounded by retained bytes, so a
+  ninth distinct template no longer re-prepares on every
+  representation.
+- The PSL update script pins the known exception rules (any
+  new or missing exception is refused, cap 16) and refuses
+  mass deletions against the embedded list, so a planted
+  exception or a gutted list cannot be embedded. The ffmpeg
+  scoped-cookie gate now also requires a libavformat runtime
+  minor floor (63.16 / 62.3) and treats a missing or
+  unparseable runtime as not verified, staying on the safe
+  cookie form.
+- Nested counted repeats (`((a{2}){2})...`) compile through
+  counter frames or fail with a typed error; expanded pattern
+  size is counted with saturation, `std::regex` compile
+  errors no longer leak, and Pike-VM and `findall` capture
+  copying are charged to the match budget. `subn`/`findall`
+  empty-match handling and replacement templates follow
+  Python semantics.
+- On Linux, child processes are contained in a per-run
+  cgroup v2 when the current cgroup is writable, and the
+  fallback `/proc` scan also matches session/process group
+  with exact token matching. Streaming children honour
+  timeouts, and the curl-CLI backend runs through the same
+  process runner as other children (stdin is the POST body
+  or `/dev/null`, output capped, tree killed) instead of a
+  bare fork. SDP detection covers field-line runs without
+  `v=0`, sidecar/postprocessor temp names share one
+  sanitisation (including `%` and length caps), and image
+  pattern checks scan every path component.
 
 ### Known limits
 
@@ -234,10 +276,24 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   matches fail with an explicit error until a slot frees;
   abandoned workers keep burning CPU until they finish.
 - A grandchild that calls `setsid` and double-forks is
-  captured on Linux (subreaper + environment-token scan) and
-  on native Windows (Job Object); on macOS and the MSYS2
-  runtime it can still escape the group kill and outlive the
-  child.
+  captured on native Windows (Job Object) and, on Linux,
+  when a writable cgroup v2 delegation is available
+  (per-run cgroup, killed as a unit). Without cgroup
+  delegation the Linux fallback (subreaper + session/group
+  and environment-token scan) still misses a daemon that
+  also scrubs its environment; on macOS and the MSYS2
+  runtime such a daemon can likewise escape the group kill
+  and outlive the child. A same-uid process that can write
+  to the parent cgroup can move itself out of the per-run
+  cgroup; unprivileged containment cannot prevent that.
+- Under `--max-filesize`, unknown-size parallel downloads
+  serialise on the shared budget (one holds the remaining
+  allowance, others wait; no FIFO fairness guarantee), and
+  a failed transfer's received bytes stay charged, so a
+  later successful resume can count some bytes twice. Both
+  are deliberate fail-closed choices. The libavformat minor
+  floors are the lowest known shipped minors, not measured
+  from every point release.
 - Local-attacker TOCTOU is only partly covered. Swapping an
   intermediate directory during a download is out of scope.
   The final component is protected on the temp-file + rename

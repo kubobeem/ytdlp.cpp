@@ -645,6 +645,182 @@ int main() {
         CHECK_EQ(found, 4);
     }
 
+    // ---- Nested counted repeats compile via counter frames ----
+    {
+        // 15 levels of {2} around "ab" (139 characters with the
+        // anchors): the expansion doubles per level, so counting
+        // AST nodes instead of expanded size let every level
+        // slip past the counter decision, both engines hit the
+        // program cap, and the std::regex fallback threw
+        // std::regex_error (NFA state limit) out of the PyRegex
+        // constructor. Now the level whose expansion crosses
+        // the threshold counter-ises and the pattern runs on
+        // the backtracking VM.
+        std::string nested = "ab";
+        for (int i = 0; i < 15; ++i) nested = "((?:" + nested + "){2})";
+        nested = "^" + nested + "$";
+        CHECK_EQ(nested.size(), (size_t)139);
+        PyRegex deep(nested);
+        CHECK(!deep.linear());
+        CHECK(!deep.fallback());
+        std::string text;
+        for (int i = 0; i < 32768; ++i) text += "ab";
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(deep.search_match(text, m));
+        CHECK_EQ(m.length(), 65536L);
+        CHECK(!deep.search_match(text + "x", m));
+        CHECK(!deep.search_match(text.substr(0, text.size() - 2), m));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        // The same shape forced onto the fallback (unknown
+        // escape) is refused by the aggregate expanded-size
+        // check with the typed error, never std::regex_error.
+        bool typed = false;
+        try {
+            PyRegex forced("\\Q" + nested);
+        } catch (const std::invalid_argument&) {
+            typed = true;
+        } catch (const std::regex_error&) {
+            typed = false;
+        }
+        CHECK(typed);
+        // Many medium counted repeats summing past the cap
+        // aggregate the same way.
+        std::string many;
+        for (int i = 0; i < 10; ++i) many += "(?:ab){1000}";
+        CHECK_THROWS(PyRegex("\\Q" + many));
+        // ...but without the unknown escape they counter-ise
+        // and run.
+        std::string many_text;
+        for (int i = 0; i < 10000; ++i) many_text += "ab";
+        CHECK(PyRegex(many).search_match(many_text, m));
+        CHECK_EQ(m.length(), 20000L);
+        // A genuine syntax error on the fallback is also the
+        // typed error, not a leaked std::regex_error.
+        typed = false;
+        try {
+            PyRegex bad("\\Q(a");
+        } catch (const std::invalid_argument&) {
+            typed = true;
+        } catch (const std::regex_error&) {
+            typed = false;
+        }
+        CHECK(typed);
+    }
+
+    // ---- Pike VM budget charges live threads, not positions ----
+    {
+        // 200 alternation branches kept ~400 threads alive per
+        // byte; charging one step per scanned position ran
+        // this findall for ~20 s with most of the allowance
+        // unspent. Per-thread charging exhausts the shared
+        // budget in well under a second and returns the match
+        // already recorded.
+        std::string pat = "(?:";
+        for (int i = 0; i < 200; ++i) {
+            if (i) pat += '|';
+            pat += "a+b";
+        }
+        pat += ")|a";
+        auto t0 = std::chrono::steady_clock::now();
+        auto all = findall_regex(pat, std::string(20000, 'a'));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK(!all.empty() && all.size() < 20000);
+        if (!all.empty()) CHECK_EQ(all[0][0], "a");
+    }
+
+    // ---- findall charges materialising every group ----
+    {
+        // 200 nested groups over a 1 MiB text: the groups are
+        // spans into one shared buffer until findall copies
+        // them all out (~210 MB copied before the copies were
+        // charged). Now the shared budget stops the scan with
+        // a partial result instead.
+        std::string pat;
+        for (int i = 0; i < 200; ++i) pat += '(';
+        pat += "a+";
+        for (int i = 0; i < 200; ++i) pat += ')';
+        std::string text;
+        for (int i = 0; i < 1024; ++i) {
+            text += std::string(1023, 'a');
+            text += ' ';
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        auto all = findall_regex(pat, text);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK(!all.empty() && all.size() < 1024);
+        size_t copied = 0;
+        for (const auto& groups : all)
+            for (const std::string& g : groups) copied += g.size();
+        CHECK(copied < (size_t(64) << 20));
+        // A legitimate many-group findall inside the allowance
+        // is whole.
+        auto legit = findall_regex("((a)(b))", "ab ab ab");
+        CHECK_EQ(legit.size(), (size_t)3);
+        if (legit.size() == 3) CHECK_EQ(legit[2][3], "b");
+    }
+
+    // ---- subn / findall empty-match scanner semantics ----
+    {
+        // After an empty match, a non-empty match at the same
+        // offset still counts (Python): advancing one
+        // character instead skipped it.
+        auto [out, n] = PyRegex(R"(|a)").subn("-", "ba");
+        CHECK_EQ(out, "-b---");
+        CHECK_EQ(n, 4);
+        auto [out2, n2] = PyRegex(R"(a*?)").subn("-", "aaa");
+        CHECK_EQ(out2, "-------");
+        CHECK_EQ(n2, 7);
+        auto [out3, n3] = PyRegex(R"(x*)").subn("-", "abxd");
+        CHECK_EQ(out3, "-a-b--d-");
+        CHECK_EQ(n3, 5);
+        auto all = findall_regex(R"(|a)", "ba");
+        CHECK_EQ(all.size(), (size_t)4);
+        if (all.size() == 4) {
+            CHECK_EQ(all[0][0], "");
+            CHECK_EQ(all[2][0], "a");
+            CHECK_EQ(all[3][0], "");
+        }
+        // Backtracking VM (backreference) scanner rule too.
+        auto [out4, n4] = PyRegex(R"(|(a)\1)").subn("-", "baa");
+        CHECK_EQ(out4, "-b---");
+        CHECK_EQ(n4, 4);
+    }
+
+    // ---- subn replacement template semantics ----
+    {
+        CHECK_EQ(PyRegex(R"((a)(b))").subn(R"(\g<2>\g<1>)", "ab").first,
+                 "ba");
+        CHECK_EQ(PyRegex(R"((a)(b))").subn(R"(\g<0>)", "ab").first,
+                 "ab");
+        CHECK_EQ(PyRegex(R"((a)?b)").subn(R"([\1])", "b").first, "[]");
+        // \12 is group 12, not group 1 plus a literal '2'.
+        CHECK_EQ(PyRegex(R"((a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l))")
+                     .subn(R"(\12)", "abcdefghijkl")
+                     .first,
+                 "l");
+        CHECK_THROWS(PyRegex(R"((a))").subn(R"(\12)", "a"));
+        CHECK_THROWS(PyRegex(R"((a))").subn(R"(\2)", "z"));
+        CHECK_THROWS(PyRegex(R"((a))").subn(R"(\g<foo>)", "a"));
+        CHECK_THROWS(PyRegex(R"((a))").subn(R"(\q)", "a"));
+        CHECK_THROWS(PyRegex(R"((a))").subn("\\", "a"));
+        // Octal and letter escapes; punctuation stays literal.
+        CHECK_EQ(PyRegex("a").subn(R"(\101)", "a").first, "A");
+        CHECK_EQ(PyRegex("a").subn(R"(\0)", "a").first,
+                 std::string(1, '\0'));
+        CHECK_EQ(PyRegex("a").subn(R"(\r\f\v\a)", "a").first,
+                 "\r\f\v\a");
+        CHECK_EQ(PyRegex("a").subn(R"(\.)", "a").first, "\\.");
+    }
+
     // ---- Fallback slot pool: reservation cap + poisoning ----
     // Last: the abandoned workers below keep burning CPU for a
     // long time, which is exactly the state under test.

@@ -372,5 +372,121 @@ int main() {
         CHECK(fmts.size() <= 8u);
     }
 
+
+    // ---- hls_split_discontinuity: variant playlists are
+    // fetched once per URL, charged as sub-manifest hops, and
+    // the index count is capped by the format budget. ----
+    {
+        // 200 variants sharing one media playlist: one fetch
+        // for it, not one per variant.
+        std::string media =
+            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\na.ts\n"
+            "#EXT-X-DISCONTINUITY\n#EXTINF:10,\nb.ts\n"
+            "#EXT-X-DISCONTINUITY\n#EXTINF:10,\nc.ts\n#EXT-X-ENDLIST\n";
+        std::string master = "#EXTM3U\n";
+        for (int i = 0; i < 200; ++i)
+            master += "#EXT-X-STREAM-INF:BANDWIDTH=" +
+                      std::to_string(100000 + i) + "\nv.m3u8\n";
+        int fetches = 0;
+        WebpageFetcher fetch =
+            [&](const FetchRequest& req) -> std::optional<FetchResult> {
+            ++fetches;
+            if (req.url == "https://example.com/master.m3u8")
+                return FetchResult{master, req.url};
+            if (req.url == "https://example.com/v.m3u8")
+                return FetchResult{media, req.url};
+            return std::nullopt;
+        };
+        M3u8Opts opts{std::string("mp4")};
+        opts.hls_split_discontinuity = true;
+        opts.budget = std::make_shared<ManifestBudget>();
+        auto [fmts, subs] = extract_m3u8_formats_and_subtitles(
+            fetch, "https://example.com/master.m3u8", "x", opts);
+        CHECK_EQ(fetches, 2);  // master + the shared variant
+        CHECK_EQ(fmts.size(), 600u);  // 200 variants x 3 indices
+        CHECK_EQ(opts.budget->hops_left,
+                 ManifestBudget::kMaxSubManifestHops - 1);
+        CHECK_EQ(opts.budget->hop_bytes_left,
+                 ManifestBudget::kMaxSubManifestBytes -
+                     (long long)media.size());
+    }
+    {
+        // Distinct variant URLs are bounded by the hop pool:
+        // past it, variants are skipped instead of fetched.
+        std::string media =
+            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\na.ts\n"
+            "#EXT-X-DISCONTINUITY\n#EXTINF:10,\nb.ts\n#EXT-X-ENDLIST\n";
+        std::string master = "#EXTM3U\n";
+        for (int i = 0; i < 300; ++i)
+            master += "#EXT-X-STREAM-INF:BANDWIDTH=100000\nv" +
+                      std::to_string(i) + ".m3u8\n";
+        int fetches = 0;
+        WebpageFetcher fetch =
+            [&](const FetchRequest& req) -> std::optional<FetchResult> {
+            ++fetches;
+            if (req.url == "https://example.com/master.m3u8")
+                return FetchResult{master, req.url};
+            return FetchResult{media, req.url};
+        };
+        M3u8Opts opts{std::string("mp4")};
+        opts.hls_split_discontinuity = true;
+        auto [fmts, subs] = extract_m3u8_formats_and_subtitles(
+            fetch, "https://example.com/master.m3u8", "x", opts);
+        CHECK_EQ(fetches,
+                 1 + (int)ManifestBudget::kMaxSubManifestHops);
+        CHECK_EQ(fmts.size(),
+                 (size_t)ManifestBudget::kMaxSubManifestHops * 2);
+    }
+    {
+        // A media playlist of nothing but discontinuities:
+        // indices materialise only up to the format budget.
+        std::string media = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n";
+        for (int i = 0; i < 200000; ++i)
+            media += "#EXT-X-DISCONTINUITY\n#EXTINF:10,\na.ts\n";
+        std::string master =
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nv.m3u8\n";
+        int fetches = 0;
+        WebpageFetcher fetch =
+            [&](const FetchRequest& req) -> std::optional<FetchResult> {
+            ++fetches;
+            if (req.url == "https://example.com/master.m3u8")
+                return FetchResult{master, req.url};
+            return FetchResult{media, req.url};
+        };
+        M3u8Opts opts{std::string("mp4")};
+        opts.hls_split_discontinuity = true;
+        auto t0 = std::chrono::steady_clock::now();
+        auto [fmts, subs] = extract_m3u8_formats_and_subtitles(
+            fetch, "https://example.com/master.m3u8", "x", opts);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK_EQ(fetches, 2);
+        CHECK_EQ(fmts.size(), (size_t)ManifestBudget::kMaxFormats);
+    }
+    {
+        // Format budget already spent: variant playlists are
+        // not fetched at all.
+        std::string master = "#EXTM3U\n";
+        for (int i = 0; i < 50; ++i)
+            master += "#EXT-X-STREAM-INF:BANDWIDTH=100000\nv" +
+                      std::to_string(i) + ".m3u8\n";
+        int fetches = 0;
+        WebpageFetcher fetch =
+            [&](const FetchRequest& req) -> std::optional<FetchResult> {
+            ++fetches;
+            return FetchResult{master, req.url};
+        };
+        M3u8Opts opts{std::string("mp4")};
+        opts.hls_split_discontinuity = true;
+        opts.budget = std::make_shared<ManifestBudget>();
+        opts.budget->formats_left = 0;
+        auto [fmts, subs] = extract_m3u8_formats_and_subtitles(
+            fetch, "https://example.com/master.m3u8", "x", opts);
+        CHECK_EQ(fetches, 1);  // the master only
+        CHECK(fmts.empty());
+    }
+
     return test_finish("extractor_net");
 }

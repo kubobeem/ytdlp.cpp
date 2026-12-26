@@ -37,6 +37,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
@@ -108,6 +109,22 @@ struct YdlHooks {
 // charged).  Waiting, rather than refusing, keeps parallel
 // formats that fit the limit in total working: they take
 // turns holding the budget, fragment by fragment.
+//
+// A settle charges only the bytes that attempt newly
+// received or produced (cumulative across its internal
+// retries, including restarts that re-transfer bytes a
+// Range-ignoring server made it fetch again), never the
+// whole partial file again: resume bytes an earlier attempt
+// already paid for are remembered per partial-file path
+// (note_charged_resume) and taken back as credit by the
+// retry, which may then keep them under a file-size cap of
+// reservation + credit and settles only its new bytes.
+// Without that, a 600-byte partial against a 1000-byte limit
+// left a 400-byte reservation, the retry judged its 600
+// resume bytes against 400, aborted, and was charged again
+// -- resume could never succeed.  Bytes of a pre-existing
+// partial that no attempt has paid for yet have no credit,
+// so they are charged by the attempt that keeps them.
 struct SharedDownloadBudget {
     std::atomic<long long> committed{0};
 
@@ -218,6 +235,62 @@ struct SharedDownloadBudget {
         return true;
     }
 
+    // Remember that `bytes` of the partial file at `path`
+    // are already counted in committed, so a retry resuming
+    // that file is not charged for them a second time.
+    // Callers note the bytes left on disk when an attempt
+    // settles (capped at what was actually charged for them)
+    // and clear the entry when the file is consumed,
+    // renamed into place, or discarded, so a later unrelated
+    // file at the same path cannot claim the credit.
+    void note_charged_resume(const std::string& path, long long bytes) {
+        if (path.empty() || path == "-") return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (bytes <= 0)
+            charged_resume_.erase(resume_key(path));
+        else
+            charged_resume_[resume_key(path)] = bytes;
+    }
+    void clear_charged_resume(const std::string& path) {
+        note_charged_resume(path, 0);
+    }
+    // Take the credit for resuming `path` with `resume_len`
+    // bytes on disk: the part of those bytes already in
+    // committed.  Taking consumes the entry; the attempt
+    // re-notes whatever it leaves on disk when it settles,
+    // so the same credit cannot be claimed twice.
+    long long take_charged_resume(const std::string& path,
+                                  long long resume_len) {
+        if (path.empty() || path == "-" || resume_len <= 0) return 0;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = charged_resume_.find(resume_key(path));
+        if (it == charged_resume_.end()) return 0;
+        long long credit = std::min(it->second, resume_len);
+        charged_resume_.erase(it);
+        return credit;
+    }
+    // Fold another budget's committed bytes and resume
+    // credits into this one (merging per-ctx budgets into a
+    // shared one); the other budget must not be used after.
+    void absorb(SharedDownloadBudget& other) {
+        std::map<std::string, long long> credits;
+        {
+            std::lock_guard<std::mutex> lock(other.mutex_);
+            credits = other.charged_resume_;
+            other.charged_resume_.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            charge_locked(other.committed_bytes());
+            for (const auto& kv : credits) {
+                long long& slot = charged_resume_[kv.first];
+                slot = std::max(slot, kv.second);
+            }
+        }
+        cv_.notify_all();
+    }
+
+
 private:
     static long long saturating_add(long long a, long long b) {
         if (a > std::numeric_limits<long long>::max() - b)
@@ -229,8 +302,19 @@ private:
         committed.store(saturating_add(committed_bytes(), bytes));
     }
 
+    static std::string resume_key(const std::string& path) {
+        std::error_code ec;
+        std::filesystem::path abs =
+            std::filesystem::absolute(path, ec);
+        if (ec) return path;
+        std::filesystem::path key =
+            std::filesystem::weakly_canonical(abs, ec);
+        return ec ? abs.string() : key.string();
+    }
+
     mutable std::mutex mutex_;
     std::condition_variable cv_;
+    std::map<std::string, long long> charged_resume_;
     long long reserved_ = 0;
     std::thread::id owner_{};
     bool has_owner_ = false;

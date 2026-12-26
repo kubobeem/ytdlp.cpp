@@ -23,7 +23,23 @@
 //    vector and its string allocations;
 //  - fragments: the pre-existing per-fragment charge (expanded
 //    URL length plus per-entry overhead), kept in its own pool
-//    so fragment truncation counts are unchanged.
+//    so fragment truncation counts are unchanged;
+//  - sub-manifest hops: one slot per sub-manifest fetch (an
+//    F4M media entry pointing at another manifest, a SMIL
+//    entry, an HLS variant playlist fetched to count its
+//    discontinuities, ...), plus the fetched byte count
+//    where the caller has the document in hand (the HLS
+//    variant fetch).  The
+//    depth cap alone does not bound the total: a branching
+//    chain of tiny manifests hops ~100k times within depth 8
+//    before the retained-byte pool (charged ~512 bytes a hop)
+//    binds, and each hop is a network fetch;
+//  - template preparation: the source bytes of each DASH
+//    segment template actually prepared (regex passes over
+//    it).  A cache miss used to re-prepare a shared template
+//    per representation with no charge at all once the cache
+//    held its few entries, so preparation work -- not retained
+//    bytes -- was the amplification.
 //
 // One ManifestBudget is meant to be shared by every manifest
 // that contributes to one result: ManifestDeps carries it
@@ -83,13 +99,32 @@ struct ManifestBudget {
     // overflows the stack long before it binds; real nesting is
     // two or three deep.
     static constexpr int kMaxSubManifestDepth = 8;
+    // Total sub-manifest fetches for one result, however they
+    // branch: real nesting is a handful of hops (SMIL -> F4M,
+    // Akamai's f4m+m3u8 pair, one variant playlist per HLS
+    // rendition when splitting at discontinuities), so a few
+    // hundred is far above any real manifest.  The fetched
+    // bytes are pooled too, so a few hundred multi-megabyte
+    // sub-manifests cannot add up to gigabytes of downloads.
+    static constexpr long long kMaxSubManifestHops = 256;
+    static constexpr long long kMaxSubManifestBytes = 64LL << 20;
+    // Total DASH template source bytes prepared.  Real
+    // templates are a few hundred bytes and a manifest carries
+    // a handful of distinct ones; this only binds when
+    // preparation itself is being amplified.
+    static constexpr long long kMaxPrepareBytes = 64LL << 20;
 
     long long formats_left = kMaxFormats;
     long long retained_bytes_left = kMaxRetainedBytes;
     long long fragments_left = kMaxFragments;
     long long fragment_bytes_left = kMaxFragmentBytes;
+    long long hops_left = kMaxSubManifestHops;
+    long long hop_bytes_left = kMaxSubManifestBytes;
+    long long prepare_bytes_left = kMaxPrepareBytes;
     bool warned_formats = false;
     bool warned_fragments = false;
+    bool warned_hops = false;
+    bool warned_prepare = false;
     int sub_manifest_depth = 0;
 
     using WarnFn = std::function<void(const std::string&)>;
@@ -154,8 +189,63 @@ struct ManifestBudget {
                fragment_bytes_left <
                    expanded_url_bytes + kFragmentOverheadCharge;
     }
+    // True when no further format/track can be charged, so
+    // work done only to build one (fetching a variant playlist
+    // to count its discontinuities, expanding indices) can be
+    // skipped instead of done-then-discarded.
+    bool format_budget_spent() const {
+        return formats_left <= 0 ||
+               retained_bytes_left < kFormatOverheadCharge;
+    }
+    // Charge one sub-manifest fetch, before fetching.  False
+    // when the hop pool is exhausted (skip the sub-manifest).
+    bool take_hop(const WarnFn& warn) {
+        if (hops_left > 0 && hop_bytes_left > 0) {
+            --hops_left;
+            return true;
+        }
+        warn_hops(warn);
+        return false;
+    }
+    // Charge the bytes a sub-manifest fetch returned.  The
+    // size is only known after the fetch, so this bounds the
+    // total across hops and tells the caller to discard a
+    // document that alone overruns the pool.
+    bool take_hop_bytes(const WarnFn& warn, long long bytes) {
+        if (bytes < 0) bytes = 0;
+        if (bytes <= hop_bytes_left) {
+            hop_bytes_left -= bytes;
+            return true;
+        }
+        hop_bytes_left = 0;
+        warn_hops(warn);
+        return false;
+    }
+    // Charge preparing one segment template, by its source
+    // size, before the regex passes run over it.
+    bool take_prepare(const WarnFn& warn, long long source_bytes) {
+        if (source_bytes < 0) source_bytes = 0;
+        if (source_bytes <= prepare_bytes_left) {
+            prepare_bytes_left -= source_bytes;
+            return true;
+        }
+        if (!warned_prepare) {
+            warned_prepare = true;
+            if (warn)
+                warn("Manifest declares too many distinct segment "
+                     "templates; truncating the fragment list");
+        }
+        return false;
+    }
 
 private:
+    void warn_hops(const WarnFn& warn) {
+        if (warned_hops) return;
+        warned_hops = true;
+        if (warn)
+            warn("Manifest references too many sub-manifests (or "
+                 "too many sub-manifest bytes); ignoring the rest");
+    }
     void warn_formats(const WarnFn& warn) {
         if (warned_formats) return;
         warned_formats = true;

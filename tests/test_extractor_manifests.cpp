@@ -1247,5 +1247,153 @@ int main() {
         CHECK(fetches >= 2 && fetches <= 10);
     }
 
+
+    // ---- Sub-manifest hop total, template-cache thrash, and
+    // shared-element quadratic scans. ----
+    {
+        // Branching F4M chain: every manifest references 50
+        // sub-manifests.  Depth is capped at 8, but the total
+        // fetch count is bounded by the hop pool, not by the
+        // retained-byte pool (~512 bytes a hop).
+        std::string xml =
+            "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">";
+        for (int i = 0; i < 50; ++i)
+            xml += "<media bitrate=\"800\" url=\"sub" +
+                   std::to_string(i) + ".f4m\"/>";
+        xml += "</manifest>";
+        int fetches = 0;
+        ManifestDeps deps;
+        deps.fetch = [&](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            ++fetches;
+            return FetchResult{xml, req.url};
+        };
+        deps.budget = std::make_shared<ManifestBudget>();
+        auto fmts = extract_f4m_formats(
+            deps.fetch, "https://example.com/root.f4m",
+            std::nullopt, deps);
+        CHECK(fmts.empty());
+        CHECK(fetches <=
+              1 + (int)ManifestBudget::kMaxSubManifestHops);
+        CHECK_EQ(deps.budget->hops_left, 0);
+    }
+    {
+        // Nine distinct 256 KiB media templates (one per
+        // AdaptationSet), 450 representations each: every
+        // template is prepared once.  The ninth used to fall
+        // out of the hard-capped cache and be re-prepared per
+        // representation, before the spent check.  The
+        // prepare pool makes the preparation count observable.
+        auto mpd_with_templates = [](int sets, int reps) {
+            std::string xml =
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+                "mediaPresentationDuration=\"PT60S\" "
+                "type=\"static\"><Period duration=\"PT60S\">";
+            for (int set = 0; set < sets; ++set) {
+                std::string media(256 << 10, char('a' + set));
+                media += "-$Number$.m4s";
+                xml += "<AdaptationSet mimeType=\"video/mp4\" "
+                       "contentType=\"video\">"
+                       "<SegmentTemplate timescale=\"1\" "
+                       "duration=\"6\" media=\"" +
+                       media +
+                       "\" initialization=\"init.m4s\"/>";
+                for (int i = 0; i < reps; ++i)
+                    xml += "<Representation id=\"v" +
+                           std::to_string(set * reps + i) +
+                           "\" bandwidth=\"" +
+                           std::to_string(1000000 +
+                                          (set * reps + i) * 1000) +
+                           "\" codecs=\"avc1.64001f\"/>";
+                xml += "</AdaptationSet>";
+            }
+            xml += "</Period></MPD>";
+            return xml;
+        };
+        ManifestDeps deps;
+        deps.budget = std::make_shared<ManifestBudget>();
+        auto t0 = std::chrono::steady_clock::now();
+        auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+            must_parse(mpd_with_templates(9, 450)), std::nullopt,
+            "", "https://example.com/m.mpd", deps);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK_EQ(fmts.size(), 4050u);
+        // 9 media templates of 256 KiB plus the small init
+        // templates; re-preparing the ninth per representation
+        // would charge ~450 x 256 KiB.
+        CHECK(deps.budget->prepare_bytes_left >=
+              ManifestBudget::kMaxPrepareBytes - (3LL << 20));
+
+        // Fragment budget spent up front: no template is
+        // prepared at all (the spent check runs first), but
+        // formats are still produced, with empty fragment
+        // lists.
+        ManifestDeps deps2;
+        deps2.budget = std::make_shared<ManifestBudget>();
+        deps2.budget->fragment_bytes_left = 0;
+        auto [fmts2, subs2] = parse_mpd_formats_and_subtitles(
+            must_parse(mpd_with_templates(9, 10)), std::nullopt,
+            "", "https://example.com/m.mpd", deps2);
+        CHECK_EQ(fmts2.size(), 90u);
+        CHECK_EQ(deps2.budget->prepare_bytes_left,
+                 ManifestBudget::kMaxPrepareBytes);
+        const Value* frags = fmts2[0].find("fragments");
+        CHECK(frags && frags->is_array() &&
+              frags->as_array().empty());
+    }
+    {
+        // No BaseURL / ContentProtection anywhere: looking
+        // them up on the AdaptationSet per representation
+        // rescanned all 20000 representation children each
+        // time.  Hoisted, this is linear.
+        std::string xml =
+            "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+            "mediaPresentationDuration=\"PT60S\" type=\"static\">"
+            "<Period duration=\"PT60S\">"
+            "<AdaptationSet mimeType=\"video/mp4\" "
+            "contentType=\"video\">"
+            "<SegmentTemplate timescale=\"1\" duration=\"6\" "
+            "media=\"seg-$Number$.m4s\" "
+            "initialization=\"init.m4s\"/>";
+        for (int i = 0; i < 20000; ++i)
+            xml += "<Representation id=\"v" + std::to_string(i) +
+                   "\" bandwidth=\"" +
+                   std::to_string(1000000 + i * 1000) +
+                   "\" codecs=\"avc1.64001f\"/>";
+        xml += "</AdaptationSet></Period></MPD>";
+        ManifestDeps deps;
+        auto t0 = std::chrono::steady_clock::now();
+        auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+            must_parse(xml), std::nullopt, "",
+            "https://example.com/m.mpd", deps);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK_EQ(fmts.size(), (size_t)ManifestBudget::kMaxFormats);
+    }
+    {
+        // Many distinct subtitle languages with a long common
+        // prefix: appending each track used to linearly scan
+        // (and compare) every language key so far.
+        std::string prefix(1024, 'l');
+        std::string xml = "<smil><body>";
+        for (int i = 0; i < 2000; ++i)
+            xml += "<textstream src=\"s" + std::to_string(i) +
+                   ".vtt\" systemLanguage=\"" + prefix +
+                   std::to_string(i) + "\"/>";
+        xml += "</body></smil>";
+        auto t0 = std::chrono::steady_clock::now();
+        Value subs = parse_smil_subtitles(must_parse(xml));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK_EQ(subs.as_object().size(), 2000u);
+    }
+
     return test_finish("test_extractor_manifests");
 }

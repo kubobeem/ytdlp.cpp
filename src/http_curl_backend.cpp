@@ -3,6 +3,7 @@
 // See http_fetcher.hpp for the contract.
 #include "http_fetcher.hpp"
 #include "http_internal.hpp"
+#include "process_runner.hpp"
 #include "utils_networking.hpp"
 
 #include <algorithm>
@@ -470,14 +471,23 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     std::string meta_path = make_temp_file("body");
     if (meta_path.empty()) return std::nullopt;
     auto cleanup_temps = [&] { std::remove(meta_path.c_str()); };
-    int out_pipe[2];
-    int in_pipe[2] = {-1, -1};
-    if (pipe(out_pipe) != 0) { cleanup_temps(); return std::nullopt; }
-    if (p.data && pipe(in_pipe) != 0) {
-        close(out_pipe[0]); close(out_pipe[1]);
+    std::string hdr_path = make_temp_file("hdr");
+    if (hdr_path.empty()) {
         cleanup_temps();
         return std::nullopt;
     }
+    // With a body cap, stream the (decompressed) body through
+    // stdout and count it in the parent: --max-filesize only
+    // bounds the compressed transfer, so a gzip bomb could
+    // expand far past the cap on disk before being measured.
+    // A cap too large to buffer in memory keeps -o and is
+    // enforced by a watchdog polling the temp file's size
+    // (overshoot is bounded by one poll interval of writes,
+    // and the file is discarded on overflow either way).
+    // Uncapped downloads keep -o + -w as before.
+    const bool capped_stream =
+        body_cap >= 0 && body_cap <= (std::int64_t(256) << 20);
+    const bool capped_file = body_cap >= 0 && !capped_stream;
     std::vector<std::string> args = {
         "curl", "-sS",  // no -L: redirects are followed manually (cookies)
         // http/https only, for the request and any redirect curl
@@ -486,32 +496,12 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         "--proto", "=http,https",
         "--proto-redir", "=http,https",
         "--compressed",
-        // With a body cap, stream the (decompressed) body through
-        // stdout and count it in the parent: --max-filesize only
-        // bounds the compressed transfer, so a gzip bomb could
-        // expand far past the cap on disk before being measured.
-        // Uncapped downloads keep -o + -w as before.
-        "-o", meta_path,
-        "-w", "%{http_code}\n%{url_effective}\n",
-        "-D", "-",  // headers to stdout before the -w trailer? No:
+        "-D", hdr_path,  // headers to a temp file, not stdout
     };
-    // -D - would mix headers into stdout; use a header temp file.
-    std::string hdr_path = make_temp_file("hdr");
-    if (hdr_path.empty()) {
-        close(out_pipe[0]); close(out_pipe[1]);
-        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
-        cleanup_temps();
-        return std::nullopt;
-    }
-    args.back() = hdr_path;
-    const bool capped_stream = body_cap >= 0;
-    if (capped_stream) {
-        std::vector<std::string> filtered;
-        for (size_t i = 0; i < args.size();) {
-            if (args[i] == "-o" || args[i] == "-w") { i += 2; continue; }
-            filtered.push_back(args[i++]);
-        }
-        args = std::move(filtered);
+    if (!capped_stream) {
+        args.insert(args.end(),
+                    {"-o", meta_path, "-w",
+                     "%{http_code}\n%{url_effective}\n"});
     }
     // Same explicit CA bundle as the libcurl path: a curl found
     // next to the exe (or an MSYS2 curl) may default to a bundle
@@ -524,6 +514,11 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     if (opts.timeout_sec > 0) {
         args.push_back("--max-time");
         args.push_back(std::to_string(opts.timeout_sec));
+    } else {
+        // Long download: abort when stalled, not on a fixed
+        // cap (mirrors the libcurl path's low-speed abort).
+        args.insert(args.end(),
+                    {"--speed-limit", "1024", "--speed-time", "30"});
     }
     if (opts.connect_timeout_sec > 0) {
         args.push_back("--connect-timeout");
@@ -540,65 +535,65 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     args.push_back("--");
     args.push_back(p.url);
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(out_pipe[0]); close(out_pipe[1]);
-        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
-        std::remove(hdr_path.c_str());
-        cleanup_temps();
-        return std::nullopt;
+    // The shared runner, not a bare fork: stdin is the POST
+    // body or /dev/null (never the terminal), stdout/stderr
+    // captures are capped, the child runs in its own session
+    // with tree kill on Ctrl-C / timeout / watchdog, and no
+    // parent fd leaks into curl.  The old fork path inherited
+    // stdin and stderr, leaked fds, wrote stdin before
+    // reading stdout (deadlock once both pipes filled), and
+    // killed only the direct child on overflow.
+    ProcessOptions popts;
+    if (p.data) popts.stdin_data = *p.data;
+    popts.capture_stderr = !show_progress;  // progress bar is stderr
+    popts.max_stderr_bytes = 1u << 20;
+    if (capped_stream) {
+        popts.max_output_bytes = static_cast<size_t>(body_cap);
+        popts.kill_on_output_limit = true;
+    } else {
+        popts.max_output_bytes = 1u << 20;  // -w trailer only
     }
-    if (pid == 0) {
-        dup2(out_pipe[1], STDOUT_FILENO);
-        close(out_pipe[0]); close(out_pipe[1]);
-        if (p.data) {
-            dup2(in_pipe[0], STDIN_FILENO);
-            close(in_pipe[0]); close(in_pipe[1]);
-        }
-        std::vector<char*> argv;
-        for (auto& a : args) argv.push_back(a.data());
-        argv.push_back(nullptr);
-        execvp("curl", argv.data());
-        _exit(127);
+    if (opts.timeout_sec > 0) {
+        // curl's own --max-time fires first; the runner is the
+        // backstop for a curl that ignores it.
+        popts.timeout =
+            std::chrono::seconds(opts.timeout_sec) +
+            std::chrono::seconds(60);
     }
-    close(out_pipe[1]);
-    if (p.data) {
-        close(in_pipe[0]);
-        const char* d = p.data->data();
-        size_t left = p.data->size();
-        while (left > 0) {
-            ssize_t w = write(in_pipe[1], d, left);
-            if (w <= 0) break;
-            d += w; left -= static_cast<size_t>(w);
-        }
-        close(in_pipe[1]);
+    if (capped_file) {
+        popts.watchdog = [&] {
+            std::error_code ec;
+            auto size = std::filesystem::file_size(meta_path, ec);
+            return !ec && size > static_cast<std::uintmax_t>(body_cap);
+        };
     }
+    ProcessResult proc = run_process(args, popts);
+    const int exit_code = proc.returncode;
     std::string meta;
     bool capped_overflow = false;
     if (capped_stream) {
-        std::FILE* out = std::fopen(meta_path.c_str(), "wb");
-        std::int64_t total = 0;
-        char buf[16384];
-        ssize_t n;
-        while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) {
-            total += n;
-            if (total > body_cap) {
-                capped_overflow = true;
-                ::kill(pid, SIGKILL);
-                break;
+        capped_overflow = proc.output_limit_exceeded;
+        if (!capped_overflow) {
+            // Commit the captured body to the temp file the
+            // rest of this function (and its discard/commit
+            // rules) works with.
+            std::FILE* out = std::fopen(meta_path.c_str(), "wb");
+            if (!out ||
+                (proc.stdout_text.size() > 0 &&
+                 std::fwrite(proc.stdout_text.data(), 1,
+                             proc.stdout_text.size(), out) !=
+                     proc.stdout_text.size())) {
+                if (out) std::fclose(out);
+                std::remove(hdr_path.c_str());
+                cleanup_temps();
+                return std::nullopt;
             }
-            if (out) std::fwrite(buf, 1, static_cast<size_t>(n), out);
+            std::fclose(out);
         }
-        if (out) std::fclose(out);
     } else {
-        char buf[4096];
-        ssize_t n;
-        while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0)
-            meta.append(buf, static_cast<size_t>(n));
+        meta = proc.stdout_text;
+        capped_overflow = proc.watchdog_killed;
     }
-    close(out_pipe[0]);
-    int wstatus = 0;
-    waitpid(pid, &wstatus, 0);
 
     auto read_file = [](const std::string& path) {
         std::string out;
@@ -632,7 +627,7 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         resp.final_url = trim(meta.substr(nl + 1));
     }
     if (resp.final_url.empty()) resp.final_url = p.url;
-    if (capped_stream && resp.status == 0) {
+    if (body_cap >= 0 && resp.status == 0) {
         // No -w trailer in streaming mode: status from the
         // header dump's first line ("HTTP/1.1 200 ...").
         size_t sp = headers.find(' ');
@@ -644,14 +639,13 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         cleanup_temps();
         return resp;
     }
-    if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+    if (exit_code != 0) {
         cleanup_temps();  // partial body discarded, target intact
         // Exit 63 is --max-filesize: report it as body overflow
         // (like the libcurl sink) so a redirect hop can still be
         // followed and a capped webpage fails as overflow, not as
         // a network error worth retrying.
-        if (body_cap >= 0 && WIFEXITED(wstatus) &&
-            WEXITSTATUS(wstatus) == 63 && resp.status != 0) {
+        if (body_cap >= 0 && exit_code == 63 && resp.status != 0) {
             resp.body_overflow = true;
             return resp;
         }

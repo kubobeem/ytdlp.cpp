@@ -622,14 +622,20 @@ bool ffmpeg_output_within(const std::string& out_path,
 // An image-sequence pattern in an input name ("frame%03d.jpg")
 // makes ffmpeg's image2 demuxer read the sibling sequence.
 bool has_image_sequence_pattern(const std::string& path) {
-    std::string base = std::filesystem::path(path).filename().string();
-    for (size_t k = 0; k < base.size(); ++k) {
-        if (base[k] != '%') continue;
+    // Any component, not just the basename: the image2
+    // demuxer expands a pattern in a directory component
+    // ("frame%03d/in.mp4") too.  "%%" is a literal percent.
+    for (size_t k = 0; k < path.size(); ++k) {
+        if (path[k] != '%') continue;
+        if (k + 1 < path.size() && path[k + 1] == '%') {
+            ++k;
+            continue;
+        }
         size_t j = k + 1;
-        while (j < base.size() &&
-               std::isdigit(static_cast<unsigned char>(base[j])))
+        while (j < path.size() &&
+               std::isdigit(static_cast<unsigned char>(path[j])))
             ++j;
-        if (j < base.size() && base[j] == 'd') return true;
+        if (j < path.size() && path[j] == 'd') return true;
     }
     return false;
 }

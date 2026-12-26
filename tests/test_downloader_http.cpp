@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -576,6 +577,113 @@ int main() {
         CHECK(reserved && *reserved <= 20);  // credit capped
         budget.settle_reservation(*reserved, 0);
         CHECK_EQ(budget.reserved_bytes(), 0);
+    }
+
+    // Resume retry under a shared budget: limit 1000, first
+    // attempt is cut at 600 of 700 bytes, the retry resumes
+    // the remaining 100.  The 600 already charged must not
+    // be judged against the 400-byte remainder or charged
+    // again: the retry succeeds, keeps the partial file's
+    // bytes, and committed ends at exactly 700.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        std::string body(700, 'x');
+        int calls = 0;
+        auto transport = [&](const Request& req) {
+            ++calls;
+            auto range = parse_http_range(
+                req.headers().get("Range").value_or(""));
+            long long start = std::get<0>(range).value_or(0);
+            if (start == 0) {
+                // Cut at 600: Content-Length promises 700.
+                return std::make_shared<Response>(
+                    bytes_of(body.substr(0, 600)), req.url(),
+                    std::vector<std::pair<std::string, std::string>>{
+                        {"Content-length", "700"}},
+                    200, std::string("OK"));
+            }
+            return std::make_shared<Response>(
+                bytes_of(body.substr((size_t)start)), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length",
+                     std::to_string(body.size() - (size_t)start)},
+                    {"Content-Range",
+                     "bytes " + std::to_string(start) + "-699/700"}},
+                200, std::string("OK"));
+        };
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            HookCapture hc;
+            HttpFD fd(hc.hooks,
+                      Value::object({{"max_filesize", Value(1000)},
+                                     {"retries", Value(0)}}),
+                      transport);
+            fd.set_download_budget(budget);
+            auto ret = fd.download(
+                fn, Value::object(
+                        {{"url", Value("http://example.com/f.bin")}}));
+            CHECK(ret.first == (attempt == 1));
+            if (attempt == 0) {
+                CHECK_EQ(budget->committed.load(), 600);
+                CHECK_EQ(read_file(fn + ".part").size(), 600u);
+            }
+        }
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 700);
+        CHECK_EQ(read_file(fn), body);
+    }
+
+    // Internal retries charge cumulative received bytes:
+    // limit 10000, retries=inf, the server ignores Range and
+    // re-sends 9999 bytes (of a promised 10000) on every
+    // attempt.  Peak-only accounting settled 9999 however
+    // many attempts ran; cumulative accounting aborts on
+    // the second attempt and charges both transfers.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        int calls = 0;
+        auto transport = [&](const Request& req) {
+            ++calls;
+            return std::make_shared<Response>(
+                bytes_of(std::string(9999, 'y')), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length", "10000"}},
+                200, std::string("OK"));
+        };
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        HookCapture hc;
+        HttpFD fd(hc.hooks,
+                  Value::object(
+                      {{"max_filesize", Value(10000)},
+                       {"retries",
+                        Value(std::numeric_limits<double>::infinity())},
+                       {"buffersize", Value(9999)},
+                       {"noresizebuffer", Value(true)}}),
+                  transport);
+        fd.set_download_budget(budget);
+        CHECK(!fd.download(fn, Value::object({{"url", Value(
+                                                  "http://example.com/f.bin")}}))
+                   .first);
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(fd.received_bytes(), 19998);
+        CHECK_EQ(budget->committed.load(), 19998);
+        // The partial file is kept (its bytes are charged);
+        // a retry under the spent budget is refused before
+        // any further transfer and still keeps it.
+        CHECK_EQ(read_file(fn + ".part").size(), 9999u);
+        HookCapture hc2;
+        HttpFD fd2(hc2.hooks,
+                   Value::object({{"max_filesize", Value(10000)},
+                                  {"retries", Value(0)}}),
+                   transport);
+        fd2.set_download_budget(budget);
+        CHECK(!fd2.download(fn, Value::object({{"url", Value(
+                                                   "http://example.com/f.bin")}}))
+                   .first);
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(read_file(fn + ".part").size(), 9999u);
     }
 
     return test_finish("downloader_http");

@@ -6,6 +6,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -125,7 +126,13 @@ bool unsafe_existing_output(const std::string& path) {
 }
 
 // Random sibling temp name preserving the extension (ffmpeg picks
-// the muxer from it): "out.mp4" -> "out.tmp-<rand>.mp4".
+// the muxer from it): "out.mp4" -> "out.tmp-<rand>.mp4".  Only
+// the basename is altered: stripping '%' from the whole stem
+// rewrote a directory component ("shots%03d/out.mp4" claimed
+// its temp in a different directory) and left a pattern
+// extension ("img.%03d") in place, so the temp itself stayed
+// an image2 pattern.  On POSIX a backslash is a filename
+// character, not a separator.
 std::string random_temp_sibling(const std::string& path) {
     static std::atomic<unsigned long long> counter{0};
     std::random_device rd;
@@ -133,21 +140,44 @@ std::string random_temp_sibling(const std::string& path) {
     std::snprintf(buf, sizeof buf, ".tmp-%016llx%llu",
                   (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   counter.fetch_add(1, std::memory_order_relaxed));
+#if defined(_WIN32)
     size_t slash = path.find_last_of("/\\");
-    size_t dot = path.rfind('.');
-    std::string stem = (dot != std::string::npos && dot > 0 &&
-                        (slash == std::string::npos || dot > slash + 1))
-                           ? path.substr(0, dot)
-                           : path;
-    std::string ext = stem.size() < path.size() ? path.substr(stem.size()) : "";
-    // Strip '%' from the temp stem: "img%03d.tmp-<rand>.jpg" is
-    // still an image2 pattern, so ffmpeg would write img001...
-    // siblings, leave the claimed temp empty, and the generated
-    // files would remain after the failure.
-    std::string clean;
+#else
+    size_t slash = path.find_last_of('/');
+#endif
+    std::string dir = slash == std::string::npos
+                          ? ""
+                          : path.substr(0, slash + 1);
+    std::string base = slash == std::string::npos
+                           ? path
+                           : path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    std::string stem = dot == std::string::npos || dot == 0
+                           ? base
+                           : base.substr(0, dot);
+    std::string ext = dot == std::string::npos || dot == 0
+                          ? ""
+                          : base.substr(dot);
+    // A '%' in the basename would make the claimed temp an
+    // image2 pattern: ffmpeg writes the expanded sequence
+    // next to it and the claimed file stays empty.
+    std::string clean, clean_ext;
     for (char c : stem)
         if (c != '%') clean += c;
-    return clean + buf + ext;
+    for (char c : ext)
+        if (c != '%') clean_ext += c;
+    // Keep the basename inside NAME_MAX (see pp_ffmpeg).
+    if (clean_ext.size() > 32) clean_ext.clear();
+    size_t suffix_len = std::strlen(buf) + clean_ext.size();
+    if (clean.size() + suffix_len > 240) {
+        size_t cut = 240 - suffix_len;
+        while (cut > 0 &&
+               (static_cast<unsigned char>(clean[cut]) & 0xC0) == 0x80)
+            --cut;
+        clean.resize(cut);
+    }
+    if (clean.empty()) clean = "temp";
+    return dir + clean + buf + clean_ext;
 }
 
 // A claimed temp output: created empty with O_EXCL under a random
@@ -494,16 +524,44 @@ struct PrivateTempDir {
                           (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                           counter.fetch_add(1, std::memory_order_relaxed));
             std::filesystem::path cand = base / name;
+#if defined(__unix__) || defined(__APPLE__)
+            // mkdir with 0700 directly: create-then-chmod
+            // leaves a window where the directory is
+            // world-traversable under a permissive umask and
+            // another user can plant files in ffmpeg's cwd.
+            // EEXIST (pre-planted name) retries with a fresh
+            // random name, never uses the planted directory.
+            if (::mkdir(cand.c_str(), 0700) == 0) {
+                struct stat st {};
+                if (::lstat(cand.c_str(), &st) == 0 &&
+                    S_ISDIR(st.st_mode) &&
+                    st.st_uid == ::getuid() &&
+                    (st.st_mode & 0777) == 0700) {
+                    path = cand.string();
+                    return;
+                }
+                std::error_code rec;
+                std::filesystem::remove_all(cand, rec);
+                return;  // created but not private: fail closed
+            }
+            if (errno != EEXIST) return;
+#else
             // create_directory fails when the name is taken, so
             // a pre-planted directory (or symlink) is never used.
             if (std::filesystem::create_directory(cand, ec) && !ec) {
                 std::filesystem::permissions(
                     cand, std::filesystem::perms::owner_all,
                     std::filesystem::perm_options::replace, ec);
+                if (ec) {
+                    std::error_code rec;
+                    std::filesystem::remove_all(cand, rec);
+                    return;  // not private: fail closed
+                }
                 path = cand.string();
                 return;
             }
             ec.clear();
+#endif
         }
     }
     ~PrivateTempDir() {
@@ -568,23 +626,28 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
     // demuxers, which do not expand sequences.)
     std::string in_ext = ext_of(in_path);
     static const std::set<std::string> kImageExts = {
-        "jpg", "jpeg", "png", "webp", "bmp"};
+        "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff",
+        "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga"};
     if (kImageExts.count(in_ext)) {
         args.insert(args.end(), {"-f", "image2", "-pattern_type", "none"});
     } else if (in_ext != "gif" && in_ext != "avif") {
-        // A pattern-named non-image input ("frame%03d.mp4")
-        // would be probed as an image sequence; refuse it.
-        // GIF/AVIF demuxers do not expand sequences.
-        size_t slash = in_path.find_last_of("/\\");
-        std::string base = in_path.substr(
-            slash == std::string::npos ? 0 : slash + 1);
-        for (size_t k = 0; k < base.size(); ++k) {
-            if (base[k] != '%') continue;
+        // A pattern anywhere in the input path ("frame%03d.mp4",
+        // or a "frame%03d/" directory -- the demuxer expands
+        // any component) would be probed as an image sequence
+        // for image formats not forced above (heic/jxl/...);
+        // refuse it.  GIF/AVIF demuxers do not expand
+        // sequences.  "%%" is a literal percent.
+        for (size_t k = 0; k < in_path.size(); ++k) {
+            if (in_path[k] != '%') continue;
+            if (k + 1 < in_path.size() && in_path[k + 1] == '%') {
+                ++k;
+                continue;
+            }
             size_t j = k + 1;
-            while (j < base.size() &&
-                   std::isdigit(static_cast<unsigned char>(base[j])))
+            while (j < in_path.size() &&
+                   std::isdigit(static_cast<unsigned char>(in_path[j])))
                 ++j;
-            if (j < base.size() && base[j] == 'd') return false;
+            if (j < in_path.size() && in_path[j] == 'd') return false;
         }
     }
     args.insert(args.end(), {"-i", ffmpeg_local_path(in_path)});
@@ -594,7 +657,9 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
     // (pattern names spawn siblings; multi-frame inputs write
     // frame after frame into the claimed temp).
     static const std::set<std::string> kImageOutExts = {
-        "jpg", "jpeg", "png", "webp", "bmp", "avif", "tiff", "tif"};
+        "jpg", "jpeg", "png", "webp", "bmp", "avif", "tiff", "tif",
+        "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga", "heic",
+        "heif", "jxl"};
     if (kImageOutExts.count(ext_of(out_path)))
         args.insert(args.end(), {"-update", "1"});
     // Negative cap = budget already spent: clamp to 0 (-fs 1)

@@ -564,53 +564,189 @@ namespace {
 
 // Shapes that must not reach the std::regex fallback even
 // when both budgeted engines reject the pattern for some
-// other reason (an unknown escape, say): a counted repeat
-// with a large bound ((ab){50000} recurses per consumed
-// character in std::regex and abandons a timed worker,
-// poisoning the fallback pool) and a capture count past
-// what the budgeted engines' program cap allows (the
-// fallback match would materialise that many captures).
-// Counted repeats the engines can run -- single-character
-// runs and counter repeats -- never get here.
+// other reason (an unknown escape, say). The check is on
+// the aggregate expanded size -- what std::regex would
+// materialise as NFA states -- not on any single bound:
+// nested counted repeats with small bounds (((?:ab){2}){2}
+// ... 15 deep, 139 characters) expand past libstdc++'s
+// state limit and its compile threw std::regex_error out
+// of the PyRegex constructor, and many medium repeats sum
+// past it the same way. A single large bound is also
+// refused ((ab){50000} recurses per consumed character in
+// std::regex and abandons a timed worker, poisoning the
+// fallback pool), as is a capture count past what the
+// budgeted engines' program cap allows (the fallback match
+// would materialise that many captures). Counted repeats
+// the engines can run -- single-character runs and counter
+// repeats -- never get here.
 bool fallback_shape_unsafe(const std::string& pat) {
-    bool in_class = false;
+    // Saturating expanded-size estimate, capped just past
+    // the budgeted engines' program cap.
+    constexpr size_t kCap = 20001;
+    auto sat_add = [](size_t a, size_t b) {
+        size_t total = a + b;
+        return total > kCap ? kCap : total;
+    };
+    auto sat_mul = [](size_t a, size_t b) {
+        if (a != 0 && b > kCap / a) return kCap;
+        return a * b;
+    };
+    struct Frame {
+        size_t total = 0;      // completed alternation branches
+        size_t branch = 0;     // current branch
+        size_t last_atom = 0;  // last atom in the branch
+        size_t overhead = 0;   // group save/atomic instructions
+    };
+    std::vector<Frame> stack(1);
     size_t groups = 0;
-    for (size_t i = 0; i < pat.size(); ++i) {
+    auto add_atom = [&](size_t size) {
+        Frame& f = stack.back();
+        f.branch = sat_add(f.branch, size);
+        f.last_atom = size;
+    };
+    for (size_t i = 0; i < pat.size();) {
         char c = pat[i];
-        if (c == '\\') { ++i; continue; }
-        if (in_class) {
-            if (c == ']') in_class = false;
+        if (c == '\\') {
+            // One atom, whatever the escape (unknown escapes
+            // are why the pattern is on the fallback at all).
+            i += 2;
+            if (i - 1 < pat.size() && pat[i - 1] == 'x') i += 2;
+            if (i - 1 < pat.size() && pat[i - 1] == 'u') i += 4;
+            if (i > pat.size()) i = pat.size();
+            add_atom(1);
             continue;
         }
-        if (c == '[') { in_class = true; continue; }
-        if (c == '(') {
-            if (!(i + 1 < pat.size() && pat[i + 1] == '?'))
-                ++groups;
-            continue;
-        }
-        if (c != '{') continue;
-        // {n} / {n,} / {n,m} with a large bound?
-        size_t j = i + 1;
-        long bound = 0;
-        bool any = false, large = false;
-        while (j < pat.size() &&
-               ((pat[j] >= '0' && pat[j] <= '9') || pat[j] == ',')) {
-            if (pat[j] == ',') {
-                bound = 0;
-            } else {
-                if (bound <= 4096)
-                    bound = bound * 10 + (pat[j] - '0');
-                if (bound > 4096) large = true;
-                any = true;
+        if (c == '[') {
+            ++i;
+            if (i < pat.size() && pat[i] == '^') ++i;
+            if (i < pat.size() && pat[i] == ']') ++i;
+            while (i < pat.size() && pat[i] != ']') {
+                if (pat[i] == '\\') ++i;
+                ++i;
             }
-            ++j;
+            if (i < pat.size()) ++i;  // ']'
+            add_atom(1);
+            continue;
         }
-        if (any && j < pat.size() && pat[j] == '}' && large)
-            return true;
+        if (c == '(') {
+            size_t overhead = 2;  // capture saves
+            size_t advance = 1;
+            if (i + 1 < pat.size() && pat[i + 1] == '?') {
+                overhead = 0;
+                advance = 2;
+                if (i + 2 < pat.size() &&
+                    (pat[i + 2] == ':' || pat[i + 2] == '>' ||
+                     pat[i + 2] == '=' || pat[i + 2] == '!')) {
+                    if (pat[i + 2] == '>') overhead = 2;  // atomic
+                    advance = 3;
+                } else {
+                    // (?flags) / (?flags:...) / (?<name>...):
+                    // scan to the ':' or ')' that ends it.
+                    size_t j = i + 2;
+                    while (j < pat.size() && pat[j] != ':' &&
+                           pat[j] != ')')
+                        ++j;
+                    if (j < pat.size() && pat[j] == ')') {
+                        i = j + 1;  // zero-width, not an atom
+                        continue;
+                    }
+                    advance = j - i + 1;
+                }
+            } else {
+                ++groups;
+            }
+            Frame frame;
+            frame.overhead = overhead;
+            stack.push_back(frame);
+            i += advance;
+            continue;
+        }
+        if (c == ')') {
+            ++i;
+            if (stack.size() == 1) {
+                add_atom(1);  // stray ')': std::regex will say so
+                continue;
+            }
+            Frame done = stack.back();
+            stack.pop_back();
+            add_atom(sat_add(sat_add(done.total, done.branch),
+                             done.overhead));
+            continue;
+        }
+        if (c == '|') {
+            Frame& f = stack.back();
+            f.total = sat_add(f.total, sat_add(f.branch, 1));
+            f.branch = 0;
+            f.last_atom = 0;
+            ++i;
+            continue;
+        }
+        if (c == '*' || c == '+' || c == '?') {
+            Frame& f = stack.back();
+            f.branch = sat_add(f.branch, 1);  // split
+            f.last_atom = sat_add(f.last_atom, 1);
+            ++i;
+            // Lazy/possessive suffix.
+            if (i < pat.size() && (pat[i] == '?' || pat[i] == '+'))
+                ++i;
+            continue;
+        }
+        if (c == '{') {
+            // {n} / {n,} / {n,m}: expansion multiplies the
+            // previous atom by the copy count. A '{' that is
+            // not a counted repetition is a literal atom.
+            size_t j = i + 1;
+            auto digits = [&](size_t& v) {
+                bool any = false;
+                v = 0;
+                while (j < pat.size() && pat[j] >= '0' &&
+                       pat[j] <= '9') {
+                    if (v <= kCap)
+                        v = v * 10 + static_cast<size_t>(pat[j] - '0');
+                    ++j;
+                    any = true;
+                }
+                return any;
+            };
+            size_t lo = 0, hi = 0;
+            bool comma = false, counted = digits(lo);
+            if (counted && j < pat.size() && pat[j] == ',') {
+                comma = true;
+                ++j;
+                if (j < pat.size() && pat[j] != '}')
+                    counted = digits(hi);
+            } else {
+                hi = lo;
+            }
+            if (!counted || j >= pat.size() || pat[j] != '}') {
+                add_atom(1);
+                ++i;
+                continue;
+            }
+            if (lo > 4096 || hi > 4096) return true;
+            // Copies std::regex expands: {n,m} -> m, {n,} ->
+            // n copies plus a star, {n} -> n.
+            size_t copies = comma && hi == 0
+                                ? (lo == 0 ? 1 : lo)
+                                : hi;
+            Frame& f = stack.back();
+            size_t expanded = sat_add(
+                sat_mul(copies, f.last_atom), 1);
+            f.branch = sat_add(f.branch - f.last_atom, expanded);
+            f.last_atom = expanded;
+            i = j + 1;
+            if (i < pat.size() && (pat[i] == '?' || pat[i] == '+'))
+                ++i;  // lazy/possessive suffix
+            continue;
+        }
+        add_atom(1);
+        ++i;
     }
-    return groups > 10000;
+    size_t expanded = 0;
+    for (const Frame& f : stack)
+        expanded = sat_add(expanded, sat_add(f.total, f.branch));
+    return expanded > 20000 || groups > 10000;
 }
-
 }  // namespace
 
 PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
@@ -627,11 +763,15 @@ PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
     // hangs on nested quantifiers. Patterns outside the linear
     // subset (backreferences, repeats of nullable bodies) run on
     // the step-budgeted backtracking VM; only patterns both
-    // engines reject reach std::regex, which also surfaces genuine
-    // syntax errors as std::regex_error like before. Compiling a
-    // deeply nested fallback pattern recurses in std::regex too,
-    // so size the stack by the pattern length the same way as
-    // matching.
+    // engines reject reach std::regex. Compiling a deeply
+    // nested fallback pattern recurses in std::regex too, so
+    // size the stack by the pattern length the same way as
+    // matching. Every compile failure leaves as
+    // std::invalid_argument (the documented contract): a raw
+    // std::regex_error -- syntax error, or the NFA state limit
+    // on an expanded counted repeat the shape check missed --
+    // must not leak to callers that only expect the typed
+    // error.
     linear_ = LinearRegex::compile(translated_, icase_);
     if (!linear_)
         backtrack_ = LinearRegex::compile_backtracking(translated_, icase_);
@@ -641,12 +781,17 @@ PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
         if (fallback_shape_unsafe(translated_))
             throw std::invalid_argument(
                 "regex pattern too large for the fallback engine");
-        run_with_regex_stack(translated_.size(), [this] {
-            re_ = std::regex(translated_,
-                             std::regex::ECMAScript |
-                                 (icase_ ? std::regex::icase
-                                         : std::regex::flag_type(0)));
-        });
+        try {
+            run_with_regex_stack(translated_.size(), [this] {
+                re_ = std::regex(translated_,
+                                 std::regex::ECMAScript |
+                                     (icase_ ? std::regex::icase
+                                             : std::regex::flag_type(0)));
+            });
+        } catch (const std::regex_error& e) {
+            throw std::invalid_argument(
+                std::string("invalid regex pattern: ") + e.what());
+        }
     }
 }
 
@@ -1033,7 +1178,8 @@ PyRegex::SearchBudget PyRegex::make_budget(
 
 bool PyRegex::search_match_from(const std::string& text, size_t start,
                                 RegexMatch& m,
-                                SearchBudget* budget) const {
+                                SearchBudget* budget,
+                                bool forbid_empty_at_start) const {
     // The shared deadline bounds every engine's loop, including
     // the linear one (whose per-search cost is linear but which
     // a match-at-a-time loop can still multiply).
@@ -1044,12 +1190,14 @@ bool PyRegex::search_match_from(const std::string& text, size_t start,
         return linear_->search(
             text, start, m, budget ? &budget->steps : nullptr,
             budget && budget->has_deadline ? &budget->deadline
-                                           : nullptr);
+                                           : nullptr,
+            forbid_empty_at_start);
     if (backtrack_)
         return backtrack_->search(
             text, start, m, budget ? &budget->steps : nullptr,
             budget && budget->has_deadline ? &budget->deadline
-                                           : nullptr);
+                                           : nullptr,
+            forbid_empty_at_start);
     if (start > text.size()) return false;
     // A match that ends exactly at the window edge while more
     // text follows may be a false match: $ and \b see the window
@@ -1165,72 +1313,189 @@ std::pair<std::string, int> PyRegex::subn_inner(const std::string& replacement,
                                                 const std::string& text) const {
     // Manual expansion: std::regex_replace's format language does not
     // cover Python's \g<name> / \N backrefs, so expand them ourselves.
+    // The replacement template is parsed and validated once, up
+    // front, like Python (an invalid group reference is an error
+    // even when nothing matches): \g<name> and \g<number>, \1..\99
+    // (two digits when present, so \12 is group 12, not group 1
+    // plus a literal '2'), octal escapes (\0, \101), the letter
+    // escapes \n \r \t \f \v \a \\, and a backslash before
+    // punctuation kept literally. Unknown letter escapes, unknown
+    // group names/numbers and a trailing backslash throw
+    // std::invalid_argument; a group that did not participate
+    // expands to nothing.
+    size_t group_count = linear_ ? linear_->group_count()
+                         : backtrack_ ? backtrack_->group_count()
+                                      : re_->mark_count();
+    struct Piece {
+        long group;          // >= 0: capture index; -1: literal
+        std::string literal;
+    };
+    std::vector<Piece> tmpl;
+    auto add_literal = [&](std::string_view s) {
+        if (s.empty()) return;
+        if (!tmpl.empty() && tmpl.back().group < 0)
+            tmpl.back().literal += s;
+        else
+            tmpl.push_back({-1, std::string(s)});
+    };
+    auto add_group = [&](size_t idx) {
+        if (idx > group_count)
+            throw std::invalid_argument("invalid group reference " +
+                                        std::to_string(idx) +
+                                        " in replacement");
+        tmpl.push_back({static_cast<long>(idx), {}});
+    };
+    for (size_t i = 0; i < replacement.size();) {
+        if (replacement[i] != '\\') {
+            size_t j = replacement.find('\\', i);
+            if (j == std::string::npos) j = replacement.size();
+            add_literal(std::string_view(replacement).substr(i, j - i));
+            i = j;
+            continue;
+        }
+        if (i + 1 >= replacement.size())
+            throw std::invalid_argument(
+                "bad escape (end of replacement)");
+        char esc = replacement[i + 1];
+        if (esc == 'g') {
+            if (i + 2 >= replacement.size() || replacement[i + 2] != '<')
+                throw std::invalid_argument(
+                    "bad escape \\g in replacement");
+            size_t close = replacement.find('>', i + 3);
+            if (close == std::string::npos)
+                throw std::invalid_argument(
+                    "missing >, unterminated name in replacement");
+            std::string name =
+                replacement.substr(i + 3, close - (i + 3));
+            if (name.empty())
+                throw std::invalid_argument(
+                    "missing group name in replacement");
+            bool numeric = std::all_of(
+                name.begin(), name.end(),
+                [](unsigned char c) { return c >= '0' && c <= '9'; });
+            if (numeric) {
+                size_t idx = 0;
+                for (char c : name) {
+                    idx = idx * 10 + static_cast<size_t>(c - '0');
+                    if (idx > group_count) break;
+                }
+                add_group(idx);
+            } else {
+                auto it = name_index_.find(name);
+                if (it == name_index_.end())
+                    throw std::invalid_argument("unknown group name '" +
+                                                name +
+                                                "' in replacement");
+                add_group(it->second);
+            }
+            i = close + 1;
+            continue;
+        }
+        if (esc >= '0' && esc <= '9') {
+            // Octal when the first digit is 0 or three octal
+            // digits follow (\101 is 'A'); otherwise a group
+            // reference of one or two digits.
+            bool three_octal =
+                i + 3 < replacement.size() &&
+                replacement[i + 1] >= '0' && replacement[i + 1] <= '7' &&
+                replacement[i + 2] >= '0' && replacement[i + 2] <= '7' &&
+                replacement[i + 3] >= '0' && replacement[i + 3] <= '7';
+            if (esc == '0' || three_octal) {
+                size_t value = 0;
+                size_t digits = 0;
+                while (digits < 3 && i + 1 + digits < replacement.size() &&
+                       replacement[i + 1 + digits] >= '0' &&
+                       replacement[i + 1 + digits] <= '7') {
+                    value = value * 8 +
+                            static_cast<size_t>(
+                                replacement[i + 1 + digits] - '0');
+                    ++digits;
+                }
+                if (value > 0xFF)
+                    throw std::invalid_argument(
+                        "octal escape value outside of range "
+                        "0-0o377 in replacement");
+                char byte = static_cast<char>(value);
+                add_literal(std::string_view(&byte, 1));
+                i += 1 + digits;
+                continue;
+            }
+            size_t idx = static_cast<size_t>(esc - '0');
+            size_t advance = 2;
+            if (i + 2 < replacement.size() &&
+                replacement[i + 2] >= '0' &&
+                replacement[i + 2] <= '9') {
+                idx = idx * 10 +
+                      static_cast<size_t>(replacement[i + 2] - '0');
+                advance = 3;
+            }
+            add_group(idx);
+            i += advance;
+            continue;
+        }
+        const char* decoded = nullptr;
+        switch (esc) {
+            case 'n': decoded = "\n"; break;
+            case 'r': decoded = "\r"; break;
+            case 't': decoded = "\t"; break;
+            case 'f': decoded = "\f"; break;
+            case 'v': decoded = "\v"; break;
+            case 'a': decoded = "\a"; break;
+            case '\\': decoded = "\\"; break;
+            default: break;
+        }
+        if (decoded) {
+            add_literal(decoded);
+        } else if ((esc >= 'a' && esc <= 'z') ||
+                   (esc >= 'A' && esc <= 'Z')) {
+            throw std::invalid_argument(std::string("bad escape \\") +
+                                        esc + " in replacement");
+        } else {
+            // Backslash before punctuation stays literal.
+            add_literal(std::string_view(replacement).substr(i, 2));
+        }
+        i += 2;
+    }
     // The expanded bytes are charged against a cap before they
     // are materialised: a replacement repeating a capture
     // (\1\1\1...) over a large match otherwise expands without
     // bound (measured shape: ~10 GiB from a webpage-sized
-    // field). Pieces are collected as spans and summed first,
-    // so refusing an expansion allocates nothing large.
-    // Exhausting the cap stops the substitution and returns
-    // what was done so far plus the untouched rest, the same
-    // fail-closed shape as exhausting the step budget.
+    // field). Pieces are summed first, so refusing an
+    // expansion allocates nothing large. Exhausting the cap
+    // stops the substitution and returns what was done so far
+    // plus the untouched rest, the same fail-closed shape as
+    // exhausting the step budget.
     const size_t expansion_cap =
         std::max<size_t>(size_t(16) << 20, text.size() * 2);
     size_t expansion_used = 0;
     auto expand = [&](const RegexMatch& m)
         -> std::optional<std::string> {
-        std::vector<std::string_view> pieces;
         size_t total = 0;
-        auto add = [&](std::string_view piece) {
-            pieces.push_back(piece);
-            total += piece.size();
-            return total <= expansion_cap - expansion_used;
-        };
-        for (size_t i = 0; i < replacement.size();) {
-            char c = replacement[i];
-            if (c == '\\' && i + 1 < replacement.size()) {
-                char n = replacement[i + 1];
-                if (n == 'g' && i + 2 < replacement.size() && replacement[i + 2] == '<') {
-                    size_t close = replacement.find('>', i + 3);
-                    if (close == std::string::npos) {
-                        throw std::invalid_argument("bad \\g<...> in replacement");
-                    }
-                    std::string name = replacement.substr(i + 3, close - (i + 3));
-                    auto it = name_index_.find(name);
-                    if (it != name_index_.end() && it->second < m.size() &&
-                        m[it->second].matched) {
-                        if (!add(m[it->second].text)) return std::nullopt;
-                    }
-                    i = close + 1;
-                    continue;
-                }
-                if (n >= '0' && n <= '9') {
-                    size_t idx = static_cast<size_t>(n - '0');
-                    if (idx < m.size() && m[idx].matched)
-                        if (!add(m[idx].text)) return std::nullopt;
-                    i += 2;
-                    continue;
-                }
-                if (n == 'n' || n == 't' || n == '\\') {
-                    if (!add(n == 'n' ? "\n" : n == 't' ? "\t" : "\\"))
-                        return std::nullopt;
-                    i += 2;
-                    continue;
-                }
-                throw std::invalid_argument(std::string("bad escape \\") + n +
-                                            " in replacement");
-            }
-            // Literal run up to the next escape.
-            size_t j = replacement.find('\\', i);
-            if (j == std::string::npos) j = replacement.size();
-            if (j == i) ++j;  // trailing lone backslash
-            if (!add(std::string_view(replacement).substr(i, j - i)))
+        for (const Piece& piece : tmpl) {
+            size_t size = piece.group >= 0
+                              ? (static_cast<size_t>(piece.group) <
+                                         m.size() &&
+                                 m[static_cast<size_t>(piece.group)]
+                                     .matched
+                                     ? m[static_cast<size_t>(piece.group)]
+                                           .text.size()
+                                     : 0)
+                              : piece.literal.size();
+            total += size;
+            if (total > expansion_cap - expansion_used)
                 return std::nullopt;
-            i = j;
         }
         std::string out;
         out.reserve(total);
-        for (std::string_view piece : pieces) out += piece;
+        for (const Piece& piece : tmpl) {
+            if (piece.group >= 0) {
+                size_t idx = static_cast<size_t>(piece.group);
+                if (idx < m.size() && m[idx].matched)
+                    out += m[idx].text;
+            } else {
+                out += piece.literal;
+            }
+        }
         expansion_used += total;
         return out;
     };
@@ -1248,27 +1513,39 @@ std::pair<std::string, int> PyRegex::subn_inner(const std::string& replacement,
     // same fail-closed shape as a single search exhausting
     // its budget.
     SearchBudget budget = make_budget(text.size());
+    // Python scanner rule: after an empty match, the next
+    // match may not be empty at the same offset, but a
+    // non-empty match starting there still counts (|a on
+    // "ba" substitutes the empty match at 1 and then the
+    // 'a'; advancing one character instead, as this used to,
+    // skipped the 'a'). The budgeted engines express that
+    // directly; the std::regex fallback cannot, so it keeps
+    // the advance-one-character behaviour.
+    bool forbid_empty = false;
     while (std::chrono::steady_clock::now() < budget.deadline &&
-           search_match_from(text, last, m, &budget)) {
+           search_match_from(text, last, m, &budget, forbid_empty)) {
         std::optional<std::string> expanded = expand(m);
         if (!expanded) break;  // expansion cap: keep the rest as-is
         out += text.substr(last, static_cast<size_t>(m.position()) - last);
         out += *expanded;
         last = static_cast<size_t>(m.position()) + m.length();
         ++n;
-        if (m.length() == 0) {  // empty match: advance one char (like re)
-            if (last < text.size()) {
+        if (m.length() == 0) {
+            if (last >= text.size()) break;
+            if (fallback()) {
                 out += text[last];
                 ++last;
+                forbid_empty = false;
             } else {
-                break;
+                forbid_empty = true;
             }
+        } else {
+            forbid_empty = false;
         }
     }
     out += text.substr(last);
     return {out, n};
 }
-
 std::string MetadataParserPP::format_to_regex(const std::string& fmt) {
     if (fullmatch_word(fmt)) {
         return "(?s)(?P<" + fmt + ">.+)";

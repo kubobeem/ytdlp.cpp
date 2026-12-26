@@ -20,6 +20,7 @@
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -107,6 +108,83 @@ std::string read_file(const std::string& path) {
 }  // namespace
 
 int main() {
+#if defined(__unix__) || defined(__APPLE__)
+    // ---- curl CLI fallback runs through the shared runner ----
+    // A fake curl first in PATH records its stdin: a GET must
+    // see /dev/null (immediate EOF, never the terminal), a
+    // POST must see exactly the body.
+    {
+        namespace fs = std::filesystem;
+        fs::path dir = fs::temp_directory_path() / "ytdlp_fake_curl_test";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir);
+        {
+            std::ofstream script(dir / "curl");
+            script << "#!/bin/sh\n"
+                      "hdr= out= trailer=\n"
+                      "while [ $# -gt 0 ]; do\n"
+                      "  case \"$1\" in\n"
+                      "    -D) hdr=$2; shift 2;;\n"
+                      "    -o) out=$2; shift 2;;\n"
+                      "    -w) trailer=1; shift 2;;\n"
+                      "    --data-binary) shift 2;;\n"
+                      "    -H|--proto|--proto-redir|--cacert|--max-time|"
+                      "--connect-timeout|--speed-limit|--speed-time)"
+                      " shift 2;;\n"
+                      "    --) shift; break;;\n"
+                      "    *) shift;;\n"
+                      "  esac\n"
+                      "done\n"
+                      "cat > \"$FAKE_CURL_STDIN\"\n"
+                      "printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' > \"$hdr\"\n"
+                      "if [ -n \"$out\" ]; then printf 'body' > \"$out\";"
+                      " else printf 'body'; fi\n"
+                      "if [ -n \"$trailer\" ]; then"
+                      " printf '200\\nhttps://example.com/\\n'; fi\n";
+        }
+        fs::permissions(dir / "curl", fs::perms::owner_all,
+                        fs::perm_options::replace, ec);
+        std::string record = (dir / "stdin.bin").string();
+        const char* old_path = std::getenv("PATH");
+        std::string saved_path = old_path ? old_path : "";
+        setenv("FAKE_CURL_STDIN", record.c_str(), 1);
+        setenv("PATH", (dir.string() + ":" + saved_path).c_str(), 1);
+        setenv("YTDLP_CPP_FORCE_CURL_CLI", "1", 1);
+        // In a forked child: the libcurl-vs-CLI choice is
+        // cached process-wide, and forcing CLI here must not
+        // change the backend for the rest of this test binary
+        // (the hedging tests need libcurl).
+        auto run_fetch = [&](bool post) {
+            pid_t pid = ::fork();
+            if (pid == 0) {
+                auto fetcher = make_http_fetcher();
+                FetchRequest req;
+                req.url = "https://example.com/";
+                if (post) req.data = "payload";
+                auto got = fetcher(req);
+                ::_exit(got && got->content == "body" ? 0 : 1);
+            }
+            int status = 0;
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        };
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(run_fetch(false));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK_EQ(read_file(record), "");
+        CHECK(run_fetch(true));
+        CHECK_EQ(read_file(record), "payload");
+        unsetenv("YTDLP_CPP_FORCE_CURL_CLI");
+        unsetenv("FAKE_CURL_STDIN");
+        setenv("PATH", saved_path.c_str(), 1);
+        fs::remove_all(dir, ec);
+    }
+#endif
     // ---- argument parsing ----
     {
         auto r = parse_cli_args({"-F", "https://example.com/v"});

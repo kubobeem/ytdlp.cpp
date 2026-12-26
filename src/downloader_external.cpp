@@ -451,7 +451,15 @@ Fragment fragment_from_value(const Value& v, long long frag_index) {
 // snapshot and takes the unscoped cookie form. Accepted:
 //   -1, -0ubuntu1, -1ubuntu2.3, -1.1, -2.fc42, -1.el9,
 //   -1+deb13u1, -1~bpo13+1, -1+b1, -r1 (Alpine/Gentoo),
-//   +deb13u1, ~deb12u1, ~bpo13+1, +dfsg-1, +orig-1, _p1
+//   +deb13u1, ~deb12u1, ~bpo13+1, +dfsg-1, +orig-1, _p1,
+//   _1 (Void revision), and the exact build-flavour tags of
+//   the common static builds, -full_build /
+//   -essentials_build (gyan.dev, optionally followed by
+//   -www.gyan.dev) and -static (johnvansickle). Those tags
+//   say how a release was built, not that it is a
+//   pre-release, and rejecting them sent every Windows
+//   full_build user down the unscoped path; they are exact
+//   strings, so "9.1rc1-full_build" still fails on the rc1.
 bool ffmpeg_distro_suffix_ok(const std::string& suffix) {
     std::string s;
     for (char c : suffix) s += (char)std::tolower((unsigned char)c);
@@ -473,10 +481,17 @@ bool ffmpeg_distro_suffix_ok(const std::string& suffix) {
         return true;
     };
     // Standalone forms with no "-<revision>" part.
+    if (s == "-full_build" || s == "-essentials_build" ||
+        s == "-full_build-www.gyan.dev" ||
+        s == "-essentials_build-www.gyan.dev" ||
+        s == "-static")
+        return true;
     if (s.rfind("_p", 0) == 0) {
         i = 2;
         return digits() && i == s.size();
     }
+    if (chr('_'))  // Void package revision: "9.1_1"
+        return digits() && i == s.size();
     if (s.rfind("-r", 0) == 0) {
         i = 2;
         return digits() && i == s.size();
@@ -588,41 +603,61 @@ bool ffmpeg_supports_scoped_cookies(
     bool scoped = major > 9 || (major == 9 && minor >= 1) ||
                   (major == 8 && minor == 1 && patch >= 4);
     if (!scoped) return false;
-    // Runtime veto, by generation: each ffmpeg major ships the
-    // next libavformat major (8.x -> 62, 9.x -> 63, 10.x ->
-    // 64), so the loaded library must be at least the banner's
-    // generation. A 9.1 banner over a 62.x runtime is an 8.x
-    // library swapped in under a newer banner and must not
-    // inherit the banner's verdict; the 8.1.4 backport line
-    // legitimately ships 62.x. A newer generation than the
-    // banner is fine (it carries the fix too). An absent
-    // runtime does not veto; a present but unparseable one
-    // does, since its generation cannot be verified.
-    if (lavf_runtime && !lavf_runtime->empty()) {
-        const std::string& rt = *lavf_runtime;
-        size_t k = 0;
-        auto rt_number = [&](long long& out) {
-            if (k >= rt.size() ||
-                !std::isdigit((unsigned char)rt[k]))
-                return false;
-            out = 0;
-            while (k < rt.size() &&
-                   std::isdigit((unsigned char)rt[k])) {
-                if (out < 100000) out = out * 10 + (rt[k] - '0');
-                ++k;
-            }
-            return true;
-        };
-        long long rt_major = 0, rt_part = 0;
-        if (!rt_number(rt_major)) return false;
-        for (int part = 0; part < 2 && k < rt.size() && rt[k] == '.';
-             ++part) {
+    // Runtime check. The banner alone does not prove the
+    // loaded libavformat carries the cookie fix -- a swapped
+    // or downgraded library under a new banner must not
+    // inherit the banner's verdict -- so the runtime version
+    // is required, not optional: missing (no libavformat line
+    // in the probe output, or the -bsfs probe failed and the
+    // -version fallback had none either), empty and
+    // unparseable runtimes all take the safe unscoped form.
+    // The runtime must also be at least the banner's
+    // generation (each ffmpeg major ships the next
+    // libavformat major: 8.x -> 62, 9.x -> 63, 10.x -> 64)
+    // and at least the minor that first carried the fix in
+    // its generation: 63.16 (what 9.1 ships) for the 63 line,
+    // 62.3 for the 8.1.4 backport line. The minor floor is
+    // what stops a same-generation downgrade -- 63.0 under a
+    // 9.1 banner, 62.0 under 8.1.4, or the pre-fix 63.0
+    // under an 8.1.4 banner -- which a major-only check
+    // waved through. A generation newer than 63 branched
+    // after the fix landed, so it has no minor floor. The
+    // rt_major cap of 99 also bounds the banner: a banner
+    // major of 46 or more would need a runtime major over
+    // 99, so it can never pass, whatever it claims.
+    if (!lavf_runtime || lavf_runtime->empty()) return false;
+    const std::string& rt = *lavf_runtime;
+    size_t k = 0;
+    auto rt_number = [&](long long& out) {
+        if (k >= rt.size() ||
+            !std::isdigit((unsigned char)rt[k]))
+            return false;
+        out = 0;
+        while (k < rt.size() &&
+               std::isdigit((unsigned char)rt[k])) {
+            if (out < 100000) out = out * 10 + (rt[k] - '0');
             ++k;
-            if (!rt_number(rt_part)) return false;
         }
-        if (k != rt.size() || rt_major > 99) return false;
-        if (rt_major < major + 54) return false;
+        return true;
+    };
+    long long rt_major = 0, rt_minor = 0, rt_micro = 0;
+    if (!rt_number(rt_major)) return false;
+    // The minor is part of the verdict, so "63" alone (no
+    // minor to check against the floor) does not pass.
+    if (k >= rt.size() || rt[k] != '.') return false;
+    ++k;
+    if (!rt_number(rt_minor)) return false;
+    if (k < rt.size() && rt[k] == '.') {
+        ++k;
+        if (!rt_number(rt_micro)) return false;
     }
+    if (k != rt.size() || rt_major > 99 || rt_minor > 999 ||
+        rt_micro > 999)
+        return false;
+    if (rt_major < major + 54) return false;
+    long long minor_floor =
+        rt_major == 62 ? 3 : rt_major == 63 ? 16 : 0;
+    if (rt_minor < minor_floor) return false;
     return true;
 }
 
@@ -710,6 +745,12 @@ void ExternalFD::arm_size_watchdog(const std::string& tmpfilename,
     if (!limit) return;
     if (tmpfilename == "-") {
         stdout_size_cap_ = true;  // cap captured stdout instead
+        if (!budget_applied_) {
+            std::lock_guard<std::mutex> lock(budget_state_->mutex);
+            reset_budget_state_locked();
+            budget_state_->allowance = *limit;
+            budget_state_->allowance_set = true;
+        }
         return;
     }
     // nopart writes the final name: remember a pre-existing
@@ -721,20 +762,45 @@ void ExternalFD::arm_size_watchdog(const std::string& tmpfilename,
     std::uintmax_t initial = output_bytes_on_disk(tmpfilename, info_dict);
     watchdog_nopart_baseline_ = nopart;
     watchdog_initial_bytes_ = initial;
+    if (!budget_applied_) {
+        // No shared reservation: the plain limit is this
+        // attempt's allowance for newly produced bytes, and
+        // the existing output is its starting point (resume
+        // bytes kept are charged through the peak at settle
+        // when a budget is present; here they only must not
+        // be re-counted as new production).  With a
+        // reservation, begin_shared_budget already seeded
+        // this state and re-arming must not reset it.
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        reset_budget_state_locked();
+        budget_state_->last_observed = initial;
+        budget_state_->peak = nopart ? 0 : initial;
+        budget_state_->allowance = *limit;
+        budget_state_->allowance_set = true;
+    }
     // Capture by value: the watchdog may run on the runner's
-    // own thread while this download is in flight.  The peak
-    // output is recorded for the budget settle: output the
-    // tool later deletes (or that is discarded for exceeding
-    // the limit) was still transferred and still counts.
-    auto peak = budget_peak_;
+    // own thread while this download is in flight.  Every
+    // observed growth is added to the cumulative produced
+    // count (a shrink -- the tool restarting -- re-arms it),
+    // and the tool is killed past the file-size cap or past
+    // the cumulative allowance, so internal retries that
+    // rewrite just under the limit cannot transfer without
+    // bound.  Output the tool later deletes (or that is
+    // discarded for exceeding the limit) was still
+    // transferred and still counts at settle.
+    auto state = budget_state_;
     size_watchdog_ = [tmpfilename, info_dict, limit, nopart, initial,
-                      peak] {
+                      state] {
         std::uintmax_t total = output_bytes_on_disk(tmpfilename, info_dict);
         if (!(nopart && total == initial)) {
-            std::uintmax_t cur = peak->load();
-            while (total > cur &&
-                   !peak->compare_exchange_weak(cur, total)) {
-            }
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (total > state->last_observed)
+                state->produced += total - state->last_observed;
+            state->last_observed = total;
+            if (total > state->peak) state->peak = total;
+            if (state->allowance_set &&
+                state->produced > (std::uintmax_t)state->allowance)
+                return true;
         }
         if (total <= (std::uintmax_t)*limit) return false;
         return !(nopart && total == initial);
@@ -773,11 +839,16 @@ bool ExternalFD::stdout_over_limit(const ProcessResult& r) const {
     auto limit = max_filesize_from_params(params_);
     if (!limit) return false;
     // The stdout payload counts against the shared budget
-    // whether it fits or not; a killed over-limit payload
-    // counts at least limit+1, so retrying it cannot refill.
-    note_budget_peak((std::uintmax_t)r.stdout_text.size());
-    if (r.output_limit_exceeded)
-        note_budget_peak((std::uintmax_t)*limit + 1);
+    // whether it fits or not, cumulative across attempts; a
+    // killed over-limit payload counts at least limit+1, so
+    // retrying it cannot refill the budget.
+    {
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        std::uintmax_t payload = (std::uintmax_t)r.stdout_text.size();
+        if (r.output_limit_exceeded)
+            payload = std::max(payload, (std::uintmax_t)*limit + 1);
+        budget_state_->stdout_cumulative += payload;
+    }
     return r.output_limit_exceeded ||
            (std::uintmax_t)r.stdout_text.size() > (std::uintmax_t)*limit;
 }
@@ -801,23 +872,34 @@ bool ExternalFD::discard_over_limit(const std::string& tmpfilename,
     // Record the discarded size for the budget settle before
     // removing it: the transfer happened, so it is charged
     // even though nothing is left on disk.
-    note_budget_peak(output_bytes_on_disk(tmpfilename, info_dict));
+    note_budget_output(output_bytes_on_disk(tmpfilename, info_dict));
     // Over-limit output is discarded whatever the exit code:
     // left behind, a .part resume file over the limit would be
     // renamed into place by a later run.
     try_remove(tmpfilename);
+    if (download_budget_)
+        download_budget_->clear_charged_resume(tmpfilename);
     if (const Value* frags = info_dict.find("fragments");
         frags && frags->is_array()) {
-        for (size_t i = 0; i < frags->as_array().size(); ++i)
-            try_remove(tmpfilename + "-Frag" + std::to_string(i));
+        for (size_t i = 0; i < frags->as_array().size(); ++i) {
+            std::string frag_name =
+                tmpfilename + "-Frag" + std::to_string(i);
+            try_remove(frag_name);
+            if (download_budget_)
+                download_budget_->clear_charged_resume(frag_name);
+        }
     }
+    note_budget_output_removed();
     auto limit = max_filesize_from_params(params_);
     report_error("File is larger than max-filesize (" +
                  std::to_string(*limit) + " bytes). Aborting.");
     return true;
 }
 
-bool ExternalFD::begin_shared_budget(Value& saved_params, bool& active) {
+bool ExternalFD::begin_shared_budget(Value& saved_params, bool& active,
+                                     const std::string& filename,
+                                     const std::string& tmpfilename,
+                                     const Value& info_dict) {
     active = false;
     if (budget_applied_ || !download_budget_) return true;
     auto limit = max_filesize_from_params(params_);
@@ -827,16 +909,60 @@ bool ExternalFD::begin_shared_budget(Value& saved_params, bool& active) {
     // of also transferring up to the full remainder.
     auto reserved = download_budget_->reserve_remaining(*limit);
     if (!reserved) {
+        // Budget already spent: refuse before the tool runs,
+        // leaving the partial output and its resume credit
+        // untouched.
         report_error("File is larger than max-filesize (" +
                      std::to_string(download_budget_->total_bytes()) +
                      " bytes >= " + std::to_string(*limit) +
                      " bytes). Aborting.");
         return false;
     }
+    // Partial output an earlier attempt already charged is
+    // credit: the tool may keep and complete it under a
+    // file-size cap of reservation + credit, and only its
+    // new production settles.  Judging the kept bytes
+    // against the bare reservation aborted and discarded
+    // every resume that had passed half the limit.
+    std::uintmax_t existing =
+        tmpfilename == "-" ? 0
+                           : output_bytes_on_disk(tmpfilename, info_dict);
+    long long credit = 0;
+    if (existing > 0) {
+        credit = download_budget_->take_charged_resume(
+            tmpfilename, (long long)std::min<std::uintmax_t>(
+                             existing, (std::uintmax_t)4e18));
+        if (const Value* frags = info_dict.find("fragments");
+            frags && frags->is_array()) {
+            for (size_t i = 0; i < frags->as_array().size(); ++i) {
+                std::string frag_name =
+                    tmpfilename + "-Frag" + std::to_string(i);
+                credit += download_budget_->take_charged_resume(
+                    frag_name,
+                    (long long)std::min<std::uintmax_t>(
+                        file_size_or_zero(frag_name),
+                        (std::uintmax_t)4e18));
+            }
+        }
+        credit = std::min(
+            credit,
+            (long long)std::min<std::uintmax_t>(existing,
+                                                (std::uintmax_t)4e18));
+    }
+    (void)filename;
     saved_params = params_;
-    params_.set("max_filesize", Value((double)*reserved));
+    params_.set("max_filesize", Value((double)(*reserved + credit)));
     budget_reserved_ = *reserved;
-    budget_peak_->store(0);
+    budget_resume_credit_ = credit;
+    {
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        reset_budget_state_locked();
+        budget_state_->last_observed = existing;
+        budget_state_->peak =
+            param_bool("nopart", false) ? 0 : existing;
+        budget_state_->allowance = *reserved;
+        budget_state_->allowance_set = true;
+    }
     budget_applied_ = true;
     active = true;
     return true;
@@ -850,22 +976,51 @@ void ExternalFD::end_shared_budget(const Value& saved_params,
     budget_applied_ = false;
     params_ = saved_params;
     if (!download_budget_) return;
-    // Settle with what this download produced or transferred:
-    // the finished file on success, the .part/fragment bytes
-    // left behind on failure, and the peak output observed
-    // when over-limit output was discarded (or the payload
-    // went to stdout) -- a failed attempt must not refill
-    // the budget for the next retry or format.
-    std::uintmax_t bytes = budget_peak_->load();
+    // Settle with this attempt's new bytes: cumulative
+    // produced across internal retries, the output's growth
+    // past the resume credit, or the cumulative stdout
+    // payload, whichever is largest -- the finished file on
+    // success, the .part/fragment bytes left behind on
+    // failure, and discarded over-limit output included, so
+    // a failed attempt must not refill the budget for the
+    // next retry or format.  Resume bytes already charged
+    // by an earlier attempt are not charged again.
+    std::uintmax_t disk = 0;
     if (filename != "-") {
-        bytes = std::max(bytes,
-                         output_bytes_on_disk(tmpfilename, info_dict));
-        if (ok) bytes = std::max(bytes, file_size_or_zero(filename));
+        disk = output_bytes_on_disk(tmpfilename, info_dict);
+        if (ok) disk = std::max(disk, file_size_or_zero(filename));
     }
-    long long actual =
-        bytes > (std::uintmax_t)4e18 ? (long long)4e18 : (long long)bytes;
+    std::uintmax_t produced, peak, stdout_cumulative;
+    {
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        produced = budget_state_->produced;
+        peak = budget_state_->peak;
+        stdout_cumulative = budget_state_->stdout_cumulative;
+    }
+    peak = std::max(peak, disk);
+    long long peak_new =
+        peak > (std::uintmax_t)budget_resume_credit_
+            ? (long long)std::min<std::uintmax_t>(
+                  peak - (std::uintmax_t)budget_resume_credit_,
+                  (std::uintmax_t)4e18)
+            : 0;
+    long long actual = std::max(
+        {peak_new,
+         (long long)std::min<std::uintmax_t>(produced,
+                                             (std::uintmax_t)4e18),
+         (long long)std::min<std::uintmax_t>(stdout_cumulative,
+                                             (std::uintmax_t)4e18)});
     download_budget_->settle_reservation(budget_reserved_, actual);
+    if (!ok && disk > 0 && filename != "-")
+        download_budget_->note_charged_resume(
+            tmpfilename,
+            std::min((long long)std::min<std::uintmax_t>(
+                         disk, (std::uintmax_t)4e18),
+                     budget_resume_credit_ + actual));
+    else
+        download_budget_->clear_charged_resume(tmpfilename);
     budget_reserved_ = 0;
+    budget_resume_credit_ = 0;
 }
 
 namespace {
@@ -884,7 +1039,9 @@ struct ExternalBudgetGuard {
                         std::string tmpfilename_, const Value& info_)
         : fd(fd_), filename(std::move(filename_)),
           tmpfilename(std::move(tmpfilename_)), info(info_) {
-        exhausted = !fd->begin_shared_budget(saved, active);
+        exhausted =
+            !fd->begin_shared_budget(saved, active, filename,
+                                     tmpfilename, info);
     }
     ~ExternalBudgetGuard() {
         if (active)
@@ -993,8 +1150,11 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
             if (auto max_filesize = max_filesize_from_params(params_);
                 max_filesize &&
                 fsize > (std::uintmax_t)*max_filesize) {
-                note_budget_peak(fsize);
+                note_budget_output(fsize);
                 try_remove(tmpfilename);
+                note_budget_output_removed();
+                if (download_budget_)
+                    download_budget_->clear_charged_resume(tmpfilename);
                 report_error("File is larger than max-filesize (" +
                              std::to_string((unsigned long long)fsize) +
                              " bytes > " +
@@ -1082,6 +1242,15 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
             return -1;
         }
         if (discard_over_limit(tmpfilename, info_dict)) return -1;
+        if (tmpfilename != "-")
+            note_budget_output(
+                output_bytes_on_disk(tmpfilename, info_dict));
+        if (budget_allowance_exceeded()) {
+            report_error(
+                "File is larger than max-filesize (cumulative "
+                "output across retries). Aborting.");
+            return -1;
+        }
         if (!r.returncode && tmpfilename != "-") {
             if (path_is_dangerous(tmpfilename)) {
                 report_error("refusing non-regular downloaded file: " +
@@ -1094,8 +1263,12 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
                 if (auto max_filesize = max_filesize_from_params(params_);
                     max_filesize &&
                     fsize > (std::uintmax_t)*max_filesize) {
-                    note_budget_peak(fsize);
+                    note_budget_output(fsize);
                     try_remove(tmpfilename);
+                    note_budget_output_removed();
+                    if (download_budget_)
+                        download_budget_->clear_charged_resume(
+                            tmpfilename);
                     report_error("File is larger than max-filesize (" +
                                  std::to_string((unsigned long long)fsize) +
                                  " bytes > " +
@@ -1116,9 +1289,54 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
                                    report_retry(err, attempt, retries, std::nullopt,
                                                 !skip_unavailable);
                                });
+    // Output snapshot for cumulative accounting: size plus
+    // mtime of the .part and each fragment file.  A retry
+    // that rewrites the same size between watchdog polls
+    // (Range ignored, tool restarts) moves the mtime without
+    // moving the size; a resume that makes no progress moves
+    // neither and is not charged again.
+    auto output_snapshot = [&] {
+        std::vector<std::pair<std::uintmax_t,
+                              std::optional<fs::file_time_type>>>
+            snap;
+        std::vector<std::string> paths = {tmpfilename};
+        for (size_t i = 0; i < fragments->as_array().size(); ++i)
+            paths.push_back(tmpfilename + "-Frag" + std::to_string(i));
+        for (const std::string& path : paths) {
+            std::error_code ec;
+            auto mtime = fs::last_write_time(path, ec);
+            snap.push_back(
+                {file_size_or_zero(path),
+                 ec ? std::nullopt
+                    : std::optional<fs::file_time_type>(mtime)});
+        }
+        return snap;
+    };
     bool had_error = false;
     while (retry_manager.next()) {
+        auto before = output_snapshot();
+        std::uintmax_t before_total =
+            output_bytes_on_disk(tmpfilename, info_dict);
+        std::uintmax_t produced_before = budget_produced();
         ProcessResult r = call_process(cmd, info_dict);
+        std::uintmax_t after_total =
+            output_bytes_on_disk(tmpfilename, info_dict);
+        note_budget_output(after_total);
+        if (r.returncode && after_total > 0 &&
+            after_total == before_total &&
+            budget_produced() == produced_before) {
+            auto after = output_snapshot();
+            bool rewritten = false;
+            for (size_t i = 0; i < before.size() && i < after.size();
+                 ++i) {
+                if (before[i].first > 0 &&
+                    before[i].first == after[i].first &&
+                    before[i].second && after[i].second &&
+                    *before[i].second != *after[i].second)
+                    rewritten = true;
+            }
+            if (rewritten) note_budget_rewrite(after_total);
+        }
         if (stdout_over_limit(r)) {
             auto limit = max_filesize_from_params(params_);
             report_error("File is larger than max-filesize (" +
@@ -1130,6 +1348,19 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         // stop.  Retrying would just refill the disk to the
         // limit again on every attempt.
         if (discard_over_limit(tmpfilename, info_dict)) return -1;
+        // Cumulative production across retries past the
+        // allowance: stop instead of letting each retry
+        // re-transfer just under the limit (fragment_retries
+        // can be large).  The partial output is kept; the
+        // budget settle charges the cumulative bytes, so a
+        // later retry under the same budget is refused up
+        // front.
+        if (budget_allowance_exceeded()) {
+            report_error(
+                "File is larger than max-filesize (cumulative "
+                "output across retries). Aborting.");
+            return -1;
+        }
         if (!r.returncode) break;
         if (!r.stderr_text.empty()) hooks_.to_stderr(r.stderr_text);
         retry_manager.set_error("external downloader exited with code " +
@@ -1167,11 +1398,19 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         // file that a later run would rename into place.
         if (dest_opened.file) dest_opened.file->close();
         if (tmpfilename != "-") try_remove(tmpfilename);
+        if (download_budget_)
+            download_budget_->clear_charged_resume(tmpfilename);
         // keep_fragments does not preserve over-limit output:
         // leaving the fragments behind is exactly the disk
         // fill the limit exists to prevent.
-        for (size_t i = 0; i < frag_list.size(); ++i)
-            try_remove(tmpfilename + "-Frag" + std::to_string(i));
+        for (size_t i = 0; i < frag_list.size(); ++i) {
+            std::string frag_name =
+                tmpfilename + "-Frag" + std::to_string(i);
+            try_remove(frag_name);
+            if (download_budget_)
+                download_budget_->clear_charged_resume(frag_name);
+        }
+        note_budget_output_removed();
     };
     for (size_t frag_index = 0; frag_index < frag_list.size(); ++frag_index) {
         std::string fragment_filename = tmpfilename + "-Frag" + std::to_string(frag_index);
@@ -1230,6 +1469,9 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         }
         if (!param_bool("keep_fragments", false)) {
             try_remove(fragment_filename);
+            if (download_budget_)
+                download_budget_->clear_charged_resume(
+                    fragment_filename);
         }
     }
     dest_opened.file->close();
@@ -2016,9 +2258,11 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             if (!cookies.empty()) {
                 // Reuse the post-processor's cached version
                 // probe (already run for executable() above):
-                // verified releases (>= 9.1, 8.1.4+) honour the
-                // secure / host-only form; older or unknown
-                // versions get the safe form. On an https input
+                // verified releases (>= 9.1, 8.1.4+) with a
+                // libavformat runtime at/above the fixed minor
+                // honour the secure / host-only form; older,
+                // unknown or runtime-less versions get the
+                // safe form. On an https input
                 // Secure cookies may still go to old ffmpeg
                 // when this input's protocol whitelist drops
                 // plain http, so no http request can carry them.
@@ -2329,6 +2573,15 @@ int FFmpegFD::call_downloader(const std::string& tmpfilename, const Value& info_
         return -1;
     }
     if (discard_over_limit(tmpfilename, info_dict)) return -1;
+    if (tmpfilename != "-")
+        note_budget_output(
+            output_bytes_on_disk(tmpfilename, info_dict));
+    if (budget_allowance_exceeded()) {
+        report_error(
+            "File is larger than max-filesize (cumulative "
+            "output across retries). Aborting.");
+        return -1;
+    }
     budget_guard.ok = r.returncode == 0;
     return r.returncode;
 }
