@@ -205,14 +205,16 @@ add_library(ytdlp_cpp
   src/youtubedl_extract.cpp
   src/options.cpp
   src/traversal.cpp
-  src/cli.cpp
+  src/cli_parse.cpp
+  src/cli_output.cpp
+  src/cli_run.cpp
   src/cli_sidecars.cpp
   src/http_fetcher.cpp
 )
 target_include_directories(ytdlp_cpp PUBLIC src)
-# Only cli.cpp embeds the version; keep the definition off the
+# Only cli_parse.cpp embeds the version; keep the definition off the
 # rest of the library so a version bump does not rebuild it all.
-set_source_files_properties(src/cli.cpp PROPERTIES
+set_source_files_properties(src/cli_parse.cpp PROPERTIES
   COMPILE_DEFINITIONS YTDLP_CPP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(ytdlp_cpp PUBLIC OpenSSL::Crypto Threads::Threads)
 # Shared-library builds (Windows release): export the API surface

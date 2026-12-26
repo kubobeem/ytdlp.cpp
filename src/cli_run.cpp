@@ -1,0 +1,1329 @@
+// Download, ffmpeg/process handling and the CLI runner.
+// ytdlp-cpp CLI implementation. See cli.hpp.
+#include "cli.hpp"
+#include "cli_internal.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <cerrno>
+#include <chrono>
+#include <ctime>
+#include <csignal>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <thread>
+#include <utility>
+
+#include <openssl/evp.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
+#include "cli_sidecars.hpp"
+#include "extractor_base.hpp"
+#include "process_runner.hpp"
+#include "http_fetcher.hpp"
+#include "utils_errors.hpp"
+
+
+namespace ytdlp {
+using namespace cli_detail;
+namespace cli_detail {
+
+// AES-128-CBC decrypt one HLS segment (PKCS#7 padding via EVP).
+std::optional<std::string> aes128_cbc_decrypt(const std::string& data,
+                                              const std::string& key,
+                                              const unsigned char iv[16]) {
+    if (key.size() != 16) return std::nullopt;
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return std::nullopt;
+    std::string out(data.size() + 16, '\0');
+    int out_len = 0, final_len = 0;
+    bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_128_cbc(), nullptr,
+                                 reinterpret_cast<const unsigned char*>(key.data()),
+                                 iv) == 1 &&
+              EVP_DecryptUpdate(ctx,
+                                reinterpret_cast<unsigned char*>(&out[0]),
+                                &out_len,
+                                reinterpret_cast<const unsigned char*>(data.data()),
+                                static_cast<int>(data.size())) == 1 &&
+              EVP_DecryptFinal_ex(
+                  ctx,
+                  reinterpret_cast<unsigned char*>(&out[0]) + out_len,
+                  &final_len) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok) return std::nullopt;
+    out.resize(static_cast<size_t>(out_len + final_len));
+    return out;
+}
+
+std::optional<std::array<unsigned char, 16>> parse_iv_hex(std::string hex) {
+    if (starts_with(lower(hex), "0x")) hex = hex.substr(2);
+    if (hex.size() % 2) hex = "0" + hex;
+    if (hex.size() > 32) return std::nullopt;
+    hex = std::string(32 - hex.size(), '0') + hex;
+    std::array<unsigned char, 16> iv{};
+    for (int i = 0; i < 16; ++i) {
+        try {
+            iv[static_cast<size_t>(i)] = static_cast<unsigned char>(
+                std::stoi(hex.substr(static_cast<size_t>(i) * 2, 2), nullptr, 16));
+        } catch (...) { return std::nullopt; }
+    }
+    return iv;
+}
+
+// Download an HLS VOD playlist (following one master level) to path.
+std::optional<std::int64_t> download_hls(
+    const std::string& url,
+    const std::map<std::string, std::string>& headers,
+    const std::string& path, const CliDeps& deps, std::ostream& err,
+    std::string* error) {
+    auto fail = [&](const std::string& msg) -> std::optional<std::int64_t> {
+        if (error) *error = msg;
+        return std::nullopt;
+    };
+    auto text = deps.get_bytes(url, headers);
+    if (!text) return fail("failed to fetch HLS playlist: " + url);
+    HlsPlaylist pl = parse_hls_playlist(*text, url);
+    std::string media_url = url;
+    if (pl.is_master) {
+        if (pl.variants.empty()) return fail("HLS master playlist has no variants");
+        auto best = std::max_element(
+            pl.variants.begin(), pl.variants.end(),
+            [](const HlsPlaylist::Variant& a, const HlsPlaylist::Variant& b) {
+                if (a.height != b.height) return a.height < b.height;
+                return a.bandwidth < b.bandwidth;
+            });
+        media_url = best->url;
+        text = deps.get_bytes(media_url, headers);
+        if (!text) return fail("failed to fetch HLS media playlist: " + media_url);
+        pl = parse_hls_playlist(*text, media_url);
+    }
+    if (pl.segments.empty()) return fail("HLS playlist has no segments");
+    if (!pl.ended)
+        return fail("live HLS streams are not supported yet");
+    if (!pl.key_method.empty() && pl.key_method != "NONE" &&
+        pl.key_method != "AES-128")
+        return fail("unsupported HLS encryption: " + pl.key_method);
+    std::optional<std::string> key;
+    if (pl.key_method == "AES-128") {
+        if (!pl.key_url) return fail("HLS AES-128 key URI missing");
+        key = deps.get_bytes(*pl.key_url, headers);
+        if (!key || key->size() != 16)
+            return fail("failed to fetch HLS AES-128 key");
+    }
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> fp(
+        open_output_nofollow(path), &std::fclose);
+    if (!fp) return fail("cannot open output file: " + path);
+    std::int64_t total = 0;
+    auto write = [&](const std::string& data) {
+        bool ok = data.empty() ||
+                  std::fwrite(data.data(), 1, data.size(), fp.get()) ==
+                      data.size();
+        total += static_cast<std::int64_t>(data.size());
+        return ok;
+    };
+    if (pl.init_url) {
+        auto init = deps.get_bytes(*pl.init_url, headers);
+        if (!init || !write(*init))
+            return fail("failed to download HLS init segment");
+    }
+    for (size_t i = 0; i < pl.segments.size(); ++i) {
+        auto seg = deps.get_bytes(pl.segments[i].url, headers);
+        if (!seg)
+            return fail("failed to download HLS segment " +
+                        std::to_string(i + 1) + "/" +
+                        std::to_string(pl.segments.size()));
+        if (key) {
+            std::array<unsigned char, 16> iv{};
+            if (pl.key_iv_hex) {
+                auto parsed = parse_iv_hex(*pl.key_iv_hex);
+                if (!parsed) return fail("invalid HLS IV: " + *pl.key_iv_hex);
+                iv = *parsed;
+            } else {
+                long long seq = pl.media_sequence + static_cast<long long>(i);
+                for (int b = 15; b >= 8; --b) {
+                    iv[static_cast<size_t>(b)] =
+                        static_cast<unsigned char>(seq & 0xff);
+                    seq >>= 8;
+                }
+            }
+            auto plain = aes128_cbc_decrypt(*seg, *key, iv.data());
+            if (!plain) return fail("HLS segment decryption failed");
+            seg = plain;
+        }
+        if (!write(*seg)) return fail("failed writing to " + path);
+        err << "\r[download] HLS segment " << (i + 1) << "/"
+            << pl.segments.size() << " (" << human_bytes(static_cast<double>(total))
+            << ")   " << std::flush;
+    }
+    err << "\n";
+    if (std::fclose(fp.release()) != 0)
+        return fail("failed writing to " + path);
+    return total;
+}
+
+std::map<std::string, std::string> merge_headers(const Value& info,
+                                                 const Value& format) {
+    std::map<std::string, std::string> out;
+    for (const Value* src : {&info, &format}) {
+        const Value* h = src->find("http_headers");
+        if (h && h->is_object())
+            for (const auto& [k, v] : h->as_object())
+                if (v.is_string()) out[k] = v.as_string();
+    }
+    return out;
+}
+
+// Resolve url_result chains; returns final info + extractor key used.
+struct Resolved {
+    Value info;
+    std::string extractor;
+};
+Resolved resolve_info(Value info, ExtractContext& ctx,
+                      const std::string& fallback_extractor, int depth = 0) {
+    std::string extractor = fallback_extractor;
+    for (int hop = 0; hop < 8; ++hop) {
+        std::string type = fstr(info, "_type");
+        std::string url = fstr(info, "url");
+        if ((type != "url" && type != "url_transparent") || url.empty())
+            break;
+        std::string ie_key = fstr(info, "ie_key");
+        InfoExtractor* ie = nullptr;
+        if (!ie_key.empty()) {
+            for (const auto& e : all_extractors())
+                if (lower(e->ie_key()) == lower(ie_key)) { ie = e.get(); break; }
+        }
+        if (ie) {
+            extractor = ie->ie_key();
+            info = ie->real_extract(url, ctx);
+        } else {
+            if (InfoExtractor* found = find_extractor(url))
+                extractor = found->ie_key();
+            info = extract_url(url, ctx);
+        }
+        (void)depth;
+    }
+    if (fstr(info, "extractor").empty() && !extractor.empty())
+        info.set("extractor", Value(extractor));
+    if (fstr(info, "extractor_key").empty() && !extractor.empty())
+        info.set("extractor_key", Value(extractor));
+    return {info, extractor};
+}
+
+bool is_playlist(const Value& info) {
+    std::string type = fstr(info, "_type");
+    if (type == "playlist" || type == "multi_video") return true;
+    const Value* entries = info.find("entries");
+    return entries && entries->is_array() && !fhas(info, "formats") &&
+           !fhas(info, "url");
+}
+
+// Validate/normalize a user URL. Returns nullopt + error when hopeless.
+std::optional<std::string> normalize_url(const std::string& in,
+                                         std::string* error) {
+    std::string url = trim(in);
+    if (url.empty()) {
+        *error = "empty URL";
+        return std::nullopt;
+    }
+    // Spaces, controls and backslashes are never valid here and
+    // only serve parser-confusion (e.g. "https:\\evil.example").
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7f || c == '\\') {
+            *error = "invalid URL (contains spaces or controls): " + in;
+            return std::nullopt;
+        }
+    }
+    size_t scheme_end = url.find("://");
+    if (scheme_end == std::string::npos) {
+        size_t colon = url.find(':');
+        size_t slash = url.find('/');
+        if (colon != std::string::npos &&
+            (slash == std::string::npos || colon < slash)) {
+            std::string prefix = lower(url.substr(0, colon));
+            // Search prefixes (ytsearch:, ytsearch5:, scsearch:...)
+            // go to the extractors as-is. Anything else with a
+            // scheme-like prefix -- file:, FILE:, data:, C: -- is
+            // rejected explicitly instead of being handed to the
+            // extractors or mangled into an https URL. A numeric
+            // port (host:8080/path) is a bare host, handled below.
+            bool search_prefix =
+                prefix.size() > 6 &&
+                (prefix.compare(prefix.size() - 6, 6, "search") == 0 ||
+                 (std::isdigit(static_cast<unsigned char>(prefix.back())) &&
+                  prefix.find("search") != std::string::npos));
+            bool port_like = colon + 1 < url.size() &&
+                             std::isdigit(
+                                 static_cast<unsigned char>(url[colon + 1]));
+            if (search_prefix) return url;
+            if (!port_like) {
+                *error = "unsupported URL scheme '" + prefix + "': " + in;
+                return std::nullopt;
+            }
+        }
+        if (url.find('.') == std::string::npos &&
+            lower(url).rfind("localhost", 0) != 0) {
+            *error = "invalid URL: " + in;
+            return std::nullopt;
+        }
+        url = "https://" + url;  // bare host/path, like yt-dlp
+        scheme_end = 5;
+    }
+    std::string scheme = lower(url.substr(0, scheme_end));
+    if (scheme != "http" && scheme != "https") {
+        // Includes file:/// -- rejected, never rewritten.
+        *error = "unsupported URL scheme '" + scheme + "': " + in;
+        return std::nullopt;
+    }
+    std::string rest = url.substr(scheme_end + 3);
+    std::string hostport = rest.substr(0, rest.find_first_of("/?#"));
+    std::string host = hostport.substr(hostport.rfind('@') == std::string::npos
+                                           ? 0
+                                           : hostport.rfind('@') + 1);
+    if (host.empty() ||
+        host.find_first_of("!#$%^&*(){}|<>\"'`") != std::string::npos) {
+        *error = "invalid URL: " + in;
+        return std::nullopt;
+    }
+    // Canonicalize scheme case (HTTP:// -> http://) so downstream
+    // case-sensitive prefix checks cannot be bypassed/confused;
+    // host/path case is preserved.
+    return scheme + "://" + rest;
+}
+
+// Download one format to an exact path. Returns bytes or nullopt+error.
+std::optional<std::int64_t> download_format_to(
+    const Value& info, const Value& fmt, const std::string& path,
+    const CliDeps& deps, std::ostream& err, std::string* error) {
+    std::string protocol = format_protocol(fmt);
+    bool is_hls = protocol == "m3u8" || protocol == "m3u8_native";
+    auto headers = merge_headers(info, fmt);
+    std::string url = fstr(fmt, "url");
+    std::string dl_error;
+    std::optional<std::int64_t> bytes;
+    const Value* fragments = fmt.find("fragments");
+    if (is_hls) {
+        bytes = download_hls(url, headers, path, deps, err, &dl_error);
+    } else if (fragments && fragments->is_array() &&
+               !fragments->as_array().empty()) {
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> fp(
+            open_output_nofollow(path), &std::fclose);
+        if (!fp) dl_error = "cannot open output file: " + path;
+        std::int64_t total = 0;
+        size_t n = fragments->as_array().size();
+        for (size_t i = 0; fp && i < n; ++i) {
+            const Value& frag = fragments->as_array()[i];
+            std::string furl = fstr(frag, "url");
+            if (furl.empty()) furl = resolve_url(url, fstr(frag, "path"));
+            auto data = deps.get_bytes(furl, headers);
+            if (!data) {
+                dl_error = "failed to download fragment " +
+                           std::to_string(i + 1) + "/" + std::to_string(n);
+                break;
+            }
+            if (!data->empty() &&
+                std::fwrite(data->data(), 1, data->size(), fp.get()) !=
+                    data->size()) {
+                dl_error = "failed writing to " + path;
+                break;
+            }
+            total += static_cast<std::int64_t>(data->size());
+            err << "\r[download] fragment " << (i + 1) << "/" << n << "   "
+                << std::flush;
+        }
+        if (fp && dl_error.empty()) {
+            err << "\n";
+            if (std::fclose(fp.release()) == 0) bytes = total;
+            else dl_error = "failed writing to " + path;
+        }
+    } else if (protocol == "https" || protocol == "http" ||
+               protocol.empty()) {
+        std::int64_t last_shown = -1;
+        auto progress = [&](std::int64_t done, std::int64_t total) {
+            if (done != total && last_shown >= 0 &&
+                done - last_shown < 256 * 1024)
+                return;
+            last_shown = done;
+            err << "\r[download] "
+                << (done == 0 ? std::string("0B")
+                              : human_bytes(static_cast<double>(done)));
+            if (total > 0) {
+                char pct[32];
+                std::snprintf(pct, sizeof(pct), "%.1f",
+                              100.0 * static_cast<double>(done) /
+                                  static_cast<double>(total));
+                err << " / " << human_bytes(static_cast<double>(total))
+                    << " (" << pct << "%)";
+            }
+            err << "   " << std::flush;
+        };
+        std::int64_t expected =
+            static_cast<std::int64_t>(fnum(fmt, "filesize"));
+        bytes = deps.download_file_sized
+                    ? deps.download_file_sized(url, headers, path, progress,
+                                               expected > 0 ? expected : -1)
+                    : deps.download_file(url, headers, path, progress);
+        err << "\n";
+        if (!bytes) dl_error = "download failed: " + url;
+    } else {
+        dl_error = "protocol '" + protocol +
+                   "' is not supported for download yet (format " +
+                   fstr(fmt, "format_id") + "); try another format with -F";
+    }
+    if (!bytes && error) *error = dl_error;
+    return bytes;
+}
+
+// --- ffmpeg subprocess helpers -------------------------------------
+// ffmpeg is spawned through process_runner (fork/exec on
+// POSIX/MSYS2, CreateProcessW on native Windows; a bare
+// "ffmpeg" is also found next to this exe on Windows), so merge,
+// -x conversion and the streaming convert below behave the same
+// on every platform. No shell is involved anywhere.
+//
+// A local path handed to ffmpeg must not be reinterpreted as a
+// protocol ("file:...", "pipe:...", "concat:...") or an option
+// ("-y"). Prefixing "./" forces plain-file interpretation for
+// relative paths whose first component contains ':' or that
+// start with '-'. Absolute paths, Windows drive/UNC paths
+// (C:\dir\x.mp4, C:/x.mp4, \\server\share\x.mp4, drive-relative
+// C:x.mp4) and paths with a directory component ('/' or '\')
+// are already unambiguous -- prefixing those would corrupt them
+// ("./C:\..." names a different file).
+std::string ffmpeg_local_path(const std::string& path_in) {
+    // MSYS2: POSIX absolute paths become Windows form first
+    // (see child_native_path); the drive/backslash checks below
+    // then leave them untouched.
+    std::string path = child_native_path(path_in);
+    if (path.empty()) return path;
+    bool drive = path.size() >= 2 &&
+                 std::isalpha(static_cast<unsigned char>(path[0])) &&
+                 path[1] == ':';
+    if (drive) return path;
+    if (path.find_first_of("/\\") != std::string::npos) return path;
+    if (path[0] == '-' || path.find(':') != std::string::npos)
+        return "./" + path;
+    return path;
+}
+// Run ffmpeg with inherited stdout/stderr (its -loglevel error
+// diagnostics stay visible) and stdin closed, so it can never
+// consume terminal input. Exit code, or -1 when not started.
+int run_ffmpeg(const std::vector<std::string>& args) {
+    ProcessOptions opts;
+    opts.stdin_data = "";
+    opts.capture_stdout = false;
+    opts.capture_stderr = false;
+    return run_process(args, opts).returncode;
+}
+bool valid_audio_format(const std::string& format) {
+    return format == "mp3" || format == "wav" || format == "m4a" ||
+           format == "opus" || format == "flac" || format == "best";
+}
+bool ffmpeg_output_ok(const std::string& out_path) {
+    std::error_code ec;
+    auto size = std::filesystem::file_size(out_path, ec);
+    return !ec && size > 0;
+}
+
+// Mux video+audio files with ffmpeg (-c copy, re-encode audio as a
+// fallback). False when ffmpeg is missing or muxing fails.
+bool mux_with_ffmpeg(const std::string& video_path,
+                     const std::string& audio_path,
+                     const std::string& out_path) {
+    // ffmpeg -y truncates whatever out_path names, following a
+    // pre-planted symlink; write to a temp sibling and rename.
+    // Inputs are local files only: -protocol_whitelist file stops
+    // a crafted container/playlist from making ffmpeg fetch
+    // http:/concat:/etc. references embedded in metadata.
+    std::string tmp_path = make_temp_sibling(out_path);
+    if (tmp_path.empty()) return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::vector<std::string> args = {
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-protocol_whitelist", "file",
+            "-i", ffmpeg_local_path(video_path),
+            "-protocol_whitelist", "file",
+            "-i", ffmpeg_local_path(audio_path),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy",
+            "-c:a", attempt == 0 ? "copy" : "aac",
+            ffmpeg_local_path(tmp_path)};
+        int rc = run_ffmpeg(args);
+        if (rc < 0) break;  // ffmpeg not started: retrying cannot help
+        if (rc == 0 && ffmpeg_output_ok(tmp_path) &&
+            rename_replace(tmp_path, out_path))
+            return true;
+    }
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    return false;
+}
+
+
+// ffmpeg audio encoder arguments per target format. mp3 keeps
+// yt-dlp's default -q:a 5 (libmp3lame VBR); there is no faster
+// preset at the same quality, so speed comes from overlapping
+// the encode with the download (below), not from settings.
+std::vector<std::string> audio_codec_args(const std::string& format) {
+    if (format == "mp3") return {"-codec:a", "libmp3lame", "-q:a", "5"};
+    if (format == "wav") return {"-codec:a", "pcm_s16le"};
+    if (format == "m4a") return {"-codec:a", "aac", "-b:a", "192k"};
+    if (format == "opus") return {"-codec:a", "libopus", "-b:a", "160k"};
+    if (format == "flac") return {"-codec:a", "flac"};
+    return {};
+}
+
+std::string audio_out_path(const std::string& in_path,
+                           const std::string& format) {
+    // format is whitelist-validated by callers; sanitize anyway so
+    // it can never inject separators into the output path.
+    std::string out_path = in_path;
+    size_t dot = out_path.rfind('.');
+    size_t slash = out_path.find_last_of("/\\");
+    if (dot != std::string::npos &&
+        (slash == std::string::npos || dot > slash))
+        out_path = out_path.substr(0, dot);
+    return out_path + "." + sanitize_ext(format);
+}
+
+// Convert a downloaded file to an audio format with ffmpeg.
+// Returns the output path, or empty on failure.
+std::string convert_audio_with_ffmpeg(const std::string& in_path,
+                                      const std::string& format) {
+    if (!valid_audio_format(format) || format == "best") return "";
+    std::string out_path = audio_out_path(in_path, format);
+    if (out_path == in_path) return out_path;
+    // Temp sibling + rename: a symlink pre-planted at the derived
+    // conversion path is replaced, never truncated through.
+    std::string tmp_path = make_temp_sibling(out_path);
+    if (tmp_path.empty()) return "";
+    std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
+                                     "-protocol_whitelist", "file",
+                                     "-i", ffmpeg_local_path(in_path),
+                                     "-vn"};
+    auto codec = audio_codec_args(format);
+    args.insert(args.end(), codec.begin(), codec.end());
+    args.push_back(ffmpeg_local_path(tmp_path));
+    int rc = run_ffmpeg(args);
+    if (rc == 0 && ffmpeg_output_ok(tmp_path) &&
+        rename_replace(tmp_path, out_path))
+        return out_path;
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    return "";
+}
+
+// Download one format straight into ffmpeg's stdin, converting
+// while later chunks are still in flight (-x). mp3 encoding of a
+// 3:33 track takes ~2.3s here, most of which used to run after
+// the download finished. Returns the output path, or empty on
+// any failure (caller falls back to download-then-convert; that
+// also covers containers ffmpeg cannot probe from a pipe, e.g.
+// mp4 with the moov atom at the end).
+std::string download_and_convert_audio(const Value& info, const Value& fmt,
+                                       const std::string& path,
+                                       const std::string& format,
+                                       const CliDeps& deps,
+                                       std::ostream& err) {
+    std::string protocol = format_protocol(fmt);
+    const Value* fragments = fmt.find("fragments");
+    if (!deps.download_stream || !valid_audio_format(format) ||
+        format == "best" ||
+        (protocol != "https" && protocol != "http" && !protocol.empty()) ||
+        (fragments && fragments->is_array() &&
+         !fragments->as_array().empty()))
+        return "";
+    std::string out_path = audio_out_path(path, format);
+    if (out_path == path) return "";
+    std::string tmp_path = make_temp_sibling(out_path);
+    if (tmp_path.empty()) return "";
+    // Whitelist pipe only: the streamed container must not make
+    // ffmpeg open file/http references from its metadata.
+    std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
+                                     "-protocol_whitelist", "pipe",
+                                     "-i", "pipe:0", "-vn"};
+    auto codec = audio_codec_args(format);
+    args.insert(args.end(), codec.begin(), codec.end());
+    args.push_back(ffmpeg_local_path(tmp_path));
+    // Spawn failure (no ffmpeg) returns before any download, so
+    // the caller falls back to download-then-convert at once.
+    auto child = spawn_streaming_child(args);
+    if (!child) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return "";
+    }
+    auto sink = [&](const char* data, size_t size) {
+        return child->write_stdin(data, size);
+    };
+    std::int64_t last_shown = -1;
+    auto progress = [&](std::int64_t done, std::int64_t total) {
+        if (done != total && last_shown >= 0 &&
+            done - last_shown < 256 * 1024)
+            return;
+        last_shown = done;
+        err << "\r[download] "
+            << (done == 0 ? std::string("0B")
+                          : human_bytes(static_cast<double>(done)));
+        if (total > 0) {
+            char pct[32];
+            std::snprintf(pct, sizeof(pct), "%.1f",
+                          100.0 * static_cast<double>(done) /
+                              static_cast<double>(total));
+            err << " / " << human_bytes(static_cast<double>(total))
+                << " (" << pct << "%)";
+        }
+        err << "   " << std::flush;
+    };
+    std::int64_t expected = static_cast<std::int64_t>(fnum(fmt, "filesize"));
+    std::optional<std::int64_t> bytes;
+    try {
+        bytes = deps.download_stream(fstr(fmt, "url"),
+                                     merge_headers(info, fmt), sink,
+                                     progress,
+                                     expected > 0 ? expected : -1);
+    } catch (...) {
+        // Never leave a zombie / a ffmpeg blocked on stdin,
+        // whatever the downloader throws (the child's destructor
+        // would also close stdin and reap).
+        child->close_stdin();
+        (void)child->wait();
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        throw;
+    }
+    err << "\n";
+    child->close_stdin();
+    int rc = child->wait();
+    if (bytes && rc == 0 && ffmpeg_output_ok(tmp_path) &&
+        rename_replace(tmp_path, out_path))
+        return out_path;
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    return "";
+}
+
+int process_video(const Value& info_in, const std::string& extractor,
+                  const CliOptions& opts, const CliDeps& deps,
+                  std::ostream& out, std::ostream& err) {
+    const Value& info = info_in;
+    {
+        std::string cs = lower(opts.convert_subs);
+        if (!cs.empty() && cs != "none" && cs != "ass" && cs != "lrc" &&
+            cs != "srt" && cs != "vtt") {
+            err << "ERROR: unsupported --convert-subs '" << opts.convert_subs
+                << "' (ass, lrc, srt, vtt)\n";
+            return 1;
+        }
+        std::string ct = lower(opts.convert_thumbnails);
+        if (!ct.empty() && ct != "none" && ct != "jpg" && ct != "png" &&
+            ct != "webp") {
+            err << "ERROR: unsupported --convert-thumbnails '"
+                << opts.convert_thumbnails << "' (jpg, png, webp)\n";
+            return 1;
+        }
+    }
+    if (opts.extract_audio && !opts.audio_format.empty() &&
+        !valid_audio_format(lower(opts.audio_format))) {
+        err << "ERROR: unsupported --audio-format '" << opts.audio_format
+            << "' (mp3, wav, m4a, opus, flac, best)\n";
+        return 1;
+    }
+    if (opts.dump_json) {
+        out << info.dump() << "\n";
+        return 0;
+    }
+    if (opts.list_subs || opts.list_thumbnails) {
+        if (opts.list_subs) out << format_subtitles_table(info);
+        if (opts.list_thumbnails) out << format_thumbnails_table(info);
+        return 0;
+    }
+    if (!opts.get_url) out << format_info_summary(info, extractor);
+    auto formats = info_formats(info);
+    if (opts.list_formats) {
+        out << format_format_table(info);
+        if (formats.empty()) {
+            err << "ERROR: no downloadable formats found\n";
+            return 1;
+        }
+        return 0;
+    }
+    // Format selection, including "video+audio" merge specs.
+    std::vector<Value> selected;
+    std::string spec = trim(opts.format_spec);
+    size_t plus = spec.find('+');
+    std::string sel_error;
+    if (plus != std::string::npos) {
+        auto v = select_format(formats, spec.substr(0, plus), &sel_error);
+        auto a = v ? select_format(formats, spec.substr(plus + 1), &sel_error)
+                   : std::nullopt;
+        if (!v || !a) {
+            err << "ERROR: " << sel_error << "\n";
+            return 1;
+        }
+        selected = {*v, *a};
+    } else {
+        auto format = select_format(formats, spec, &sel_error);
+        if (!format) {
+            err << "ERROR: " << sel_error << "\n";
+            return 1;
+        }
+        selected = {*format};
+        std::string b = lower(spec);
+        if (b.empty() && opts.extract_audio) {
+            // -x with no -f: yt-dlp's default format becomes
+            // bestaudio/best, so take the audio-only format
+            // directly (251 opus on YouTube) instead of going
+            // through the bestvideo+bestaudio merge path below
+            // and discarding the video part.
+            std::string audio_err;
+            if (auto audio = select_format(formats, "bestaudio", &audio_err);
+                audio && has_audio(*audio))
+                selected = {*audio};
+        } else if (b.empty()) {
+            // No -f given: yt-dlp's default is bestvideo+bestaudio.
+            // When a video-only format beats the best muxed one
+            // (YouTube: 2160p video-only vs 360p muxed), merge it
+            // with best audio instead of settling for low-res muxed.
+            // Explicit "-f best" keeps the single-file muxed choice.
+            std::string verr, aerr;
+            auto video = select_format(formats, "bestvideo", &verr);
+            auto audio = select_format(formats, "bestaudio", &aerr);
+            if (video && audio && !has_audio(*video) &&
+                !has_video(*audio) &&
+                fnum(*video, "height") > fnum(*format, "height"))
+                selected = {*video, *audio};
+        }
+        // Plain "best" landing on a video-only format (no muxed
+        // format exists, e.g. niconico): pair it with best audio and
+        // merge, like yt-dlp's bestvideo+bestaudio default.
+        if (selected.size() == 1 && !opts.extract_audio &&
+            (b.empty() || b == "best" || b == "b") &&
+            has_video(*format) && !has_audio(*format)) {
+            std::string audio_err;
+            if (auto audio = select_format(formats, "bestaudio", &audio_err);
+                audio && !has_video(*audio))
+                selected.push_back(*audio);
+        }
+    }
+    if (opts.get_url) {
+        for (const auto& f : selected) out << fstr(f, "url") << "\n";
+        return 0;
+    }
+    if (opts.simulate) {
+        out << "  Selected format:";
+        for (size_t i = 0; i < selected.size(); ++i)
+            out << (i ? " + " : " ") << fstr(selected[i], "format_id") << " "
+                << fstr(selected[i], "ext") << " ("
+                << format_protocol(selected[i]) << ")";
+        out << "\n";
+        if (sidecars_requested(opts))
+            out << "  Sidecars: subtitles/thumbnail would be written "
+                   "next to the media file\n";
+        return 0;
+    }
+    if (opts.extract_audio && selected.size() > 1)
+        selected = {selected[1]};  // audio part only
+    // Output path (ext adjusted for HLS concatenation / merging).
+    Value fmt = selected[0];
+    bool merging = selected.size() > 1;
+    std::string protocol = format_protocol(fmt);
+    bool is_hls = protocol == "m3u8" || protocol == "m3u8_native";
+    if (merging) {
+        std::string vext = lower(fstr(fmt, "ext"));
+        fmt.set("ext", Value(vext == "webm" ? "mkv" : "mp4"));
+    } else if (is_hls) {
+        // Concatenated TS unless the playlist carries an fMP4 init;
+        // we cannot know before fetching, so name it .ts (playable
+        // everywhere; remux with ffmpeg if mp4 is needed).
+        if (lower(fstr(fmt, "ext")) != "ts") fmt.set("ext", Value("ts"));
+    }
+    std::string path = output_path_for(opts.output_template, info, fmt);
+    if (!output_path_contained(opts.output_template, path)) {
+        err << "ERROR: output path escapes the template directory: "
+            << path << "\n";
+        return 1;
+    }
+    std::error_code ec;
+    std::filesystem::path fpath(path);
+    if (fpath.has_parent_path())
+        std::filesystem::create_directories(fpath.parent_path(), ec);
+    SidecarFiles sidecars;
+    int sidecar_rc = 0;
+    if (sidecars_requested(opts))
+        sidecar_rc = write_sidecars(info, path, opts, deps, out, err,
+                                    &sidecars);
+    auto finish = [&](const std::string& media_path) {
+        int rc = sidecar_rc;
+        if (!opts.skip_download)
+            rc |= embed_sidecars(media_path, sidecars, opts, out, err);
+        return rc;
+    };
+    if (opts.skip_download) return sidecar_rc;
+    // symlink_status, not exists(): a dangling symlink at the
+    // destination counts as present (exists() said no, and the
+    // download then created the link's outside target).
+    if (path_lexists(path) && !opts.force_overwrites) {
+        out << "[download] " << path
+            << " has already been downloaded (use --force-overwrites)\n";
+        if (opts.extract_audio && !path_is_symlink(path)) {
+            std::string want = lower(opts.audio_format);
+            if (!want.empty() && want != "best" &&
+                want != lower(fstr(fmt, "ext"))) {
+                std::string converted =
+                    convert_audio_with_ffmpeg(path, want);
+                if (converted.empty()) {
+                    err << "ERROR: audio conversion failed (is ffmpeg "
+                           "installed?)\n";
+                    return 1;
+                }
+                out << "[ExtractAudio] " << converted << "\n";
+                return finish(converted);
+            }
+        }
+        return finish(path);
+    }
+    err << "[download] Destination: " << path << "\n";
+    if (!merging) {
+        if (opts.extract_audio) {
+            std::string want = lower(opts.audio_format);
+            if (!want.empty() && want != "best" &&
+                want != lower(fstr(fmt, "ext"))) {
+                // Convert while downloading; fall through to the
+                // plain path on any failure.
+                std::string converted = download_and_convert_audio(
+                    info, selected[0], path, want, deps, err);
+                if (!converted.empty()) {
+                    out << "[ExtractAudio] " << converted << "\n";
+                    return finish(converted);
+                }
+            }
+        }
+        // Download to a temp sibling, rename over the destination:
+        // a pre-planted symlink at path is replaced, not followed,
+        // and a failed --force-overwrites keeps the old file.
+        std::string tmp_path = make_temp_sibling(path);
+        if (tmp_path.empty()) {
+            err << "ERROR: cannot create temporary file next to " << path
+                << "\n";
+            return 1;
+        }
+        std::string dl_error;
+        auto bytes = download_format_to(info, selected[0], tmp_path, deps,
+                                        err, &dl_error);
+        if (!bytes) {
+            std::filesystem::remove(tmp_path, ec);
+            err << "ERROR: " << dl_error << "\n";
+            return 1;
+        }
+        if (!rename_replace(tmp_path, path)) {
+            std::filesystem::remove(tmp_path, ec);
+            err << "ERROR: could not move download into place: " << path
+                << "\n";
+            return 1;
+        }
+        out << "[download] 100% of " << human_bytes(static_cast<double>(*bytes))
+            << " in " << path << "\n";
+        if (opts.extract_audio) {
+            std::string want = lower(opts.audio_format);
+            if (!want.empty() && want != "best" &&
+                want != lower(fstr(fmt, "ext"))) {
+                err << "[ExtractAudio] Destination: " << want << "\n";
+                std::string converted =
+                    convert_audio_with_ffmpeg(path, want);
+                if (converted.empty()) {
+                    err << "ERROR: audio conversion failed (is ffmpeg "
+                           "installed?)\n";
+                    return 1;
+                }
+                remove_partial_output(fpath.string());
+                out << "[ExtractAudio] " << converted << "\n";
+                return finish(converted);
+            }
+        }
+        return finish(path);
+    }
+    // Merge: download both parts, mux with ffmpeg.
+    auto part_ext = [](const Value& f) {
+        std::string p = format_protocol(f);
+        if (p == "m3u8" || p == "m3u8_native") return std::string("ts");
+        std::string e = sanitize_ext(fstr(f, "ext"));
+        return e.empty() ? std::string("bin") : e;
+    };
+    // Unpredictable temp names (created O_EXCL): the old fixed
+    // "<path>.part-video.<ext>" could be pre-planted as a symlink
+    // and the download truncated its target.
+    std::string video_part = make_temp_sibling(
+        path + ".part-video." + part_ext(selected[0]));
+    std::string audio_part = make_temp_sibling(
+        path + ".part-audio." + part_ext(selected[1]));
+    if (video_part.empty() || audio_part.empty()) {
+        if (!video_part.empty()) std::filesystem::remove(video_part, ec);
+        if (!audio_part.empty()) std::filesystem::remove(audio_part, ec);
+        err << "ERROR: cannot create temporary file next to " << path
+            << "\n";
+        return 1;
+    }
+    std::string dl_error, dl_error2;
+    std::optional<std::int64_t> vbytes, abytes;
+    {
+        std::ostringstream err_v, err_a;
+        std::thread tv([&] {
+            vbytes = download_format_to(info, selected[0], video_part, deps,
+                                        err_v, &dl_error);
+        });
+        std::thread ta([&] {
+            abytes = download_format_to(info, selected[1], audio_part, deps,
+                                        err_a, &dl_error2);
+        });
+        tv.join();
+        ta.join();
+        err << err_v.str() << err_a.str();
+        if (dl_error.empty()) dl_error = dl_error2;
+    }
+    if (!vbytes || !abytes) {
+        remove_partial_output(video_part);
+        remove_partial_output(audio_part);
+        err << "ERROR: " << dl_error << "\n";
+        return 1;
+    }
+    err << "[Merger] Merging formats into \"" << path << "\"\n";
+    if (mux_with_ffmpeg(video_part, audio_part, path)) {
+        remove_partial_output(video_part);
+        remove_partial_output(audio_part);
+        auto size = std::filesystem::file_size(fpath, ec);
+        out << "[download] 100% of "
+            << human_bytes(static_cast<double>(size)) << " in " << path
+            << "\n";
+        return finish(path);
+    }
+    // No ffmpeg / mux failed: keep the video part rather than lose it.
+    err << "WARNING: ffmpeg muxing failed (is ffmpeg installed?); "
+           "keeping video-only file\n";
+    std::filesystem::remove(audio_part, ec);
+    if (!rename_replace(video_part, path)) {
+        err << "ERROR: could not move " << video_part << " to " << path
+            << "\n";
+        return 1;
+    }
+    out << "[download] 100% (video only) in " << path << "\n";
+    return finish(path);
+}
+
+int process_info(Value info, const std::string& extractor,
+                 const std::string& webpage_url, const CliOptions& opts,
+                 const CliDeps& deps, ExtractContext& ctx, std::ostream& out,
+                 std::ostream& err, int depth) {
+    Resolved r = resolve_info(std::move(info), ctx, extractor);
+    if (fstr(r.info, "webpage_url").empty() && !webpage_url.empty())
+        r.info.set("webpage_url", Value(webpage_url));
+    if (is_playlist(r.info) && !opts.dump_json) {
+        const Value* entries = r.info.find("entries");
+        std::string title = fstr(r.info, "title");
+        out << "[" << r.extractor << "] playlist"
+            << (title.empty() ? "" : ": " + title) << " ("
+            << (entries ? entries->as_array().size() : 0) << " entries)\n";
+        if (!entries || entries->as_array().empty()) {
+            err << "ERROR: playlist has no entries\n";
+            return 1;
+        }
+        if (depth > 3) {
+            err << "ERROR: playlist nesting too deep\n";
+            return 1;
+        }
+        int rc = 0;
+        size_t idx = 0;
+        for (const auto& entry : entries->as_array()) {
+            ++idx;
+            out << "[download] Processing item " << idx << " of "
+                << entries->as_array().size() << "\n";
+            try {
+                Value e = entry;
+                // Flat entries carry only a URL: extract it.
+                if (!fhas(e, "formats") && fstr(e, "_type").empty() &&
+                    (!fstr(e, "url").empty() ||
+                     !fstr(e, "webpage_url").empty())) {
+                    std::string eurl = fstr(e, "url").empty()
+                                           ? fstr(e, "webpage_url")
+                                           : fstr(e, "url");
+                    std::string ie_key = fstr(e, "ie_key");
+                    Value url_result = Value::object(
+                        {{"_type", Value("url")}, {"url", Value(eurl)}});
+                    if (!ie_key.empty())
+                        url_result.set("ie_key", Value(ie_key));
+                    e = url_result;
+                }
+                rc |= process_info(e, r.extractor, "", opts, deps, ctx, out,
+                                   err, depth + 1);
+            } catch (const std::exception& ex) {
+                err << "ERROR: " << ex.what() << "\n";
+                rc = 1;
+            }
+        }
+        return rc;
+    }
+    return process_video(r.info, r.extractor, opts, deps, out, err);
+}
+
+}  // namespace cli_detail
+
+std::optional<std::shared_ptr<YoutubeDLCookieJar>> load_cli_cookies(
+    const CliOptions& opts) {
+    if (opts.cookies_file.empty() && opts.cookies_from_browser.empty())
+        return std::nullopt;
+    auto jar = std::make_shared<YoutubeDLCookieJar>();
+    if (!opts.cookies_from_browser.empty()) {
+        // SPEC: BROWSER[+KEYRING][:PROFILE][::CONTAINER] (yt-dlp syntax).
+        std::string spec_str = opts.cookies_from_browser;
+        std::optional<std::string> profile, keyring, container;
+        if (size_t p = spec_str.find("::"); p != std::string::npos) {
+            container = spec_str.substr(p + 2);
+            spec_str = spec_str.substr(0, p);
+        }
+        std::string browser = spec_str;
+        if (size_t p = spec_str.find(':'); p != std::string::npos) {
+            browser = spec_str.substr(0, p);
+            profile = spec_str.substr(p + 1);
+        }
+        if (size_t p = browser.find('+'); p != std::string::npos) {
+            keyring = browser.substr(p + 1);
+            browser = browser.substr(0, p);
+        }
+        BrowserSpec spec = parse_browser_specification(
+            lower(browser), profile, keyring, container);
+        // Counts only (incl. undecryptable cookies); never values.
+        Logger logger;
+        logger.info_fn = [](const std::string& m) {
+            std::cerr << "[cookies] " << m << "\n";
+        };
+        logger.warning_fn = [](const std::string& m) {
+            std::cerr << "WARNING: " << m << "\n";
+        };
+        YoutubeDLCookieJar browser_jar = extract_cookies_from_browser(
+            lower(spec.browser_name), spec.profile, logger, spec.keyring,
+            spec.container);
+        for (const auto& cookie : browser_jar.cookies())
+            jar->set_cookie(cookie);
+    }
+    if (!opts.cookies_file.empty()) {
+        jar->set_filename(opts.cookies_file);
+        std::error_code ec;
+        if (std::filesystem::exists(opts.cookies_file, ec)) {
+            try {
+                jar->load(opts.cookies_file);
+            } catch (const std::exception& ex) {
+                throw std::runtime_error("could not load cookies from '" +
+                                         opts.cookies_file + "': " + ex.what());
+            }
+        }
+        // Missing file: start empty, save_cli_cookies creates it
+        // (yt-dlp --cookies behaviour).
+    }
+    return jar;
+}
+
+void save_cli_cookies(const CliOptions& opts,
+                      const std::shared_ptr<YoutubeDLCookieJar>& jar) {
+    if (opts.cookies_file.empty() || !jar) return;
+    try {
+        jar->save(opts.cookies_file);
+    } catch (const std::exception& ex) {
+        throw std::runtime_error("could not save cookies to '" +
+                                 opts.cookies_file + "': " + ex.what());
+    }
+}
+
+CliDeps make_default_cli_deps(
+    const std::string& user_agent,
+    std::shared_ptr<YoutubeDLCookieJar> cookie_jar) {
+    HttpOptions http_opts;
+    http_opts.user_agent = user_agent;
+    http_opts.cookie_jar = cookie_jar;
+    // One session so cookies set during extraction reach downloads.
+    auto session = std::make_shared<HttpSession>(http_opts);
+    CliDeps deps;
+    deps.cookie_jar = session->cookie_jar();
+    deps.fetch = session->fetcher();
+    deps.download_file = [session](
+                             const std::string& url,
+                             const std::map<std::string, std::string>& headers,
+                             const std::string& path,
+                             const std::function<void(std::int64_t,
+                                                      std::int64_t)>& progress) {
+        return session->download_file(url, headers, path, progress);
+    };
+    deps.download_file_sized = [session](
+                                   const std::string& url,
+                                   const std::map<std::string, std::string>&
+                                       headers,
+                                   const std::string& path,
+                                   const std::function<void(std::int64_t,
+                                                            std::int64_t)>&
+                                       progress,
+                                   std::int64_t expected_size) {
+        return session->download_file(url, headers, path, progress,
+                                      expected_size);
+    };
+    deps.download_stream = [session](
+                               const std::string& url,
+                               const std::map<std::string, std::string>&
+                                   headers,
+                               const std::function<bool(const char*, size_t)>&
+                                   sink,
+                               const std::function<void(std::int64_t,
+                                                        std::int64_t)>&
+                                   progress,
+                               std::int64_t expected_size) {
+        return session->download_stream(url, headers, sink, progress,
+                                        expected_size);
+    };
+    deps.fetch_latest_release = []() -> std::optional<std::string> {
+        HttpOptions o;
+        o.timeout_sec = 2;
+        o.connect_timeout_sec = 2;
+        o.retries = 1;
+        HttpSession check_session(o);
+        return check_session.get_bytes(
+            "https://api.github.com/repos/kubobeem/ytdlp.cpp/"
+            "releases/latest",
+            {{"Accept", "application/vnd.github+json"},
+             {"User-Agent", "ytdlp-cpp/" + cli_version()}});
+    };
+    deps.get_bytes = [session](
+                         const std::string& url,
+                         const std::map<std::string, std::string>& headers) {
+        return session->get_bytes(url, headers);
+    };
+    return deps;
+}
+
+namespace cli_detail {
+int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
+                  std::ostream& out, std::ostream& err);
+#if defined(_WIN32)
+struct CliJob {
+    const std::vector<std::string>* args;
+    const CliDeps* deps;
+    std::ostream* out;
+    std::ostream* err;
+    int rc = 1;
+};
+inline thread_local bool cli_in_worker = false;
+DWORD WINAPI cli_thread_entry(void* p) {
+    cli_in_worker = true;
+    auto* job = static_cast<CliJob*>(p);
+    try {
+        job->rc = run_cli_inner(*job->args, *job->deps, *job->out, *job->err);
+    } catch (...) {
+        job->rc = 1;
+    }
+    return 0;
+}
+#endif
+}  // namespace cli_detail
+
+int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
+            std::ostream& out, std::ostream& err) {
+#if defined(__unix__) || defined(__APPLE__)
+    // libstdc++ std::regex matching is recursive (roughly one stack
+    // frame per character a greedy quantifier consumes) and
+    // stack-overflows (segfault) on large pages -- observed on a
+    // 439 KiB TikTok page. Measured 2026-12-25: a greedy pattern
+    // over 439 KiB of text needs between 128 and 256 MiB of stack
+    // (~0.5 KiB per character), so the default 8 MiB main-thread
+    // stack dies on ~16 KiB of greedy run. Since 2026-12-26 the
+    // central extractor regex path (PyRegex: _search_regex,
+    // findall, valid-URL dispatch) runs on a linear-time Pike VM
+    // (linear_regex.hpp) and the worst webpage-wide shapes
+    // (data-html, ld+json, iframe src, WebVTT lines) are hand
+    // scans, so those no longer recurse at all. What remains on
+    // std::regex is the backreference fallback inside PyRegex
+    // plus ~90 direct sregex_iterator / ~200 regex_search sites
+    // in individual extractors and core helpers, many over
+    // webpage-sized input. Until those are converted too, the
+    // whole CLI runs on a thread with a 512 MiB stack, covering a
+    // ~1 MiB greedy run. That reservation is virtual address
+    // space only: pages are committed on first touch, so RSS
+    // grows only by the depth actually reached (a few KiB for
+    // ordinary runs). YTDLP_CPP_NO_BIG_STACK=1 opts out (e.g. for
+    // address-space-constrained environments), at the risk of
+    // the segfault above.
+    static thread_local bool in_worker = false;
+    if (!in_worker && !std::getenv("YTDLP_CPP_NO_BIG_STACK")) {
+        struct Job {
+            const std::vector<std::string>* args;
+            const CliDeps* deps;
+            std::ostream* out;
+            std::ostream* err;
+            int rc = 1;
+        } job{&args, &deps, &out, &err, 1};
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) == 0) {
+            pthread_attr_setstacksize(&attr, size_t(512) << 20);
+            pthread_t thread;
+            auto entry = [](void* p) -> void* {
+                in_worker = true;
+                auto* job = static_cast<Job*>(p);
+                try {
+                    job->rc = run_cli_inner(*job->args, *job->deps, *job->out,
+                                            *job->err);
+                } catch (...) {
+                    job->rc = 1;
+                }
+                return nullptr;
+            };
+            if (pthread_create(&thread, &attr, entry, &job) == 0) {
+                pthread_join(thread, nullptr);
+                pthread_attr_destroy(&attr);
+                return job.rc;
+            }
+            pthread_attr_destroy(&attr);
+        }
+    }
+#elif defined(_WIN32)
+    // Same 512 MiB stack as the POSIX branch above (Windows'
+    // default thread stack is ~1 MiB, even easier to overflow
+    // with recursive std::regex). dwStackSize is a reservation;
+    // pages commit on touch. YTDLP_CPP_NO_BIG_STACK opts out.
+    if (!cli_in_worker && !std::getenv("YTDLP_CPP_NO_BIG_STACK")) {
+        CliJob job{&args, &deps, &out, &err, 1};
+        HANDLE thread = CreateThread(nullptr, size_t(512) << 20,
+                                     cli_thread_entry, &job,
+                                     STACK_SIZE_PARAM_IS_A_RESERVATION,
+                                     nullptr);
+        if (thread) {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+            return job.rc;
+        }
+    }
+#endif
+    return run_cli_inner(args, deps, out, err);
+}
+
+namespace cli_detail {
+int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
+                  std::ostream& out, std::ostream& err) {
+    CliParseResult parsed = parse_cli_args(args);
+    if (!parsed.options) {
+        err << "ERROR: " << parsed.error << "\n\n" << cli_help_text();
+        return 2;
+    }
+    const CliOptions& opts = *parsed.options;
+    if (opts.help) {
+        out << cli_help_text();
+        return 0;
+    }
+    if (opts.version) {
+        out << cli_version_text() << "\n";
+        return 0;
+    }
+    if (opts.urls.empty()) {
+        err << "ERROR: no URL given\n\n" << cli_help_text();
+        return 2;
+    }
+    maybe_warn_outdated(opts, deps, err);
+    int rc = 0;
+    for (const std::string& raw_url : opts.urls) {
+        std::string url_error;
+        auto url = normalize_url(raw_url, &url_error);
+        if (!url) {
+            err << "ERROR: " << url_error << "\n";
+            rc = 1;
+            continue;
+        }
+        try {
+            ExtractContext ctx = make_context(
+                deps.fetch, Value::object({}),
+                [&err](const std::string& msg) {
+                    err << "WARNING: " << msg << "\n";
+                },
+                [&err](const std::string& msg) { err << msg << "\n"; });
+            std::string extractor;
+            if (InfoExtractor* ie = find_extractor(*url))
+                extractor = ie->ie_key();
+            Value info = extract_url(*url, ctx);
+            rc |= process_info(info, extractor, *url, opts, deps, ctx, out,
+                               err, 0);
+        } catch (const UnsupportedError& ex) {
+            err << "ERROR: " << ex.what() << "\n";
+            rc = 1;
+        } catch (const std::exception& ex) {
+            std::string msg = ex.what();
+            err << "ERROR: " << (msg.empty() ? "extraction failed" : msg)
+                << "\n";
+            // Login/age/bot restrictions: point at the cookie options
+            // (or at stale cookies when they were already supplied).
+            std::string low = lower(msg);
+            bool restricted =
+                low.find("sign in") != std::string::npos ||
+                low.find("age") != std::string::npos ||
+                low.find("private video") != std::string::npos ||
+                low.find("members-only") != std::string::npos ||
+                low.find("members only") != std::string::npos ||
+                low.find("not a bot") != std::string::npos ||
+                low.find("login") != std::string::npos;
+            if (restricted) {
+                if (opts.cookies_file.empty() &&
+                    opts.cookies_from_browser.empty())
+                    err << "Hint: this content may require a logged-in "
+                           "session. Pass cookies from your browser with "
+                           "--cookies-from-browser chrome (or firefox), "
+                           "or a Netscape cookies.txt with --cookies "
+                           "FILE.\n";
+                else
+                    err << "Hint: cookies were supplied but the site "
+                           "still refused; they may be expired or from "
+                           "an account without access. Re-export fresh "
+                           "cookies and retry.\n";
+            }
+            rc = 1;
+        } catch (...) {
+            err << "ERROR: unknown extraction failure for " << raw_url << "\n";
+            rc = 1;
+        }
+    }
+    return rc;
+}
+
+}  // namespace cli_detail
+
+
+}  // namespace ytdlp
