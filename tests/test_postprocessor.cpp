@@ -464,6 +464,7 @@ int main() {
 
     // ---- process-tree teardown / timeout / stdin ----
 #if defined(__unix__) || defined(__APPLE__)
+#if defined(__linux__)
     {
         // Watchdog kill reaches a grandchild that called
         // setsid itself (outside the child's process group).
@@ -512,6 +513,7 @@ int main() {
         CHECK_EQ(fs::file_size(file, ec), size1);
         fs::remove_all(dir);
     }
+#endif  // __linux__ (setsid-daemon capture needs the /proc token scan)
     {
         // Timeout: finite, reported, tree killed.
         ProcessOptions opts;
@@ -550,6 +552,7 @@ int main() {
         CHECK(r.timed_out);
         CHECK(secs < 3.0);
     }
+#if defined(__linux__)
     {
         // SIGINT to this process: forwarded to the child's
         // group, a SIGINT-ignoring child and its setsid
@@ -615,6 +618,7 @@ int main() {
         CHECK_EQ(fs::file_size(file, ec), size1);
         fs::remove_all(dir);
     }
+#endif  // __linux__
 #endif
 
     return test_finish("postprocessor");

@@ -233,6 +233,11 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   fallback slots are held by abandoned workers, fallback
   matches fail with an explicit error until a slot frees;
   abandoned workers keep burning CPU until they finish.
+- A grandchild that calls `setsid` and double-forks is
+  captured on Linux (subreaper + environment-token scan) and
+  on native Windows (Job Object); on macOS and the MSYS2
+  runtime it can still escape the group kill and outlive the
+  child.
 - Local-attacker TOCTOU is only partly covered. Swapping an
   intermediate directory during a download is out of scope.
   The final component is protected on the temp-file + rename
