@@ -638,9 +638,24 @@ struct XmlParser {
         while (pos < s.size() && (std::isalnum((unsigned char)s[pos]) || s[pos] == '_' || s[pos] == '-' || s[pos] == '.' || s[pos] == ':')) ++pos;
         return s.substr(start, pos - start);
     }
+    int depth = 0;
     XmlNode parse_element() {
+        // Depth cap: parse_element and the XmlNode destructor
+        // recurse per nesting level; unbounded nesting in malformed
+        // TTML would overflow the stack. Beyond the cap, treat the
+        // element as empty/self-closing (best effort).
+        struct DepthGuard {
+            XmlParser& p;
+            explicit DepthGuard(XmlParser& parser) : p(parser) { ++p.depth; }
+            ~DepthGuard() { --p.depth; }
+        } depth_guard(*this);
         // pos at '<'
         ++pos;
+        if (depth > 512) {
+            size_t e = s.find('>', pos);
+            pos = e == std::string::npos ? s.size() : e + 1;
+            return XmlNode{};
+        }
         std::string qname = parse_name();
         std::vector<std::pair<std::string, std::string>> raw_attrib;
         bool self_close = false;
@@ -650,6 +665,14 @@ struct XmlParser {
             if (s.compare(pos, 2, "/>") == 0) { pos += 2; self_close = true; break; }
             if (s[pos] == '>') { ++pos; break; }
             std::string aname = parse_name();
+            if (aname.empty()) {
+                // Stray character in a tag (e.g. '<' inside what is
+                // not really XML): skip it. Without this the loop
+                // made no progress and dfxp2srt hung forever on
+                // malformed input.
+                ++pos;
+                continue;
+            }
             while (pos < s.size() && std::isspace((unsigned char)s[pos])) ++pos;
             std::string aval;
             if (pos < s.size() && s[pos] == '=') {
@@ -863,6 +886,12 @@ std::string dfxp2srt(const std::string& dfxp_data) {
     std::map<std::string, std::map<std::string, std::string>> styles;
     static const char* PROPS[] = {"color", "fontFamily", "fontSize", "fontStyle", "fontWeight", "textDecoration"};
     bool repeat = false;
+    // Bound the fixpoint passes: a style whose parent is never
+    // defined (or a parent cycle) sets repeat forever and hung
+    // dfxp2srt on malformed TTML. Each productive pass resolves at
+    // least one more style in a parent chain, so n+1 passes (n =
+    // style elements) always suffice for legitimate input.
+    size_t style_passes = 0;
     while (true) {
         std::vector<const XmlNode*> style_eles;
         find_all(dfxp, x("ttml:style"), style_eles);
@@ -881,7 +910,7 @@ std::string dfxp2srt(const std::string& dfxp_data) {
                 if (pv && !pv->empty()) styles[*sid][prop] = *pv;
             }
         }
-        if (repeat) repeat = false;
+        if (repeat && ++style_passes <= style_eles.size()) repeat = false;
         else break;
     }
 
