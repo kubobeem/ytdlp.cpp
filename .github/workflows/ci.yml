@@ -249,7 +249,7 @@ jobs:
           echo exedir-rc=%RC%
           exit /b %RC%
           BAT
-          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-exedir.bat > win-smoke-exedir.log 2>&1; rc=$?; cat win-smoke-exedir.log; grep -E "^FAIL|error" win-smoke-exedir.log | while IFS= read -r line; do echo "::error::exedir: ${line//%/%25}"; done; [ $rc -eq 0 ]
+          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-exedir.bat > win-smoke-exedir.log 2>&1; rc=$?; cat win-smoke-exedir.log; tail -n 30 win-smoke-exedir.log | while IFS= read -r line; do echo "::error::exedir: ${line//%/%25}"; done; [ $rc -eq 0 ]
           rm win-smoke/ffmpeg.exe
           cat > win-smoke-full.bat <<'BAT'
           @echo off
@@ -259,7 +259,7 @@ jobs:
           echo full-rc=%RC%
           exit /b %RC%
           BAT
-          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-full.bat > win-smoke-full.log 2>&1; rc=$?; cat win-smoke-full.log; grep -E "^FAIL|error|Error" win-smoke-full.log | head -n 40 | while IFS= read -r line; do echo "::error::full: ${line//%/%25}"; done; ls -la "win-smoke/work dir" || true; [ $rc -eq 0 ]
+          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-full.bat > win-smoke-full.log 2>&1; rc=$?; cat win-smoke-full.log; tail -n 40 win-smoke-full.log | while IFS= read -r line; do echo "::error::full: ${line//%/%25}"; done; ls -la "win-smoke/work dir" || true; [ $rc -eq 0 ]
 
       # Only when the test step failed AND test_cookies itself is
       # the one failing; unrelated failures (or a build failure
