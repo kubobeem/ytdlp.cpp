@@ -222,16 +222,39 @@ std::string url_basename(const std::string& url) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 std::string base_url(const std::string& url) {
-    static const std::regex re(R"(^https?://[^?#]+/)");
-    std::smatch m;
-    if (!std::regex_search(url, m, re)) throw std::invalid_argument("base_url: no match for " + url);
-    return m[0].str();
+    // ^https?://[^?#]+/ -- hand-scanned: std::regex recurses per
+    // character on the [^?#]+ run and overflowed the stack on long
+    // untrusted URLs. The greedy run ends at the last '/' before
+    // any '?'/'#', with at least one character before that '/'.
+    size_t prefix = url.rfind("https://", 0) == 0 ? 8
+                    : url.rfind("http://", 0) == 0 ? 7 : 0;
+    if (prefix) {
+        size_t seg_end = url.find_first_of("?#", prefix);
+        if (seg_end == std::string::npos) seg_end = url.size();
+        size_t slash = seg_end ? url.rfind('/', seg_end - 1) : std::string::npos;
+        if (slash != std::string::npos && slash > prefix)
+            return url.substr(0, slash + 1);
+    }
+    throw std::invalid_argument("base_url: no match for " + url);
 }
 
 std::optional<std::string> urljoin(const std::string& base, const std::string& path) {
     if (path.empty()) return std::nullopt;
-    static const std::regex scheme_rel(R"(^(?:[a-zA-Z][a-zA-Z0-9+-.]*:)?//)");
-    if (std::regex_search(path, scheme_rel)) {
+    // ^(?:[a-zA-Z][a-zA-Z0-9+-.]*:)?// -- hand-scanned, not std::regex:
+    // libstdc++'s backtracking engine recurses per character for the
+    // scheme part, so a long untrusted path (100k 'a's, no ':')
+    // overflowed the stack here. Same for the base check below.
+    auto scheme_slashes = [](const std::string& s) {
+        if (s.rfind("//", 0) == 0) return true;
+        if (s.empty() || !std::isalpha(static_cast<unsigned char>(s[0]))) return false;
+        size_t i = 1;
+        while (i < s.size() &&
+               (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '+' ||
+                s[i] == '-' || s[i] == '.'))
+            ++i;
+        return i + 2 < s.size() && s[i] == ':' && s[i + 1] == '/' && s[i + 2] == '/';
+    };
+    if (scheme_slashes(path)) {
         // Protocol-relative ("//host/..."): urllib.parse.urljoin inherits
         // the base scheme. A URL with an explicit scheme is returned as-is.
         if (path.rfind("//", 0) == 0) {
@@ -240,8 +263,10 @@ std::optional<std::string> urljoin(const std::string& base, const std::string& p
         }
         return path;
     }
-    static const std::regex base_ok(R"(^(?:https?:)?//)");
-    if (!std::regex_search(base, base_ok)) return std::nullopt;
+    // ^(?:https?:)?// (hand-scanned, see above)
+    if (!(base.rfind("//", 0) == 0 || base.rfind("http://", 0) == 0 ||
+          base.rfind("https://", 0) == 0))
+        return std::nullopt;
     // urllib.parse.urljoin
     ParsedUrl b = url_parse(base);
     ParsedUrl r = url_parse(path);
@@ -297,8 +322,12 @@ std::optional<std::string> determine_ext(const std::string& url, std::optional<s
     std::string no_q = url.substr(0, url.find('?'));
     size_t dot = no_q.rfind('.');
     std::string guess = dot == std::string::npos ? "" : no_q.substr(dot + 1);
-    static const std::regex alnum(R"(^[A-Za-z0-9]+$)");
-    if (std::regex_match(guess, alnum)) return guess;
+    // ^[A-Za-z0-9]+$ -- hand-scanned (std::regex stack-overflows
+    // on a very long guess; see base_url).
+    bool alnum = !guess.empty();
+    for (char c : guess)
+        if (!std::isalnum(static_cast<unsigned char>(c))) { alnum = false; break; }
+    if (alnum) return guess;
     std::string stripped = guess;
     while (!stripped.empty() && stripped.back() == '/') stripped.pop_back();
     for (auto& e : KNOWN_EXTS()) if (e == stripped) return stripped;
@@ -808,6 +837,10 @@ std::string iri_to_uri(const std::string& iri, const std::vector<std::string>& a
 }
 
 std::string clean_podcast_url(const std::string& url) {
+    // The prefix-stripping regexes below recurse per character in
+    // libstdc++ and overflow the stack on very long input; real
+    // podcast redirect URLs are far below this cap.
+    if (url.size() > 8192) return url;
     static const std::regex prefixes(
         R"((?:(?:chtbl\.com/track|media\.blubrry\.com|play\.podtrac\.com|chrt\.fm/track|mgln\.ai/e)(?:/[^/.]+)?|(?:dts|www)\.podtrac\.com/(?:pts/)?redirect\.[0-9a-z]{3,4}|flex\.acast\.com|pd(?:cn\.co|st\.fm)/e|[0-9]\.gum\.fm|pscrb\.fm/rss/p)/)");
     std::string out = std::regex_replace(url, prefixes, "");

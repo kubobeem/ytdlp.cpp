@@ -676,6 +676,15 @@ bool FragmentFD::download_and_append_fragments(FragCtx& ctx, std::vector<Fragmen
         std::vector<std::optional<std::string>> filenames(fragments.size());
         std::vector<std::exception_ptr> errors(fragments.size());
         std::vector<std::thread> pool;
+        // Workers copy from a snapshot taken before the pool starts,
+        // not from ctx itself: the progress hook (registered on the
+        // shared ctx.dl, capturing ctx by reference) writes
+        // ctx.fragment_index / complete_frags_downloaded_bytes /
+        // speed from whichever worker is downloading, so copying ctx
+        // in another worker raced with those writes (TSan). The
+        // snapshot is read-only for the pool's lifetime; per-fragment
+        // state lives in each worker's own copy.
+        const FragCtx snapshot = ctx;
         for (long long w = 0; w < max_workers; ++w) {
             pool.emplace_back([&, this] {
                 while (true) {
@@ -683,7 +692,7 @@ bool FragmentFD::download_and_append_fragments(FragCtx& ctx, std::vector<Fragmen
                     size_t i = next_idx.fetch_add(1);
                     if (i >= fragments.size()) return;
                     try {
-                        FragCtx copy = ctx;
+                        FragCtx copy = snapshot;
                         download_single_fragment(copy, fragments[i], info_dict, is_fatal_fn);
                         filenames[i] = copy.fragment_filename_sanitized;
                     } catch (...) {

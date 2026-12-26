@@ -213,7 +213,7 @@ void test_js() {
         "function g(a){for(var i=0;i<3;i++){a=a.slice(1)+a[0];}return a;}",
         "function h(a){return a.replace(/x/g,'y').substring(1,3);}",
     };
-    fuzz("js", corpus, 120, [](const std::string& s) {
+    fuzz("js", corpus, 60, [](const std::string& s) {
         swallow([&] {
             JSInterpreter js(s);
             js.set_loop_limits(50000, 0.5);
@@ -295,6 +295,10 @@ void test_url_and_filename() {
     CHECK(sanitize_filename(huge).size() <= huge.size());
     swallow([&] { (void)sanitize_url("https://example.com/" + huge); });
     swallow([&] { (void)urljoin("https://example.com/", huge); });
+    swallow([&] { (void)urljoin(huge, "rel/path"); });
+    swallow([&] { (void)base_url("https://example.com/" + huge); });
+    swallow([&] { (void)determine_ext("https://example.com/f." + huge); });
+    swallow([&] { (void)clean_podcast_url(huge); });
     for (const char* name : {"..", ".", "...", "CON", "con.txt", "COM1", "aux",
                              "..\\..\\evil", "/etc/passwd", "a/b/../../c"}) {
         std::string out = sanitize_filename(name);

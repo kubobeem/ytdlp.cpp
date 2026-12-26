@@ -205,6 +205,10 @@ foreach(t generic_segfault_regression fuzz_parsers aes cache cookies devalue dow
   target_include_directories(test_${t} PRIVATE tests)
   add_test(NAME ${t} COMMAND test_${t})
 endforeach()
+# The fuzz-style parser tests must never hang CI: cap them so a
+# pathological input (or a slow std::regex) fails fast with output
+# instead of running into the job timeout.
+set_tests_properties(fuzz_parsers PROPERTIES TIMEOUT 180)
 # socks / progress / minicurses tests need threads explicitly on some toolchains
 target_link_libraries(test_socks PRIVATE Threads::Threads)
 target_link_libraries(test_progress PRIVATE Threads::Threads)
