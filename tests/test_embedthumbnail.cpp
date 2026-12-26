@@ -4,6 +4,7 @@
 // All ffmpeg/ffprobe/AtomicParsley execution goes through a fake
 // ProcessRunner; no real binary is ever invoked.
 #include "test_common.hpp"
+#include "process_runner.hpp"
 #include <algorithm>
 
 #include <filesystem>
@@ -271,8 +272,8 @@ int main() {
         bool used_png = false, saw_webp = false;
         for (const auto& c : fake.calls) {
             // ffmpeg args carry a 'file:' prefix.
-            if (has_arg(c, "file:" + dir + "/cover.png")) used_png = true;
-            if (has_arg(c, "file:" + dir + "/cover.webp")) saw_webp = true;
+            if (has_arg(c, "file:" + child_native_path(dir + "/cover.png"))) used_png = true;
+            if (has_arg(c, "file:" + child_native_path(dir + "/cover.webp"))) saw_webp = true;
         }
         CHECK(saw_webp);
         CHECK(used_png);

@@ -237,9 +237,9 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           mkdir -p win-smoke
-          /mingw64/bin/g++ -std=c++17 -O2 -static -Wall -Wextra -Isrc \
+          /mingw64/bin/g++ -std=c++17 -O2 -static -pthread -Wall -Wextra -Isrc \
             tests/windows_ffmpeg_smoke.cpp src/process_runner.cpp \
-            -o win-smoke/windows_ffmpeg_smoke.exe
+            -o win-smoke/windows_ffmpeg_smoke.exe > win-smoke-build.log 2>&1; rc=$?; cat win-smoke-build.log; grep -E "error:" win-smoke-build.log | head -n 40 | while IFS= read -r line; do echo "::error::build: ${line//%/%25}"; done; [ $rc -eq 0 ]
           cp win-smoke/windows_ffmpeg_smoke.exe win-smoke/ffmpeg.exe
           cat > win-smoke-exedir.bat <<'BAT'
           @echo off

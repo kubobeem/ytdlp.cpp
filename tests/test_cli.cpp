@@ -1053,7 +1053,7 @@ int main() {
                 CHECK(fs::exists(merged));
                 CHECK(fs::file_size(merged) > 0);
                 ProcessResult probe = run_process(
-                    {"ffmpeg", "-i", merged.string()});
+                    {"ffmpeg", "-i", child_native_path(merged.string())});
                 CHECK(probe.stderr_text.find("Video:") !=
                       std::string::npos);
                 CHECK(probe.stderr_text.find("Audio:") !=
@@ -1091,7 +1091,8 @@ int main() {
                 CHECK(fs::exists(dir / "song.mp3"));
                 CHECK(fs::file_size(dir / "song.mp3") > 0);
                 ProcessResult probe = run_process(
-                    {"ffmpeg", "-i", (dir / "song.mp3").string()});
+                    {"ffmpeg", "-i",
+                     child_native_path((dir / "song.mp3").string())});
                 CHECK(probe.stderr_text.find("Audio: mp3") !=
                       std::string::npos);
             }
