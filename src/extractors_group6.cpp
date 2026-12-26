@@ -246,10 +246,8 @@ std::vector<Value> yield_json_ld(const std::string& html,
                                  const std::optional<std::string>& video_id) {
     std::vector<Value> out;
     try {
-        std::regex re(R"RE(<script[^>]+type=(["'])application/ld\+json\1[^>]*>([\s\S]*?)</script>)RE");
-        auto begin = std::sregex_iterator(html.begin(), html.end(), re);
-        for (auto it = begin; it != std::sregex_iterator(); ++it) {
-            auto parsed = parse_json_ie((*it)[2].str(), video_id, nullptr, false);
+        for (const std::string& block : ld_json_blocks(html)) {
+            auto parsed = parse_json_ie(block, video_id, nullptr, false);
             if (!parsed) continue;
             if (parsed->is_array()) {
                 for (const Value& e : parsed->as_array())

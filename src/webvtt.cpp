@@ -1,7 +1,14 @@
 // Literal port of yt_dlp/webvtt.py
+//
+// The upstream regexes are tempered-greedy ((?:(?!-->)[^\r\n])+
+// etc.) and ran over whole subtitle files: std::regex recurses
+// per character, so one long cue line overflowed the stack.
+// The remaining patterns run on the linear-time engine
+// (linear_regex.hpp, anchored match_at); the tempered shapes
+// are hand-scanned below (a line not containing "-->").
 #include "webvtt.hpp"
 #include "infodict.hpp"
-#include <regex>
+#include "linear_regex.hpp"
 #include <sstream>
 
 namespace ytdlp {
@@ -32,41 +39,83 @@ struct MatchParser {
     explicit MatchParser(const std::string& d) : data(&d) {}
     MatchParser(const std::string* d, size_t p) : data(d), pos(p) {}
     bool eof() const { return pos >= data->size(); }
-    // regex match at pos; returns smatch (iterators into *data) or nullopt
-    std::optional<std::smatch> match_re(const std::regex& re) const {
-        std::smatch m;
-        auto first = data->begin() + (long)pos, last = data->end();
-        if (std::regex_search(first, last, m, re, std::regex_constants::match_continuous))
-            return m;
+    // Anchored linear-regex match at pos.
+    std::optional<RegexMatch> match_re(const LinearRegex& re) const {
+        RegexMatch m;
+        if (re.match_at(*data, pos, m)) return m;
         return std::nullopt;
     }
-    std::optional<std::smatch> consume_re(const std::regex& re) {
+    std::optional<RegexMatch> consume_re(const LinearRegex& re) {
         auto m = match_re(re);
-        if (m) pos += m->length(0);
+        if (m) pos += static_cast<size_t>(m->length());
         return m;
     }
     bool consume_str(const std::string& s) {
         if (data->compare(pos, s.size(), s) == 0) { pos += s.size(); return true; }
         return false;
     }
+    // One newline at p: \r\n | \r | \n. Returns its length, or 0.
+    size_t nl_len(size_t p) const {
+        if (data->compare(p, 2, "\r\n") == 0) return 2;
+        if (p < data->size() && ((*data)[p] == '\r' || (*data)[p] == '\n'))
+            return 1;
+        return 0;
+    }
     // _REGEX_NL: \r\n | \r | \n | $ (empty at EOF)
     bool consume_nl() {
-        if (data->compare(pos, 2, "\r\n") == 0) { pos += 2; return true; }
-        if (pos < data->size() && ((*data)[pos] == '\r' || (*data)[pos] == '\n')) { ++pos; return true; }
+        if (size_t len = nl_len(pos)) { pos += len; return true; }
         if (pos >= data->size()) return true; // $ matches empty at EOF
         return false;
     }
     bool consume_blank() { // (?:\r\n|[\r\n])+
         size_t start = pos;
-        while (true) {
-            if (data->compare(pos, 2, "\r\n") == 0) { pos += 2; continue; }
-            if (pos < data->size() && ((*data)[pos] == '\r' || (*data)[pos] == '\n')) { ++pos; continue; }
-            break;
-        }
+        while (size_t len = nl_len(pos)) pos += len;
         return pos > start;
     }
     void consume_opt_ws() {
         while (pos < data->size() && ((*data)[pos] == ' ' || (*data)[pos] == '\t')) ++pos;
+    }
+    // A line at p: [content_begin, content_end) plus the newline
+    // ending it. Returns (content_end, after_newline), or nullopt
+    // when the line has no terminating newline.
+    std::optional<std::pair<size_t, size_t>> line_at(size_t p) const {
+        size_t e = p;
+        while (e < data->size() && (*data)[e] != '\r' && (*data)[e] != '\n')
+            ++e;
+        size_t len = nl_len(e);
+        if (!len) return std::nullopt;
+        return std::pair{e, e + len};
+    }
+    bool contains_arrow(size_t begin, size_t end) const {
+        if (end - begin < 3) return false;
+        for (size_t i = begin; i + 3 <= end; ++i)
+            if (data->compare(i, 3, "-->") == 0) return true;
+        return false;
+    }
+    // ((?:(?!-->)[^\r\n])+(?:\r\n|[\r\n]))* (?:\r\n|[\r\n]) at p:
+    // zero or more non-empty arrow-free lines, then a blank line.
+    // Returns the position after the blank line, or nullopt.
+    // Greedy like the regex: as many lines as possible, but the
+    // final blank line must remain -- so scan lines first, then
+    // require the blank; on failure give back lines one at a
+    // time (a "line" that is empty cannot be given back, so in
+    // practice only the greedy split can succeed).
+    std::optional<size_t> lines_then_blank(size_t p) const {
+        std::vector<size_t> starts{p};
+        size_t cur = p;
+        while (true) {
+            auto line = line_at(cur);
+            if (!line || line->first == cur ||
+                contains_arrow(cur, line->first))
+                break;
+            cur = line->second;
+            starts.push_back(cur);
+        }
+        for (size_t k = starts.size(); k-- > 0;) {
+            size_t at = starts[k];
+            if (size_t len = nl_len(at)) return at + len;
+        }
+        return std::nullopt;
     }
     MatchParser child() const { return MatchParser(data, pos); }
     void commit_from(const MatchParser& c) { pos = c.pos; }
@@ -76,57 +125,118 @@ struct MatchParser {
     }
 };
 
-static const std::regex& re_ts() {
-    static const std::regex r(R"((?:([0-9]+):)?([0-9]{2}):([0-9]{2})\.([0-9]{3})?)");
+static const LinearRegex& re_ts() {
+    static const LinearRegex r =
+        *LinearRegex::compile(R"((?:([0-9]+):)?([0-9]{2}):([0-9]{2})\.([0-9]{3})?)", false);
     return r;
 }
-static const std::regex& re_magic() {
-    static const std::regex r("(?:\xEF\xBB\xBF)?WEBVTT([ \t][^\r\n]*)?(?:\r\n|[\r\n])");
+static const LinearRegex& re_magic() {
+    static const LinearRegex r =
+        *LinearRegex::compile("(?:\xEF\xBB\xBF)?WEBVTT([ \t][^\r\n]*)?(?:\r\n|[\r\n])", false);
     return r;
 }
-static const std::regex& re_tsmap() { static const std::regex r("X-TIMESTAMP-MAP="); return r; }
-static const std::regex& re_tsmap_local() { static const std::regex r("LOCAL:"); return r; }
-static const std::regex& re_tsmap_mpegts() { static const std::regex r("MPEGTS:([0-9]+)"); return r; }
-static const std::regex& re_tsmap_sep() { static const std::regex r("[ \t]*,[ \t]*"); return r; }
-static const std::regex& re_meta() {
-    static const std::regex r("(?:(?!-->)[^\r\n])+:(?:(?!-->)[^\r\n])+(?:\r\n|[\r\n])");
+static const LinearRegex& re_tsmap_mpegts() {
+    static const LinearRegex r = *LinearRegex::compile("MPEGTS:([0-9]+)", false);
     return r;
 }
-static const std::regex& re_style() {
-    static const std::regex r(R"(STYLE[ \t]*(?:\r\n|[\r\n])((?:(?!-->)[^\r\n])+(?:\r\n|[\r\n]))*(?:\r\n|[\r\n]))");
+static const LinearRegex& re_tsmap_sep() {
+    static const LinearRegex r = *LinearRegex::compile("[ \t]*,[ \t]*", false);
     return r;
 }
-static const std::regex& re_region() {
-    static const std::regex r(R"(REGION[ \t]*((?:(?!-->)[^\r\n])+(?:\r\n|[\r\n]))*(?:\r\n|[\r\n]))");
+static const LinearRegex& re_arrow() {
+    static const LinearRegex r = *LinearRegex::compile(R"([ \t]+-->[ \t]+)", false);
     return r;
 }
-static const std::regex& re_comment() {
-    static const std::regex r(R"(NOTE(?:\r\n|[ \t\r\n])((?:(?!-->)[^\r\n])+(?:\r\n|[\r\n]))*(?:\r\n|[\r\n]))");
-    return r;
-}
-static const std::regex& re_cue_id() {
-    static const std::regex r(R"(((?:(?!-->)[^\r\n])+)(?:\r\n|[\r\n]))");
-    return r;
-}
-static const std::regex& re_arrow() { static const std::regex r(R"([ \t]+-->[ \t]+)"); return r; }
-static const std::regex& re_settings() {
-    static const std::regex r(R"([ \t]+((?:(?!-->)[^\r\n])+))");
-    return r;
-}
-static const std::regex& re_payload() {
-    static const std::regex r(R"([^\r\n]+(?:\r\n|[\r\n])?)");
+static const LinearRegex& re_payload() {
+    static const LinearRegex r =
+        *LinearRegex::compile(R"([^\r\n]+(?:\r\n|[\r\n])?)", false);
     return r;
 }
 
-static int64_t group_int(const std::smatch& m, size_t i) {
+// (?:(?!-->)[^\r\n])+:(?:(?!-->)[^\r\n])+(?:\r\n|[\r\n])
+static std::optional<std::string> consume_meta(MatchParser& p) {
+    auto line = p.line_at(p.pos);
+    if (!line || p.contains_arrow(p.pos, line->first)) return std::nullopt;
+    size_t colon = p.data->find(':', p.pos);
+    if (colon == std::string::npos || colon == p.pos ||
+        colon + 1 >= line->first)
+        return std::nullopt;
+    std::string raw = p.data->substr(p.pos, line->second - p.pos);
+    p.pos = line->second;
+    return raw;
+}
+
+// STYLE[ \t]*(?:\r\n|[\r\n]) lines* blank
+// REGION[ \t]* lines* blank
+// NOTE(?:\r\n|[ \t\r\n]) lines* blank
+// where lines* blank is lines_then_blank(). Returns raw text.
+static std::optional<std::string> consume_raw_block(MatchParser& p,
+                                                    BlockKind kind) {
+    const std::string& d = *p.data;
+    size_t start = p.pos;
+    size_t cur = start;
+    if (kind == BlockKind::Style) {
+        if (d.compare(cur, 5, "STYLE") != 0) return std::nullopt;
+        cur += 5;
+        while (cur < d.size() && (d[cur] == ' ' || d[cur] == '\t')) ++cur;
+        size_t len = p.nl_len(cur);
+        if (!len) return std::nullopt;
+        cur += len;
+    } else if (kind == BlockKind::Region) {
+        if (d.compare(cur, 6, "REGION") != 0) return std::nullopt;
+        cur += 6;
+        while (cur < d.size() && (d[cur] == ' ' || d[cur] == '\t')) ++cur;
+    } else {  // Comment
+        if (d.compare(cur, 4, "NOTE") != 0) return std::nullopt;
+        cur += 4;
+        if (size_t len = p.nl_len(cur)) {
+            cur += len;
+        } else if (cur < d.size() && (d[cur] == ' ' || d[cur] == '\t')) {
+            ++cur;
+        } else {
+            return std::nullopt;
+        }
+    }
+    auto end = p.lines_then_blank(cur);
+    if (!end) return std::nullopt;
+    p.pos = *end;
+    return d.substr(start, *end - start);
+}
+
+// (((?:(?!-->)[^\r\n])+)(?:\r\n|[\r\n])) -- cue identifier line.
+static std::optional<std::string> consume_cue_id(MatchParser& p) {
+    auto line = p.line_at(p.pos);
+    if (!line || line->first == p.pos ||
+        p.contains_arrow(p.pos, line->first))
+        return std::nullopt;
+    std::string id = p.data->substr(p.pos, line->first - p.pos);
+    p.pos = line->second;
+    return id;
+}
+
+// [ \t]+((?:(?!-->)[^\r\n])+)
+static std::optional<std::string> consume_settings(MatchParser& p) {
+    const std::string& d = *p.data;
+    size_t cur = p.pos;
+    while (cur < d.size() && (d[cur] == ' ' || d[cur] == '\t')) ++cur;
+    if (cur == p.pos) return std::nullopt;
+    size_t e = cur;
+    while (e < d.size() && d[e] != '\r' && d[e] != '\n') ++e;
+    if (e == cur || p.contains_arrow(cur, e)) return std::nullopt;
+    std::string settings = d.substr(cur, e - cur);
+    p.pos = e;
+    return settings;
+}
+
+static int64_t group_int(const RegexMatch& m, size_t i) {
     if (i >= m.size() || !m[i].matched) return 0;
     return std::stoll(m[i].str());
 }
-static std::optional<std::string> group_opt(const std::smatch& m, size_t i) {
+static std::optional<std::string> group_opt(const RegexMatch& m, size_t i) {
     if (i >= m.size() || !m[i].matched) return std::nullopt;
     return m[i].str();
 }
-static int64_t parse_ts_match(const std::smatch& m) {
+static int64_t parse_ts_match(const RegexMatch& m) {
     return parse_ts_to_ticks(group_int(m, 1), group_int(m, 2), group_int(m, 3), group_int(m, 4));
 }
 static std::optional<int64_t> int_or_none_str(const std::string& s) {
@@ -139,15 +249,14 @@ parse_tsmap(MatchParser& parser) {
     MatchParser p = parser.child();
     std::optional<int64_t> local, mpegts;
     while (true) {
-        auto m = p.consume_re(re_tsmap_local());
-        if (m) {
+        if (p.consume_str("LOCAL:")) {
             auto mt = p.consume_re(re_ts());
             if (!mt) p.fail();
             local = parse_ts_match(*mt);
         } else {
             auto mm = p.consume_re(re_tsmap_mpegts());
             if (mm) {
-                mpegts = int_or_none_str(mm->str(1));
+                mpegts = int_or_none_str((*mm)[1].str());
                 if (!mpegts) p.fail();
             } else p.fail();
         }
@@ -167,13 +276,13 @@ static Block parse_magic(MatchParser& parser) {
     std::optional<int64_t> local, mpegts;
     std::string meta;
     while (!p.consume_nl()) {
-        if (p.consume_re(re_tsmap())) {
+        if (p.consume_str("X-TIMESTAMP-MAP=")) {
             auto pr = parse_tsmap(p);
             local = pr.first; mpegts = pr.second;
             continue;
         }
-        auto mm = p.consume_re(re_meta());
-        if (mm) { meta += mm->str(0); continue; }
+        auto mm = consume_meta(p);
+        if (mm) { meta += *mm; continue; }
         p.fail();
     }
     parser.commit_from(p);
@@ -181,33 +290,30 @@ static Block parse_magic(MatchParser& parser) {
     return b;
 }
 
-static std::optional<Block> parse_raw_block(MatchParser& parser, const std::regex& re, BlockKind kind) {
-    auto m = parser.match_re(re);
-    if (!m) return std::nullopt;
-    parser.pos += m->length(0);
-    Block b; b.kind = kind; b.raw = m->str(0); return b;
+static std::optional<Block> parse_raw_block(MatchParser& parser, BlockKind kind) {
+    auto raw = consume_raw_block(parser, kind);
+    if (!raw) return std::nullopt;
+    Block b; b.kind = kind; b.raw = *raw; return b;
 }
 
 static std::optional<Block> parse_cue(MatchParser& parser) {
     MatchParser p = parser.child();
     std::optional<std::string> id;
-    auto mid = p.consume_re(re_cue_id());
-    if (mid) id = mid->str(1);
+    if (auto mid = consume_cue_id(p)) id = *mid;
     auto m0 = p.consume_re(re_ts());
     if (!m0) return std::nullopt;
     if (!p.consume_re(re_arrow())) return std::nullopt;
     auto m1 = p.consume_re(re_ts());
     if (!m1) return std::nullopt;
-    auto m2 = p.consume_re(re_settings());
+    auto settings = consume_settings(p);
     p.consume_opt_ws();
     if (!p.consume_nl()) return std::nullopt;
     int64_t start = parse_ts_match(*m0), end = parse_ts_match(*m1);
-    auto settings = m2 ? group_opt(*m2, 1) : std::nullopt;
     std::string text;
     while (true) {
         auto mp = p.consume_re(re_payload());
         if (!mp) break;
-        text += mp->str(0);
+        text += (*mp)[0].str();
     }
     parser.commit_from(p);
     Block b; b.kind = BlockKind::Cue; b.id = id; b.start = start; b.end = end;
@@ -324,17 +430,17 @@ std::vector<Block> parse_fragment(const std::string& frag) {
     out.push_back(parse_magic(parser));
     while (!parser.eof()) {
         if (parser.consume_blank()) continue;
-        auto b = parse_raw_block(parser, re_region(), BlockKind::Region);
+        auto b = parse_raw_block(parser, BlockKind::Region);
         if (b) { out.push_back(*b); continue; }
-        b = parse_raw_block(parser, re_style(), BlockKind::Style);
+        b = parse_raw_block(parser, BlockKind::Style);
         if (b) { out.push_back(*b); continue; }
-        b = parse_raw_block(parser, re_comment(), BlockKind::Comment);
+        b = parse_raw_block(parser, BlockKind::Comment);
         if (b) { out.push_back(*b); continue; }
         break;
     }
     while (!parser.eof()) {
         if (parser.consume_blank()) continue;
-        auto b = parse_raw_block(parser, re_comment(), BlockKind::Comment);
+        auto b = parse_raw_block(parser, BlockKind::Comment);
         if (b) { out.push_back(*b); continue; }
         auto c = parse_cue(parser);
         if (c) { out.push_back(*c); continue; }

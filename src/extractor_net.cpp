@@ -68,23 +68,24 @@ std::string json_dumps(const Value& v) {
 
 }  // namespace
 
-// All re.findall matches of a pattern: repeated search_match on the
-// remainder, like Python's findall (non-overlapping, left to right).
-// Groups are copied to std::string: std::smatch only holds iterators into
-// the searched string, so returning it would dangle.
+// All re.findall matches of a pattern: repeated search from the
+// end of the previous match, like Python's findall
+// (non-overlapping, left to right). Offset search instead of
+// copying the remainder each iteration (that was O(n^2) copying
+// on webpage-sized text with many matches).
 std::vector<std::vector<std::string>> findall_regex(const std::string& pattern, const std::string& text) {
     std::vector<std::vector<std::string>> out;
     PyRegex rx(pattern);
-    std::string rest = text;
-    while (!rest.empty()) {
-        std::smatch m;
-        if (!rx.search_match(rest, m)) break;
+    size_t pos = 0;
+    RegexMatch m;
+    while (pos <= text.size() && rx.search_match_from(text, pos, m)) {
         std::vector<std::string> groups;
         for (size_t i = 0; i < m.size(); ++i) groups.push_back(m[i].str());
         out.push_back(std::move(groups));
         size_t adv = static_cast<size_t>(m.position()) + m.length();
-        if (adv == 0) break;  // empty match: avoid an infinite loop
-        rest = rest.substr(adv);
+        // Empty match: advance one byte so the loop progresses
+        // (Python findall also yields the empty matches).
+        pos = m.length() == 0 ? adv + 1 : adv;
     }
     return out;
 }
@@ -280,7 +281,7 @@ Value search_nextjs_v13_data(const std::string& webpage,
             d.erase("children");
             if (!d.as_object().empty() && name.is_string()) {
                 PyRegex rx(R"(\$L[0-9a-f]+)");
-                std::smatch m;
+                RegexMatch m;
                 if (rx.match(name.as_string(), m)) {
                     nextjs_data.set(name.as_string().substr(2), d);
                 }
@@ -762,7 +763,7 @@ Value parse_jwplayer_data(const Value& jwplayer_data,
             const Value* u = formats[0].find("url");
             if (u && u->is_string()) {
                 PyRegex yt(R"(^(?:http|//).*(?:youtube\.com|youtu\.be)/.+)");
-                std::smatch m;
+                RegexMatch m;
                 if (yt.search_match(u->as_string(), m)) {
                     entry.set("_type", Value("url_transparent"));
                     entry.set("url", Value(u->as_string()));
@@ -1052,7 +1053,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 auto resolution = get_inf("RESOLUTION");
                 if (resolution) {
                     PyRegex res_rx(R"((?P<width>\d+)[xX](?P<height>\d+))");
-                    std::smatch m;
+                    RegexMatch m;
                     if (res_rx.search_match(*resolution, m) && m.size() >= 3) {
                         f.set("width", Value(static_cast<double>(std::stoll(m[1].str()))));
                         f.set("height", Value(static_cast<double>(std::stoll(m[2].str()))));
@@ -1060,7 +1061,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 }
                 {
                     PyRegex usp_rx(R"(audio.*?(?:%3D|=)(\d+)(?:-video.*?(?:%3D|=)(\d+))?)");
-                    std::smatch m;
+                    RegexMatch m;
                     if (usp_rx.search_match(f.find("url")->as_string(), m) && m.size() >= 2) {
                         auto abr = float_or_none(Value(m[1].str()), 1000);
                         std::optional<double> vbr;

@@ -122,20 +122,15 @@ IE_CLASS(QuotedHTMLIE, "QuotedHTML", "")
     auto webpage = ctx.webpage(url, std::nullopt);
     if (!webpage) throw ExtractorError("Unable to download webpage");
     std::string combined;
-    static const std::regex data_html_re(R"RE(\bdata-html=(["'])((?:(?!\1).)+)\1)RE");
-    auto begin = std::sregex_iterator(webpage->begin(), webpage->end(), data_html_re);
-    for (auto it = begin; it != std::sregex_iterator(); ++it) {
-        std::string html = (*it)[2].str();
+    for (const std::string& html : data_html_values(*webpage)) {
         std::string unquoted = unescape_html(url_unquote(html));
         if (unquoted != html) combined += unquoted;
     }
     Value::Array entries;
     if (!combined.empty()) {
-        static const std::regex iframe_re(R"RE(<iframe[^>]+\bsrc=["']([^"']+)["'])RE");
-        auto ibegin = std::sregex_iterator(combined.begin(), combined.end(), iframe_re);
-        for (auto it = ibegin; it != std::sregex_iterator(); ++it) {
-            auto joined = urljoin(url, unescape_html((*it)[1].str()));
-            entries.push_back(url_result(joined ? *joined : (*it)[1].str()));
+        for (const std::string& src : iframe_src_values(combined)) {
+            auto joined = urljoin(url, unescape_html(src));
+            entries.push_back(url_result(joined ? *joined : src));
         }
         ManifestOpts o;
         o.m3u8_id = "hls";

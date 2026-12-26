@@ -261,17 +261,13 @@ private:
         nonfatal.fatal = false;
         if (auto og_video = og_search_video_url(webpage, "video url", true, nonfatal))
             add_url(*og_video);
-        static const std::regex iframe_re(R"RE(<iframe[^>]+\bsrc=["']([^"']+)["'])RE");
-        auto begin = std::sregex_iterator(webpage.begin(), webpage.end(), iframe_re);
-        for (auto it = begin; it != std::sregex_iterator(); ++it) add_url((*it)[1].str());
+        for (const std::string& src : iframe_src_values(webpage))
+            add_url(src);
         // Quoted data-html embeds.
-        static const std::regex data_html_re(R"RE(\bdata-html=(["'])((?:(?!\1).)+)\1)RE");
-        auto dbegin = std::sregex_iterator(webpage.begin(), webpage.end(), data_html_re);
-        for (auto it = dbegin; it != std::sregex_iterator(); ++it) {
-            std::string unquoted = unescape_html(url_unquote((*it)[2].str()));
-            auto ibegin = std::sregex_iterator(unquoted.begin(), unquoted.end(), iframe_re);
-            for (auto iit = ibegin; iit != std::sregex_iterator(); ++iit)
-                add_url((*iit)[1].str());
+        for (const std::string& value : data_html_values(webpage)) {
+            std::string unquoted = unescape_html(url_unquote(value));
+            for (const std::string& src : iframe_src_values(unquoted))
+                add_url(src);
         }
         ManifestOpts o;
         o.m3u8_id = "hls";

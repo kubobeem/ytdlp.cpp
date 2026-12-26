@@ -849,7 +849,7 @@ IE_CLASS(XVideosIE, "XVideos", R"RE(https?://(?:(?:[^/]+\.)?xvideos2?\.com/video
     std::optional<std::string> title;
     {
         auto t = html_rx_group_opt(ctx, {R"RE(<title>(?P<title>.+?)\s+-\s+XVID)RE",
-                                          R"RE(setVideoTitle\s*\(\s*(["\'])(?P<title>(?:(?!\1).)+)\1)RE"},
+                                          R"RE(setVideoTitle\s*\(\s*["'](?P<title>[^"']+)["'])RE"},
                                    *webpage, "title", "title");
         if (t) title = t;
         else title = og_title(ctx, *webpage);

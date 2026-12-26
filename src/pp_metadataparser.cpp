@@ -48,6 +48,89 @@ size_t find_outtmpl_field(const std::string& s, size_t from, size_t& field_begin
     }
 }
 
+
+// Rewrite backreferences to a quote capture group --
+// (["'])...\1, the single most common backreference shape in
+// extractor patterns (attribute values, ld+json type) -- as a
+// plain quote class: (["'])...["']. This accepts mismatched
+// quotes (a deviation several extractors already document) and
+// lets the pattern run on the linear-time engine instead of the
+// std::regex fallback. Group numbering is preserved.
+std::string eliminate_quote_backrefs(const std::string& pat) {
+    // First pass: map capturing-group index -> replacement text
+    // for groups whose body is just a quote class/alternation.
+    std::map<int, std::string> quote_groups;
+    int group = 0;
+    bool in_class = false;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        char c = pat[i];
+        if (c == '\\') { ++i; continue; }
+        if (in_class) {
+            if (c == ']') in_class = false;
+            continue;
+        }
+        if (c == '[') { in_class = true; continue; }
+        if (c != '(') continue;
+        if (i + 1 < pat.size() && pat[i + 1] == '?') continue;  // (?:...)
+        ++group;
+        // Find the matching ')' (quote groups have no nesting,
+        // but scan properly anyway).
+        int depth = 1;
+        bool cls = false;
+        size_t j = i + 1;
+        for (; j < pat.size() && depth > 0; ++j) {
+            char d = pat[j];
+            if (d == '\\') { ++j; continue; }
+            if (cls) {
+                if (d == ']') cls = false;
+                continue;
+            }
+            if (d == '[') cls = true;
+            else if (d == '(') ++depth;
+            else if (d == ')') --depth;
+        }
+        if (depth != 0) break;
+        std::string body = pat.substr(i + 1, j - i - 2);
+        static const char* kQuoteBodies[] = {
+            "[\"']", "[\\\"']", "['\"]", "[\\'\"]", "[\"\\']",
+            "'|\"", "\"|'", "[\"']?", "[\\\"']?",
+        };
+        for (const char* qb : kQuoteBodies) {
+            if (body == qb) {
+                quote_groups[group] =
+                    body.back() == '?' ? "[\"']?" : "[\"']";
+                break;
+            }
+        }
+    }
+    if (quote_groups.empty()) return pat;
+    // Second pass: replace \N outside character classes.
+    std::string out;
+    in_class = false;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        char c = pat[i];
+        if (c == '\\' && i + 1 < pat.size()) {
+            char n = pat[i + 1];
+            if (!in_class && n >= '1' && n <= '9') {
+                auto it = quote_groups.find(n - '0');
+                if (it != quote_groups.end()) {
+                    out += it->second;
+                    ++i;
+                    continue;
+                }
+            }
+            out += c;
+            out += n;
+            ++i;
+            continue;
+        }
+        if (c == '[') in_class = true;
+        else if (c == ']') in_class = false;
+        out += c;
+    }
+    return out;
+}
+
 // Translate a Python `re` pattern to std::regex ECMAScript.
 // Fills group names in order and the absolute (1-based) capture index
 // of each named group; sets icase for (?i). Throws
@@ -206,11 +289,39 @@ std::string py_re_escape(const std::string& s) {
 }
 
 PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
-    translated_ = translate_pattern(pattern, names_, name_index_, icase_);
-    re_ = std::regex(translated_,
-                     std::regex::ECMAScript |
-                         (icase_ ? std::regex::icase : std::regex::flag_type(0)));
+    translated_ = eliminate_quote_backrefs(
+        translate_pattern(pattern, names_, name_index_, icase_));
+    // Linear-time engine first: std::regex's recursive backtracker
+    // segfaults on long greedy runs over webpage-sized input and
+    // hangs on nested quantifiers. Patterns outside the linear
+    // subset (backreferences, repeats of nullable bodies) fall
+    // back to std::regex, which also surfaces genuine syntax
+    // errors as std::regex_error like before.
+    linear_ = LinearRegex::compile(translated_, icase_);
+    if (!linear_) {
+        re_ = std::regex(translated_,
+                         std::regex::ECMAScript |
+                             (icase_ ? std::regex::icase
+                                     : std::regex::flag_type(0)));
+    }
 }
+
+namespace {
+// Convert a std::smatch (fallback path) to RegexMatch. position
+// is relative to the iterator the search started from.
+RegexMatch to_regex_match(const std::smatch& sm, long base) {
+    RegexMatch m;
+    m.groups.assign(sm.size(), RegexSubMatch{});
+    for (size_t i = 0; i < sm.size(); ++i) {
+        if (sm[i].matched) {
+            m.groups[i].matched = true;
+            m.groups[i].text = sm[i].str();
+        }
+    }
+    m.pos = base + static_cast<long>(sm.position());
+    return m;
+}
+}  // namespace
 
 std::shared_ptr<const PyRegex> PyRegex::cached(const std::string& pattern) {
     static std::mutex mu;
@@ -237,17 +348,35 @@ std::optional<size_t> PyRegex::group_index(const std::string& name) const {
     return it->second;
 }
 
-bool PyRegex::search_match(const std::string& text, std::smatch& m) const {
-    return std::regex_search(text, m, re_);
+bool PyRegex::search_match(const std::string& text, RegexMatch& m) const {
+    return search_match_from(text, 0, m);
 }
 
-bool PyRegex::match(const std::string& text, std::smatch& m) const {
-    return std::regex_match(text, m, re_);
+bool PyRegex::search_match_from(const std::string& text, size_t start,
+                                RegexMatch& m) const {
+    if (linear_) return linear_->search(text, start, m);
+    if (start > text.size()) return false;
+    std::smatch sm;
+    auto flags = start > 0 ? std::regex_constants::match_prev_avail
+                           : std::regex_constants::match_flag_type(0);
+    if (!std::regex_search(text.begin() + static_cast<long>(start),
+                           text.end(), sm, *re_, flags))
+        return false;
+    m = to_regex_match(sm, static_cast<long>(start));
+    return true;
+}
+
+bool PyRegex::match(const std::string& text, RegexMatch& m) const {
+    if (linear_) return linear_->fullmatch(text, 0, m);
+    std::smatch sm;
+    if (!std::regex_match(text, sm, *re_)) return false;
+    m = to_regex_match(sm, 0);
+    return true;
 }
 
 bool PyRegex::search(const std::string& text, std::map<std::string, std::string>& groups) const {
-    std::smatch m;
-    if (!std::regex_search(text, m, re_)) return false;
+    RegexMatch m;
+    if (!search_match(text, m)) return false;
     groups.clear();
     for (const auto& kv : name_index_) {
         size_t idx = kv.second;
@@ -262,7 +391,7 @@ std::pair<std::string, int> PyRegex::subn(const std::string& replacement,
                                           const std::string& text) const {
     // Manual expansion: std::regex_replace's format language does not
     // cover Python's \g<name> / \N backrefs, so expand them ourselves.
-    auto expand = [&](const std::smatch& m) {
+    auto expand = [&](const RegexMatch& m) {
         std::string out;
         for (size_t i = 0; i < replacement.size();) {
             char c = replacement[i];
@@ -314,8 +443,8 @@ std::pair<std::string, int> PyRegex::subn(const std::string& replacement,
     std::string out;
     int n = 0;
     size_t last = 0;
-    for (std::sregex_iterator it(text.begin(), text.end(), re_), end; it != end; ++it) {
-        const std::smatch& m = *it;
+    RegexMatch m;
+    while (search_match_from(text, last, m)) {
         out += text.substr(last, static_cast<size_t>(m.position()) - last);
         out += expand(m);
         last = static_cast<size_t>(m.position()) + m.length();
@@ -324,6 +453,8 @@ std::pair<std::string, int> PyRegex::subn(const std::string& replacement,
             if (last < text.size()) {
                 out += text[last];
                 ++last;
+            } else {
+                break;
             }
         }
     }

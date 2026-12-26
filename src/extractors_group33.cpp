@@ -2607,7 +2607,7 @@ IE_CLASS(CBCGemContentIE, "CBCGemContent",
             // CBCGemOlympicsIE.suitable (class defined below).
             auto rx = PyRegex::cached(
                 R"RE(https?://gem\.cbc\.ca/(?P<id>(?:[0-9a-z]+-)+[0-9]{5,})/s01e(?P<media_id>[0-9]{5,}))RE");
-            std::smatch m;
+            RegexMatch m;
             if (rx->search_match(*new_url, m) && m.position() == 0)
                 return url_result(*new_url, std::string("CBCGemOlympics"));
         }

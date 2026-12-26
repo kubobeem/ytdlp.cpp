@@ -204,7 +204,7 @@ public:
         auto video_id = match_id(url).value_or("");
         auto webpage = ctx.webpage(url, video_id);
         PyRegex re(R"XX((?s)brightcove-player\s?video-id="([^"]+)".*"ACCOUNT_ID":"([^"]+)")XX");
-        std::smatch m;
+        RegexMatch m;
         if (!re.search_match(webpage.value_or(""), m) || m.size() < 3)
             throw RegexNotFoundError("video id");
         std::string bc_id = m[1].str();

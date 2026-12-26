@@ -3548,7 +3548,7 @@ std::optional<std::string> c_rcs_extract_embed_url(
         // suitable() filters (protocol-relative never matches
         // the https?:// pattern).
         candidate = unescape_html(candidate);
-        std::smatch m;
+        RegexMatch m;
         if (!valid.search_match(candidate, m) || m.position() != 0)
             continue;
         return c_rcs_sanitize_embed_url(candidate);
@@ -3566,7 +3566,7 @@ struct RCSBase {
              {R"RE([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})RE",
               R"RE([\w-]+-\d{10})RE"}) {
             PyRegex rx(pattern);
-            std::smatch m;
+            RegexMatch m;
             if (rx.search_match(video_id, m) && m.position() == 0)
                 return true;
         }

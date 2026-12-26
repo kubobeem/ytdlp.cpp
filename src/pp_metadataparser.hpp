@@ -1,6 +1,10 @@
 // Port of yt_dlp/postprocessor/metadataparser.py (128 lines).
-// Python's `re` is translated to std::regex (ECMAScript) by the small
-// PyRegex helper below. Differences from Python (deliberate):
+// Python's `re` is translated to ECMAScript syntax by the small
+// PyRegex helper below and executed on the linear-time Pike VM in
+// linear_regex.hpp (std::regex's recursive backtracker segfaults
+// on long greedy runs and hangs on nested quantifiers; it remains
+// only as a fallback for backreference patterns). Differences
+// from Python (deliberate):
 //  - (?P<name>...) named groups become plain captures (names are
 //    tracked separately); (?s) is honoured by rewriting '.' to
 //    [\s\S]; (?i) maps to std::regex::icase. Lookbehind (?<!...),
@@ -26,13 +30,15 @@
 #include <vector>
 
 #include "infodict.hpp"
+#include "linear_regex.hpp"
 #include "postprocessor.hpp"
 
 namespace ytdlp {
 
 // ---- Python `re` -> std::regex (ECMAScript) ----
 
-// Compiled Python-style regex: std::regex + ordered group names.
+// Compiled Python-style regex: linear-time engine (std::regex
+// fallback for backreferences) + ordered group names.
 class PyRegex {
 public:
     // Throws std::invalid_argument on unsupported constructs.
@@ -50,13 +56,22 @@ public:
     // participated (None groups dropped, like filter_dict(groupdict())).
     // Empty map + false when there is no match.
     bool search(const std::string& text, std::map<std::string, std::string>& groups) const;
-    // re.search with full positional groups: fills the smatch (group 0 is
-    // the whole match, groups 1..n are the captures in order). False when
-    // there is no match. Used by extractor_common._search_regex, which
-    // needs positional / first-non-null group semantics.
-    bool search_match(const std::string& text, std::smatch& m) const;
+    // re.search with full positional groups: fills the RegexMatch
+    // (group 0 is the whole match, groups 1..n are the captures in
+    // order). False when there is no match. Used by
+    // extractor_common._search_regex, which needs positional /
+    // first-non-null group semantics.
+    bool search_match(const std::string& text, RegexMatch& m) const;
+    // re.search starting at a byte offset (anchors/\b still see
+    // the whole text). For findall-style loops without copying
+    // the remaining text each iteration.
+    bool search_match_from(const std::string& text, size_t start,
+                           RegexMatch& m) const;
     // re.fullmatch with full positional groups (whole text must match).
-    bool match(const std::string& text, std::smatch& m) const;
+    bool match(const std::string& text, RegexMatch& m) const;
+    // True when this pattern runs on the linear-time engine
+    // (false = std::regex fallback, e.g. backreferences).
+    bool linear() const { return linear_.has_value(); }
     // re.subn: returns (new_string, number_of_substitutions).
     std::pair<std::string, int> subn(const std::string& replacement,
                                      const std::string& text) const;
@@ -69,8 +84,11 @@ private:
     std::string translated_;
     bool icase_ = false;
     // Compiled once in the constructor; search/match/subn reuse it
-    // instead of recompiling std::regex on every call.
-    std::regex re_;
+    // instead of recompiling on every call. Exactly one of these
+    // is set: the linear engine when it supports the pattern,
+    // std::regex otherwise.
+    std::optional<LinearRegex> linear_;
+    std::optional<std::regex> re_;
 };
 
 // re.escape (Python 3.7+: only ASCII punctuation is escaped).

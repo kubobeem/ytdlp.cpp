@@ -1,0 +1,906 @@
+// Thompson NFA / Pike VM implementation. See linear_regex.hpp.
+#include "linear_regex.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <utility>
+
+namespace ytdlp {
+namespace {
+
+using Bits = std::bitset<256>;
+
+bool is_word_byte(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+unsigned char fold_ascii(unsigned char c) {
+    if (c >= 'a' && c <= 'z') return static_cast<unsigned char>(c - 'a' + 'A');
+    if (c >= 'A' && c <= 'Z') return static_cast<unsigned char>(c - 'A' + 'a');
+    return c;
+}
+
+Bits class_bits(char kind) {  // d w s D W S
+    Bits b;
+    for (int i = 0; i < 256; ++i) {
+        unsigned char c = static_cast<unsigned char>(i);
+        bool in = false;
+        switch (kind) {
+            case 'd': case 'D': in = c >= '0' && c <= '9'; break;
+            case 'w': case 'W': in = is_word_byte(c); break;
+            case 's': case 'S':
+                in = c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+                     c == '\f' || c == '\v';
+                break;
+        }
+        if (kind == 'D' || kind == 'W' || kind == 'S') in = !in;
+        if (in) b.set(static_cast<size_t>(i));
+    }
+    return b;
+}
+
+// ---- AST ----
+struct Node {
+    enum Kind { kEmpty, kClass, kAssert, kGroup, kConcat, kAlt, kRepeat } kind;
+    Bits cls;                 // kClass
+    int assert_kind = 0;      // kAssert
+    int group = 0;            // kGroup (1-based)
+    std::vector<Node> kids;   // kGroup/kRepeat: 1; kConcat/kAlt: n
+    int min_rep = 0;          // kRepeat
+    int max_rep = -1;         // kRepeat, -1 = unbounded
+    bool greedy = true;       // kRepeat
+    explicit Node(Kind k) : kind(k) {}
+};
+
+struct ParseError {};
+
+// Can this node match the empty string? Repeats of a nullable
+// body ((?:|a)*, (a*)*) have empty-iteration semantics a Pike VM
+// does not reproduce (backtracking discards the empty iteration
+// and exits the repeat; the VM would explore consuming branches
+// the backtracker never reaches, and captures differ). Those
+// patterns fall back to std::regex.
+bool nullable(const Node& n) {
+    switch (n.kind) {
+        case Node::kEmpty: return true;
+        case Node::kClass: return false;
+        case Node::kAssert: return true;
+        case Node::kGroup: return nullable(n.kids[0]);
+        case Node::kConcat:
+            for (const Node& k : n.kids)
+                if (!nullable(k)) return false;
+            return true;
+        case Node::kAlt:
+            for (const Node& k : n.kids)
+                if (nullable(k)) return true;
+            return false;
+        case Node::kRepeat:
+            return n.min_rep == 0 || nullable(n.kids[0]);
+    }
+    return false;
+}
+
+struct Parser {
+    const std::string& pat;
+    bool icase;
+    size_t i = 0;
+    int groups = 0;
+    int depth = 0;
+
+    Parser(const std::string& p, bool ic) : pat(p), icase(ic) {}
+
+    bool eof() const { return i >= pat.size(); }
+    char peek() const { return eof() ? '\0' : pat[i]; }
+    char peek2() const { return i + 1 < pat.size() ? pat[i + 1] : '\0'; }
+
+    void add_char(Bits& b, unsigned char c) const {
+        b.set(c);
+        if (icase) b.set(fold_ascii(c));
+    }
+    Node char_node(unsigned char c) const {
+        Node n(Node::kClass);
+        add_char(n.cls, c);
+        return n;
+    }
+
+    Node parse_alt() {
+        std::vector<Node> branches;
+        branches.push_back(parse_concat());
+        while (peek() == '|') {
+            ++i;
+            branches.push_back(parse_concat());
+        }
+        if (branches.size() == 1) return std::move(branches[0]);
+        Node n(Node::kAlt);
+        n.kids = std::move(branches);
+        return n;
+    }
+
+    Node parse_concat() {
+        std::vector<Node> items;
+        while (!eof() && peek() != '|' && peek() != ')')
+            items.push_back(parse_repeat());
+        if (items.empty()) return Node(Node::kEmpty);
+        if (items.size() == 1) return std::move(items[0]);
+        Node n(Node::kConcat);
+        n.kids = std::move(items);
+        return n;
+    }
+
+    // Try to read {n} / {n,} / {n,m} at i. On success consumes it
+    // and returns true; a '{' that is not a valid counted
+    // repetition is a literal (already escaped by the PyRegex
+    // translation, but stay permissive here too).
+    bool parse_counted(int& lo, int& hi) {
+        size_t j = i + 1;
+        auto digits = [&](long& v) {
+            bool any = false;
+            v = 0;
+            while (j < pat.size() && pat[j] >= '0' && pat[j] <= '9') {
+                v = v * 10 + (pat[j] - '0');
+                if (v > 100000) throw ParseError{};
+                ++j;
+                any = true;
+            }
+            return any;
+        };
+        long a = 0, b = -1;
+        if (!digits(a)) return false;
+        if (j < pat.size() && pat[j] == ',') {
+            ++j;
+            if (j < pat.size() && pat[j] != '}') {
+                if (!digits(b)) return false;
+            }
+        } else {
+            b = a;
+        }
+        if (j >= pat.size() || pat[j] != '}') return false;
+        if (b >= 0 && b < a) throw ParseError{};
+        lo = static_cast<int>(a);
+        hi = static_cast<int>(b);
+        i = j + 1;
+        return true;
+    }
+
+    Node parse_repeat() {
+        Node atom = parse_atom();
+        while (true) {
+            int lo = 0, hi = 0;
+            char c = peek();
+            if (c == '*') { lo = 0; hi = -1; ++i; }
+            else if (c == '+') { lo = 1; hi = -1; ++i; }
+            else if (c == '?') { lo = 0; hi = 1; ++i; }
+            else if (c == '{') {
+                size_t save = i;
+                if (!parse_counted(lo, hi)) { i = save; break; }
+            } else break;
+            bool greedy = true;
+            if (peek() == '?') { greedy = false; ++i; }
+            else if (peek() == '+') throw ParseError{};  // possessive
+            if (hi != 1 && nullable(atom)) throw ParseError{};
+            Node n(Node::kRepeat);
+            n.min_rep = lo;
+            n.max_rep = hi;
+            n.greedy = greedy;
+            n.kids.push_back(std::move(atom));
+            atom = std::move(n);
+            // A second quantifier directly after the first (a**)
+            // is a syntax error in ECMAScript; let the fallback
+            // report it. (a*)* etc. go through parse_atom.
+            char d = peek();
+            if (d == '*' || d == '+' || d == '?') throw ParseError{};
+            if (d == '{') {
+                size_t save = i;
+                int l2 = 0, h2 = 0;
+                bool counted = false;
+                try { counted = parse_counted(l2, h2); } catch (...) {}
+                i = save;
+                if (counted) throw ParseError{};
+            }
+            break;
+        }
+        return atom;
+    }
+
+    int hex_val(char c) const {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    }
+
+    // Escape outside a class. Returns the node.
+    Node parse_escape() {
+        // pat[i] == '\\'
+        ++i;
+        if (eof()) throw ParseError{};
+        char c = pat[i++];
+        switch (c) {
+            case 'd': case 'w': case 's': case 'D': case 'W': case 'S': {
+                Node n(Node::kClass);
+                n.cls = class_bits(c);
+                return n;
+            }
+            case 'b': { Node n(Node::kAssert); n.assert_kind = 2; return n; }
+            case 'B': { Node n(Node::kAssert); n.assert_kind = 3; return n; }
+            case 'n': return char_node('\n');
+            case 'r': return char_node('\r');
+            case 't': return char_node('\t');
+            case 'f': return char_node('\f');
+            case 'v': return char_node('\v');
+            case '0':
+                if (peek() >= '0' && peek() <= '9') throw ParseError{};
+                return char_node('\0');
+            case 'x': {
+                int h1 = eof() ? -1 : hex_val(pat[i]);
+                int h2 = i + 1 < pat.size() ? hex_val(pat[i + 1]) : -1;
+                if (h1 < 0 || h2 < 0) throw ParseError{};
+                i += 2;
+                return char_node(static_cast<unsigned char>(h1 * 16 + h2));
+            }
+            case 'u': {
+                long v = 0;
+                for (int k = 0; k < 4; ++k) {
+                    if (eof() || hex_val(pat[i]) < 0) throw ParseError{};
+                    v = v * 16 + hex_val(pat[i++]);
+                }
+                if (v < 0x80) return char_node(static_cast<unsigned char>(v));
+                // Encode as UTF-8 bytes (Python semantics; the
+                // std::regex fallback would match a lone byte).
+                std::string enc;
+                if (v < 0x800) {
+                    enc += static_cast<char>(0xC0 | (v >> 6));
+                    enc += static_cast<char>(0x80 | (v & 0x3F));
+                } else {
+                    enc += static_cast<char>(0xE0 | (v >> 12));
+                    enc += static_cast<char>(0x80 | ((v >> 6) & 0x3F));
+                    enc += static_cast<char>(0x80 | (v & 0x3F));
+                }
+                Node n(Node::kConcat);
+                for (unsigned char b : enc) n.kids.push_back(char_node(b));
+                return n;
+            }
+            case 'c': {
+                if (eof()) throw ParseError{};
+                unsigned char cc = static_cast<unsigned char>(pat[i++]);
+                return char_node(static_cast<unsigned char>(cc & 0x1F));
+            }
+            default:
+                if (c >= '1' && c <= '9') throw ParseError{};  // backref
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
+                    throw ParseError{};  // unknown letter escape
+                return char_node(static_cast<unsigned char>(c));
+        }
+    }
+
+    // One class item: either a single byte or a whole bitset
+    // (\d etc.). Sets is_set for the latter.
+    unsigned char parse_class_char(Bits& set, bool& is_set) {
+        is_set = false;
+        if (peek() == '\\') {
+            ++i;
+            if (eof()) throw ParseError{};
+            char c = pat[i++];
+            switch (c) {
+                case 'd': case 'w': case 's': case 'D': case 'W': case 'S':
+                    set = class_bits(c);
+                    is_set = true;
+                    return 0;
+                case 'b': return '\b';
+                case 'n': return '\n';
+                case 'r': return '\r';
+                case 't': return '\t';
+                case 'f': return '\f';
+                case 'v': return '\v';
+                case '0': return '\0';
+                case 'x': {
+                    int h1 = eof() ? -1 : hex_val(pat[i]);
+                    int h2 = i + 1 < pat.size() ? hex_val(pat[i + 1]) : -1;
+                    if (h1 < 0 || h2 < 0) throw ParseError{};
+                    i += 2;
+                    return static_cast<unsigned char>(h1 * 16 + h2);
+                }
+                case 'u': {
+                    long v = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        if (eof() || hex_val(pat[i]) < 0) throw ParseError{};
+                        v = v * 16 + hex_val(pat[i++]);
+                    }
+                    if (v > 0xFF) throw ParseError{};
+                    return static_cast<unsigned char>(v);
+                }
+                default:
+                    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9'))
+                        throw ParseError{};
+                    return static_cast<unsigned char>(c);
+            }
+        }
+        return static_cast<unsigned char>(pat[i++]);
+    }
+
+    Node parse_class() {
+        // pat[i] == '['
+        ++i;
+        bool negate = false;
+        if (peek() == '^') { negate = true; ++i; }
+        Bits bits;
+        bool first = true;
+        while (true) {
+            if (eof()) throw ParseError{};
+            if (peek() == ']' && !first) { ++i; break; }
+            first = false;
+            // POSIX class [:alpha:] etc.
+            if (peek() == '[' && peek2() == ':') {
+                size_t close = pat.find(":]", i + 2);
+                if (close != std::string::npos) {
+                    std::string name = pat.substr(i + 2, close - (i + 2));
+                    bool neg = false;
+                    if (!name.empty() && name[0] == '^') {
+                        neg = true;
+                        name = name.substr(1);
+                    }
+                    Bits pb;
+                    bool known = true;
+                    for (int k = 0; k < 256; ++k) {
+                        unsigned char c = static_cast<unsigned char>(k);
+                        bool in = false;
+                        if (name == "alpha") in = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+                        else if (name == "digit") in = c >= '0' && c <= '9';
+                        else if (name == "alnum") in = is_word_byte(c) && c != '_';
+                        else if (name == "space") in = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+                        else if (name == "upper") in = c >= 'A' && c <= 'Z';
+                        else if (name == "lower") in = c >= 'a' && c <= 'z';
+                        else if (name == "xdigit") in = hex_val(static_cast<char>(c)) >= 0;
+                        else if (name == "punct") in = c > ' ' && c < 0x7F && !is_word_byte(c);
+                        else if (name == "cntrl") in = c < 0x20 || c == 0x7F;
+                        else if (name == "print") in = c >= ' ' && c < 0x7F;
+                        else if (name == "graph") in = c > ' ' && c < 0x7F;
+                        else if (name == "blank") in = c == ' ' || c == '\t';
+                        else known = false;
+                        if (neg) in = !in;
+                        if (in) pb.set(static_cast<size_t>(k));
+                    }
+                    if (!known) throw ParseError{};
+                    bits |= pb;
+                    i = close + 2;
+                    continue;
+                }
+            }
+            Bits set;
+            bool is_set = false;
+            unsigned char lo = parse_class_char(set, is_set);
+            if (is_set) {
+                bits |= set;
+                continue;
+            }
+            if (peek() == '-' && i + 1 < pat.size() && pat[i + 1] != ']') {
+                ++i;  // '-'
+                Bits set2;
+                bool is_set2 = false;
+                unsigned char hi = parse_class_char(set2, is_set2);
+                if (is_set2 || hi < lo) throw ParseError{};
+                for (int k = lo; k <= hi; ++k)
+                    add_char(bits, static_cast<unsigned char>(k));
+            } else {
+                add_char(bits, lo);
+            }
+        }
+        if (negate) bits.flip();
+        Node n(Node::kClass);
+        n.cls = bits;
+        return n;
+    }
+
+    Node parse_atom() {
+        if (++depth > 512) throw ParseError{};
+        Node result = parse_atom_inner();
+        --depth;
+        return result;
+    }
+
+    Node parse_atom_inner() {
+        char c = peek();
+        if (c == '(') {
+            ++i;
+            int group = 0;
+            if (peek() == '?') {
+                if (peek2() == ':') {
+                    i += 2;
+                } else {
+                    throw ParseError{};  // lookaround / named / flags
+                }
+            } else {
+                group = ++groups;
+            }
+            Node inner = parse_alt();
+            if (peek() != ')') throw ParseError{};
+            ++i;
+            if (group == 0) return inner;
+            Node n(Node::kGroup);
+            n.group = group;
+            n.kids.push_back(std::move(inner));
+            return n;
+        }
+        if (c == '[') return parse_class();
+        if (c == '.') {
+            ++i;
+            Node n(Node::kClass);
+            n.cls.set();
+            n.cls.reset('\n');
+            n.cls.reset('\r');
+            return n;
+        }
+        if (c == '^') { ++i; Node n(Node::kAssert); n.assert_kind = 0; return n; }
+        if (c == '$') { ++i; Node n(Node::kAssert); n.assert_kind = 1; return n; }
+        if (c == '\\') return parse_escape();
+        if (c == '*' || c == '+' || c == '?') throw ParseError{};
+        ++i;
+        return char_node(static_cast<unsigned char>(c));
+    }
+};
+
+// ---- Compiler: AST -> Thompson NFA fragments ----
+struct Compiler {
+    using Inst = LinearRegex::Inst;
+    std::vector<Inst> prog;
+    int depth = 0;
+
+    struct Frag {
+        int start;
+        // Dangling outs: (instruction index, field) where field
+        // 0 = x, 1 = y.
+        std::vector<std::pair<int, int>> outs;
+    };
+
+    int emit(Inst in) {
+        if (prog.size() > 20000) throw ParseError{};
+        prog.push_back(in);
+        return static_cast<int>(prog.size()) - 1;
+    }
+    void patch(const std::vector<std::pair<int, int>>& outs, int target) {
+        for (auto [idx, field] : outs) {
+            if (field == 0) prog[static_cast<size_t>(idx)].x = target;
+            else prog[static_cast<size_t>(idx)].y = target;
+        }
+    }
+
+    Frag compile(const Node& n) {
+        if (++depth > 1024) throw ParseError{};
+        Frag f = compile_inner(n);
+        --depth;
+        return f;
+    }
+
+    Frag compile_inner(const Node& n) {
+        switch (n.kind) {
+            case Node::kEmpty: {
+                Inst in; in.op = Inst::kJmp;
+                int pc = emit(in);
+                return {pc, {{pc, 0}}};
+            }
+            case Node::kClass: {
+                Inst in; in.op = Inst::kChar; in.cls = n.cls;
+                int pc = emit(in);
+                return {pc, {{pc, 0}}};
+            }
+            case Node::kAssert: {
+                Inst in; in.op = Inst::kAssert; in.assert_kind = n.assert_kind;
+                int pc = emit(in);
+                return {pc, {{pc, 0}}};
+            }
+            case Node::kGroup: {
+                Inst s1; s1.op = Inst::kSave; s1.x = 2 * n.group;
+                int pc1 = emit(s1);
+                Frag body = compile(n.kids[0]);
+                prog[static_cast<size_t>(pc1)].y = body.start;
+                Inst s2; s2.op = Inst::kSave; s2.x = 2 * n.group + 1;
+                int pc2 = emit(s2);
+                patch(body.outs, pc2);
+                return {pc1, {{pc2, 1}}};
+            }
+            case Node::kConcat: {
+                Frag cur = compile(n.kids[0]);
+                int start = cur.start;
+                for (size_t k = 1; k < n.kids.size(); ++k) {
+                    Frag next = compile(n.kids[k]);
+                    patch(cur.outs, next.start);
+                    cur = std::move(next);
+                }
+                return {start, std::move(cur.outs)};
+            }
+            case Node::kAlt: {
+                // Chain of splits in priority order.
+                std::vector<Frag> branches;
+                for (const Node& kid : n.kids) branches.push_back(compile(kid));
+                std::vector<std::pair<int, int>> outs;
+                for (auto& b : branches)
+                    outs.insert(outs.end(), b.outs.begin(), b.outs.end());
+                int start = branches.back().start;
+                for (size_t k = branches.size() - 1; k-- > 0;) {
+                    Inst in; in.op = Inst::kSplit;
+                    in.x = branches[k].start;
+                    in.y = start;
+                    start = emit(in);
+                }
+                return {start, std::move(outs)};
+            }
+            case Node::kRepeat:
+                return compile_repeat(n);
+        }
+        throw ParseError{};
+    }
+
+    Frag star(const Node& body_node, bool greedy) {
+        Inst in; in.op = Inst::kSplit;
+        int pc = emit(in);
+        Frag body = compile(body_node);
+        prog[static_cast<size_t>(pc)].x = greedy ? body.start : -1;
+        prog[static_cast<size_t>(pc)].y = greedy ? -1 : body.start;
+        patch(body.outs, pc);
+        return {pc, {{pc, greedy ? 1 : 0}}};
+    }
+    Frag quest(const Node& body_node, bool greedy) {
+        Inst in; in.op = Inst::kSplit;
+        int pc = emit(in);
+        Frag body = compile(body_node);
+        prog[static_cast<size_t>(pc)].x = greedy ? body.start : -1;
+        prog[static_cast<size_t>(pc)].y = greedy ? -1 : body.start;
+        std::vector<std::pair<int, int>> outs = body.outs;
+        outs.push_back({pc, greedy ? 1 : 0});
+        return {pc, std::move(outs)};
+    }
+
+    Frag compile_repeat(const Node& n) {
+        const Node& body = n.kids[0];
+        if (n.max_rep == 0) {  // {0} / {0,0}
+            Inst in; in.op = Inst::kJmp;
+            int pc = emit(in);
+            return {pc, {{pc, 0}}};
+        }
+        std::optional<Frag> cur;
+        int start = -1;
+        auto append = [&](Frag f) {
+            if (!cur) {
+                start = f.start;
+                cur = std::move(f);
+            } else {
+                patch(cur->outs, f.start);
+                cur->outs = std::move(f.outs);
+            }
+        };
+        for (int k = 0; k < n.min_rep; ++k) append(compile(body));
+        if (n.max_rep < 0) {
+            if (n.min_rep == 0) {
+                append(star(body, n.greedy));
+            } else {
+                // body{min,} == body{min-1} body+ ; the copies
+                // above already cover min, so append body* --
+                // capture semantics match backtracking (the star
+                // iterations are the extra ones).
+                append(star(body, n.greedy));
+            }
+        } else {
+            for (int k = n.min_rep; k < n.max_rep; ++k)
+                append(quest(body, n.greedy));
+        }
+        if (!cur) {  // min=0,max=0 handled above; defensive
+            Inst in; in.op = Inst::kJmp;
+            int pc = emit(in);
+            return {pc, {{pc, 0}}};
+        }
+        return {start, std::move(cur->outs)};
+    }
+};
+
+}  // namespace
+
+std::optional<LinearRegex> LinearRegex::compile(const std::string& pattern,
+                                                bool icase) {
+    try {
+        Parser parser(pattern, icase);
+        Node ast = parser.parse_alt();
+        if (!parser.eof()) throw ParseError{};  // stray ')'
+        Compiler compiler;
+        Inst save0; save0.op = Inst::kSave; save0.x = 0;
+        int pc0 = compiler.emit(save0);
+        Compiler::Frag body = compiler.compile(ast);
+        compiler.prog[static_cast<size_t>(pc0)].y = body.start;
+        Inst save1; save1.op = Inst::kSave; save1.x = 1;
+        int pc1 = compiler.emit(save1);
+        compiler.patch(body.outs, pc1);
+        Inst match; match.op = Inst::kMatch;
+        int pcm = compiler.emit(match);
+        compiler.prog[static_cast<size_t>(pc1)].y = pcm;
+        LinearRegex re;
+        re.prog_ = std::move(compiler.prog);
+        re.groups_ = static_cast<size_t>(parser.groups);
+        // Prefilter analysis: epsilon-reachable instructions from
+        // the start. Track reachability with and without passing
+        // a ^ assert.
+        {
+            std::vector<char> seen_any(re.prog_.size(), 0);
+            std::vector<char> seen_no_bol(re.prog_.size(), 0);
+            std::vector<std::pair<int, bool>> stack{{0, false}};
+            bool any_no_bol = false;
+            while (!stack.empty()) {
+                auto [pc, via_bol] = stack.back();
+                stack.pop_back();
+                if (pc < 0) continue;
+                char& seen = via_bol ? seen_any[static_cast<size_t>(pc)]
+                                     : seen_no_bol[static_cast<size_t>(pc)];
+                if (seen) continue;
+                seen = 1;
+                const Inst& in = re.prog_[static_cast<size_t>(pc)];
+                switch (in.op) {
+                    case Inst::kChar:
+                        re.first_bits_ |= in.cls;
+                        if (!via_bol) any_no_bol = true;
+                        break;
+                    case Inst::kMatch:
+                        re.empty_possible_ = true;
+                        if (!via_bol) any_no_bol = true;
+                        break;
+                    case Inst::kJmp:
+                        stack.emplace_back(in.x, via_bol);
+                        break;
+                    case Inst::kSplit:
+                        stack.emplace_back(in.x, via_bol);
+                        stack.emplace_back(in.y, via_bol);
+                        break;
+                    case Inst::kSave:
+                        stack.emplace_back(in.y, via_bol);
+                        break;
+                    case Inst::kAssert:
+                        stack.emplace_back(in.x,
+                                           via_bol || in.assert_kind == 0);
+                        break;
+                }
+            }
+            re.anchored_start_ = !any_no_bol;
+        }
+        return re;
+    } catch (const ParseError&) {
+        return std::nullopt;
+    }
+}
+
+namespace {
+
+// Capture slots with intrusive (non-atomic) refcounting and a
+// per-run free-list pool: the VM copies capture sets on every
+// branch, and shared_ptr + vector allocation per copy dominated
+// the runtime (measured ~3-5x slower than std::regex before).
+struct CapsObj {
+    int ref = 1;
+    long slots[1];
+};
+struct CapsPool {
+    size_t nslots;
+    std::vector<CapsObj*> free_list;
+    explicit CapsPool(size_t n) : nslots(n) {}
+    ~CapsPool() {
+        for (CapsObj* p : free_list) std::free(p);
+    }
+    CapsObj* acquire() {
+        if (!free_list.empty()) {
+            CapsObj* p = free_list.back();
+            free_list.pop_back();
+            p->ref = 1;
+            return p;
+        }
+        void* mem = std::malloc(sizeof(CapsObj) +
+                                (nslots - 1) * sizeof(long));
+        return new (mem) CapsObj();
+    }
+    void release(CapsObj* p) {
+        if (--p->ref == 0) free_list.push_back(p);
+    }
+};
+struct Caps {
+    CapsObj* p = nullptr;
+    CapsPool* pool = nullptr;
+    Caps() = default;
+    Caps(CapsObj* obj, CapsPool* pl) : p(obj), pool(pl) {}
+    Caps(const Caps& o) : p(o.p), pool(o.pool) {
+        if (p) ++p->ref;
+    }
+    Caps(Caps&& o) noexcept : p(o.p), pool(o.pool) { o.p = nullptr; }
+    Caps& operator=(const Caps& o) {
+        if (this != &o) {
+            if (p) pool->release(p);
+            p = o.p;
+            pool = o.pool;
+            if (p) ++p->ref;
+        }
+        return *this;
+    }
+    Caps& operator=(Caps&& o) noexcept {
+        if (this != &o) {
+            if (p) pool->release(p);
+            p = o.p;
+            pool = o.pool;
+            o.p = nullptr;
+        }
+        return *this;
+    }
+    ~Caps() {
+        if (p) pool->release(p);
+    }
+};
+
+struct Thread {
+    int pc;
+    Caps caps;
+};
+
+bool assert_ok(int kind, const std::string& text, size_t pos) {
+    switch (kind) {
+        case 0: return pos == 0;
+        case 1: return pos == text.size();
+        case 2: case 3: {
+            bool before = pos > 0 && is_word_byte(static_cast<unsigned char>(text[pos - 1]));
+            bool after = pos < text.size() && is_word_byte(static_cast<unsigned char>(text[pos]));
+            return kind == 2 ? (before != after) : (before == after);
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
+bool LinearRegex::run(const std::string& text, size_t start,
+                      Mode mode, RegexMatch& m) const {
+    const bool anchored_full = mode == kFull;
+    const bool anchored = mode != kSearch;
+    const size_t n = text.size();
+    if (start > n) return false;
+    const size_t nslots = 2 * (groups_ + 1);
+
+    CapsPool pool(nslots);
+    std::vector<Thread> clist, nlist;
+    std::vector<std::pair<int, Caps>> stack;
+    std::vector<int> seen(prog_.size(), 0);
+    int generation = 0;
+
+    // Epsilon closure: add pc and everything reachable without
+    // consuming input, in priority order. Iterative DFS; the
+    // explicit stack is bounded by the program size, never by
+    // the input length.
+    auto add_thread = [&](std::vector<Thread>& list, int pc, size_t pos,
+                          Caps caps) {
+        stack.clear();
+        stack.emplace_back(pc, std::move(caps));
+        while (!stack.empty()) {
+            auto [cur_pc, cur_caps] = std::move(stack.back());
+            stack.pop_back();
+            if (cur_pc < 0 || seen[static_cast<size_t>(cur_pc)] == generation)
+                continue;
+            seen[static_cast<size_t>(cur_pc)] = generation;
+            const Inst& in = prog_[static_cast<size_t>(cur_pc)];
+            switch (in.op) {
+                case Inst::kJmp:
+                    stack.emplace_back(in.x, std::move(cur_caps));
+                    break;
+                case Inst::kSplit:
+                    stack.emplace_back(in.y, cur_caps);
+                    stack.emplace_back(in.x, std::move(cur_caps));
+                    break;
+                case Inst::kSave: {
+                    if (cur_caps.p->ref == 1) {
+                        // Sole owner: mutate in place, no copy.
+                        cur_caps.p->slots[static_cast<size_t>(in.x)] =
+                            static_cast<long>(pos);
+                        stack.emplace_back(in.y, std::move(cur_caps));
+                    } else {
+                        Caps next(pool.acquire(), &pool);
+                        std::memcpy(next.p->slots, cur_caps.p->slots,
+                                    nslots * sizeof(long));
+                        next.p->slots[static_cast<size_t>(in.x)] =
+                            static_cast<long>(pos);
+                        stack.emplace_back(in.y, std::move(next));
+                    }
+                    break;
+                }
+                case Inst::kAssert:
+                    if (assert_ok(in.assert_kind, text, pos))
+                        stack.emplace_back(in.x, std::move(cur_caps));
+                    break;
+                case Inst::kChar:
+                case Inst::kMatch:
+                    list.push_back({cur_pc, std::move(cur_caps)});
+                    break;
+            }
+        }
+    };
+
+    Caps matched_caps;
+    bool have_match = false;
+    ++generation;
+    for (size_t pos = start;; ++pos) {
+        if (!have_match && (!anchored || pos == start)) {
+            bool inject = true;
+            if (!anchored && pos > start) {
+                if (anchored_start_) inject = false;
+                else if (!empty_possible_ &&
+                         (pos >= n || !first_bits_.test(
+                                           static_cast<unsigned char>(
+                                               text[pos]))))
+                    inject = false;
+            }
+            if (inject) {
+                Caps caps(pool.acquire(), &pool);
+                for (size_t s = 0; s < nslots; ++s) caps.p->slots[s] = -1;
+                add_thread(clist, 0, pos, std::move(caps));
+            }
+        }
+        ++generation;
+        nlist.clear();
+        for (const Thread& t : clist) {
+            const Inst& in = prog_[static_cast<size_t>(t.pc)];
+            if (in.op == Inst::kMatch) {
+                if (!anchored_full || pos == n) {
+                    matched_caps = t.caps;
+                    have_match = true;
+                    break;  // lower-priority threads are cut
+                }
+                continue;  // fullmatch: this thread dies, others live
+            }
+            if (pos < n &&
+                in.cls.test(static_cast<unsigned char>(text[pos])))
+                add_thread(nlist, in.x, pos + 1, t.caps);
+        }
+        if (pos == n) break;
+        clist.swap(nlist);
+        if (clist.empty() && (have_match || anchored)) break;
+        // Unanchored search with no live threads and no match yet
+        // keeps injecting at the next position. When the
+        // prefilter skips injection and nothing is live, jump
+        // straight to the next candidate byte.
+        if (clist.empty() && !have_match && !anchored &&
+            !empty_possible_ && !anchored_start_) {
+            size_t next = pos + 1;
+            while (next < n &&
+                   !first_bits_.test(static_cast<unsigned char>(text[next])))
+                ++next;
+            if (next >= n) break;
+            pos = next - 1;  // loop increments to next
+        }
+    }
+
+    clist.clear();
+    nlist.clear();
+    stack.clear();
+    if (!have_match) return false;
+    const long* caps = matched_caps.p->slots;
+    m.groups.assign(groups_ + 1, RegexSubMatch{});
+    for (size_t g = 0; g <= groups_; ++g) {
+        long a = caps[2 * g], b = caps[2 * g + 1];
+        if (a >= 0 && b >= a) {
+            m.groups[g].matched = true;
+            m.groups[g].text = text.substr(static_cast<size_t>(a),
+                                           static_cast<size_t>(b - a));
+        }
+    }
+    m.pos = caps[0];
+    return true;
+}
+
+bool LinearRegex::search(const std::string& text, size_t start,
+                         RegexMatch& m) const {
+    return run(text, start, kSearch, m);
+}
+
+bool LinearRegex::fullmatch(const std::string& text, size_t start,
+                            RegexMatch& m) const {
+    return run(text, start, kFull, m);
+}
+
+bool LinearRegex::match_at(const std::string& text, size_t start,
+                           RegexMatch& m) const {
+    return run(text, start, kAt, m);
+}
+
+}  // namespace ytdlp

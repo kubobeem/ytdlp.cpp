@@ -283,7 +283,7 @@ bool InfoExtractor::suitable(const std::string& url) const {
     }
     try {
         auto rx = PyRegex::cached(pat);
-        std::smatch m;
+        RegexMatch m;
         if (!rx->search_match(url, m)) return false;
         return m.position() == 0;  // re.match: anchored at the start
     } catch (const std::exception&) {
@@ -305,7 +305,7 @@ InfoExtractor::match_valid_url(const std::string& url) const {
     std::string pat = valid_url();
     if (pat.empty()) throw UnsupportedError(url);
     auto rx = PyRegex::cached(pat);
-    std::smatch m;
+    RegexMatch m;
     if (!rx->search_match(url, m) || m.position() != 0) throw UnsupportedError(url);
     std::map<std::string, std::string> named;
     for (const auto& name : rx->group_names()) {

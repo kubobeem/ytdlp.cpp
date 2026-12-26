@@ -2259,10 +2259,16 @@ int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
     // 439 KiB TikTok page. Measured 2026-12-25: a greedy pattern
     // over 439 KiB of text needs between 128 and 256 MiB of stack
     // (~0.5 KiB per character), so the default 8 MiB main-thread
-    // stack dies on ~16 KiB of greedy run. There are 600+ regex
-    // call sites ported from upstream patterns, so replacing them
-    // all with linear scans is not practical; the known hot spots
-    // (rta_search etc.) are already hand-scanned. Instead the
+    // stack dies on ~16 KiB of greedy run. Since 2026-12-26 the
+    // central extractor regex path (PyRegex: _search_regex,
+    // findall, valid-URL dispatch) runs on a linear-time Pike VM
+    // (linear_regex.hpp) and the worst webpage-wide shapes
+    // (data-html, ld+json, iframe src, WebVTT lines) are hand
+    // scans, so those no longer recurse at all. What remains on
+    // std::regex is the backreference fallback inside PyRegex
+    // plus ~90 direct sregex_iterator / ~200 regex_search sites
+    // in individual extractors and core helpers, many over
+    // webpage-sized input. Until those are converted too, the
     // whole CLI runs on a thread with a 512 MiB stack, covering a
     // ~1 MiB greedy run. That reservation is virtual address
     // space only: pages are committed on first touch, so RSS

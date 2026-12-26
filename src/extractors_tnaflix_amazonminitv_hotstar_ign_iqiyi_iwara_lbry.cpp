@@ -1,6 +1,7 @@
 // Name-based batch 2 (see header). Parts: A tnaflix+amazonminitv,
 // B hotstar+ign+iqiyi, C iwara+lbry.
 #include "extractors_tnaflix_amazonminitv_hotstar_ign_iqiyi_iwara_lbry.hpp"
+#include "pp_metadataparser.hpp"  // PyRegex (linear-time engine)
 
 // Site extractors, name-based batch2 (draft part A): tnaflix
 // (tnaflix.py, 335 lines upstream) + amazonminitv
@@ -222,12 +223,9 @@ Value a_search_json_ld(const std::string& html,
                        const std::string& video_id) {
     std::vector<Value> items;
     try {
-        std::regex re(
-            R"RE(<script[^>]+type=(["'])application/ld\+json\1[^>]*>([\s\S]*?)</script>)RE");
-        auto begin = std::sregex_iterator(html.begin(), html.end(), re);
-        for (auto it = begin; it != std::sregex_iterator(); ++it) {
+        for (const std::string& block : ld_json_blocks(html)) {
             auto parsed =
-                parse_json_ie((*it)[2].str(), video_id, nullptr, false);
+                parse_json_ie(block, video_id, nullptr, false);
             if (!parsed) continue;
             if (parsed->is_array()) {
                 for (const Value& e : parsed->as_array())
@@ -2229,22 +2227,27 @@ public:
         std::vector<std::string> out;
         std::string grid;
         try {
-            static const std::regex section_re(
-                R"RE(<section\b[^>]+\bclass\s*=\s*['"](?:[\w-]+\s+)*?content-feed-grid(?!\B|-)[^>]+>([\s\S]+?)</section[^>]*>)RE");
-            std::smatch m;
-            if (std::regex_search(webpage, m, section_re))
+            // Linear engine (was std::regex over the whole page);
+            // the (?!\B|-) lookahead after content-feed-grid is
+            // approximated by \b.
+            static const PyRegex section_re(
+                R"RE((?s)<section\b[^>]+\bclass\s*=\s*['"](?:[\w-]+\s+)*?content-feed-grid\b[^>]*>(.+?)</section[^>]*>)RE");
+            RegexMatch m;
+            if (section_re.search_match(webpage, m))
                 grid = m[1].str();
-        } catch (const std::regex_error&) {
+        } catch (const std::exception&) {
         }
         if (grid.empty()) return out;
         try {
-            static const std::regex anchor_re(
+            static const PyRegex anchor_re(
                 R"RE(<a\b[^>]+\bhref\s*=\s*('|")(/videos(?:/(?:\d{4}/\d{2}/\d{2}/)?(?:.+?)))\1)RE");
-            auto begin =
-                std::sregex_iterator(grid.begin(), grid.end(), anchor_re);
-            for (auto it = begin; it != std::sregex_iterator(); ++it) {
-                auto joined = urljoin(url, (*it)[2].str());
+            RegexMatch m;
+            size_t off = 0;
+            while (anchor_re.search_match_from(grid, off, m)) {
+                auto joined = urljoin(url, m[2].str());
                 if (joined && !joined->empty()) out.push_back(*joined);
+                off = static_cast<size_t>(m.position()) + m.length() +
+                      (m.length() == 0 ? 1 : 0);
             }
         } catch (const std::regex_error&) {
         }

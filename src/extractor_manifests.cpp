@@ -91,7 +91,7 @@ bool re_search(const std::string& pattern, const std::string& text,
     try {
         PyRegex rx(pattern);
         if (groups) return rx.search(text, *groups);
-        std::smatch m;
+        RegexMatch m;
         return rx.search_match(text, m);
     } catch (...) {
         return false;
@@ -878,7 +878,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                             double ar = std::round(w->as_number() / h->as_number() * 100.0) / 100.0;
                             if (auto sar = geta("sar")) {
                                 PyRegex rx(R"(^([0-9]+):([0-9]+)$)");
-                                std::smatch m;
+                                RegexMatch m;
                                 if (rx.match(*sar, m)) {
                                     double sar_ar = w->as_number() * std::stod(m[1].str()) /
                                                     (h->as_number() * std::stod(m[2].str()));
@@ -1410,7 +1410,7 @@ std::pair<std::vector<Value>, Value> extract_akamai_formats_and_subtitles(
     if (http_it != hosts.end() && !m3u8_formats.empty() && !signed_url) {
         const std::string repl_re = R"(https?://[^/]+/i/([^,]+),([^/]+),([^/]+)\.csmil/.+)";
         PyRegex rx("^" + repl_re);
-        std::smatch m;
+        RegexMatch m;
         if (rx.search_match(m3u8_url, m)) {
             std::string quals = m[2].str();
             std::vector<std::string> qualities;

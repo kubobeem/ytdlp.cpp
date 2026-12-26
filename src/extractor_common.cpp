@@ -18,7 +18,7 @@ namespace {
 // Run the first pattern that matches; fills the smatch and returns the
 // PyRegex used (for group names), or nullptr when nothing matched.
 std::shared_ptr<const PyRegex> find_match(const std::vector<std::string>& patterns,
-                                          const std::string& text, std::smatch& m,
+                                          const std::string& text, RegexMatch& m,
                                           const SearchOpts& opts) {
     std::string prefix;
     if (opts.icase) prefix += "(?i)";
@@ -32,7 +32,7 @@ std::shared_ptr<const PyRegex> find_match(const std::vector<std::string>& patter
 
 // First non-null group of a match (Python: next(g for g in groups()
 // if g is not None)); nullopt when every group is None.
-std::optional<std::string> first_group(const std::smatch& m) {
+std::optional<std::string> first_group(const RegexMatch& m) {
     for (size_t i = 1; i < m.size(); ++i) {
         if (m[i].matched) return m[i].str();
     }
@@ -43,8 +43,8 @@ std::optional<Value> search_impl(const std::vector<std::string>& patterns,
                                  const std::optional<std::string>& text,
                                  const std::string& name, const SearchOpts& opts,
                                  const std::function<std::optional<Value>(const PyRegex&,
-                                                                          const std::smatch&)>& pick) {
-    std::smatch m;
+                                                                          const RegexMatch&)>& pick) {
+    RegexMatch m;
     std::shared_ptr<const PyRegex> re;
     if (text) re = find_match(patterns, *text, m, opts);
     if (re) {
@@ -161,7 +161,7 @@ std::optional<Value> search_regex(const std::vector<std::string>& patterns,
                                   const std::optional<std::string>& text,
                                   const std::string& name, const SearchOpts& opts) {
     return search_impl(patterns, text, name, opts,
-                       [](const PyRegex&, const std::smatch& m) -> std::optional<Value> {
+                       [](const PyRegex&, const RegexMatch& m) -> std::optional<Value> {
                            if (auto g = first_group(m)) return Value(*g);
                            return std::nullopt;
                        });
@@ -172,7 +172,7 @@ std::optional<Value> search_regex_group(const std::vector<std::string>& patterns
                                         const std::string& name, const std::string& group,
                                         const SearchOpts& opts) {
     return search_impl(patterns, text, name, opts,
-                       [&](const PyRegex& re, const std::smatch& m) -> std::optional<Value> {
+                       [&](const PyRegex& re, const RegexMatch& m) -> std::optional<Value> {
                            auto idx = re.group_index(group);
                            if (!idx) return std::nullopt;  // unknown group name
                            if (*idx < m.size() && m[*idx].matched) return Value(m[*idx].str());
@@ -185,7 +185,7 @@ std::optional<Value> search_regex_group(const std::vector<std::string>& patterns
                                         const std::string& name, int group,
                                         const SearchOpts& opts) {
     return search_impl(patterns, text, name, opts,
-                       [&](const PyRegex&, const std::smatch& m) -> std::optional<Value> {
+                       [&](const PyRegex&, const RegexMatch& m) -> std::optional<Value> {
                            size_t idx = static_cast<size_t>(group);
                            if (idx < m.size() && m[idx].matched) return Value(m[idx].str());
                            if (idx < m.size()) return Value();
@@ -199,7 +199,7 @@ std::optional<Value> search_regex_groups(const std::vector<std::string>& pattern
                                          const std::vector<std::string>& groups,
                                          const SearchOpts& opts) {
     return search_impl(patterns, text, name, opts,
-                       [&](const PyRegex& re, const std::smatch& m) -> std::optional<Value> {
+                       [&](const PyRegex& re, const RegexMatch& m) -> std::optional<Value> {
                            Value::Array out;
                            for (const std::string& g : groups) {
                                auto idx = re.group_index(g);
@@ -383,6 +383,136 @@ std::optional<std::string> html_search_meta(const std::vector<std::string>& name
     return std::nullopt;
 }
 
+// ---- Linear HTML scans ----
+// Hand-written equivalents of webpage-wide regexes whose
+// backreference / tempered-greedy shape made std::regex recurse
+// once per character (segfault on tens of KiB; see
+// linear_regex.hpp). Each is a single left-to-right scan.
+
+std::vector<std::string> ld_json_blocks(const std::string& html) {
+    // <script[^>]+type=(["'])application/ld\+json\1[^>]*>([\s\S]*?)</script>
+    static const std::string kOpen = "<script";
+    static const std::string kType = "type=";
+    static const std::string kMime = "application/ld+json";
+    static const std::string kClose = "</script>";
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (true) {
+        size_t tag = html.find(kOpen, pos);
+        if (tag == std::string::npos) break;
+        size_t gt = html.find('>', tag + kOpen.size());
+        if (gt == std::string::npos) break;
+        // [^>]+type= : at least one non-'>' char between "<script"
+        // and "type=", and the whole type attribute inside the tag.
+        // The greedy [^>]+ makes the LAST usable type= in the tag
+        // win, so scan candidates from the end of the tag.
+        bool matched = false;
+        size_t content_begin = 0;
+        for (size_t t = html.rfind(kType, gt);
+             t != std::string::npos && t > tag + kOpen.size();
+             t = (t == 0 ? std::string::npos : html.rfind(kType, t - 1))) {
+            size_t q = t + kType.size();
+            if (q >= gt) continue;
+            char quote = html[q];
+            if (quote != '"' && quote != '\'') continue;
+            size_t mime = q + 1;
+            if (html.compare(mime, kMime.size(), kMime) != 0) continue;
+            size_t after = mime + kMime.size();
+            if (after >= gt || html[after] != quote) continue;
+            matched = true;
+            content_begin = gt + 1;
+            break;
+        }
+        if (!matched) {
+            pos = tag + 1;
+            continue;
+        }
+        size_t close = html.find(kClose, content_begin);
+        if (close == std::string::npos) {
+            pos = tag + 1;
+            continue;
+        }
+        out.push_back(html.substr(content_begin, close - content_begin));
+        pos = close + kClose.size();
+    }
+    return out;
+}
+
+std::vector<std::string> data_html_values(const std::string& html) {
+    // \bdata-html=(["'])((?:(?!\1).)+)\1
+    // '.' excludes line terminators, so the value is non-empty,
+    // contains no quote of the opening kind and no \n / \r.
+    static const std::string kAttr = "data-html=";
+    auto is_word = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (true) {
+        size_t at = html.find(kAttr, pos);
+        if (at == std::string::npos) break;
+        pos = at + 1;
+        if (at > 0 && is_word(html[at - 1])) continue;  // \b
+        size_t q = at + kAttr.size();
+        if (q >= html.size()) break;
+        char quote = html[q];
+        if (quote != '"' && quote != '\'') continue;
+        size_t begin = q + 1;
+        size_t end = begin;
+        while (end < html.size() && html[end] != quote &&
+               html[end] != '\n' && html[end] != '\r')
+            ++end;
+        if (end >= html.size() || html[end] != quote || end == begin)
+            continue;
+        out.push_back(html.substr(begin, end - begin));
+        pos = end + 1;
+    }
+    return out;
+}
+
+std::vector<std::string> iframe_src_values(const std::string& html) {
+    // <iframe[^>]+\bsrc=["']([^"']+)["']
+    // The greedy [^>]+ makes the last usable src= in the tag win.
+    static const std::string kOpen = "<iframe";
+    static const std::string kSrc = "src=";
+    auto is_word = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (true) {
+        size_t tag = html.find(kOpen, pos);
+        if (tag == std::string::npos) break;
+        size_t gt = html.find('>', tag + kOpen.size());
+        if (gt == std::string::npos) break;
+        bool matched = false;
+        size_t match_end = 0;
+        for (size_t t = html.rfind(kSrc, gt);
+             t != std::string::npos && t > tag + kOpen.size();
+             t = (t == 0 ? std::string::npos : html.rfind(kSrc, t - 1))) {
+            if (is_word(html[t - 1])) continue;  // \b before src
+            size_t q = t + kSrc.size();
+            if (q >= gt) continue;
+            char quote = html[q];
+            if (quote != '"' && quote != '\'') continue;
+            size_t begin = q + 1;
+            size_t end = begin;
+            while (end < html.size() && html[end] != '"' &&
+                   html[end] != '\'')
+                ++end;
+            if (end >= html.size() || end == begin) continue;
+            out.push_back(html.substr(begin, end - begin));
+            matched = true;
+            match_end = end + 1;
+            break;
+        }
+        pos = matched ? match_end : tag + 1;
+    }
+    return out;
+}
+
 std::optional<std::string> dc_search_uploader(const std::string& html) {
     SearchOpts o;
     o.fatal = false;
@@ -392,7 +522,7 @@ std::optional<std::string> dc_search_uploader(const std::string& html) {
 std::optional<int> rta_search(const std::string& html) {
     // See http://www.rtalabel.org/index.php?content=howtofaq#single
     {
-        std::smatch m;
+        RegexMatch m;
         PyRegex re(R"((?i)<meta\s+name="rating"\s+content="RTA-5042-1996-1400-1577-RTA")");
         if (re.search_match(html, m)) return 18;
     }
@@ -401,7 +531,7 @@ std::optional<int> rta_search(const std::string& html) {
         age_limit = std::max(age_limit.value_or(0), age);
     };
     {
-        std::smatch m;
+        RegexMatch m;
         PyRegex re(
             R"(Proudly Labeled <a href="http://www\.rtalabel\.org/" title="Restricted to Adults">RTA</a>)");
         if (re.search_match(html, m)) note_age(18);
@@ -557,13 +687,12 @@ static std::string strip_html_comments(const std::string& html) {
 Value hidden_inputs(const std::string& html) {
     std::string cleaned = strip_html_comments(html);
     Value::Object out;
-    std::smatch m;
+    RegexMatch m;
     PyRegex re(R"((?i)(<input[^>]+>))");
-    std::string rest = cleaned;
-    while (re.search_match(rest, m)) {
+    size_t off = 0;
+    while (re.search_match_from(cleaned, off, m)) {
         std::string tag = m[1].str();
-        size_t adv = static_cast<size_t>(m.position()) + m.length();
-        rest = rest.substr(adv);
+        off = static_cast<size_t>(m.position()) + m.length();
         Value attrs = extract_attributes(tag);
         const Value* type = attrs.find("type");
         std::string t = (type && type->is_string()) ? type->as_string() : "";
@@ -797,7 +926,7 @@ std::optional<Value> extract_chapters_from_description(const std::string& descri
             std::string line = description.substr(pos, eol == std::string::npos
                                                            ? std::string::npos
                                                            : eol - pos);
-            std::smatch m;
+            RegexMatch m;
             // regex_match anchors the whole line, like ^...$ with (?m).
             if (re.match(line, m) && m.size() > 2) {
                 std::string d = duration_first ? m[1].str() : m[2].str();

@@ -878,7 +878,7 @@ std::vector<std::string> a_dailymotion_embed_urls(
         // urljoin(url, unescapeHTML(embed_url)); suitable check.
         auto joined = urljoin(url, unescape_html(m[1]));
         std::string embed_url = joined ? *joined : unescape_html(m[1]);
-        std::smatch sm;
+        RegexMatch sm;
         if (suitable_rx.search_match(embed_url, sm))
             out.push_back(embed_url);
     }

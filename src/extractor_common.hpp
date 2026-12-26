@@ -151,6 +151,24 @@ std::optional<int> media_rating_search(const std::string& html);
 std::optional<int> family_friendly_search(const std::string& html);
 std::optional<std::string> twitter_search_player(const std::string& html);
 
+// ---- Linear HTML scans (regex replacements) ----
+// These replace backreference/tempered-greedy regexes that ran
+// over whole webpages: std::regex recurses per character, so a
+// data-html attribute or ld+json block of a few tens of KiB
+// overflowed the stack. Each scan is O(n) with no recursion and
+// matches the regex it replaces (see extractor_common.cpp).
+
+// Contents of <script ... type="application/ld+json" ...> blocks,
+// in document order. Replaces
+// <script[^>]+type=(["'])application/ld\+json\1[^>]*>([\s\S]*?)</script>
+std::vector<std::string> ld_json_blocks(const std::string& html);
+// Values of data-html="..." / data-html='...' attributes.
+// Replaces \bdata-html=(["'])((?:(?!\1).)+)\1
+std::vector<std::string> data_html_values(const std::string& html);
+// src values of <iframe ... src="..."> tags.
+// Replaces <iframe[^>]+\bsrc=["']([^"']+)["']
+std::vector<std::string> iframe_src_values(const std::string& html);
+
 // ---- HTML forms ----
 
 Value hidden_inputs(const std::string& html);

@@ -1020,11 +1020,11 @@ protected:
             std::vector<std::string> found;
             {
                 PyRegex rx(R"(data-youtube-url=\"([^\"]+)\")");
-                std::smatch sm;
-                std::string rest = *webpage;
-                while (rx.search_match(rest, sm)) {
+                RegexMatch sm;
+                size_t off = 0;
+                while (rx.search_match_from(*webpage, off, sm)) {
                     if (sm.size() > 1 && sm[1].matched) found.push_back(sm[1].str());
-                    rest = sm.suffix().str();
+                    off = static_cast<size_t>(sm.position()) + sm.length() + (sm.length() == 0 ? 1 : 0);
                 }
             }
             for (auto& v : found) matches.push_back(v);
@@ -1855,12 +1855,12 @@ IE_CLASS(TwitCastingUserIE, "TwitCastingUser",
         // findall: <a class="tw-movie-thumbnail2" href="/.../movie/\d+">
         {
             PyRegex rx(R"((?s)<a\s+class=\"tw-movie-thumbnail2\"\s+href=\"(?P<url>/[^/\"]+/movie/\d+)\")");
-            std::smatch sm;
-            std::string rest = *webpage;
-            while (rx.search_match(rest, sm)) {
+            RegexMatch sm;
+            size_t off = 0;
+            while (rx.search_match_from(*webpage, off, sm)) {
                 if (sm.size() > 1 && sm[1].matched)
                     entries.as_array().push_back(url_result(*urljoin(base_url, sm[1].str())));
-                rest = sm.suffix().str();
+                off = static_cast<size_t>(sm.position()) + sm.length() + (sm.length() == 0 ? 1 : 0);
             }
         }
         std::string next_pat = "<a href=\"(/" + uploader_id + "/show/" +
@@ -2299,16 +2299,16 @@ IE_CLASS(RayWenderlichCourseIE, "RayWenderlichCourse",
     {
         std::string pat = "<a[^>]+\\bhref=[\"\\'](/" + course_id + "/lessons/\\d+)";
         PyRegex rx(pat);
-        std::smatch sm;
-        std::string rest = *webpage;
-        while (rx.search_match(rest, sm)) {
+        RegexMatch sm;
+        size_t off = 0;
+        while (rx.search_match_from(*webpage, off, sm)) {
             if (sm.size() > 1 && sm[1].matched) {
                 std::string lesson_url = sm[1].str();
                 if (seen.insert(lesson_url).second)
                     entries.as_array().push_back(
                         url_result(*urljoin(url, lesson_url), std::string("RayWenderlich")));
             }
-            rest = sm.suffix().str();
+            off = static_cast<size_t>(sm.position()) + sm.length() + (sm.length() == 0 ? 1 : 0);
         }
     }
     auto title = og_search_title(*webpage, nonfatal_opts(ctx));
@@ -2376,13 +2376,13 @@ IE_CLASS(RbgTumCourseIE, "RbgTumCourse",
         if (!webpage) throw ExtractorError("Unable to download webpage");
         lecture_series_title = remove_start(html_extract_title(*webpage).value_or(""), "TUM-Live | ");
         PyRegex rx(R"(href=\"(/w/[^/\"]+/[^/\"]+)\")");
-        std::smatch sm;
-        std::string rest = *webpage;
-        while (rx.search_match(rest, sm)) {
+        RegexMatch sm;
+        size_t off = 0;
+        while (rx.search_match_from(*webpage, off, sm)) {
             if (sm.size() > 1 && sm[1].matched)
                 lectures.as_array().push_back(
                     url_result("https://" + hostname + sm[1].str(), std::string("RbgTum")));
-            rest = sm.suffix().str();
+            off = static_cast<size_t>(sm.position()) + sm.length() + (sm.length() == 0 ? 1 : 0);
         }
     }
     return playlist_result(lectures, course_id, lecture_series_title);
@@ -2708,13 +2708,13 @@ IE_CLASS(SeznamZpravyArticleIE, "SeznamZpravyArticle",
     Value entries = Value::array({});
     {
         PyRegex rx(R"(<iframe\b[^>]+src=[\"'](?P<url>(?:https?:)?//(?:www\.)?seznamzpravy\.cz/iframe/player\?.*?)[\"'])");
-        std::smatch sm;
-        std::string rest = *webpage;
-        while (rx.search_match(rest, sm)) {
+        RegexMatch sm;
+        size_t off = 0;
+        while (rx.search_match_from(*webpage, off, sm)) {
             if (sm.size() > 1 && sm[1].matched)
                 entries.as_array().push_back(
                     url_result(*urljoin(url, sm[1].str()), std::string("SeznamZpravy")));
-            rest = sm.suffix().str();
+            off = static_cast<size_t>(sm.position()) + sm.length() + (sm.length() == 0 ? 1 : 0);
         }
     }
     return playlist_result(entries, article_id, title, description);
@@ -2898,7 +2898,7 @@ Value nfb_ep_info(const Value& data, const std::string& video_id,
     std::string subj = slug.value_or(video_id);
     {
         PyRegex rx(R"([/-]e(?:pisode)?-?(\d+)(?:[/-]|$))");
-        std::smatch sm;
+        RegexMatch sm;
         if (rx.search_match(subj, sm) && sm.size() > 1 && sm[1].matched) {
             if (auto n = int_or_none(Value(sm[1].str())))
                 info.set("episode_number", Value(static_cast<double>(*n)));
