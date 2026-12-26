@@ -79,6 +79,8 @@ bool probe_contains(const std::string& path, const char* needle) {
 }
 
 int full(const std::string& dir) {
+    std::printf("full start dir=%s\n", dir.c_str());
+    std::fflush(stdout);
     // Quote rules the CreateProcess path relies on.
     check(windows_quote_arg("a b.mp4") == "\"a b.mp4\"", "quote space");
     check(windows_quote_arg("C:\\my dir\\") == "\"C:\\my dir\\\\\"",
