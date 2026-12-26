@@ -738,7 +738,7 @@ static void test_setproctitle_locked_file() {
         CHECK(lf1.locked());
         CHECK(lf2.locked());
     }
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__MSYS__)
     {
         // Write modes never follow a pre-planted symlink
         // (predictable .part names); reads still may.

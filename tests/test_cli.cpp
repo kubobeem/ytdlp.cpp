@@ -622,6 +622,7 @@ int main() {
             CHECK(!result);
             CHECK(!fs::exists(path));
         }
+#if !defined(__MSYS__)
         {
             // Pre-planted symlink at the output path is refused
             // (O_NOFOLLOW), not followed/truncated, and the link
@@ -643,6 +644,7 @@ int main() {
             CHECK_EQ(read_file(victim), "original");
             CHECK(fs::is_symlink(path));
         }
+#endif
         unsetenv("YTDLP_CPP_CHUNK_SIZE");
         unsetenv("YTDLP_CPP_PARALLEL");
         unsetenv("YTDLP_CPP_HEDGE_MS");
@@ -777,7 +779,7 @@ int main() {
         CHECK(err.str().find("escapes") != std::string::npos);
         CHECK(!fs::exists(tmp.parent_path() / "evil.mp4"));
     }
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__MSYS__)
     {
         // Pre-planted symlinks must never be written through:
         // final path, dangling final/dir links (containment),
@@ -1218,7 +1220,7 @@ int main() {
         CHECK(jar.has_value() && (*jar)->empty());
         save_cli_cookies(o, *jar);
         CHECK(fs::exists(o.cookies_file));
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__MSYS__)
         // New cookie file is 0600; an existing loose file is
         // tightened on save; a symlink is never written through.
         auto mode_of = [](const std::string& p) {

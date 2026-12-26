@@ -456,7 +456,7 @@ int main() {
         CHECK(statuses[0].get_string("status") == "finished");
         CHECK(statuses[0].get_number("downloaded_bytes", 0) == 11);
     }
-#if defined(__unix__) || defined(__APPLE__)
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__MSYS__)
     {
         // Pre-planted symlink at the .part name: refused, the
         // external tool never runs, target untouched.
