@@ -208,7 +208,18 @@ jobs:
 
       - name: Test
         id: test
-        run: PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)"
+        # Surface failing test names/checks as annotations too:
+        # they are readable through the API when the full log is
+        # not at hand.
+        run: |
+          set +e
+          PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)" > ctest-windows.log 2>&1
+          rc=$?
+          cat ctest-windows.log
+          if [ $rc -ne 0 ]; then
+            grep -E "tests failed out of|\*\*\*Failed|^FAIL |passed, [1-9][0-9]* failed" ctest-windows.log | head -n 60 | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
+          fi
+          exit $rc
 
       # Native-Windows ffmpeg path: compile the process runner
       # with mingw-w64 (defines _WIN32, so this is the
@@ -223,6 +234,7 @@ jobs:
       # covered by test_cli's real-ffmpeg block in the ctest run
       # above (PATH includes /mingw64/bin there).
       - name: Windows ffmpeg smoke (native CreateProcess)
+        if: ${{ !cancelled() }}
         run: |
           mkdir -p win-smoke
           /mingw64/bin/g++ -std=c++17 -O2 -static -Wall -Wextra -Isrc \
