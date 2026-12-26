@@ -93,6 +93,19 @@ int main() {
                               std::string(kLong, 'j') + "</script>";
         CHECK(ld.search_match(ld_page, m));
         CHECK_EQ(m[2].str().size(), kLong);
+        // Quote backref with a value that can contain the other
+        // quote kind must NOT be eliminated: the lazy .*? would
+        // stop at the first inner double quote.
+        PyRegex json_attr(R"RE(data-info=(["'])(?P<value>.*?)\1)RE");
+        CHECK(!json_attr.linear());
+        CHECK(json_attr.search_match(
+            "data-info='{\"title\": \"hi\"}'", m));
+        CHECK_EQ(m[2].str(), "{\"title\": \"hi\"}");
+        // ...but a value class excluding both quotes is safe.
+        PyRegex safe_attr(R"RE(data-id=(["'])(?P<value>[^"']+)\1)RE");
+        CHECK(safe_attr.linear());
+        CHECK(safe_attr.search_match("data-id='abc'", m));
+        CHECK_EQ(m[2].str(), "abc");
         // A genuine backreference still falls back to std::regex.
         PyRegex backref(R"(<(video|audio)>([\s\S]*?)</\1>)");
         CHECK(!backref.linear());

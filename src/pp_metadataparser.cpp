@@ -56,10 +56,75 @@ size_t find_outtmpl_field(const std::string& s, size_t from, size_t& field_begin
 // quotes (a deviation several extractors already document) and
 // lets the pattern run on the linear-time engine instead of the
 // std::regex fallback. Group numbering is preserved.
+//
+// Only safe when the text between the quote group and the
+// backreference cannot itself match a quote character: with
+// (["'])(?P<value>.*?)\1 the value is JSON in single quotes
+// containing double quotes, and a plain ["'] terminator would
+// stop at the first inner double quote. Those patterns keep
+// the backreference (and the std::regex fallback).
+bool segment_can_match_quote(const std::string& seg) {
+    for (size_t i = 0; i < seg.size(); ++i) {
+        char c = seg[i];
+        if (c == '\\' && i + 1 < seg.size()) {
+            char n = seg[++i];
+            if (n == 'D' || n == 'W' || n == 'S') return true;
+            if (n == 'x' && i + 2 < seg.size()) {
+                std::string hex = seg.substr(i + 1, 2);
+                if (hex == "22" || hex == "27") return true;
+                i += 2;
+            }
+            if (n == '"' || n == '\'') return true;
+            continue;
+        }
+        if (c == '.') return true;
+        if (c == '"' || c == '\'') return true;
+        if (c == '[') {
+            // Character class: can it match " or '?
+            size_t j = i + 1;
+            bool negate = j < seg.size() && seg[j] == '^';
+            if (negate) ++j;
+            bool has_dq = false, has_sq = false;
+            bool first = true;
+            for (; j < seg.size() && (seg[j] != ']' || first); ++j) {
+                first = false;
+                char d = seg[j];
+                if (d == '\\' && j + 1 < seg.size()) {
+                    char n = seg[++j];
+                    if (n == 'D' || n == 'W' || n == 'S') {
+                        if (!negate) return true;
+                        has_dq = has_sq = true;  // excluded by negation
+                    }
+                    if (n == '"') has_dq = true;
+                    if (n == '\'') has_sq = true;
+                    continue;
+                }
+                if (d == '"') has_dq = true;
+                if (d == '\'') has_sq = true;
+                // Range covering a quote, e.g. [!-~]
+                if (d == '-' && j > i + 1 && j + 1 < seg.size() &&
+                    seg[j + 1] != ']') {
+                    unsigned char lo =
+                        static_cast<unsigned char>(seg[j - 1]);
+                    unsigned char hi =
+                        static_cast<unsigned char>(seg[j + 1]);
+                    if (lo <= '"' && '"' <= hi) has_dq = true;
+                    if (lo <= '\'' && '\'' <= hi) has_sq = true;
+                }
+            }
+            if (negate ? !(has_dq && has_sq) : (has_dq || has_sq))
+                return true;
+            i = j;
+        }
+    }
+    return false;
+}
+
 std::string eliminate_quote_backrefs(const std::string& pat) {
-    // First pass: map capturing-group index -> replacement text
-    // for groups whose body is just a quote class/alternation.
-    std::map<int, std::string> quote_groups;
+    // First pass: map capturing-group index -> (replacement,
+    // offset just past the group) for groups whose body is just
+    // a quote class/alternation.
+    std::map<int, std::pair<std::string, size_t>> quote_groups;
     int group = 0;
     bool in_class = false;
     for (size_t i = 0; i < pat.size(); ++i) {
@@ -97,14 +162,15 @@ std::string eliminate_quote_backrefs(const std::string& pat) {
         };
         for (const char* qb : kQuoteBodies) {
             if (body == qb) {
-                quote_groups[group] =
-                    body.back() == '?' ? "[\"']?" : "[\"']";
+                quote_groups[group] = {
+                    body.back() == '?' ? "[\"']?" : "[\"']", j};
                 break;
             }
         }
     }
     if (quote_groups.empty()) return pat;
-    // Second pass: replace \N outside character classes.
+    // Second pass: replace \N outside character classes when
+    // the segment since the quote group cannot match a quote.
     std::string out;
     in_class = false;
     for (size_t i = 0; i < pat.size(); ++i) {
@@ -113,8 +179,10 @@ std::string eliminate_quote_backrefs(const std::string& pat) {
             char n = pat[i + 1];
             if (!in_class && n >= '1' && n <= '9') {
                 auto it = quote_groups.find(n - '0');
-                if (it != quote_groups.end()) {
-                    out += it->second;
+                if (it != quote_groups.end() &&
+                    !segment_can_match_quote(pat.substr(
+                        it->second.second, i - it->second.second))) {
+                    out += it->second.first;
                     ++i;
                     continue;
                 }
