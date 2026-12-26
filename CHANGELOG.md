@@ -4,6 +4,38 @@ Notable changes to ytdlp.cpp, newest first. The section for a version
 becomes the GitHub Release notes when its tag is pushed, so add a
 `## vX.Y.Z` section here before tagging a release.
 
+## Unreleased
+
+### Fixed
+
+- Cookie handling no longer trusts malformed URLs: a crafted URL
+  could previously make the jar send another site's cookies, or
+  store attacker cookies for a victim domain. `Domain=com`-style
+  public-suffix cookies, `Secure` cookies set over plain HTTP, and
+  malformed `__Host-`/`__Secure-` cookies are rejected, and cookie
+  files are created `0600` and never written through a symlink.
+- Downloads are restricted to http/https everywhere, including
+  redirects, HLS segments and external downloaders (`file://`,
+  `ftp://` and friends are refused). ffmpeg inputs get a minimal
+  `-protocol_whitelist` per input kind.
+- Request headers are validated before sending, and explicit
+  cookies / proxy credentials no longer leak to a different origin
+  on redirect.
+- Webpage and manifest fetches have a default size cap (counted
+  after decompression), and `--max-filesize` is enforced on the
+  bytes actually received, including chunked/gzip responses and
+  fragment downloads.
+- Hostile pages and manifests can no longer crash or hang the
+  process: regex matching on huge inputs, deeply nested
+  JSON/XML/devalue/JS, and manifest fragment expansion
+  (`SegmentTimeline` repeats, `$Number%...d$` widths) are all
+  bounded.
+- Output files are written via a random temp name and rename, so
+  a pre-planted symlink at the destination (including merge and
+  `-x` conversion targets) is replaced instead of followed.
+- CI actions are pinned to commit SHAs with least-privilege
+  permissions.
+
 ## v0.1.2 - 2026-12-25
 
 A hardening release. No new features; a round of security and
