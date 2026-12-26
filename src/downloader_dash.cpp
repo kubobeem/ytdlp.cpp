@@ -147,7 +147,15 @@ bool DashSegmentsFD::real_download(const std::string& filename, const Value& inf
             fragment_count = 1;
         }
 
-        FragCtx ctx;
+        // Build the ctx directly in ctxs (reserved above, so the
+        // reference stays valid): prepare_and_start_frag_download
+        // registers a progress hook capturing the ctx by reference,
+        // so starting on a stack ctx and copying it into ctxs
+        // afterwards left the hook reading/writing a dead stack
+        // object during the actual download (ASan
+        // stack-use-after-scope).
+        ctxs.emplace_back();
+        FragCtx& ctx = ctxs.back();
         std::string filepath = fmt.get_string("filepath");
         ctx.filename = filepath.empty() ? filename : filepath;
         if (fmt.get_bool("is_from_start", false)) ctx.live = LiveMode::FromStart;
@@ -190,8 +198,7 @@ bool DashSegmentsFD::real_download(const std::string& filename, const Value& inf
             continue;
         }
 
-        ctxs.push_back(ctx);
-        args.emplace_back(&ctxs.back(), std::move(fragments_to_download), fmt);
+        args.emplace_back(&ctx, std::move(fragments_to_download), fmt);
     }
 
     if (!real_name.empty()) return delegated_ok;
