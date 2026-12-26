@@ -238,12 +238,7 @@ jobs:
         run: |
           set +e
           mkdir -p win-smoke
-          /mingw64/bin/g++ --version > win-smoke-diag.log 2>&1; echo "version-rc=$?" >> win-smoke-diag.log
-          ls /mingw64/lib/gcc/x86_64-w64-mingw32/*/cc1plus.exe >> win-smoke-diag.log 2>&1; echo "cc1plus-ls-rc=$?" >> win-smoke-diag.log
-          echo 'int main(){return 0;}' > win-smoke/t.cpp
-          /mingw64/bin/g++ win-smoke/t.cpp -o win-smoke/t.exe >> win-smoke-diag.log 2>&1; echo "trivial-rc=$?" >> win-smoke-diag.log
-          tail -n 20 win-smoke-diag.log | while IFS= read -r line; do echo "::error::diag: ${line//%/%25}"; done
-          /mingw64/bin/g++ -std=c++17 -O2 -pthread -Wall -Wextra -Isrc \
+          PATH="/mingw64/bin:$PATH" /mingw64/bin/g++ -std=c++17 -O2 -pthread -Wall -Wextra -Isrc \
             tests/windows_ffmpeg_smoke.cpp src/process_runner.cpp \
             -o win-smoke/windows_ffmpeg_smoke.exe > win-smoke-build.log 2>&1; rc=$?; cat win-smoke-build.log; echo "::error::compile-rc=$rc"; { grep -iE "error|undefined|collect2|ld\.exe|fatal" win-smoke-build.log || true; } | head -n 40 | while IFS= read -r line; do echo "::error::build: ${line//%/%25}"; done; ls -la /mingw64/bin/g++* win-smoke/ 2>&1 | while IFS= read -r line; do echo "::error::ls: ${line//%/%25}"; done; [ $rc -eq 0 ]
           cp /mingw64/bin/libstdc++-6.dll /mingw64/bin/libgcc_s_seh-1.dll /mingw64/bin/libwinpthread-1.dll win-smoke/ 2>/dev/null || true
