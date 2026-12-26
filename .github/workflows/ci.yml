@@ -236,6 +236,7 @@ jobs:
       - name: Windows ffmpeg smoke (native CreateProcess)
         if: ${{ !cancelled() }}
         run: |
+          set +e
           mkdir -p win-smoke
           /mingw64/bin/g++ -std=c++17 -O2 -static -pthread -Wall -Wextra -Isrc \
             tests/windows_ffmpeg_smoke.cpp src/process_runner.cpp \
