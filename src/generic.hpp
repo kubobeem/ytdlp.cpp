@@ -1,4 +1,4 @@
-// Generic extractor (generic.py GenericIE), group 44.
+// Generic extractor (generic.py GenericIE).
 // MUST be registered last: _VALID_URL is '.*'.
 // Deviations: the injected fetcher carries no response headers, so
 // Content-Type direct-link detection and Last-Modified are skipped;
@@ -15,6 +15,6 @@
 
 namespace ytdlp {
 
-void register_group44_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out);
+void register_generic_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out);
 
 }  // namespace ytdlp

@@ -1,6 +1,6 @@
-// Tests for GenericIE (group44). No real site is contacted.
+// Tests for GenericIE. No real site is contacted.
 #include "extractor_base.hpp"
-#include "extractors_group44.hpp"
+#include "generic.hpp"
 #include <cstdio>
 #include <string>
 #include "test_common.hpp"
@@ -82,5 +82,5 @@ int main() {
         CHECK(arr_size(info, "formats") >= 1);
     }
     CHECK_THROWS(extract_url("https://example.com/empty", ctx));
-    return test_finish("extractors_group44");
+    return test_finish("generic");
 }

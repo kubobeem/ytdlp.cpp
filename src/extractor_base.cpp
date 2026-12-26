@@ -413,7 +413,7 @@ void register_final59_extractors(std::vector<std::shared_ptr<InfoExtractor>>& ou
 void register_final111_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out);
 void register_final115_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out);
 void register_final117_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out);
-void register_group44_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out);  // Generic, last
+void register_generic_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out);  // Generic, last
 
 const std::vector<std::shared_ptr<InfoExtractor>>& all_extractors() {
     static std::vector<std::shared_ptr<InfoExtractor>> kExtractors = [] {
@@ -515,7 +515,7 @@ const std::vector<std::shared_ptr<InfoExtractor>>& all_extractors() {
         register_final111_extractors(out);
         register_final115_extractors(out);
         register_final117_extractors(out);
-        register_group44_extractors(out);  // Generic must stay last
+        register_generic_extractors(out);  // Generic must stay last
         // Integration dedup (2026-12-25): several groups were ported
         // independently (tarball / shared Reimu batches / Marisa final
         // and batches), so the same ie_key can be registered more
@@ -537,7 +537,7 @@ const std::vector<std::shared_ptr<InfoExtractor>>& all_extractors() {
                 continue;
             }
             if (key == "generic") {
-                // Prefer the tarball group44 'Generic' over batch117
+                // Prefer the tarball 'Generic' over batch117
                 // 'generic'; either way it goes near the end.
                 if (!generic || ie->ie_key() == "Generic") generic = ie;
                 continue;

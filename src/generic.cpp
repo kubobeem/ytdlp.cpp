@@ -1,5 +1,5 @@
-// Generic extractor. See extractors_group44.hpp for deviations.
-#include "extractors_group44.hpp"
+// Generic extractor. See generic.hpp for deviations.
+#include "generic.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -279,7 +279,7 @@ private:
 
 }  // namespace
 
-void register_group44_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out) {
+void register_generic_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out) {
     out.push_back(std::make_shared<GenericIE>());
 }
 
