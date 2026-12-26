@@ -67,7 +67,7 @@ bool raise_login(ExtractContext& ctx,const std::string& m="This video is only av
 std::optional<Value> json_dl(ExtractContext& ctx,const std::string& url,const std::optional<std::string>& id,bool fatal=true,const std::optional<std::string>& data=std::nullopt,const std::map<std::string,std::string>& headers={},const std::map<std::string,std::string>& query={}){ return download_json(ctx.fetch,url,id,std::nullopt,fatal,data,headers,query,nullptr,ctx.warn); }
 std::optional<std::string> page_dl(ExtractContext& ctx,const std::string& url,const std::optional<std::string>& id,bool fatal=true,const std::optional<std::string>& data=std::nullopt,const std::map<std::string,std::string>& headers={},const std::map<std::string,std::string>& query={}){ return download_webpage(ctx.fetch,url,id,std::nullopt,fatal,data,headers,query); }
 std::pair<std::vector<Value>,Value> m3u8_fs(ExtractContext& ctx,const std::string& url,const std::optional<std::string>& id,const std::optional<std::string>& ext=std::nullopt,const std::optional<std::string>& m3u8_id=std::nullopt,bool fatal=true,bool live=false,const std::map<std::string,std::string>& headers={},const std::map<std::string,std::string>& query={},const std::string& proto="m3u8_native"){ M3u8Opts o; o.ext=ext; o.m3u8_id=m3u8_id; o.fatal=fatal; o.live=live; o.entry_protocol=proto; return extract_m3u8_formats_and_subtitles(ctx.fetch,url,id,o,std::nullopt,std::nullopt,headers,query,ctx.warn); }
-std::pair<std::vector<Value>,Value> mpd_fs(ExtractContext& ctx,const std::string& url,const std::optional<std::string>& id,const std::optional<std::string>& mpd_id=std::nullopt,bool fatal=true,const std::map<std::string,std::string>& headers={}){ ManifestOpts o; o.mpd_id=mpd_id; o.fatal=fatal; o.headers=headers; ManifestDeps d; d.fetch=ctx.fetch; d.warn=ctx.warn; return extract_mpd_formats_and_subtitles(ctx.fetch,url,id,d,o); }
+std::pair<std::vector<Value>,Value> mpd_fs(ExtractContext& ctx,const std::string& url,const std::optional<std::string>& id,const std::optional<std::string>& mpd_id=std::nullopt,bool fatal=true,const std::map<std::string,std::string>& headers={}){ ManifestOpts o; o.mpd_id=mpd_id; o.fatal=fatal; o.headers=headers; ManifestDeps d = ctx.manifest_deps(); return extract_mpd_formats_and_subtitles(ctx.fetch,url,id,d,o); }
 Value subs_merge(Value target,const Value& add){ return merge_subtitles({add},target); }
 std::string lower_str(std::string s){ for(auto&c:s)c=std::tolower((unsigned char)c); return s; }
 long long now_ts(){ return (long long)std::time(nullptr); }
@@ -615,7 +615,7 @@ IE_CLASS(OdnoklassnikiIE, "Odnoklassniki",
         dash_manifest && !dash_manifest->empty()) {
         if (auto doc = parse_xml(*dash_manifest)) {
             ManifestOpts o;
-            ManifestDeps deps{ctx.fetch, ctx.warn};
+            ManifestDeps deps = ctx.manifest_deps();
             auto fmts = parse_mpd_formats(*doc, "mpd", "", "", deps, o);
             formats.insert(formats.end(), fmts.begin(), fmts.end());
         }
@@ -2589,7 +2589,7 @@ IE_CLASS(GoPlayIE, "play.tv",
             {{"content-type", "application/json"}});
         auto stream_manifest = dai ? jstr(*dai, "stream_manifest") : std::nullopt;
         if (!stream_manifest) throw ExtractorError("'stream_manifest'");
-        ManifestDeps deps{ctx.fetch, ctx.warn};
+        ManifestDeps deps = ctx.manifest_deps();
         ManifestOpts opts;
         auto periods = extract_mpd_periods(ctx.fetch, *stream_manifest, *video_id, deps, opts);
         std::vector<MpdPeriod> kept;

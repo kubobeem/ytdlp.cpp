@@ -153,7 +153,14 @@ struct Parser {
             v = 0;
             while (j < pat.size() && pat[j] >= '0' && pat[j] <= '9') {
                 v = v * 10 + (pat[j] - '0');
-                if (v > 100000) throw ParseError{};
+                // Generous bound: a{100000000} is one run
+                // instruction and (ab){100000000} a counter
+                // pair on the backtracking VM, so neither
+                // expands. Rejecting a large bound here used
+                // to send the pattern to the std::regex
+                // fallback, whose matcher recurses per
+                // consumed character.
+                if (v > 100000000) throw ParseError{};
                 ++j;
                 any = true;
             }
@@ -656,6 +663,51 @@ struct Compiler {
         }
     }
 
+    // Rough instruction count of one copy of a node, for
+    // deciding whether expanding a counted repeat stays
+    // inside the program cap.
+    static size_t node_size(const Node& n) {
+        size_t total = 1;
+        for (const Node& k : n.kids) total += node_size(k);
+        return total;
+    }
+
+    // Counted repeat as a counter pair (backtracking VM only):
+    // kRepBegin decides body-vs-exit from the thread's repeat
+    // frame, kRepEnd loops back. Used when expanding the
+    // repeat would exceed the program cap, which previously
+    // rejected the pattern in both engines and left it to
+    // the std::regex fallback ((ab){50000} recursing over a
+    // 100k run on a timed worker).
+    Frag compile_repeat_counter(const Node& n) {
+        Inst b; b.op = Inst::kRepBegin;
+        b.min_rep = n.min_rep;
+        b.max_rep = n.max_rep;
+        b.greedy = n.greedy;
+        b.nullable_body = nullable(n.kids[0]);
+        int pcb = emit(b);
+        Frag body = compile(n.kids[0]);
+        prog[static_cast<size_t>(pcb)].x = body.start;
+        Inst e; e.op = Inst::kRepEnd; e.x = pcb;
+        int pce = emit(e);
+        patch(body.outs, pce);
+        // Both the begin (exit choice) and the end (empty
+        // iteration exit) jump to whatever follows.
+        return {pcb, {{pcb, 1}, {pce, 1}}};
+    }
+
+    bool repeat_needs_counter(const Node& n) {
+        if (!backtrack) return false;
+        // Copies expansion would emit: min + (max-min) quests,
+        // or min + one star copy when unbounded.
+        long long copies = n.max_rep < 0
+                               ? static_cast<long long>(n.min_rep) + 1
+                               : n.max_rep;
+        if (copies <= 1) return false;
+        return copies * static_cast<long long>(node_size(n.kids[0])) >
+               4096;
+    }
+
     Frag compile_repeat(const Node& n) {
         const Node& body = n.kids[0];
         Bits cls;
@@ -690,13 +742,16 @@ struct Compiler {
             // repeat exits, no alternative inside it is retried.
             Inst b; b.op = Inst::kAtomicBegin;
             int pcb = emit(b);
-            Frag inner = compile_repeat_plain(n);
+            Frag inner = repeat_needs_counter(n)
+                             ? compile_repeat_counter(n)
+                             : compile_repeat_plain(n);
             prog[static_cast<size_t>(pcb)].x = inner.start;
             Inst e; e.op = Inst::kAtomicEnd;
             int pce = emit(e);
             patch(inner.outs, pce);
             return {pcb, {{pce, 0}}};
         }
+        if (repeat_needs_counter(n)) return compile_repeat_counter(n);
         return compile_repeat_plain(n);
     }
 
@@ -824,6 +879,16 @@ std::optional<LinearRegex> compile_impl(const std::string& pattern,
                         stack.emplace_back(in.x,
                                            via_bol || in.assert_kind == 0);
                         break;
+                    case Inst::kRepBegin:
+                        // Body is reachable; the exit is too
+                        // when the repeat may run zero times.
+                        stack.emplace_back(in.x, via_bol);
+                        if (in.min_rep == 0 || in.nullable_body)
+                            stack.emplace_back(in.y, via_bol);
+                        break;
+                    case Inst::kRepEnd:
+                        stack.emplace_back(in.y, via_bol);
+                        break;
                     case Inst::kBackref:
                         // First byte depends on the capture (and an
                         // unmatched group matches empty): no
@@ -938,8 +1003,46 @@ bool assert_ok(int kind, const std::string& text, size_t pos) {
 
 }  // namespace
 
+namespace {
+
+// Fill a RegexMatch from capture slots: one shared copy of
+// the whole match, every group a span into it (see
+// RegexSubMatch). Groups are inside the whole match for
+// every construct these engines accept; a group outside it
+// (defensive) gets its own copy rather than a dangling span.
+void build_match(RegexMatch& m, const std::string& text,
+                 const long* caps, size_t groups) {
+    m.groups.assign(groups + 1, RegexSubMatch{});
+    long a0 = caps[0], b0 = caps[1];
+    std::shared_ptr<const std::string> owner;
+    if (a0 >= 0 && b0 >= a0)
+        owner = std::make_shared<const std::string>(
+            text.substr(static_cast<size_t>(a0),
+                        static_cast<size_t>(b0 - a0)));
+    for (size_t g = 0; g <= groups; ++g) {
+        long a = caps[2 * g], b = caps[2 * g + 1];
+        if (a < 0 || b < a) continue;
+        m.groups[g].matched = true;
+        if (owner && a >= a0 && b <= b0) {
+            m.groups[g].owner = owner;
+            m.groups[g].text = std::string_view(
+                owner->data() + (a - a0), static_cast<size_t>(b - a));
+        } else {
+            auto own = std::make_shared<const std::string>(
+                text.substr(static_cast<size_t>(a),
+                            static_cast<size_t>(b - a)));
+            m.groups[g].text = *own;
+            m.groups[g].owner = std::move(own);
+        }
+    }
+    m.pos = a0;
+}
+
+}  // namespace
+
 bool LinearRegex::run(const std::string& text, size_t start,
-                      Mode mode, RegexMatch& m) const {
+                      Mode mode, RegexMatch& m, size_t* budget,
+                      const Deadline* deadline) const {
     const bool anchored_full = mode == kFull;
     const bool anchored = mode != kSearch;
     const size_t n = text.size();
@@ -1001,6 +1104,8 @@ bool LinearRegex::run(const std::string& text, size_t start,
                 case Inst::kMatch:
                 case Inst::kPossessiveChar:  // backtracking VM only
                 case Inst::kRepeatChar:      // backtracking VM only
+                case Inst::kRepBegin:        // backtracking VM only
+                case Inst::kRepEnd:          // backtracking VM only
                 case Inst::kBackref:  // backtracking VM only
                     list.push_back({cur_pc, std::move(cur_caps)});
                     break;
@@ -1010,8 +1115,23 @@ bool LinearRegex::run(const std::string& text, size_t start,
 
     Caps matched_caps;
     bool have_match = false;
+    // Shared loop budget: charge every scanned position (and
+    // the match copy below). A findall loop whose searches
+    // each rescan to the end of the text (a greedy tail that
+    // only fails at the end, per match) is then bounded in
+    // total; a loop partitioning the text charges ~one pass.
+    const size_t step_limit = budget ? *budget : 0;
+    size_t steps = 0;
+    auto finish = [&](bool result) {
+        if (budget) *budget = steps >= *budget ? 0 : *budget - steps;
+        return result;
+    };
     ++generation;
     for (size_t pos = start;; ++pos) {
+        if (++steps > step_limit && budget) return finish(false);
+        if (deadline && (steps & 0xFFFF) == 0 &&
+            std::chrono::steady_clock::now() >= *deadline)
+            return finish(false);
         if (!have_match && (!anchored || pos == start)) {
             bool inject = true;
             if (!anchored && pos > start) {
@@ -1065,19 +1185,17 @@ bool LinearRegex::run(const std::string& text, size_t start,
     clist.clear();
     nlist.clear();
     stack.clear();
-    if (!have_match) return false;
+    if (!have_match) return finish(false);
     const long* caps = matched_caps.p->slots;
-    m.groups.assign(groups_ + 1, RegexSubMatch{});
-    for (size_t g = 0; g <= groups_; ++g) {
-        long a = caps[2 * g], b = caps[2 * g + 1];
-        if (a >= 0 && b >= a) {
-            m.groups[g].matched = true;
-            m.groups[g].text = text.substr(static_cast<size_t>(a),
-                                           static_cast<size_t>(b - a));
-        }
+    if (budget) {
+        // The shared match copy is real work per match; charge
+        // it so a loop copying a webpage-sized match per
+        // iteration cannot multiply past the allowance.
+        steps += static_cast<size_t>(caps[1] - caps[0]);
+        if (steps > step_limit) return finish(false);
     }
-    m.pos = caps[0];
-    return true;
+    build_match(m, text, caps, groups_);
+    return finish(true);
 }
 
 // Explicit-stack backtracking VM for the patterns the Pike VM
@@ -1091,7 +1209,8 @@ bool LinearRegex::run(const std::string& text, size_t start,
 // the work either.
 bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                                 Mode mode, RegexMatch& m,
-                                size_t* budget) const {
+                                size_t* budget,
+                                const Deadline* deadline) const {
     const size_t n = text.size();
     if (start > n) return false;
     // Shared allowance (subn) or this call's own budget, sized
@@ -1110,6 +1229,14 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
     // way a backtracker's empty-iteration guard does.
     const int max_epsilon_run = static_cast<int>(prog_.size()) * 4 + 16;
 
+    // One active counter repeat (kRepBegin/kRepEnd) on a
+    // thread: iterations completed and where the current
+    // iteration started (empty-iteration guard).
+    struct RepFrame {
+        int begin_pc;
+        int count;
+        size_t iter_start;
+    };
     struct BThread {
         int pc;  // -2: atomic marker; -3: kRepeatChar alternative
         int epsilon_run;
@@ -1117,6 +1244,11 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
         Caps caps;
         int rep_pc = -1;    // -3: the kRepeatChar instruction
         size_t rep_len = 0;  // -3: next run length to try
+        // Counter repeats in flight, shared between branch
+        // threads (copied only when a repeat begins/ends, so
+        // a split inside a repeat does not allocate per
+        // alternative).
+        std::shared_ptr<const std::vector<RepFrame>> reps;
     };
     CapsPool pool(nslots);
     std::vector<BThread> stack;
@@ -1178,6 +1310,9 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
         push({0, 0, attempt, std::move(caps)});
         while (!stack.empty()) {
             if (++steps > step_limit) return finish(false);
+            if (deadline && (steps & 0xFFFF) == 0 &&
+                std::chrono::steady_clock::now() >= *deadline)
+                return finish(false);
             BThread t = std::move(stack.back());
             stack.pop_back();
             if (t.pc == -3) {
@@ -1216,7 +1351,8 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                                  out))
                     return finish(false);
                 push({rin.x, len ? 0 : t.epsilon_run + 1,
-                      t.pos + len, std::move(out)});
+                      t.pos + len, std::move(out), -1, 0,
+                      std::move(t.reps)});
                 continue;
             }
             if (t.pc < 0) continue;  // atomic marker, body failed
@@ -1226,24 +1362,29 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                     if (t.pos < n &&
                         in.cls.test(static_cast<unsigned char>(text[t.pos])))
                         push(
-                            {in.x, 0, t.pos + 1, std::move(t.caps)});
+                            {in.x, 0, t.pos + 1, std::move(t.caps), -1, 0,
+                             std::move(t.reps)});
                     break;
                 case Inst::kSplit:
                     if (t.epsilon_run >= max_epsilon_run) break;
                     push(
-                        {in.y, t.epsilon_run + 1, t.pos, t.caps});
-                    push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps)});
+                        {in.y, t.epsilon_run + 1, t.pos, t.caps, -1, 0,
+                         t.reps});
+                    push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps), -1, 0,
+                             std::move(t.reps)});
                     break;
                 case Inst::kJmp:
                     if (t.epsilon_run < max_epsilon_run)
-                        push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps)});
+                        push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps), -1, 0,
+                             std::move(t.reps)});
                     break;
                 case Inst::kSave: {
                     if (t.epsilon_run >= max_epsilon_run) break;
                     if (t.caps.p->ref == 1) {
                         t.caps.p->slots[static_cast<size_t>(in.x)] =
                             static_cast<long>(t.pos);
-                        push({in.y, t.epsilon_run + 1, t.pos, std::move(t.caps)});
+                        push({in.y, t.epsilon_run + 1, t.pos, std::move(t.caps), -1, 0,
+                             std::move(t.reps)});
                     } else {
                         // The slot copy is real work per branch;
                         // charge it so a many-group pattern cannot
@@ -1255,14 +1396,16 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                                     nslots * sizeof(long));
                         next.p->slots[static_cast<size_t>(in.x)] =
                             static_cast<long>(t.pos);
-                        push({in.y, t.epsilon_run + 1, t.pos, std::move(next)});
+                        push({in.y, t.epsilon_run + 1, t.pos, std::move(next),
+                              -1, 0, std::move(t.reps)});
                     }
                     break;
                 }
                 case Inst::kAssert:
                     if (t.epsilon_run < max_epsilon_run &&
                         assert_ok(in.assert_kind, text, t.pos))
-                        push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps)});
+                        push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps), -1, 0,
+                             std::move(t.reps)});
                     break;
                 case Inst::kBackref: {
                     size_t g = static_cast<size_t>(in.x);
@@ -1272,7 +1415,8 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                         // Unmatched group: matches empty
                         // (ECMAScript, as the old fallback did).
                         if (t.epsilon_run < max_epsilon_run)
-                            push({in.y, t.epsilon_run + 1, t.pos, std::move(t.caps)});
+                            push({in.y, t.epsilon_run + 1, t.pos, std::move(t.caps), -1, 0,
+                             std::move(t.reps)});
                         break;
                     }
                     size_t len = static_cast<size_t>(b - a);
@@ -1299,7 +1443,9 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                     steps += compared;
                     if (steps > step_limit) return finish(false);
                     if (eq)
-                        push({in.y, len ? 0 : t.epsilon_run + 1, t.pos + len, std::move(t.caps)});
+                        push({in.y, len ? 0 : t.epsilon_run + 1, t.pos + len,
+                              std::move(t.caps), -1, 0,
+                              std::move(t.reps)});
                     break;
                 }
                 case Inst::kPossessiveChar: {
@@ -1325,7 +1471,8 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                                          std::move(t.caps), out))
                             return finish(false);
                         push({in.x, run ? 0 : t.epsilon_run + 1,
-                              t.pos + run, std::move(out)});
+                              t.pos + run, std::move(out), -1, 0,
+                              std::move(t.reps)});
                     }
                     break;
                 }
@@ -1372,6 +1519,7 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                                     : len < cap;
                     if (more) {
                         BThread alt{-3, t.epsilon_run, t.pos, t.caps};
+                        alt.reps = t.reps;
                         alt.rep_pc = t.pc;
                         alt.rep_len = in.greedy ? len - 1 : len + 1;
                         push(std::move(alt));
@@ -1383,7 +1531,91 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                                      std::move(t.caps), out))
                         return finish(false);
                     push({in.x, len ? 0 : t.epsilon_run + 1,
-                          t.pos + len, std::move(out)});
+                          t.pos + len, std::move(out), -1, 0,
+                          std::move(t.reps)});
+                    break;
+                }
+                case Inst::kRepBegin: {
+                    // Counter repeat: the frame on top of the
+                    // thread's repeat stack is this repeat when
+                    // re-entered from kRepEnd, absent on first
+                    // entry. Greedy tries another iteration
+                    // before exiting, lazy the reverse; the
+                    // exit alternative carries the captures
+                    // from before the iteration, so a failed
+                    // iteration rolls its captures back.
+                    int count = 0;
+                    std::vector<RepFrame> base =
+                        t.reps ? *t.reps : std::vector<RepFrame>{};
+                    if (!base.empty() &&
+                        base.back().begin_pc == t.pc) {
+                        count = base.back().count;
+                        base.pop_back();
+                    }
+                    bool can_more = in.max_rep < 0 ||
+                                    count < in.max_rep;
+                    bool can_exit = count >= in.min_rep;
+                    auto body_thread = [&] {
+                        auto reps =
+                            std::make_shared<std::vector<RepFrame>>(
+                                base);
+                        reps->push_back({t.pc, count + 1, t.pos});
+                        return BThread{in.x, t.epsilon_run + 1,
+                                       t.pos, t.caps, -1, 0,
+                                       std::move(reps)};
+                    };
+                    auto exit_thread = [&] {
+                        std::shared_ptr<const std::vector<RepFrame>>
+                            reps;
+                        if (!base.empty())
+                            reps = std::make_shared<
+                                const std::vector<RepFrame>>(base);
+                        return BThread{in.y, t.epsilon_run + 1,
+                                       t.pos, t.caps, -1, 0,
+                                       std::move(reps)};
+                    };
+                    if (in.greedy) {
+                        if (can_exit && can_more)
+                            push(exit_thread());
+                        if (can_more)
+                            push(body_thread());
+                        else if (can_exit)
+                            push(exit_thread());
+                    } else {
+                        if (can_exit && can_more)
+                            push(body_thread());
+                        if (can_exit)
+                            push(exit_thread());
+                        else if (can_more)
+                            push(body_thread());
+                    }
+                    break;
+                }
+                case Inst::kRepEnd: {
+                    if (!t.reps || t.reps->empty() ||
+                        t.reps->back().begin_pc != in.x)
+                        break;
+                    if (t.pos == t.reps->back().iter_start) {
+                        // Empty iteration: further iterations
+                        // would also match empty (the captures
+                        // from this one stand), so exit the
+                        // repeat instead of counting to min.
+                        std::shared_ptr<const std::vector<RepFrame>>
+                            reps;
+                        if (t.reps->size() > 1) {
+                            auto rest = std::make_shared<
+                                std::vector<RepFrame>>(*t.reps);
+                            rest->pop_back();
+                            reps = std::move(rest);
+                        }
+                        push({in.y, t.epsilon_run + 1, t.pos,
+                              std::move(t.caps), -1, 0,
+                              std::move(reps)});
+                    } else {
+                        push({in.x, t.epsilon_run + 1, t.pos,
+                              std::move(t.caps), -1, 0,
+                              std::move(t.reps)});
+                    }
                     break;
                 }
                 case Inst::kAtomicBegin: {
@@ -1395,7 +1627,8 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                     // marker is popped and discarded, and
                     // alternatives from before the group remain.
                     push({-2, 0, t.pos, Caps()});
-                    push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps)});
+                    push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps), -1, 0,
+                             std::move(t.reps)});
                     break;
                 }
                 case Inst::kAtomicEnd: {
@@ -1403,24 +1636,19 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                     while (!stack.empty() && stack.back().pc != -2)
                         stack.pop_back();
                     if (!stack.empty()) stack.pop_back();  // marker
-                    push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps)});
+                    push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps), -1, 0,
+                             std::move(t.reps)});
                     break;
                 }
-                case Inst::kMatch:
+                case Inst::kMatch: {
                     if (mode == kFull && t.pos != n) break;
-                    m.groups.assign(groups_ + 1, RegexSubMatch{});
-                    for (size_t g = 0; g <= groups_; ++g) {
-                        long a = t.caps.p->slots[2 * g];
-                        long b = t.caps.p->slots[2 * g + 1];
-                        if (a >= 0 && b >= a) {
-                            m.groups[g].matched = true;
-                            m.groups[g].text = text.substr(
-                                static_cast<size_t>(a),
-                                static_cast<size_t>(b - a));
-                        }
-                    }
-                    m.pos = t.caps.p->slots[0];
+                    // Charge the shared match copy (see run()).
+                    steps += static_cast<size_t>(
+                        t.caps.p->slots[1] - t.caps.p->slots[0]);
+                    if (steps > step_limit) return finish(false);
+                    build_match(m, text, t.caps.p->slots, groups_);
                     return finish(true);
+                }
             }
         }
         if (attempt == n) break;
@@ -1432,21 +1660,27 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
 }
 
 bool LinearRegex::search(const std::string& text, size_t start,
-                         RegexMatch& m, size_t* budget) const {
-    return backtrack_ ? run_backtrack(text, start, kSearch, m, budget)
-                      : run(text, start, kSearch, m);
+                         RegexMatch& m, size_t* budget,
+                         const Deadline* deadline) const {
+    return backtrack_
+               ? run_backtrack(text, start, kSearch, m, budget, deadline)
+               : run(text, start, kSearch, m, budget, deadline);
 }
 
 bool LinearRegex::fullmatch(const std::string& text, size_t start,
-                            RegexMatch& m, size_t* budget) const {
-    return backtrack_ ? run_backtrack(text, start, kFull, m, budget)
-                      : run(text, start, kFull, m);
+                            RegexMatch& m, size_t* budget,
+                            const Deadline* deadline) const {
+    return backtrack_
+               ? run_backtrack(text, start, kFull, m, budget, deadline)
+               : run(text, start, kFull, m, budget, deadline);
 }
 
 bool LinearRegex::match_at(const std::string& text, size_t start,
-                           RegexMatch& m, size_t* budget) const {
-    return backtrack_ ? run_backtrack(text, start, kAt, m, budget)
-                      : run(text, start, kAt, m);
+                           RegexMatch& m, size_t* budget,
+                           const Deadline* deadline) const {
+    return backtrack_
+               ? run_backtrack(text, start, kAt, m, budget, deadline)
+               : run(text, start, kAt, m, budget, deadline);
 }
 
 }  // namespace ytdlp

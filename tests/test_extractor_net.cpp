@@ -312,5 +312,65 @@ int main() {
         CHECK(fmts2.size() < (size_t)ManifestBudget::kMaxFormats);
     }
 
+
+    // ---- m3u8 NAME / attribute charging: a long NAME copied
+    // into every format_id (and format_note) used to be charged
+    // nothing, so NAME x variant count retained gigabytes.
+    // A pre-seeded small retained budget makes the charge
+    // observable with a small fixture. ----
+    {
+        std::string name(256 << 10, 'n');
+        std::string master = "#EXTM3U\n";
+        for (int i = 0; i < 20; ++i) {
+            master += "#EXT-X-STREAM-INF:BANDWIDTH=100000,NAME=\"" +
+                      name + "\"\nv" + std::to_string(i) + ".m3u8\n";
+        }
+        M3u8Opts opts{std::string("mp4")};
+        opts.budget = std::make_shared<ManifestBudget>();
+        opts.budget->retained_bytes_left = 2 << 20;
+        auto [fmts, subs] = parse_m3u8_formats_and_subtitles(
+            master, "https://example.com/master.m3u8", opts);
+        // 2 MiB / 256 KiB of NAME per format_id.
+        CHECK(!fmts.empty());
+        CHECK(fmts.size() <= 8u);
+        CHECK(fmts[0].get_string("format_id").size() >= name.size());
+    }
+    {
+        // Distinct audio groups, each retaining a long NAME in
+        // the group table plus format_id/format_note copies.
+        std::string name(256 << 10, 'n');
+        std::string master = "#EXTM3U\n";
+        for (int i = 0; i < 20; ++i) {
+            master += "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"g" +
+                      std::to_string(i) + "\",NAME=\"" + name +
+                      "\",URI=\"a" + std::to_string(i) + ".m3u8\"\n";
+        }
+        M3u8Opts opts{std::string("mp4")};
+        opts.budget = std::make_shared<ManifestBudget>();
+        opts.budget->retained_bytes_left = 2 << 20;
+        auto [fmts, subs] = parse_m3u8_formats_and_subtitles(
+            master, "https://example.com/master.m3u8", opts);
+        CHECK(!fmts.empty());
+        CHECK(fmts.size() <= 4u);
+    }
+    {
+        // One group NAME referenced by every variant via VIDEO=.
+        std::string name(256 << 10, 'n');
+        std::string master =
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"g\",NAME=\"" +
+            name + "\"\n";
+        for (int i = 0; i < 20; ++i) {
+            master += "#EXT-X-STREAM-INF:BANDWIDTH=100000,VIDEO=\"g\"\nv" +
+                      std::to_string(i) + ".m3u8\n";
+        }
+        M3u8Opts opts{std::string("mp4")};
+        opts.budget = std::make_shared<ManifestBudget>();
+        opts.budget->retained_bytes_left = 2 << 20;
+        auto [fmts, subs] = parse_m3u8_formats_and_subtitles(
+            master, "https://example.com/master.m3u8", opts);
+        CHECK(!fmts.empty());
+        CHECK(fmts.size() <= 8u);
+    }
+
     return test_finish("extractor_net");
 }

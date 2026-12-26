@@ -495,7 +495,10 @@ int main() {
         {
             std::ofstream fp(fakebin / "ffmpeg");
             fp << "#!/bin/sh\necho \"$@\" >> \"" << log
-               << "\"\nfor a in \"$@\"; do last=\"$a\"; done\n"
+               << "\"\necho \"cwd=$(pwd)\" >> \"" << log
+               << "\"\nif IFS= read -r line; then echo stdin=data >> \""
+               << log << "\"; else echo stdin=eof >> \"" << log
+               << "\"; fi\nfor a in \"$@\"; do last=\"$a\"; done\n"
                   "printf converted > \"$last\"\n";
         }
         fs::permissions(fakebin / "ffmpeg", fs::perms::owner_all,
@@ -556,6 +559,14 @@ int main() {
         // Thumbnail input is a single image, not a sequence.
         CHECK(read_file(log).find("-pattern_type none -i") !=
               std::string::npos);
+        // ffmpeg runs outside the download directory (a
+        // planted ffmpeg/config there is never picked up) and
+        // with stdin at EOF, never the terminal.
+        std::string log_text = read_file(log);
+        CHECK(log_text.find("stdin=eof") != std::string::npos);
+        CHECK(log_text.find("cwd=" + dir.string()) ==
+              std::string::npos);
+        CHECK(log_text.find("cwd=") != std::string::npos);
 
         setenv("PATH", saved_path.c_str(), 1);
     }

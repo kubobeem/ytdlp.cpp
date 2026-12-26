@@ -520,6 +520,131 @@ int main() {
         CHECK_EQ(inputs.as_object().size(), (size_t)5000);
     }
 
+    // ---- Captures are spans into one shared match copy ----
+    {
+        // Eight nested groups over a 1 MiB match: per-group
+        // copies allocated ~8 MiB here (512 MiB over a full
+        // webpage); spans share the one owner buffer.
+        std::string text(1u << 20, 'a');
+        CHECK(PyRegex(R"((((((((a+))))))))").search_match(text, m));
+        CHECK_EQ(m[1].str().size(), text.size());
+        CHECK(m[0].owner == m[1].owner);
+        CHECK(m[1].owner == m[4].owner);
+        CHECK(m[1].text.data() == m[0].text.data());
+        // The match outlives the searched temporary.
+        RegexMatch kept;
+        CHECK(PyRegex(R"((a+))").search_match(std::string("aaa"), kept));
+        CHECK_EQ(kept[1].str(), "aaa");
+        // Backtracking VM captures are spans too.
+        CHECK(PyRegex(R"(((a+))\2)").search_match("aaaa", m));
+        CHECK(m[0].owner == m[1].owner);
+        CHECK_EQ(m[2].str(), "aa");
+    }
+
+    // ---- Counted repeats run on the counter VM, not fallback ----
+    {
+        std::string ab;
+        for (int i = 0; i < 50000; ++i) ab += "ab";
+        PyRegex counted(R"((ab){50000})");
+        CHECK(counted.search_match(ab, m));
+        CHECK_EQ(m.length(), 100000L);
+        CHECK_EQ(m[1].str(), "ab");
+        CHECK(!PyRegex(R"(^(ab){50000}$)").search_match(ab + "x", m));
+        CHECK(PyRegex(R"((ab){0,50000}c)").search_match(ab + "c", m));
+        CHECK(PyRegex(R"((ab){0,50000}?c)").search_match("abc", m));
+        CHECK_EQ(m[0].str(), "abc");
+        CHECK(PyRegex(R"((ab){50000}+c)").search_match(ab + "c", m));
+        CHECK(PyRegex(R"((a|b){100000})")
+                  .search_match(std::string(100000, 'b'), m));
+        CHECK(PyRegex(R"((a?){50000})").search_match("aaa", m));
+        CHECK_EQ(m[0].str(), "aaa");
+        CHECK(PyRegex(R"((?:|a){50000}b)")
+                  .search_match(std::string(100, 'a') + "b", m));
+        // A bound past the old 100000 parse cap is a run
+        // instruction / counter, not a fallback pattern.
+        CHECK(!PyRegex(R"(a{100000000})")
+                   .search_match(std::string(1000, 'a'), m));
+        CHECK(PyRegex(R"(a{100000})")
+                  .search_match(std::string(100000, 'a'), m));
+        // Nested counter repeats.
+        std::string abab;
+        for (int i = 0; i < 2500; ++i) abab += "abab";
+        CHECK(PyRegex(R"(((ab){50}){50})").search_match(abab, m));
+        CHECK_EQ(m.length(), 5000L);
+        // A large counted repeat that still cannot run on the
+        // budgeted engines (unknown escape) is refused at
+        // compile time instead of reaching std::regex.
+        CHECK_THROWS(PyRegex(R"(\Q(ab){50000})"));
+        CHECK_THROWS(PyRegex(std::string(20000, '(') +
+                             std::string(20000, ')') + R"(\Q)"));
+        // Small counted repeats on the fallback still work.
+        PyRegex small_fallback(R"(\Qa{2}b)");
+        CHECK(small_fallback.search_match("Qaab", m));
+    }
+
+    // ---- subn expansion is charged against a cap ----
+    {
+        // \1 repeated 1000x over a 100k match would expand to
+        // ~100 MB (the webpage-sized shape reaches GiB); the
+        // cap stops the substitution and keeps the text.
+        std::string text(100000, 'a');
+        std::string repl;
+        for (int i = 0; i < 1000; ++i) repl += R"(\1)";
+        auto [out, n] = PyRegex(R"((a+))").subn(repl, text);
+        CHECK_EQ(n, 0);
+        CHECK_EQ(out, text);
+        // A legitimate expansion inside the cap is whole.
+        auto [out2, n2] = PyRegex(R"((a+))").subn(R"(\1\1)", "aaa b");
+        CHECK_EQ(n2, 1);
+        CHECK_EQ(out2, "aaaaaa b");
+        // Many matches: the charge is cumulative, not per match.
+        std::string many;
+        for (int i = 0; i < 20000; ++i) many += "ab ";
+        std::string repl2;
+        for (int i = 0; i < 1000; ++i) repl2 += R"(\1)";
+        auto [out3, n3] = PyRegex(R"((ab))").subn(repl2, many);
+        CHECK(n3 > 0 && n3 < 20000);
+        CHECK(out3.size() < (size_t(16) << 20) + many.size());
+    }
+
+    // ---- Search loops share one budget across searches ----
+    {
+        // Each search rescans to the end (the greedy tail only
+        // fails there); without a shared allowance the loop
+        // multiplies the scan by the match count.
+        std::string text;
+        for (int i = 0; i < 20000; ++i) text += "a";
+        text += "b";
+        PyRegex rx(R"(a.*c|a)");
+        auto budget = PyRegex::make_budget(
+            text.size(), std::chrono::seconds(20));
+        size_t off = 0;
+        int found = 0;
+        RegexMatch sm;
+        auto t0 = std::chrono::steady_clock::now();
+        while (rx.search_match_from(text, off, sm, &budget)) {
+            ++found;
+            off = static_cast<size_t>(sm.position()) + sm.length();
+        }
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 20.0);
+        CHECK(found > 0 && found < 20000);
+        // A legitimate findall partitioning the text completes.
+        PyRegex words(R"(\w+)");
+        auto budget2 = PyRegex::make_budget(
+            11, std::chrono::seconds(20));
+        off = 0;
+        found = 0;
+        while (words.search_match_from("aa bb cc dd", off, sm,
+                                       &budget2)) {
+            ++found;
+            off = static_cast<size_t>(sm.position()) + sm.length();
+        }
+        CHECK_EQ(found, 4);
+    }
+
     // ---- Fallback slot pool: reservation cap + poisoning ----
     // Last: the abandoned workers below keep burning CPU for a
     // long time, which is exactly the state under test.

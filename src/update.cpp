@@ -727,7 +727,12 @@ std::optional<std::string> Updater::current_git_head() const {
     // Direct exec, no shell: the directory (which may contain shell
     // metacharacters) is a single argv entry via git -C, never
     // interpolated into a command line (previously popen + quoting).
-    ProcessResult r = run_process({"git", "-C", cwd, "rev-parse", "--short", "HEAD"});
+    ProcessOptions probe_opts;
+    probe_opts.max_output_bytes = 64 * 1024;
+    probe_opts.max_stderr_bytes = 64 * 1024;
+    probe_opts.timeout = std::chrono::seconds(30);
+    ProcessResult r = run_process(
+        {"git", "-C", cwd, "rev-parse", "--short", "HEAD"}, probe_opts);
     if (r.returncode != 0) return std::nullopt;
     std::string head = trim_copy(r.stdout_text);
     if (head.empty()) return std::nullopt;
@@ -1271,6 +1276,8 @@ int Updater::restart() {
     opts.capture_stdout = false;
     opts.capture_stderr = false;
     opts.inherit_stdin = true;
+    opts.timeout = std::chrono::milliseconds(0);  // the restarted
+    // yt-dlp itself; it decides when it is done
     ProcessResult r = run_process(config_.argv, opts);
     if (r.term_signal != 0) return -r.term_signal;  // Python: -signal
     return r.returncode;  // exit code, or -1 when it could not start

@@ -978,24 +978,40 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         // C++ port's pattern would swallow it into the first key, so the
         // prefix is stripped here.
         auto media = parse_m3u8_attributes(std::string(line.substr(13)));
-        auto get = [&](const char* k) -> std::optional<std::string> {
+        // Borrow attribute values in place: copying them out
+        // (NAME above all) before the budget charge duplicated
+        // a possibly megabyte-long value per MEDIA line.
+        auto get = [&](const char* k) -> const std::string* {
             auto it = media.find(k);
-            return it == media.end() ? std::nullopt : std::optional<std::string>(it->second);
+            return it == media.end() ? nullptr : &it->second;
         };
-        auto media_type = get("TYPE");
-        auto group_id = get("GROUP-ID");
-        auto name = get("NAME");
+        const std::string* media_type = get("TYPE");
+        const std::string* group_id = get("GROUP-ID");
+        const std::string* name = get("NAME");
         if (!media_type || !group_id || !name) return;
         // Only the first entry of a group is ever read back
         // (stream name / audio URI); retaining every MEDIA line's
-        // attribute map kept a second copy of the playlist.
-        if (groups.find(*group_id) == groups.end())
-            groups[*group_id].push_back(media);
+        // attribute map kept a second copy of the playlist.  The
+        // retained first entry is charged for every attribute it
+        // keeps: distinct GROUP-IDs each retaining a long NAME
+        // used to accumulate gigabytes the format budget never
+        // saw.  Past the budget the group is simply not retained
+        // (stream-name lookup falls back to the group id).
+        if (groups.find(*group_id) == groups.end()) {
+            long long attr_bytes = (long long)group_id->size();
+            for (const auto& [k, v] : media)
+                attr_bytes += (long long)(k.size() + v.size()) + 64;
+            if (budget->take_retained(warn, attr_bytes))
+                groups[*group_id].push_back(media);
+        }
         if (*media_type == "SUBTITLES") {
-            auto uri = get("URI");
+            const std::string* uri = get("URI");
             if (!uri) return;
+            const std::string* language = get("LANGUAGE");
             if (!budget->take_format(
-                    warn, (long long)(uri->size() + base.size() + 64)))
+                    warn, (long long)(uri->size() + base.size() +
+                                      (language ? language->size() : 3) +
+                                      64)))
                 return;
             std::string url = format_url(*uri);
             auto ext = determine_ext(url);
@@ -1005,7 +1021,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 sub.set("ext", Value("vtt"));
                 sub.set("protocol", Value("m3u8_native"));
             }
-            std::string lang = get("LANGUAGE").value_or("und");
+            std::string lang = language ? *language : "und";
             Value* existing = subtitles.find(lang);
             if (existing && existing->is_array()) {
                 existing->as_array().push_back(std::move(sub));
@@ -1014,28 +1030,34 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             }
         }
         if (*media_type != "VIDEO" && *media_type != "AUDIO") return;
-        auto media_url = get("URI");
+        const std::string* media_url = get("URI");
         if (!media_url) return;
         // The format is charged in the index loop below, before
-        // the format dict copies manifest_url.
+        // the format dict copies manifest_url.  NAME is retained
+        // twice (format_id and format_note) and GROUP-ID twice
+        // (format_id and _audio_group_id), so both are charged
+        // twice, along with the language and m3u8_id copies.
         std::string manifest_url = format_url(*media_url);
         bool is_audio = *media_type == "AUDIO";
-        auto def = get("DEFAULT");
-        auto auto_sel = get("AUTOSELECT");
+        const std::string* def = get("DEFAULT");
+        const std::string* auto_sel = get("AUTOSELECT");
+        const std::string* language = get("LANGUAGE");
         bool is_alternate = (def && *def == "NO") || (auto_sel && *auto_sel == "NO");
+        long long retained =
+            (long long)(manifest_url.size() + base.size() +
+                        2 * name->size() + 2 * group_id->size() +
+                        (language ? language->size() : 0) +
+                        (opts.m3u8_id ? opts.m3u8_id->size() : 0));
         for (auto idx : playlist_indices(manifest_url, std::nullopt)) {
-            if (!budget->take_format(
-                    warn, (long long)(manifest_url.size() + base.size() +
-                                      name->size() + group_id->size())))
-                continue;
+            if (!budget->take_format(warn, retained)) continue;
             Value f = Value::object({
-                {"format_id", Value(join_id({opts.m3u8_id, group_id, name,
+                {"format_id", Value(join_id({opts.m3u8_id, *group_id, *name,
                                              idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt}))},
                 {"format_note", Value(*name)},
                 {"format_index", opt_ll(idx)},
                 {"url", Value(manifest_url)},
                 {"manifest_url", opt_str(m3u8_url)},
-                {"language", opt_str(get("LANGUAGE"))},
+                {"language", language ? Value(*language) : Value()},
                 {"ext", opt_str(opts.ext)},
                 {"protocol", Value(opts.entry_protocol)},
                 {"preference", opt_num(opts.preference)},
@@ -1049,17 +1071,21 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         }
     };
 
-    auto build_stream_name = [&]() -> std::optional<std::string> {
+    // The stream name a format_id will retain, borrowed in
+    // place so its length can be charged before it is copied:
+    // a megabyte-long NAME (on the STREAM-INF line, or on the
+    // VIDEO group it references) copied into every variant's
+    // format_id was previously charged nothing at all.
+    auto stream_name_ptr = [&]() -> const std::string* {
         auto it = last_stream_inf.find("NAME");
-        if (it != last_stream_inf.end()) return it->second;
+        if (it != last_stream_inf.end()) return &it->second;
         auto vg = last_stream_inf.find("VIDEO");
-        if (vg == last_stream_inf.end()) return std::nullopt;
+        if (vg == last_stream_inf.end()) return nullptr;
         auto git = groups.find(vg->second);
-        if (git == groups.end()) return vg->second;
-        if (git->second.empty()) return vg->second;
+        if (git == groups.end() || git->second.empty()) return &vg->second;
         auto name_it = git->second[0].find("NAME");
-        if (name_it != git->second[0].end()) return name_it->second;
-        return vg->second;
+        if (name_it != git->second[0].end()) return &name_it->second;
+        return &vg->second;
     };
 
     auto lines = split_lines(m3u8_doc);
@@ -1083,20 +1109,42 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             };
             auto bw = get_inf("AVERAGE-BANDWIDTH");
             if (!bw || bw->empty()) bw = get_inf("BANDWIDTH");
-            auto tbr_v = float_or_none(bw ? Value(*bw) : Value(), 1000);
+            // A bandwidth is a short number; do not copy an
+            // absurdly long value into the parser per variant.
+            auto tbr_v = (bw && bw->size() <= 64)
+                             ? float_or_none(Value(*bw), 1000)
+                             : std::optional<double>();
             std::string manifest_url = format_url(stream_line);
+            // Charge every attribute value the format may retain
+            // a copy of (NAME in format_id, CODECS split into
+            // codec fields, AUDIO group id, language, ...): the
+            // sum of the STREAM-INF values is an upper bound on
+            // those copies.  A group NAME reached through VIDEO=
+            // is not in this line's attributes, so add it too.
+            long long attr_bytes = 0;
+            for (const auto& [k, v] : last_stream_inf)
+                attr_bytes += (long long)v.size();
+            const std::string* stream_name =
+                opts.live ? nullptr : stream_name_ptr();
+            long long group_name_bytes = 0;
+            if (stream_name &&
+                last_stream_inf.find("NAME") == last_stream_inf.end() &&
+                last_stream_inf.count("VIDEO") &&
+                stream_name != &last_stream_inf["VIDEO"])
+                group_name_bytes = (long long)stream_name->size();
+            long long retained =
+                (long long)(manifest_url.size() + base.size()) +
+                attr_bytes + group_name_bytes +
+                (opts.m3u8_id ? (long long)opts.m3u8_id->size() : 0) +
+                256;
             for (auto idx : playlist_indices(manifest_url, std::nullopt)) {
-                if (!budget->take_format(
-                        warn, (long long)(manifest_url.size() +
-                                          base.size() + 256)))
-                    continue;
+                if (!budget->take_format(warn, retained)) continue;
                 std::vector<std::optional<std::string>> fid_parts = {
                     opts.m3u8_id, std::nullopt,
                     idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt};
                 if (!opts.live) {
-                    auto stream_name = build_stream_name();
                     if (stream_name) {
-                        fid_parts[1] = stream_name;
+                        fid_parts[1] = *stream_name;
                     } else {
                         long long fallback = tbr_v ? static_cast<long long>(*tbr_v)
                                                    : static_cast<long long>(formats.size());

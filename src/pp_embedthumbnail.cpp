@@ -71,7 +71,11 @@ bool EmbedThumbnailPP::run_atomicparsley(const std::string& atomicparsley,
     std::vector<std::string> extra = configuration_args("AtomicParsley");
     cmd.insert(cmd.end(), extra.begin(), extra.end());
     write_debug("AtomicParsley command line: " + shell_quote(cmd));
-    ProcessResult res = runner_(cmd, ProcessOptions{});
+    ProcessOptions opts;
+    opts.max_output_bytes = 1u << 20;  // chatter only
+    opts.max_stderr_bytes = 1u << 20;
+    opts.timeout = std::chrono::hours(1);  // rewrites the media file
+    ProcessResult res = runner_(cmd, opts);
     if (res.returncode != 0) {
         report_warning("Unable to embed thumbnails using AtomicParsley; " + trim(res.stderr_text));
         return false;

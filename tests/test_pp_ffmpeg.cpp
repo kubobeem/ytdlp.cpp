@@ -830,6 +830,39 @@ int main() {
         CHECK(tmp.path.find('%') == std::string::npos);
         std::error_code ec;
         fs::remove(tmp.path, ec);
+        // A pattern in the extension is stripped too: the
+        // temp for "img.%03d" must not be a pattern either.
+        ClaimedTempFile tmp2 = claim_temp_file(dir + "/img.%03d", "tmp");
+        CHECK(!tmp2.path.empty());
+        CHECK(tmp2.path.find('%') == std::string::npos);
+        fs::remove(tmp2.path, ec);
+        // A '%' in the directory is preserved: the temp is
+        // claimed in the destination's own directory, not a
+        // rewritten one.
+        std::string pct_dir = dir + "/shots%03d";
+        fs::create_directories(pct_dir);
+        ClaimedTempFile tmp3 =
+            claim_temp_file(pct_dir + "/img%03d.jpg", "tmp");
+        CHECK(!tmp3.path.empty());
+        CHECK(tmp3.path.rfind(pct_dir + "/", 0) == 0);
+        CHECK(tmp3.path.find('%', pct_dir.size()) ==
+              std::string::npos);
+        fs::remove(tmp3.path, ec);
+        // A general media input under a pattern directory is
+        // refused (the demuxer expands any component), and an
+        // image output under one is refused (the muxer would
+        // write the expanded name instead of the claimed
+        // temp).
+        std::string in = pct_dir + "/frame.jpg";
+        write_file(in, "jpegdata");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        CHECK_THROWS(pp.run_ffmpeg(in, dir + "/out.mp4", {"-c", "copy"}));
+        std::string plain = dir + "/frame.jpg";
+        write_file(plain, "jpegdata");
+        CHECK_THROWS(pp.run_ffmpeg(plain, pct_dir + "/out.jpg",
+                                   {"-c", "copy"}));
     }
 #if !defined(_WIN32)
     {
@@ -976,6 +1009,30 @@ int main() {
             CHECK(name.find(".concat") == std::string::npos);
             CHECK(name.find("ytdlp-concat-") == std::string::npos);
         }
+    }
+    {
+        // An entry named like an image sequence is concatenated
+        // through its safe alias, never by its pattern name:
+        // the spec must not contain the pattern, so the
+        // concat demuxer's image2 cannot expand the sibling
+        // sequence.
+        std::string dir = tmpdir("concat_pattern");
+        std::string a = dir + "/frame%03d.jpg", b = dir + "/b.jpg";
+        write_file(a, "a");
+        write_file(b, "b");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        std::string out = dir + "/out.mp4";
+        pp.concat_files({a, b}, out);
+        CHECK(fake.last_concat_spec.find('%') == std::string::npos);
+        CHECK(fake.last_concat_spec.find("ytdlp-concat-") !=
+              std::string::npos);
+        // A pattern in the output directory is part of every
+        // entry path ffmpeg resolves, aliases notwithstanding.
+        std::string pct_dir = dir + "/shots%03d";
+        fs::create_directories(pct_dir);
+        CHECK_THROWS(pp.concat_files({a, b}, pct_dir + "/out.mp4"));
     }
     {
         // Directive injection via path / option value / protocol URL.
@@ -1318,6 +1375,52 @@ int main() {
               "<!DOCTYPE tt [ <!-- ]> --> ]><tt><body/></tt>", false);
         check("doctype_pi_ttml.ttml",
               "<!DOCTYPE tt [ <?pi \"]>\" ?> ]><tt><body/></tt>", false);
+        // A bare '<' as the last byte of the first 8192-byte
+        // chunk must not decide the file: the next chunk
+        // completes it into <MPD>. Same for every partial
+        // prolog prefix split across the boundary ("<!",
+        // "<!-", "<?", "<!doctyp", a split UTF-8 BOM, a
+        // UTF-16 '<' at the chunk tail), and the TTML forms
+        // must stay allowed once the next chunk arrives.
+        check("bare_lt_mpd.mp4", std::string(8191, ' ') + "<MPD></MPD>",
+              true);
+        check("bare_lt_tt.ttml", std::string(8191, ' ') + "<tt></tt>",
+              false);
+        check("lt_m_mpd.mp4", std::string(8190, ' ') + "<MPD></MPD>",
+              true);
+        check("split_comment_mpd.mp4",
+              std::string(8190, ' ') + "<!--x--><MPD></MPD>", true);
+        check("split_comment_tt.ttml",
+              std::string(8190, ' ') + "<!--x--><tt></tt>", false);
+        check("split_comment2_mpd.mp4",
+              std::string(8189, ' ') + "<!--x--><MPD></MPD>", true);
+        check("split_pi_mpd.mp4",
+              std::string(8190, ' ') + "<?xml?><MPD></MPD>", true);
+        check("split_doctype_mpd.mp4",
+              std::string(8185, ' ') + "<!DOCTYPE MPD><MPD></MPD>",
+              true);
+        check("split_bom_mpd.mp4",
+              std::string(8191, ' ') + "\xef\xbb\xbf<MPD></MPD>", true);
+        check("split_bom2_mpd.mp4",
+              std::string(8190, ' ') + "\xef\xbb\xbf<MPD></MPD>", true);
+        {
+            std::string pi = "<?xml version=\"1.0\"?>";
+            check("prolog_bare_lt_mpd.mp4",
+                  pi + std::string(8191 - pi.size(), ' ') +
+                      "<MPD></MPD>",
+                  true);
+            std::string utf16 = "\xff\xfe";
+            for (int k = 0; k < 4094; ++k)
+                utf16.append(" \0", 2);
+            const char tail[] = "<\0M\0P\0D\0>\0<\0/\0M\0P\0D\0>\0";
+            utf16.append(tail, sizeof(tail) - 1);
+            check("utf16_bare_lt_mpd.mp4", utf16, true);
+        }
+        // A file that really ends at the bare '<' (or has a
+        // non-name byte after it) is not a playlist.
+        check("bare_lt_eof.mp4", std::string(8191, ' ') + "<", false);
+        check("bare_lt_only.mp4", "<", false);
+        check("lt_space.mp4", "< not-xml", false);
 
         PpYdl ydl = make_ydl();
         FakeRunner fake;

@@ -28,14 +28,22 @@
 // One ManifestBudget is meant to be shared by every manifest
 // that contributes to one result: ManifestDeps carries it
 // through sub-manifest recursion, M3u8Opts carries it into the
-// HLS parser, and a library caller parsing several manifests
-// for one item can create one budget and hand the same
-// shared_ptr to each parse instead of getting a fresh full
-// allowance per manifest.  When no budget is supplied the
-// parsers create a local one, so a single manifest is still
-// bounded on its own.  Exhaustion truncates (the format/track
-// is skipped, with one warning), it does not throw: a hostile
-// manifest degrades to fewer formats, like fragment truncation.
+// HLS parser, and ExtractContext owns one for the whole
+// extraction, so successive top-level manifest calls for one
+// item (an extractor fetching several m3u8/MPD/SMIL/F4M
+// manifests, JWPlayer sources, ...) draw from a single pool
+// instead of a fresh full allowance each.  During an
+// extraction the context's budget is also the ambient budget
+// (ScopedManifestBudget below), so extractor code that calls a
+// manifest parser directly -- without threading deps/opts
+// through -- still shares it.  A library caller parsing
+// several manifests for one item can likewise create one
+// budget and hand the same shared_ptr to each parse.  When no
+// budget is supplied and none is ambient the parsers create a
+// local one, so a single manifest is still bounded on its
+// own.  Exhaustion truncates (the format/track is skipped,
+// with one warning), it does not throw: a hostile manifest
+// degrades to fewer formats, like fragment truncation.
 #pragma once
 
 #include <functional>
@@ -69,12 +77,20 @@ struct ManifestBudget {
     static constexpr long long kMaxFragmentBytes = 64LL << 20;
     static constexpr long long kFragmentOverheadCharge = 512;
 
+    // Sub-manifest nesting (F4M media pointing at another F4M,
+    // SMIL pointing at F4M, ...).  The byte budget alone allows
+    // ~100k hops of a tiny self-referential manifest, which
+    // overflows the stack long before it binds; real nesting is
+    // two or three deep.
+    static constexpr int kMaxSubManifestDepth = 8;
+
     long long formats_left = kMaxFormats;
     long long retained_bytes_left = kMaxRetainedBytes;
     long long fragments_left = kMaxFragments;
     long long fragment_bytes_left = kMaxFragmentBytes;
     bool warned_formats = false;
     bool warned_fragments = false;
+    int sub_manifest_depth = 0;
 
     using WarnFn = std::function<void(const std::string&)>;
 
@@ -152,17 +168,81 @@ private:
 
 using ManifestBudgetPtr = std::shared_ptr<ManifestBudget>;
 
+// The ambient budget for the extraction running on this thread,
+// if any.  ExtractContext installs its budget here for the
+// duration of an extraction (see ScopedManifestBudget), so a
+// manifest parser reached without an explicit budget -- the
+// many extractor call sites that build fresh deps/opts or call
+// a parser with only a fetcher -- still draws from the
+// extraction's one pool instead of resetting the allowance.
+// Outside an extraction there is no ambient budget and parsers
+// fall back to a fresh local one, as before.
+inline ManifestBudgetPtr& ambient_manifest_budget_slot() {
+    thread_local ManifestBudgetPtr slot;
+    return slot;
+}
+inline ManifestBudgetPtr ambient_manifest_budget() {
+    return ambient_manifest_budget_slot();
+}
+
+// RAII: make `budget` ambient until destruction, restoring any
+// previous ambient budget (nested extractions for a sub-item
+// with its own context switch pools and switch back).
+class ScopedManifestBudget {
+public:
+    explicit ScopedManifestBudget(ManifestBudgetPtr budget)
+        : previous_(ambient_manifest_budget_slot()) {
+        ambient_manifest_budget_slot() = std::move(budget);
+    }
+    ~ScopedManifestBudget() { ambient_manifest_budget_slot() = previous_; }
+    ScopedManifestBudget(const ScopedManifestBudget&) = delete;
+    ScopedManifestBudget& operator=(const ScopedManifestBudget&) = delete;
+
+private:
+    ManifestBudgetPtr previous_;
+};
+
+// RAII sub-manifest depth guard: ok() is false once nesting
+// exceeds ManifestBudget::kMaxSubManifestDepth, in which case
+// the parser returns no formats instead of recursing further.
+class ManifestDepthGuard {
+public:
+    explicit ManifestDepthGuard(ManifestBudgetPtr budget)
+        : budget_(std::move(budget)) {
+        if (budget_ &&
+            budget_->sub_manifest_depth <
+                ManifestBudget::kMaxSubManifestDepth) {
+            ++budget_->sub_manifest_depth;
+            ok_ = true;
+        }
+    }
+    ~ManifestDepthGuard() {
+        if (ok_) --budget_->sub_manifest_depth;
+    }
+    ManifestDepthGuard(const ManifestDepthGuard&) = delete;
+    ManifestDepthGuard& operator=(const ManifestDepthGuard&) = delete;
+    bool ok() const { return ok_; }
+
+private:
+    ManifestBudgetPtr budget_;
+    bool ok_ = false;
+};
+
 // The budget in `slot`, created on first use.  Parsers call this
 // on their deps/opts slot so sub-manifests reached through the
 // same deps share one budget, while a caller that pre-seeds the
-// slot shares it across independent parses.
+// slot shares it across independent parses.  An empty slot
+// adopts the ambient budget when one is installed.
 inline ManifestBudgetPtr manifest_budget_or_new(ManifestBudgetPtr& slot) {
+    if (!slot) slot = ambient_manifest_budget();
     if (!slot) slot = std::make_shared<ManifestBudget>();
     return slot;
 }
 inline ManifestBudgetPtr manifest_budget_or_new(
     const ManifestBudgetPtr& slot) {
-    return slot ? slot : std::make_shared<ManifestBudget>();
+    if (slot) return slot;
+    if (auto ambient = ambient_manifest_budget()) return ambient;
+    return std::make_shared<ManifestBudget>();
 }
 
 // Retained-byte estimate of a built format/track value: every

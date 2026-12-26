@@ -166,6 +166,10 @@ std::optional<std::int64_t> download_hls(
         if (error) *error = msg;
         return std::nullopt;
     };
+    // A negative budget is spent, not a cap that segment
+    // arithmetic (+16 for AES padding) can climb back above 0.
+    if (max_filesize && *max_filesize < 0)
+        return fail(max_filesize_error(*max_filesize));
     // Playlists are text: cap them like webpages, not like media.
     auto text = fetch_bytes_capped(deps, url, headers, 64 << 20);
     if (!text) return fail("failed to fetch HLS playlist: " + url);
@@ -301,6 +305,10 @@ Resolved resolve_info(Value info, ExtractContext& ctx,
         }
         if (ie) {
             extractor = ie->ie_key();
+            // Same ambient manifest budget extract_url installs:
+            // every manifest parsed while resolving this item
+            // shares the context's one pool.
+            ScopedManifestBudget ambient(ctx.shared_manifest_budget());
             info = ie->real_extract(url, ctx);
         } else {
             if (InfoExtractor* found = find_extractor(url))
@@ -590,13 +598,22 @@ bool ffmpeg_output_ok(const std::string& out_path) {
 // the finished size against the limit itself.
 void add_ffmpeg_size_cap(std::vector<std::string>& args,
                          const std::optional<std::int64_t>& limit) {
-    if (limit && *limit >= 0)
-        args.insert(args.end() - 1,
-                    {"-fs", std::to_string(*limit + 1)});
+    // A negative budget (sidecars already spent more than the
+    // limit) is spent, not unlimited: clamp it to 0 so ffmpeg
+    // is still capped at 1 byte instead of running uncapped.
+    if (limit) {
+        std::int64_t clamped = std::max<std::int64_t>(*limit, 0);
+        std::int64_t cap =
+            clamped < (std::int64_t)4e18 ? clamped + 1 : clamped;
+        args.insert(args.end() - 1, {"-fs", std::to_string(cap)});
+    }
 }
 bool ffmpeg_output_within(const std::string& out_path,
                           const std::optional<std::int64_t>& limit) {
     if (!limit) return true;
+    // Negative limit: nothing is within it.  Casting it to
+    // uintmax_t made every output pass.
+    if (*limit < 0) return false;
     std::error_code ec;
     auto size = std::filesystem::file_size(out_path, ec);
     return !ec && size <= (std::uintmax_t)*limit;
@@ -1014,7 +1031,13 @@ int process_video(const Value& info_in, const std::string& extractor,
     // parts cannot each spend the full limit (2x on disk).
     std::optional<std::int64_t> media_budget;
     if (opts.max_filesize)
-        media_budget = *opts.max_filesize - sidecar_bytes;
+        // Clamp at 0: sidecars can already exceed the limit
+        // (a pre-existing sidecar is charged at its full
+        // size), and a negative budget must read as "spent"
+        // on every path below -- download, conversion and
+        // mux alike -- never as an inverted/unlimited cap.
+        media_budget = std::max<std::int64_t>(
+            0, *opts.max_filesize - sidecar_bytes);
     auto finish = [&](const std::string& media_path) {
         int rc = sidecar_rc;
         if (!opts.skip_download)
@@ -1144,7 +1167,8 @@ int process_video(const Value& info_in, const std::string& extractor,
         vbytes = download_format_to(info, selected[0], video_part, deps,
                                     err, &dl_error, media_budget);
         if (vbytes) {
-            std::optional<std::int64_t> rest = *media_budget - *vbytes;
+            std::optional<std::int64_t> rest = std::max<std::int64_t>(
+                0, *media_budget - *vbytes);
             abytes = download_format_to(info, selected[1], audio_part,
                                         deps, err, &dl_error2, rest);
             if (dl_error.empty()) dl_error = dl_error2;
@@ -1220,6 +1244,13 @@ int process_info(Value info, const std::string& extractor,
             ++idx;
             out << "[download] Processing item " << idx << " of "
                 << entries->as_array().size() << "\n";
+            // Each entry is a separate item and the previous
+            // entry's formats have been discarded, so it gets a
+            // fresh manifest budget; within the entry, all of
+            // its manifests share the one pool.  (A --dump-json
+            // playlist retains every entry at once and does not
+            // take this path, so it stays under one budget.)
+            ctx.reset_manifest_budget();
             try {
                 Value e = entry;
                 // Flat entries carry only a URL: extract it.

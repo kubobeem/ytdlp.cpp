@@ -560,6 +560,59 @@ void run_with_regex_stack(size_t input_size, const std::function<void()>& fn) {
     if (job.error) std::rethrow_exception(job.error);
 }
 
+namespace {
+
+// Shapes that must not reach the std::regex fallback even
+// when both budgeted engines reject the pattern for some
+// other reason (an unknown escape, say): a counted repeat
+// with a large bound ((ab){50000} recurses per consumed
+// character in std::regex and abandons a timed worker,
+// poisoning the fallback pool) and a capture count past
+// what the budgeted engines' program cap allows (the
+// fallback match would materialise that many captures).
+// Counted repeats the engines can run -- single-character
+// runs and counter repeats -- never get here.
+bool fallback_shape_unsafe(const std::string& pat) {
+    bool in_class = false;
+    size_t groups = 0;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        char c = pat[i];
+        if (c == '\\') { ++i; continue; }
+        if (in_class) {
+            if (c == ']') in_class = false;
+            continue;
+        }
+        if (c == '[') { in_class = true; continue; }
+        if (c == '(') {
+            if (!(i + 1 < pat.size() && pat[i + 1] == '?'))
+                ++groups;
+            continue;
+        }
+        if (c != '{') continue;
+        // {n} / {n,} / {n,m} with a large bound?
+        size_t j = i + 1;
+        long bound = 0;
+        bool any = false, large = false;
+        while (j < pat.size() &&
+               ((pat[j] >= '0' && pat[j] <= '9') || pat[j] == ',')) {
+            if (pat[j] == ',') {
+                bound = 0;
+            } else {
+                if (bound <= 4096)
+                    bound = bound * 10 + (pat[j] - '0');
+                if (bound > 4096) large = true;
+                any = true;
+            }
+            ++j;
+        }
+        if (any && j < pat.size() && pat[j] == '}' && large)
+            return true;
+    }
+    return groups > 10000;
+}
+
+}  // namespace
+
 PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
     // Patterns come from extractors and from user metadata-parser
     // options; neither is anywhere near this size, and compiling a
@@ -585,6 +638,9 @@ PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
     if (!linear_ && !backtrack_) {
         if (translated_.size() > kRegexStackMaxInput)
             throw std::invalid_argument("regex pattern too large");
+        if (fallback_shape_unsafe(translated_))
+            throw std::invalid_argument(
+                "regex pattern too large for the fallback engine");
         run_with_regex_stack(translated_.size(), [this] {
             re_ = std::regex(translated_,
                              std::regex::ECMAScript |
@@ -596,14 +652,33 @@ PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
 
 namespace {
 // Convert a std::smatch (fallback path) to RegexMatch. position
-// is relative to the iterator the search started from.
+// is relative to the iterator the search started from. One
+// shared copy of the whole match; groups are spans into it,
+// like the budgeted engines (per-group copies duplicated a
+// nested capture once per group).
 RegexMatch to_regex_match(const std::smatch& sm, long base) {
     RegexMatch m;
     m.groups.assign(sm.size(), RegexSubMatch{});
+    std::shared_ptr<const std::string> owner;
+    if (!sm.empty() && sm[0].matched)
+        owner = std::make_shared<const std::string>(sm[0].str());
     for (size_t i = 0; i < sm.size(); ++i) {
-        if (sm[i].matched) {
-            m.groups[i].matched = true;
-            m.groups[i].text = sm[i].str();
+        if (!sm[i].matched) continue;
+        m.groups[i].matched = true;
+        long off = owner ? static_cast<long>(sm[i].first - sm[0].first)
+                         : -1;
+        if (owner && off >= 0 &&
+            off + static_cast<long>(sm[i].length()) <=
+                static_cast<long>(owner->size())) {
+            m.groups[i].owner = owner;
+            m.groups[i].text = std::string_view(
+                owner->data() + off,
+                static_cast<size_t>(sm[i].length()));
+        } else {
+            auto own =
+                std::make_shared<const std::string>(sm[i].str());
+            m.groups[i].text = *own;
+            m.groups[i].owner = std::move(own);
         }
     }
     m.pos = base + static_cast<long>(sm.position());
@@ -965,10 +1040,16 @@ bool PyRegex::search_match_from(const std::string& text, size_t start,
     if (budget && budget->has_deadline &&
         std::chrono::steady_clock::now() >= budget->deadline)
         return false;
-    if (linear_) return linear_->search(text, start, m);
+    if (linear_)
+        return linear_->search(
+            text, start, m, budget ? &budget->steps : nullptr,
+            budget && budget->has_deadline ? &budget->deadline
+                                           : nullptr);
     if (backtrack_)
-        return backtrack_->search(text, start, m,
-                                  budget ? &budget->steps : nullptr);
+        return backtrack_->search(
+            text, start, m, budget ? &budget->steps : nullptr,
+            budget && budget->has_deadline ? &budget->deadline
+                                           : nullptr);
     if (start > text.size()) return false;
     // A match that ends exactly at the window edge while more
     // text follows may be a false match: $ and \b see the window
@@ -1084,8 +1165,27 @@ std::pair<std::string, int> PyRegex::subn_inner(const std::string& replacement,
                                                 const std::string& text) const {
     // Manual expansion: std::regex_replace's format language does not
     // cover Python's \g<name> / \N backrefs, so expand them ourselves.
-    auto expand = [&](const RegexMatch& m) {
-        std::string out;
+    // The expanded bytes are charged against a cap before they
+    // are materialised: a replacement repeating a capture
+    // (\1\1\1...) over a large match otherwise expands without
+    // bound (measured shape: ~10 GiB from a webpage-sized
+    // field). Pieces are collected as spans and summed first,
+    // so refusing an expansion allocates nothing large.
+    // Exhausting the cap stops the substitution and returns
+    // what was done so far plus the untouched rest, the same
+    // fail-closed shape as exhausting the step budget.
+    const size_t expansion_cap =
+        std::max<size_t>(size_t(16) << 20, text.size() * 2);
+    size_t expansion_used = 0;
+    auto expand = [&](const RegexMatch& m)
+        -> std::optional<std::string> {
+        std::vector<std::string_view> pieces;
+        size_t total = 0;
+        auto add = [&](std::string_view piece) {
+            pieces.push_back(piece);
+            total += piece.size();
+            return total <= expansion_cap - expansion_used;
+        };
         for (size_t i = 0; i < replacement.size();) {
             char c = replacement[i];
             if (c == '\\' && i + 1 < replacement.size()) {
@@ -1099,62 +1199,61 @@ std::pair<std::string, int> PyRegex::subn_inner(const std::string& replacement,
                     auto it = name_index_.find(name);
                     if (it != name_index_.end() && it->second < m.size() &&
                         m[it->second].matched) {
-                        out += m[it->second].str();
+                        if (!add(m[it->second].text)) return std::nullopt;
                     }
                     i = close + 1;
                     continue;
                 }
                 if (n >= '0' && n <= '9') {
                     size_t idx = static_cast<size_t>(n - '0');
-                    if (idx < m.size() && m[idx].matched) out += m[idx].str();
+                    if (idx < m.size() && m[idx].matched)
+                        if (!add(m[idx].text)) return std::nullopt;
                     i += 2;
                     continue;
                 }
-                if (n == 'n') {
-                    out += '\n';
-                    i += 2;
-                    continue;
-                }
-                if (n == 't') {
-                    out += '\t';
-                    i += 2;
-                    continue;
-                }
-                if (n == '\\') {
-                    out += '\\';
+                if (n == 'n' || n == 't' || n == '\\') {
+                    if (!add(n == 'n' ? "\n" : n == 't' ? "\t" : "\\"))
+                        return std::nullopt;
                     i += 2;
                     continue;
                 }
                 throw std::invalid_argument(std::string("bad escape \\") + n +
                                             " in replacement");
             }
-            out += c;
-            ++i;
+            // Literal run up to the next escape.
+            size_t j = replacement.find('\\', i);
+            if (j == std::string::npos) j = replacement.size();
+            if (j == i) ++j;  // trailing lone backslash
+            if (!add(std::string_view(replacement).substr(i, j - i)))
+                return std::nullopt;
+            i = j;
         }
+        std::string out;
+        out.reserve(total);
+        for (std::string_view piece : pieces) out += piece;
+        expansion_used += total;
         return out;
     };
     std::string out;
     int n = 0;
     size_t last = 0;
     RegexMatch m;
-    // One allowance for the whole substitution: backtracking
-    // steps sized to the text, and a wall-clock deadline for
-    // the fallback. Per-search budgets reset on every match, so
-    // a pattern that is expensive at every position (measured:
-    // (?:(a+)\1b)|a over 4000 a's took 3.4 s, one fresh budget
-    // per substituted character) was unbounded in total.
-    // Exhausting the allowance stops the substitution and
-    // returns what was done so far, the same fail-closed shape
-    // as a single search exhausting its budget.
+    // One allowance for the whole substitution: steps sized to
+    // the text, and a wall-clock deadline. Per-search budgets
+    // reset on every match, so a pattern that is expensive at
+    // every position (measured: (?:(a+)\1b)|a over 4000 a's
+    // took 3.4 s, one fresh budget per substituted character)
+    // was unbounded in total. Exhausting the allowance stops
+    // the substitution and returns what was done so far, the
+    // same fail-closed shape as a single search exhausting
+    // its budget.
     SearchBudget budget = make_budget(text.size());
-    // The deadline also bounds the linear engine, whose
-    // per-search cost is linear but which a match-at-a-time
-    // loop can still multiply (a live thread scanning to the
-    // end of the text on every substitution).
     while (std::chrono::steady_clock::now() < budget.deadline &&
            search_match_from(text, last, m, &budget)) {
+        std::optional<std::string> expanded = expand(m);
+        if (!expanded) break;  // expansion cap: keep the rest as-is
         out += text.substr(last, static_cast<size_t>(m.position()) - last);
-        out += expand(m);
+        out += *expanded;
         last = static_cast<size_t>(m.position()) + m.length();
         ++n;
         if (m.length() == 0) {  // empty match: advance one char (like re)

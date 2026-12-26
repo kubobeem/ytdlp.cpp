@@ -4846,7 +4846,7 @@ std::pair<std::vector<Value>, Value> c_theplatform_smil(
         }
         break;  // find_xpath_attr: first ref with src only
     }
-    ManifestDeps deps{ctx.fetch, ctx.warn};
+    ManifestDeps deps = ctx.manifest_deps();
     ManifestOpts opts;
     // the parameters are from syfy.com, other sites may use
     // others, they also work for nbc.com (theplatform.py).

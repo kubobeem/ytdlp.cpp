@@ -760,6 +760,37 @@ static void test_setproctitle_locked_file() {
         auto data = lf.read_all();
         CHECK_EQ(std::string(data.begin(), data.end()), "keep-me");
     }
+    {
+        // A hardlinked write target is refused before any
+        // truncation, on every path: the locked open, the
+        // plain fallback open (which used to pass O_TRUNC to
+        // open() and validate afterwards), and sanitize_open
+        // (which used to retry a refused file unlocked).
+        std::string victim = (base / "hard-victim.txt").string();
+        { std::ofstream fp(victim); fp << "keep-me-too"; }
+        std::string hard = (base / "hard.part").string();
+        std::error_code ec;
+        fs::create_hard_link(victim, hard, ec);
+        CHECK(!ec);
+        CHECK_THROWS(LockedFile(hard, "w"));
+        CHECK_THROWS(LockedFile::open_without_lock(hard, "wb"));
+        CHECK_THROWS(sanitize_open(hard, "wb"));
+        std::ifstream in(victim);
+        std::string content((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+        CHECK_EQ(content, "keep-me-too");
+        // A plain 'w' open still truncates a regular file.
+        std::string plain = (base / "plain.txt").string();
+        { std::ofstream fp(plain); fp << "old-content"; }
+        {
+            LockedFile lf = LockedFile::open_without_lock(plain, "wb");
+            lf.write(std::string("new"));
+        }
+        std::ifstream in2(plain);
+        std::string content2((std::istreambuf_iterator<char>(in2)),
+                             std::istreambuf_iterator<char>());
+        CHECK_EQ(content2, "new");
+    }
 #endif
     fs::remove_all(base);
 }

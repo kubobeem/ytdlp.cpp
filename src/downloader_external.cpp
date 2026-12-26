@@ -442,6 +442,99 @@ Fragment fragment_from_value(const Value& v, long long frag_index) {
     return f;
 }
 
+// Distro-revision suffix allowlist for the ffmpeg version gate.
+// A denylist of pre-release spellings (rc/alpha/beta/...) is
+// evaded by the next spelling (~exp1, ~snap20260101, ~svn123,
+// +really9.0, -0ubuntu1~ppa1 all slipped past one), so only
+// suffix shapes a distro actually puts on a release build are
+// accepted; anything else is treated as a pre-release or
+// snapshot and takes the unscoped cookie form. Accepted:
+//   -1, -0ubuntu1, -1ubuntu2.3, -1.1, -2.fc42, -1.el9,
+//   -1+deb13u1, -1~bpo13+1, -1+b1, -r1 (Alpine/Gentoo),
+//   +deb13u1, ~deb12u1, ~bpo13+1, +dfsg-1, +orig-1, _p1
+bool ffmpeg_distro_suffix_ok(const std::string& suffix) {
+    std::string s;
+    for (char c : suffix) s += (char)std::tolower((unsigned char)c);
+    size_t i = 0;
+    auto digits = [&] {
+        size_t begin = i;
+        while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
+        return i > begin;
+    };
+    auto word = [&](const char* w) {
+        size_t n = std::char_traits<char>::length(w);
+        if (s.compare(i, n, w) != 0) return false;
+        i += n;
+        return true;
+    };
+    auto chr = [&](char c) {
+        if (i >= s.size() || s[i] != c) return false;
+        ++i;
+        return true;
+    };
+    // Standalone forms with no "-<revision>" part.
+    if (s.rfind("_p", 0) == 0) {
+        i = 2;
+        return digits() && i == s.size();
+    }
+    if (s.rfind("-r", 0) == 0) {
+        i = 2;
+        return digits() && i == s.size();
+    }
+    if (chr('~') && word("bpo"))
+        return digits() && chr('+') && digits() && i == s.size();
+    i = 0;
+    if ((chr('+') || chr('~')) && word("deb"))
+        return digits() && chr('u') && digits() && i == s.size();
+    i = 0;
+    // Tarball repacks keep the release verdict, with an optional
+    // "-<revision>" after them ("+dfsg-1").
+    if (chr('+') && (word("dfsg") || word("orig"))) {
+        (void)digits();
+        if (i == s.size()) return true;
+    } else {
+        i = 0;
+    }
+    // "-<revision>": digits, then release-only tail pieces.
+    if (!chr('-') || !digits()) return false;
+    while (i < s.size()) {
+        size_t before = i;
+        if (chr('.')) {
+            if (digits()) continue;
+            if ((word("fc") || word("el") || word("rhel")) && digits())
+                continue;
+            return false;
+        }
+        if (word("ubuntu") || word("debian") || word("deb")) {
+            if (!digits()) return false;
+            if (chr('u') && !digits()) return false;
+            continue;
+        }
+        if (chr('+') || chr('~')) {
+            bool plus = s[before] == '+';
+            if (word("deb")) {
+                if (digits() && chr('u') && digits()) continue;
+                return false;
+            }
+            if (!plus && word("bpo")) {
+                if (digits() && chr('+') && digits()) continue;
+                return false;
+            }
+            if (!plus && word("ubuntu")) {
+                if (digits()) continue;
+                return false;
+            }
+            if (plus && chr('b')) {  // binNMU: -1+b1
+                if (digits()) continue;
+                return false;
+            }
+            return false;
+        }
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool ffmpeg_supports_scoped_cookies(
@@ -485,46 +578,50 @@ bool ffmpeg_supports_scoped_cookies(
         ++i;
         if (!parse_number(patch)) return false;
     }
-    // Suffix: a distro revision ("-0ubuntu1", "-1", "+deb12u1",
-    // "~deb12u1") keeps the release verdict; anything naming a
-    // pre-release or snapshot (rc/alpha/beta/pre/dev/git, a
-    // bare letter suffix like "9.1rc1", "-g<hex>") does not.
-    if (i < v.size()) {
-        std::string suffix;
-        for (size_t k = i; k < v.size(); ++k)
-            suffix += (char)std::tolower((unsigned char)v[k]);
-        static const char* const kPreRelease[] = {
-            "rc", "alpha", "beta", "pre", "dev", "git", "snapshot",
-            "nightly", "test",
-        };
-        for (const char* word : kPreRelease)
-            if (suffix.find(word) != std::string::npos) return false;
-        if (suffix.find("-g") != std::string::npos) return false;
-        // A letter directly on the version ("9.1a") is a
-        // pre-release spelling, not a distro revision.
-        if (std::isalpha((unsigned char)v[i])) return false;
-        if (v[i] != '-' && v[i] != '+' && v[i] != '~' && v[i] != '_')
-            return false;
-    }
+    // Suffix: only a distro revision shape ("-0ubuntu1", "-1",
+    // "+deb12u1", "~deb12u1") keeps the release verdict; every
+    // other suffix -- pre-release spellings, snapshot stamps,
+    // "+really<older>", a bare letter like "9.1rc1" -- does
+    // not. Allowlist, not a denylist of known spellings.
+    if (i < v.size() && !ffmpeg_distro_suffix_ok(v.substr(i)))
+        return false;
     bool scoped = major > 9 || (major == 9 && minor >= 1) ||
                   (major == 8 && minor == 1 && patch >= 4);
     if (!scoped) return false;
-    // Runtime veto: a libavformat plainly older than the banner
-    // line (major <= 61 is the <= 7.x line; the 8.1.4 backport
-    // ships a 62.x libavformat) means the loaded library is not
-    // the one the banner describes. Unknown/unparseable runtime
-    // does not veto.
+    // Runtime veto, by generation: each ffmpeg major ships the
+    // next libavformat major (8.x -> 62, 9.x -> 63, 10.x ->
+    // 64), so the loaded library must be at least the banner's
+    // generation. A 9.1 banner over a 62.x runtime is an 8.x
+    // library swapped in under a newer banner and must not
+    // inherit the banner's verdict; the 8.1.4 backport line
+    // legitimately ships 62.x. A newer generation than the
+    // banner is fine (it carries the fix too). An absent
+    // runtime does not veto; a present but unparseable one
+    // does, since its generation cannot be verified.
     if (lavf_runtime && !lavf_runtime->empty()) {
-        long long rt_major = 0;
+        const std::string& rt = *lavf_runtime;
         size_t k = 0;
-        bool any = false;
-        while (k < lavf_runtime->size() &&
-               std::isdigit((unsigned char)(*lavf_runtime)[k])) {
-            rt_major = rt_major * 10 + ((*lavf_runtime)[k] - '0');
+        auto rt_number = [&](long long& out) {
+            if (k >= rt.size() ||
+                !std::isdigit((unsigned char)rt[k]))
+                return false;
+            out = 0;
+            while (k < rt.size() &&
+                   std::isdigit((unsigned char)rt[k])) {
+                if (out < 100000) out = out * 10 + (rt[k] - '0');
+                ++k;
+            }
+            return true;
+        };
+        long long rt_major = 0, rt_part = 0;
+        if (!rt_number(rt_major)) return false;
+        for (int part = 0; part < 2 && k < rt.size() && rt[k] == '.';
+             ++part) {
             ++k;
-            any = true;
+            if (!rt_number(rt_part)) return false;
         }
-        if (any && rt_major <= 61) return false;
+        if (k != rt.size() || rt_major > 99) return false;
+        if (rt_major < major + 54) return false;
     }
     return true;
 }
@@ -565,6 +662,7 @@ bool ExternalFD::available_for(const std::string& exe, const std::string& opt,
     ProcessOptions opts;
     opts.max_output_bytes = 64 * 1024;
     opts.max_stderr_bytes = 64 * 1024;
+    opts.timeout = std::chrono::seconds(30);  // availability probe
     ProcessResult r = runner({exe, opt}, opts);
     return r.returncode != -1;
 }
@@ -624,9 +722,20 @@ void ExternalFD::arm_size_watchdog(const std::string& tmpfilename,
     watchdog_nopart_baseline_ = nopart;
     watchdog_initial_bytes_ = initial;
     // Capture by value: the watchdog may run on the runner's
-    // own thread while this download is in flight.
-    size_watchdog_ = [tmpfilename, info_dict, limit, nopart, initial] {
+    // own thread while this download is in flight.  The peak
+    // output is recorded for the budget settle: output the
+    // tool later deletes (or that is discarded for exceeding
+    // the limit) was still transferred and still counts.
+    auto peak = budget_peak_;
+    size_watchdog_ = [tmpfilename, info_dict, limit, nopart, initial,
+                      peak] {
         std::uintmax_t total = output_bytes_on_disk(tmpfilename, info_dict);
+        if (!(nopart && total == initial)) {
+            std::uintmax_t cur = peak->load();
+            while (total > cur &&
+                   !peak->compare_exchange_weak(cur, total)) {
+            }
+        }
         if (total <= (std::uintmax_t)*limit) return false;
         return !(nopart && total == initial);
     };
@@ -663,6 +772,12 @@ bool ExternalFD::stdout_over_limit(const ProcessResult& r) const {
     if (!stdout_size_cap_) return false;
     auto limit = max_filesize_from_params(params_);
     if (!limit) return false;
+    // The stdout payload counts against the shared budget
+    // whether it fits or not; a killed over-limit payload
+    // counts at least limit+1, so retrying it cannot refill.
+    note_budget_peak((std::uintmax_t)r.stdout_text.size());
+    if (r.output_limit_exceeded)
+        note_budget_peak((std::uintmax_t)*limit + 1);
     return r.output_limit_exceeded ||
            (std::uintmax_t)r.stdout_text.size() > (std::uintmax_t)*limit;
 }
@@ -683,6 +798,10 @@ bool ExternalFD::output_over_limit(const std::string& tmpfilename,
 bool ExternalFD::discard_over_limit(const std::string& tmpfilename,
                                     const Value& info_dict) {
     if (!output_over_limit(tmpfilename, info_dict)) return false;
+    // Record the discarded size for the budget settle before
+    // removing it: the transfer happened, so it is charged
+    // even though nothing is left on disk.
+    note_budget_peak(output_bytes_on_disk(tmpfilename, info_dict));
     // Over-limit output is discarded whatever the exit code:
     // left behind, a .part resume file over the limit would be
     // renamed into place by a later run.
@@ -703,16 +822,21 @@ bool ExternalFD::begin_shared_budget(Value& saved_params, bool& active) {
     if (budget_applied_ || !download_budget_) return true;
     auto limit = max_filesize_from_params(params_);
     if (!limit) return true;
-    long long committed = download_budget_->committed.load();
-    long long remaining = *limit - committed;
-    if (remaining <= 0) {
+    // Reserve the remainder before the tool starts: a parallel
+    // format sharing this budget waits for the settle instead
+    // of also transferring up to the full remainder.
+    auto reserved = download_budget_->reserve_remaining(*limit);
+    if (!reserved) {
         report_error("File is larger than max-filesize (" +
-                     std::to_string(committed) + " bytes >= " +
-                     std::to_string(*limit) + " bytes). Aborting.");
+                     std::to_string(download_budget_->total_bytes()) +
+                     " bytes >= " + std::to_string(*limit) +
+                     " bytes). Aborting.");
         return false;
     }
     saved_params = params_;
-    params_.set("max_filesize", Value((double)remaining));
+    params_.set("max_filesize", Value((double)*reserved));
+    budget_reserved_ = *reserved;
+    budget_peak_->store(0);
     budget_applied_ = true;
     active = true;
     return true;
@@ -725,16 +849,23 @@ void ExternalFD::end_shared_budget(const Value& saved_params,
     if (!budget_applied_) return;
     budget_applied_ = false;
     params_ = saved_params;
-    if (!download_budget_ || filename == "-") return;
-    // Charge what this download put on disk: the finished file
-    // on success, the .part/fragment bytes left behind on
-    // failure (they occupy the budget for the next format).
-    std::uintmax_t bytes = output_bytes_on_disk(tmpfilename, info_dict);
-    if (ok) bytes = std::max(bytes, file_size_or_zero(filename));
-    if (bytes)
-        download_budget_->committed.fetch_add(
-            bytes > (std::uintmax_t)4e18 ? (long long)4e18
-                                         : (long long)bytes);
+    if (!download_budget_) return;
+    // Settle with what this download produced or transferred:
+    // the finished file on success, the .part/fragment bytes
+    // left behind on failure, and the peak output observed
+    // when over-limit output was discarded (or the payload
+    // went to stdout) -- a failed attempt must not refill
+    // the budget for the next retry or format.
+    std::uintmax_t bytes = budget_peak_->load();
+    if (filename != "-") {
+        bytes = std::max(bytes,
+                         output_bytes_on_disk(tmpfilename, info_dict));
+        if (ok) bytes = std::max(bytes, file_size_or_zero(filename));
+    }
+    long long actual =
+        bytes > (std::uintmax_t)4e18 ? (long long)4e18 : (long long)bytes;
+    download_budget_->settle_reservation(budget_reserved_, actual);
+    budget_reserved_ = 0;
 }
 
 namespace {
@@ -862,6 +993,7 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
             if (auto max_filesize = max_filesize_from_params(params_);
                 max_filesize &&
                 fsize > (std::uintmax_t)*max_filesize) {
+                note_budget_peak(fsize);
                 try_remove(tmpfilename);
                 report_error("File is larger than max-filesize (" +
                              std::to_string((unsigned long long)fsize) +
@@ -962,6 +1094,7 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
                 if (auto max_filesize = max_filesize_from_params(params_);
                     max_filesize &&
                     fsize > (std::uintmax_t)*max_filesize) {
+                    note_budget_peak(fsize);
                     try_remove(tmpfilename);
                     report_error("File is larger than max-filesize (" +
                                  std::to_string((unsigned long long)fsize) +
@@ -1027,6 +1160,9 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
     auto max_filesize = max_filesize_from_params(params_);
     long long assembled_bytes = 0;
     auto discard_assembly = [&]() {
+        note_budget_peak(std::max<std::uintmax_t>(
+            output_bytes_on_disk(tmpfilename, info_dict),
+            assembled_bytes > 0 ? (std::uintmax_t)assembled_bytes : 0));
         // Over-limit output is discarded, not left as a resume
         // file that a later run would rename into place.
         if (dest_opened.file) dest_opened.file->close();
@@ -1273,6 +1409,7 @@ std::string CurlFD::available_with_runner(const ProcessRunner& runner) const {
     ProcessOptions probe_opts;
     probe_opts.max_output_bytes = 64 * 1024;
     probe_opts.max_stderr_bytes = 64 * 1024;
+    probe_opts.timeout = std::chrono::seconds(30);  // curl -V probe
     ProcessResult r = runner({path, "-V"}, probe_opts);
     if (r.returncode == -1) return "";
     // `curl 7.81.0 (x86_64-...) ...` -- version is the 2nd word.

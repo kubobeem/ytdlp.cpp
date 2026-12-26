@@ -157,5 +157,65 @@ int main() {
         auto yt = index.candidates("https://www.youtube.com/watch?v=x", ies.size());
         CHECK(yt.size() * 3 < ies.size());
     }
+
+    // ---- One manifest budget per extraction: successive
+    // top-level manifest calls through the context (helpers,
+    // JWPlayer callbacks, other manifest types) share a single
+    // pool instead of each getting a fresh allowance. ----
+    {
+        std::string master = "#EXTM3U\n";
+        for (int i = 0; i < 3000; ++i) {
+            master += "#EXT-X-STREAM-INF:BANDWIDTH=" +
+                      std::to_string(100000 + i) + "\nv" +
+                      std::to_string(i) + ".m3u8\n";
+        }
+        std::string mpd =
+            "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+            "mediaPresentationDuration=\"PT60S\" type=\"static\">"
+            "<Period duration=\"PT60S\">"
+            "<AdaptationSet mimeType=\"video/mp4\" "
+            "contentType=\"video\">"
+            "<SegmentTemplate timescale=\"1\" duration=\"6\" "
+            "media=\"seg-$Number$.m4s\" "
+            "initialization=\"init.m4s\"/>";
+        for (int i = 0; i < 3000; ++i)
+            mpd += "<Representation id=\"v" + std::to_string(i) +
+                   "\" bandwidth=\"" + std::to_string(1000000 + i) +
+                   "\" codecs=\"avc1.64001f\"/>";
+        mpd += "</AdaptationSet></Period></MPD>";
+        auto fetch = [master, mpd](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            if (req.url.find(".mpd") != std::string::npos)
+                return FetchResult{mpd, req.url};
+            return FetchResult{master, req.url};
+        };
+        auto mctx = make_context(fetch);
+        auto first = mctx.m3u8_formats("https://example.com/a.m3u8",
+                                       std::nullopt);
+        CHECK_EQ(first.size(), 3000u);
+        auto second = mctx.m3u8_formats("https://example.com/b.m3u8",
+                                        std::nullopt);
+        CHECK(first.size() + second.size() <=
+              (size_t)ManifestBudget::kMaxFormats);
+        // Reset (next playlist entry) restores the allowance.
+        mctx.reset_manifest_budget();
+        auto third = mctx.m3u8_formats("https://example.com/a.m3u8",
+                                       std::nullopt);
+        CHECK_EQ(third.size(), 3000u);
+        // The JWPlayer callback draws from the same pool.
+        auto [cb_fmts, cb_subs] = mctx.manifests.m3u8(
+            "https://example.com/c.m3u8", std::nullopt, std::nullopt);
+        CHECK(third.size() + cb_fmts.size() <=
+              (size_t)ManifestBudget::kMaxFormats);
+        // And so does a different manifest type.
+        mctx.reset_manifest_budget();
+        auto mpd_fmts = mctx.mpd_formats("https://example.com/m.mpd",
+                                         std::nullopt);
+        CHECK_EQ(mpd_fmts.size(), 3000u);
+        auto after_mpd = mctx.m3u8_formats(
+            "https://example.com/a.m3u8", std::nullopt);
+        CHECK(mpd_fmts.size() + after_mpd.size() <=
+              (size_t)ManifestBudget::kMaxFormats);
+    }
     return test_finish("extractor_base");
 }

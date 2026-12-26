@@ -881,9 +881,7 @@ struct FacebookImpl {
             fb_str(vid_data, "dash_manifest_url")
                 ? url_or_none(*fb_str(vid_data, "dash_manifest_url"))
                 : mpd_url;
-        ManifestDeps deps;
-        deps.fetch = ctx.fetch;
-        deps.warn = ctx.warn;
+        ManifestDeps deps = ctx.manifest_deps();
         auto fmts = parse_mpd_formats(*doc, std::nullopt,
                                       base ? *base : "", base, deps);
         formats.insert(formats.end(), fmts.begin(), fmts.end());

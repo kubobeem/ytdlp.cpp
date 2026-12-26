@@ -918,9 +918,47 @@ int main() {
         CHECK(!ffmpeg_supports_scoped_cookies("9.1+git20260101"));
         CHECK(ffmpeg_supports_scoped_cookies("9.1-0ubuntu1"));
         CHECK(ffmpeg_supports_scoped_cookies("7:9.1.1-1"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1", "62.3.100"));
+        // Distro revision shapes stay scoped; pre-release
+        // spellings a denylist misses do not.
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1.1-1ubuntu2.3"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-2.fc42"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1.el9"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1.1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1+deb13u1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-1~bpo13+1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1+dfsg-1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1_p1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-r1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1~exp1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1~snap20260101"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1~svn123"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1+really9.0"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1~b1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1-0ubuntu1~ppa1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1~candidate1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1~cr1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1~trunk20260101"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1rc1"));
+        // Runtime veto by generation: 8.x ships libavformat
+        // 62, 9.x ships 63, 10.x ships 64. A runtime from an
+        // older generation than the banner vetoes, including
+        // 62.x under a 9.1 banner; same or newer passes.
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "62.3.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1", "63.1.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1", "64.0.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("10.0", "64.0.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "62.3.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.2", "62.99.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("10.0", "63.1.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "60.16.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "61.7.100"));
+        // Absent runtime does not veto; a present but
+        // unparseable one does.
+        CHECK(ffmpeg_supports_scoped_cookies("9.1", ""));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "abc"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.x.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "630.1.100"));
 
         auto mk = [](const char* name, const char* domain, bool specified,
                      bool host_only, bool secure) {
@@ -1681,6 +1719,34 @@ int main() {
             CHECK(!fs::exists(dir + "/g1.mp4"));
             CHECK(!fs::exists(dir + "/g1.mp4.part"));
         }
+    }
+
+    {
+        // A failed over-limit download stays charged even
+        // though its output was discarded: the tool wrote 11
+        // bytes against a 10-byte limit, so the budget is
+        // spent and a retry is refused before the tool runs
+        // again (no refill-and-retransfer loop).
+        std::string dir = tmpdir("ext_shared_budget_failure");
+        Value info = base_info("https://example.com/v.mp4");
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({{"max_filesize", Value(10)}});
+        FakeRunner fake;
+        {
+            CurlFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            fd.set_download_budget(budget);
+            CHECK(!fd.real_download(dir + "/f0.mp4", info));
+        }
+        CHECK(!fs::exists(dir + "/f0.mp4"));
+        CHECK(!fs::exists(dir + "/f0.mp4.part"));
+        CHECK(budget->committed.load() >= 10);
+        size_t calls = fake.calls.size();
+        {
+            CurlFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            fd.set_download_budget(budget);
+            CHECK(!fd.real_download(dir + "/f1.mp4", info));
+        }
+        CHECK_EQ(fake.calls.size(), calls);
     }
 
     return test_finish("downloader_external");

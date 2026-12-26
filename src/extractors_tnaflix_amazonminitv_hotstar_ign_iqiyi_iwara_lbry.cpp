@@ -2243,7 +2243,9 @@ public:
                 R"RE(<a\b[^>]+\bhref\s*=\s*('|")(/videos(?:/(?:\d{4}/\d{2}/\d{2}/)?(?:.+?)))\1)RE");
             RegexMatch m;
             size_t off = 0;
-            while (anchor_re.search_match_from(grid, off, m)) {
+            auto budget = PyRegex::make_budget(
+                grid.size(), std::chrono::seconds(20));
+            while (anchor_re.search_match_from(grid, off, m, &budget)) {
                 auto joined = urljoin(url, m[2].str());
                 if (joined && !joined->empty()) out.push_back(*joined);
                 off = static_cast<size_t>(m.position()) + m.length() +
@@ -3087,9 +3089,7 @@ public:
                             // Python _parse_mpd_formats_and_subtitles
                             // (mpd_data, bid, dm3u8 base).
                             if (auto doc = parse_xml(mpd_datas[0])) {
-                                ManifestDeps deps;
-                                deps.fetch = ctx.fetch;
-                                deps.warn = ctx.warn;
+                                ManifestDeps deps = ctx.manifest_deps();
                                 auto [f, subs2] =
                                     parse_mpd_formats_and_subtitles(
                                         *doc, bid, dm3u8, std::nullopt,

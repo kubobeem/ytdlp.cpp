@@ -42,22 +42,32 @@
 #pragma once
 
 #include <bitset>
+#include <chrono>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace ytdlp {
 
 // One capture group of a RegexMatch. Mirrors the slice of
-// std::sub_match the callers use.
+// std::sub_match the callers use. The text is a span into one
+// shared copy of the whole match (owner), not a per-group copy:
+// nested groups over a webpage-sized match used to duplicate
+// the input once per group (eight nested captures over a
+// 64 MiB page allocated ~512 MiB). A span into the caller's
+// text would dangle when the searched string is a temporary,
+// so the match owns its buffer and every group views into it.
 struct RegexSubMatch {
     bool matched = false;
-    std::string text;  // captured text (empty when unmatched)
+    std::shared_ptr<const std::string> owner;
+    std::string_view text;  // captured text (empty when unmatched)
 
-    std::string str() const { return text; }
-    operator std::string() const { return text; }
+    std::string str() const { return std::string(text); }
+    operator std::string() const { return std::string(text); }
     bool empty() const { return text.empty(); }
     size_t length() const { return text.size(); }
     size_t size() const { return text.size(); }
@@ -125,18 +135,28 @@ public:
     // (anchors and \b still see the whole text, like Python's
     // re.search with pos). Fills `m` and returns true on a match.
     // budget, when given, is a step allowance shared across
-    // calls (subn): the call deducts the steps it used and
-    // stops when the allowance is exhausted.
+    // calls (a findall/subn loop): the call deducts the steps
+    // it used and stops when the allowance is exhausted. Both
+    // engines charge it -- the Pike VM per scanned position
+    // (plus the match copy), the backtracking VM per step --
+    // so a loop that rescans the text per match is bounded in
+    // total, not per search. deadline, when given, is checked
+    // periodically inside the scan as well, so one search over
+    // a huge text cannot run far past a loop's deadline.
+    using Deadline = std::chrono::steady_clock::time_point;
     bool search(const std::string& text, size_t start, RegexMatch& m,
-                size_t* budget = nullptr) const;
+                size_t* budget = nullptr,
+                const Deadline* deadline = nullptr) const;
     // Anchored at `start`, must consume through the end of text
     // (Python re.fullmatch / std::regex_match).
     bool fullmatch(const std::string& text, size_t start, RegexMatch& m,
-                   size_t* budget = nullptr) const;
+                   size_t* budget = nullptr,
+                   const Deadline* deadline = nullptr) const;
     // Anchored at `start`, may end anywhere (std::regex_search
     // with match_continuous).
     bool match_at(const std::string& text, size_t start, RegexMatch& m,
-                  size_t* budget = nullptr) const;
+                  size_t* budget = nullptr,
+                  const Deadline* deadline = nullptr) const;
 
     size_t group_count() const { return groups_; }
 
@@ -145,16 +165,25 @@ public:
     struct Inst {
         enum Op { kChar, kSplit, kJmp, kSave, kAssert, kMatch, kBackref,
                   kPossessiveChar, kAtomicBegin, kAtomicEnd,
-                  kRepeatChar } op;
+                  kRepeatChar, kRepBegin, kRepEnd } op;
         std::bitset<256> cls;  // kChar: accepted bytes
         int x = -1;            // kSplit/kJmp: target; kSave: slot;
                                // kBackref: capture group (1-based)
         int y = -1;            // kSplit: lower-priority target;
                                // kSave/kBackref: next pc
         int assert_kind = 0;   // kAssert: 0=^ 1=$ 2=\b 3=\B
-        int min_rep = 0;       // kPossessiveChar/kRepeatChar bounds
-        int max_rep = -1;      // kPossessiveChar/kRepeatChar: -1 = unbounded
-        bool greedy = true;    // kRepeatChar
+        int min_rep = 0;       // repeat bounds (kPossessiveChar,
+                               // kRepeatChar, kRepBegin)
+        int max_rep = -1;      // repeat bound: -1 = unbounded
+        bool greedy = true;    // kRepeatChar/kRepBegin
+        bool nullable_body = false;  // kRepBegin: body may match empty
+        // kRepBegin: x = body start, y = after the repeat.
+        // kRepEnd: x = the kRepBegin pc, y = after the repeat.
+        // A counted repeat whose expansion would blow the
+        // program cap ((ab){50000}) compiles to this counter
+        // pair on the backtracking VM instead of tens of
+        // thousands of body copies -- or, before, falling
+        // through to the std::regex fallback.
         // kPossessiveChar/kRepeatChar over a group wrapping one
         // character class ((a)++, ((a))+, (?:(a))+): capture
         // groups whose value is the last consumed character.
@@ -177,9 +206,11 @@ public:
 
     enum Mode { kSearch, kFull, kAt };
     bool run(const std::string& text, size_t start, Mode mode,
-             RegexMatch& m) const;
+             RegexMatch& m, size_t* budget,
+             const Deadline* deadline) const;
     bool run_backtrack(const std::string& text, size_t start, Mode mode,
-                       RegexMatch& m, size_t* budget) const;
+                       RegexMatch& m, size_t* budget,
+                       const Deadline* deadline) const;
 };
 
 }  // namespace ytdlp

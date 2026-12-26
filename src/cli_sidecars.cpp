@@ -15,18 +15,14 @@
 #include <set>
 #include <utility>
 
-#include "pp_ffmpeg.hpp"  // looks_like_ffmpeg_playlist
+#include "pp_ffmpeg.hpp"       // looks_like_ffmpeg_playlist
+#include "process_runner.hpp"  // run_process (ffmpeg execution)
 
 #if defined(__unix__) || defined(__APPLE__)
-#include <csignal>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
-#if defined(__linux__)
-#include <sys/syscall.h>
-#endif
 #endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -460,9 +456,21 @@ bool download_sidecar(const Value& info, const Value& entry,
 
 // ---- ffmpeg runner -------------------------------------------------
 // A local path handed to ffmpeg must not be reinterpreted as a
-// protocol or an option (same rule as cli.cpp).
+// protocol or an option (same rule as cli.cpp), and ffmpeg
+// itself must not run in the download directory: a planted
+// ffmpeg.exe there was found first by CreateProcess, and any
+// cwd-relative config/library lookup would read attacker
+// files.  Paths are therefore made absolute and ffmpeg runs
+// through the shared process runner (stdin from /dev/null,
+// bare-name lookup next to our exe then PATH -- never the
+// cwd --, tree kill on Ctrl-C / timeout) with its cwd in a
+// fresh private temp directory.
 std::string ffmpeg_local_path(const std::string& path) {
     if (path.empty()) return path;
+    std::error_code ec;
+    std::filesystem::path abs = std::filesystem::absolute(path, ec);
+    if (!ec && !abs.empty())
+        return child_native_path(abs.string());
     if (path.find('/') != std::string::npos ||
         path.find('\\') != std::string::npos)
         return path;
@@ -471,58 +479,57 @@ std::string ffmpeg_local_path(const std::string& path) {
     return path;
 }
 
-bool run_ffmpeg(const std::vector<std::string>& args) {
-    std::vector<std::string> full = {"ffmpeg", "-y", "-loglevel", "error"};
-    full.insert(full.end(), args.begin(), args.end());
-#if defined(__unix__) || defined(__APPLE__)
-    std::vector<char*> argv;
-    for (auto& a : full) argv.push_back(a.data());
-    argv.push_back(nullptr);
-    pid_t pid = fork();
-    if (pid < 0) return false;
-    if (pid == 0) {
-        std::signal(SIGPIPE, SIG_DFL);
-#if defined(__linux__) && defined(SYS_close_range)
-        ::syscall(SYS_close_range, 3u, ~0u, 0u);
-#endif
-        execvp("ffmpeg", argv.data());
-        _exit(127);
-    }
-    int status = 0;
-    pid_t r;
-    do {
-        r = waitpid(pid, &status, 0);
-    } while (r < 0 && errno == EINTR);
-    return r == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-#elif defined(_WIN32)
-    std::string cmdline;
-    for (const auto& a : full) {
-        if (!cmdline.empty()) cmdline += ' ';
-        cmdline += '"';
-        for (char c : a) {
-            if (c == '"' || c == '\\') cmdline += '\\';
-            cmdline += c;
+struct PrivateTempDir {
+    std::string path;
+    PrivateTempDir() {
+        std::error_code ec;
+        std::filesystem::path base =
+            std::filesystem::temp_directory_path(ec);
+        if (ec) return;
+        static std::atomic<unsigned long long> counter{0};
+        std::random_device rd;
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            char name[64];
+            std::snprintf(name, sizeof name, "ytdlp-sidecar-%016llx%llu",
+                          (unsigned long long)(((uint64_t)rd() << 32) | rd()),
+                          counter.fetch_add(1, std::memory_order_relaxed));
+            std::filesystem::path cand = base / name;
+            // create_directory fails when the name is taken, so
+            // a pre-planted directory (or symlink) is never used.
+            if (std::filesystem::create_directory(cand, ec) && !ec) {
+                std::filesystem::permissions(
+                    cand, std::filesystem::perms::owner_all,
+                    std::filesystem::perm_options::replace, ec);
+                path = cand.string();
+                return;
+            }
+            ec.clear();
         }
-        cmdline += '"';
     }
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    std::vector<char> buf(cmdline.begin(), cmdline.end());
-    buf.push_back('\0');
-    if (!CreateProcessA(nullptr, buf.data(), nullptr, nullptr, FALSE, 0,
-                        nullptr, nullptr, &si, &pi))
-        return false;
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return code == 0;
-#else
-    (void)full;
-    return false;
-#endif
+    ~PrivateTempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+    PrivateTempDir(const PrivateTempDir&) = delete;
+    PrivateTempDir& operator=(const PrivateTempDir&) = delete;
+};
+
+bool run_ffmpeg(const std::vector<std::string>& args,
+                std::chrono::milliseconds timeout) {
+    PrivateTempDir workdir;
+    if (workdir.path.empty()) return false;
+    std::vector<std::string> full = {"ffmpeg", "-nostdin", "-y",
+                                     "-loglevel", "error"};
+    full.insert(full.end(), args.begin(), args.end());
+    ProcessOptions opts;
+    opts.cwd = child_native_path(workdir.path);
+    opts.max_output_bytes = 1u << 20;  // diagnostics only
+    opts.max_stderr_bytes = 1u << 20;
+    opts.timeout = timeout;
+    ProcessResult r = run_process(full, opts);
+    return r.returncode == 0 && !r.timed_out;
 }
 
 // max_output, when set, bounds the converted file inside
@@ -590,11 +597,22 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
         "jpg", "jpeg", "png", "webp", "bmp", "avif", "tiff", "tif"};
     if (kImageOutExts.count(ext_of(out_path)))
         args.insert(args.end(), {"-update", "1"});
-    if (max_output && *max_output >= 0)
-        args.insert(args.end(),
-                    {"-fs", std::to_string(*max_output + 1)});
+    // Negative cap = budget already spent: clamp to 0 (-fs 1)
+    // instead of leaving ffmpeg uncapped; the size check
+    // below then rejects any output.
+    if (max_output) {
+        std::int64_t clamped = std::max<std::int64_t>(*max_output, 0);
+        std::int64_t cap =
+            clamped < (std::int64_t)4e18 ? clamped + 1 : clamped;
+        args.insert(args.end(), {"-fs", std::to_string(cap)});
+    }
     args.push_back(ffmpeg_local_path(tmp.path));
-    if (!run_ffmpeg(args) || !temp_output_intact(tmp)) return false;
+    // Subtitle/thumbnail conversion is small; bound it well
+    // below the runner default so a hung ffmpeg cannot wedge
+    // the sidecar stage.
+    if (!run_ffmpeg(args, std::chrono::minutes(30)) ||
+        !temp_output_intact(tmp))
+        return false;
     if (max_output && file_size_or_zero(tmp.path) > *max_output)
         return false;
     if (!replace_file_checked(tmp.path, out_path)) return false;
@@ -1215,9 +1233,13 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
         }
         // Embedding must not expand past --max-filesize either
         // (media + sidecars already share that budget).
-        if (opts.max_filesize && *opts.max_filesize >= 0)
-            args.insert(args.end(),
-                        {"-fs", std::to_string(*opts.max_filesize + 1)});
+        if (opts.max_filesize) {
+            std::int64_t clamped =
+                std::max<std::int64_t>(*opts.max_filesize, 0);
+            std::int64_t cap =
+                clamped < (std::int64_t)4e18 ? clamped + 1 : clamped;
+            args.insert(args.end(), {"-fs", std::to_string(cap)});
+        }
         args.push_back(ffmpeg_local_path(tmp_path));
         return args;
     };
@@ -1235,7 +1257,10 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     for (bool with_disposition : {true, false}) {
         TempOutput tmp;
         if (!create_temp_output(media_path, tmp)) break;
-        if (!run_ffmpeg(build_args(tmp.path, with_disposition)) ||
+        // Embedding is a stream-copy remux of the whole media
+        // file, so the bound is generous -- but finite.
+        if (!run_ffmpeg(build_args(tmp.path, with_disposition),
+                        std::chrono::hours(6)) ||
             !temp_output_intact(tmp) ||
             (opts.max_filesize &&
              file_size_or_zero(tmp.path) >

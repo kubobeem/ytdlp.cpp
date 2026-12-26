@@ -2583,9 +2583,7 @@ IE_CLASS(SBSIE, "SBS",
          R"RE(https?://(?:www\.)?sbs\.com\.au/(?:ondemand(?:/video/(?:single/)?|/(?:movie|tv-program)/[^/]+/|/(?:tv|news)-series/(?:[^/]+/){3}|.*?\bplay=|/watch/)|news/(?:embeds/)?video/)(?P<id>[0-9]+))RE")
     std::string video_id = match_id(url).value_or("");
     const std::string player_api = "https://www.sbs.com.au/api/v3";
-    ManifestDeps deps;
-    deps.fetch = ctx.fetch;
-    deps.warn = ctx.warn;
+    ManifestDeps deps = ctx.manifest_deps();
     auto [formats, subtitles] = extract_smil_formats_and_subtitles(
         ctx.fetch,
         update_url_query(player_api + "/video_smil", {{"id", {video_id}}}),

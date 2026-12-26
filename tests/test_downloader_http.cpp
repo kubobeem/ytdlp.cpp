@@ -1,7 +1,10 @@
 // Tests for HttpFD (downloader/http.py) with a fake in-memory transport.
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -488,6 +491,91 @@ int main() {
             CHECK(ret.first == (i < 2));
         }
         CHECK_EQ(budget->committed.load(), 22);
+    }
+
+    // Parallel formats sharing one budget reserve it in turn:
+    // the second download waits for the first to settle
+    // instead of both transferring against the full remaining
+    // limit at once.  Both fit (11 + 11 == 22) and succeed.
+    {
+        std::string dir = tmpdir();
+        std::atomic<int> in_flight{0};
+        std::atomic<int> max_in_flight{0};
+        auto transport = [&](const Request& req) {
+            int now = ++in_flight;
+            int seen = max_in_flight.load();
+            while (now > seen &&
+                   !max_in_flight.compare_exchange_weak(seen, now)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            --in_flight;
+            return std::make_shared<Response>(
+                bytes_of("hello world"), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length", "11"}},
+                200, std::string("OK"));
+        };
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        std::atomic<int> successes{0};
+        auto run = [&](int i) {
+            HookCapture hc;
+            HttpFD fd(hc.hooks,
+                      Value::object({{"max_filesize", Value(22)}}),
+                      transport);
+            fd.set_download_budget(budget);
+            auto ret = fd.download(
+                dir + "/p" + std::to_string(i) + ".bin",
+                Value::object(
+                    {{"url", Value("http://example.com/f.bin")}}));
+            if (ret.first) ++successes;
+        };
+        std::thread t0(run, 0), t1(run, 1);
+        t0.join();
+        t1.join();
+        CHECK_EQ(successes.load(), 2);
+        CHECK_EQ(max_in_flight.load(), 1);
+        CHECK_EQ(budget->committed.load(), 22);
+        CHECK_EQ(budget->reserved_bytes(), 0);
+    }
+
+    // A failed over-limit download stays charged: the excess
+    // block was transferred even though it was not written,
+    // so a retry is refused before transferring again.
+    {
+        std::string dir = tmpdir();
+        auto ft = std::make_shared<FakeTransport>();
+        ft->omit_content_length = true;  // judged on received bytes
+        HookCapture hc;
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        for (int i = 0; i < 2; ++i) {
+            HttpFD fd(hc.hooks,
+                      Value::object({{"max_filesize", Value(10)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+            fd.set_download_budget(budget);
+            CHECK(!fd.download(
+                       dir + "/f" + std::to_string(i) + ".bin",
+                       Value::object({{"url", Value(
+                                           "http://example.com/f.bin")}}))
+                       .first);
+        }
+        CHECK_EQ(ft->calls, 1);
+        CHECK(budget->committed.load() >= 10);
+    }
+
+    // Negative budget values are spent, never unlimited, and
+    // refunds cannot push committed below zero (which would
+    // hand the next download more than the limit).
+    {
+        SharedDownloadBudget budget;
+        CHECK(!budget.reserve_remaining(-5));
+        CHECK(!budget.charge_within(-5, 1));
+        budget.charge(5);
+        budget.refund(99);
+        CHECK_EQ(budget.committed.load(), 0);
+        auto reserved = budget.reserve_remaining(10, 1000);
+        CHECK(reserved && *reserved <= 20);  // credit capped
+        budget.settle_reservation(*reserved, 0);
+        CHECK_EQ(budget.reserved_bytes(), 0);
     }
 
     return test_finish("downloader_http");

@@ -469,5 +469,25 @@ int main() {
         CHECK_EQ(opener.requested.size(), 1u);  // manifest only
     }
 
+
+    {
+        // Deeply nested manifest XML is rejected by the depth
+        // cap instead of recursing (parse + tree destruction)
+        // until the stack overflows.
+        std::string dir = tmpdir("deepxml");
+        std::string xml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">\n";
+        for (int i = 0; i < 400; ++i) xml += "<a>";
+        for (int i = 0; i < 400; ++i) xml += "</a>";
+        xml += "</manifest>\n";
+        FakeOpener opener;
+        opener.bodies["https://x/v.f4m"] = to_bytes(xml);
+        F4mFD fd(YdlHooks(), Value::object({}), opener.as_opener());
+        CHECK_THROWS(fd.real_download(dir + "/out.flv",
+                                      base_info("https://x/v.f4m")));
+        CHECK_EQ(opener.requested.size(), 1u);
+    }
+
     return test_finish("downloader_f4m");
 }

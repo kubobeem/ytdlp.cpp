@@ -3176,7 +3176,7 @@ public:
             auto manifest = dai ? b_str_field(*dai, "stream_manifest")
                                 : std::nullopt;
             if (!manifest) throw ExtractorError("Unable to extract DAI manifest");
-            ManifestDeps deps; deps.fetch = ctx.fetch; deps.warn = ctx.warn;
+            ManifestDeps deps = ctx.manifest_deps();
             auto periods = extract_mpd_periods(ctx.fetch, *manifest, video_id,
                                                deps);
             std::vector<MpdPeriod> kept;
@@ -4559,9 +4559,7 @@ c_slideslive_formats_and_duration(ExtractContext& ctx,
     auto dash_formats = ctx.mpd_formats(mpd_url, video_id, dash_opts);
     if (!dash_formats.empty()) {
         if (!duration && !skip_duration) {
-            ManifestDeps deps;
-            deps.fetch = ctx.fetch;
-            deps.warn = ctx.warn;
+            ManifestDeps deps = ctx.manifest_deps();
             duration =
                 extract_mpd_vod_duration(ctx.fetch, mpd_url, video_id,
                                          deps);

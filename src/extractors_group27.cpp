@@ -6,6 +6,7 @@
 #include "extractors_group27.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -1022,7 +1023,9 @@ protected:
                 PyRegex rx(R"(data-youtube-url=\"([^\"]+)\")");
                 RegexMatch sm;
                 size_t off = 0;
-                while (rx.search_match_from(*webpage, off, sm)) {
+                auto budget = PyRegex::make_budget(
+                    webpage->size(), std::chrono::seconds(20));
+                while (rx.search_match_from(*webpage, off, sm, &budget)) {
                     if (sm.size() > 1 && sm[1].matched) found.push_back(sm[1].str());
                     off = static_cast<size_t>(sm.position()) + sm.length() + (sm.length() == 0 ? 1 : 0);
                 }
@@ -1857,7 +1860,9 @@ IE_CLASS(TwitCastingUserIE, "TwitCastingUser",
             PyRegex rx(R"((?s)<a\s+class=\"tw-movie-thumbnail2\"\s+href=\"(?P<url>/[^/\"]+/movie/\d+)\")");
             RegexMatch sm;
             size_t off = 0;
-            while (rx.search_match_from(*webpage, off, sm)) {
+            auto budget = PyRegex::make_budget(
+                webpage->size(), std::chrono::seconds(20));
+            while (rx.search_match_from(*webpage, off, sm, &budget)) {
                 if (sm.size() > 1 && sm[1].matched)
                     entries.as_array().push_back(url_result(*urljoin(base_url, sm[1].str())));
                 off = static_cast<size_t>(sm.position()) + sm.length() + (sm.length() == 0 ? 1 : 0);
@@ -2301,7 +2306,9 @@ IE_CLASS(RayWenderlichCourseIE, "RayWenderlichCourse",
         PyRegex rx(pat);
         RegexMatch sm;
         size_t off = 0;
-        while (rx.search_match_from(*webpage, off, sm)) {
+        auto budget = PyRegex::make_budget(
+            webpage->size(), std::chrono::seconds(20));
+        while (rx.search_match_from(*webpage, off, sm, &budget)) {
             if (sm.size() > 1 && sm[1].matched) {
                 std::string lesson_url = sm[1].str();
                 if (seen.insert(lesson_url).second)
@@ -2378,7 +2385,9 @@ IE_CLASS(RbgTumCourseIE, "RbgTumCourse",
         PyRegex rx(R"(href=\"(/w/[^/\"]+/[^/\"]+)\")");
         RegexMatch sm;
         size_t off = 0;
-        while (rx.search_match_from(*webpage, off, sm)) {
+        auto budget = PyRegex::make_budget(
+            webpage->size(), std::chrono::seconds(20));
+        while (rx.search_match_from(*webpage, off, sm, &budget)) {
             if (sm.size() > 1 && sm[1].matched)
                 lectures.as_array().push_back(
                     url_result("https://" + hostname + sm[1].str(), std::string("RbgTum")));
@@ -2710,7 +2719,9 @@ IE_CLASS(SeznamZpravyArticleIE, "SeznamZpravyArticle",
         PyRegex rx(R"(<iframe\b[^>]+src=[\"'](?P<url>(?:https?:)?//(?:www\.)?seznamzpravy\.cz/iframe/player\?.*?)[\"'])");
         RegexMatch sm;
         size_t off = 0;
-        while (rx.search_match_from(*webpage, off, sm)) {
+        auto budget = PyRegex::make_budget(
+            webpage->size(), std::chrono::seconds(20));
+        while (rx.search_match_from(*webpage, off, sm, &budget)) {
             if (sm.size() > 1 && sm[1].matched)
                 entries.as_array().push_back(
                     url_result(*urljoin(url, sm[1].str()), std::string("SeznamZpravy")));

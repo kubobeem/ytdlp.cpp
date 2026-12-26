@@ -3,6 +3,7 @@
 #include "traversal.hpp"
 #include "utils_errors.hpp"
 #include "utils_parse.hpp"
+#include "process_runner.hpp"
 #include "utils_str.hpp"
 #include <algorithm>
 #include <cctype>
@@ -978,58 +979,37 @@ std::vector<std::string> cli_configuration_args(const Value& argdict,
 
 static std::optional<std::string> run_exe_output(const std::string& exe,
                                                  const std::vector<std::string>& args) {
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return std::nullopt;
-    pid_t pid = fork();
-    if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return std::nullopt; }
-    if (pid == 0) {
-        dup2(pipefd[1], STDOUT_FILENO);
-        dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[0]);
-        close(pipefd[1]);
-        std::vector<const char*> argv;
-        argv.push_back(exe.c_str());
-        for (auto& a : args) argv.push_back(a.c_str());
-        argv.push_back(nullptr);
-        execvp(exe.c_str(), const_cast<char* const*>(argv.data()));
-        _exit(127);
-    }
-    close(pipefd[1]);
-    std::string out;
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(pipefd[0], buf, sizeof buf)) > 0) out.append(buf, (size_t)n);
-    close(pipefd[0]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (!WIFEXITED(status)) return std::nullopt;
-    if (WEXITSTATUS(status) == 127) return std::nullopt;
-    return out;
+    // Shared runner: stdin from /dev/null (a probe must not
+    // block on the terminal), capped capture, finite timeout,
+    // and the whole tree is killed on Ctrl-C / timeout.  The
+    // old fork/exec probe inherited stdin and read unbounded
+    // output with no timeout at all.
+    std::vector<std::string> cmd{exe};
+    cmd.insert(cmd.end(), args.begin(), args.end());
+    ProcessOptions opts;
+    opts.merge_stderr = true;
+    opts.max_output_bytes = 64 * 1024;
+    opts.timeout = std::chrono::seconds(30);
+    ProcessResult r = run_process(cmd, opts);
+    if (r.returncode == -1 || r.term_signal != 0 || r.timed_out)
+        return std::nullopt;
+    if (r.returncode == 127) return std::nullopt;
+    return r.stdout_text;
 }
 std::string check_executable(const std::string& exe, const std::vector<std::string>& args) {
     // Popen.run raises OSError only when the binary cannot be started.
-    // Detect that via a fork/exec probe that ignores the exit code.
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return "";
-    pid_t pid = fork();
-    if (pid < 0) { close(pipefd[0]); close(pipefd[1]); return ""; }
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) { dup2(devnull, STDOUT_FILENO); dup2(devnull, STDERR_FILENO); }
-        close(pipefd[0]);
-        close(pipefd[1]);
-        std::vector<const char*> argv;
-        argv.push_back(exe.c_str());
-        for (auto& a : args) argv.push_back(a.c_str());
-        argv.push_back(nullptr);
-        execvp(exe.c_str(), const_cast<char* const*>(argv.data()));
-        _exit(127);
-    }
-    close(pipefd[0]);
-    close(pipefd[1]);
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) == 127) return "";
+    // Detect that via a probe that ignores the exit code (but
+    // not a signal death or a timeout).
+    std::vector<std::string> cmd{exe};
+    cmd.insert(cmd.end(), args.begin(), args.end());
+    ProcessOptions opts;
+    opts.max_output_bytes = 64 * 1024;
+    opts.max_stderr_bytes = 64 * 1024;
+    opts.timeout = std::chrono::seconds(30);
+    ProcessResult r = run_process(cmd, opts);
+    if (r.returncode == -1 || r.returncode == 127 ||
+        r.term_signal != 0 || r.timed_out)
+        return "";
     return exe;
 }
 std::optional<std::string> get_exe_version(const std::string& exe,
@@ -1457,7 +1437,12 @@ LockedFile LockedFile::open_without_lock(const std::string& filename, const std:
     if (writable) flags |= O_CREAT;
     if (writable) flags |= O_NOFOLLOW;
     if (mode.find('a') != std::string::npos) flags |= O_APPEND;
-    if (mode.find('w') != std::string::npos) flags |= O_TRUNC;
+    // No O_TRUNC here: truncation must wait until the fd is
+    // validated below. With O_TRUNC in the open flags, a
+    // hardlinked target was truncated before
+    // check_regular_file_fd refused it -- the refusal came
+    // after the damage. (LockedFile's constructor already
+    // truncates only after the check and the lock.)
     if (writable && readable) flags |= O_RDWR;
     else if (writable) flags |= O_WRONLY;
     else flags |= O_RDONLY;
@@ -1465,6 +1450,13 @@ LockedFile LockedFile::open_without_lock(const std::string& filename, const std:
     if (fd < 0)
         throw std::system_error(errno, std::generic_category(), "open " + filename);
     check_regular_file_fd(fd, filename, writable);
+    if (mode.find('w') != std::string::npos &&
+        ::ftruncate(fd, 0) != 0) {
+        int e = errno;
+        ::close(fd);
+        throw std::system_error(e, std::generic_category(),
+                                "open: truncate " + filename);
+    }
     {
         int fl = ::fcntl(fd, F_GETFL);
         if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
@@ -1562,11 +1554,21 @@ OpenedFile sanitize_open(const std::string& filename, const std::string& open_mo
             try {
                 LockedFile lf(name, open_mode, false);
                 return {std::move(lf), name, false, false};
-            } catch (const std::system_error&) {
+            } catch (const std::system_error& err) {
+                // Plain open only when locking itself is
+                // unsupported, like Python's
+                // LockingUnsupportedError path on win32. Any
+                // other failure -- lock contention, a refused
+                // hardlink/symlink/non-regular file, a plain
+                // open error -- must not be retried unlocked:
+                // the retry would truncate a file another
+                // holder is writing, or one the validation
+                // just refused.
+                int code = err.code().value();
+                if (code != ENOLCK && code != EOPNOTSUPP &&
+                    code != ENOTSUP)
+                    throw;
                 LockedFile plain = LockedFile::open_without_lock(name, open_mode);
-                // Plain open used (locking unavailable or lock call
-                // failed); the file is opened without a lock, like
-                // Python's LockingUnsupportedError path on win32.
                 return {std::move(plain), name, false, true};
             }
         } catch (const std::system_error& err) {

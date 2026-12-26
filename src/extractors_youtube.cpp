@@ -1481,9 +1481,15 @@ YoutubeSolveResult YoutubePlayerSolver::solve(
         "console.log(JSON.stringify(_out));\n";
     ProcessOptions opts;
     opts.stdin_data = program;
+    // Player code is untrusted: cap the capture and bound the
+    // run so an infinite loop in the solver cannot hang us.
+    opts.max_output_bytes = 1u << 20;
+    opts.max_stderr_bytes = 1u << 20;
+    opts.timeout = std::chrono::seconds(60);
     ProcessResult result = run_process(
         {deno_path, "run", "--no-prompt", "--no-check", "-"}, opts);
-    if (result.returncode != 0) return out;
+    if (result.returncode != 0 || result.output_limit_exceeded)
+        return out;
     try {
         Value parsed = parse_json(result.stdout_text);
         auto collect = [&](const char* key,

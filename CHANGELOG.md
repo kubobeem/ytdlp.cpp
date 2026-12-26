@@ -8,6 +8,14 @@ becomes the GitHub Release notes when its tag is pushed, so add a
 
 ### Fixed
 
+- Manifest parsing now shares one construction budget across
+  every manifest parsed for an item (previously each top-level
+  m3u8/MPD/SMIL/F4M call reset the allowance), charges m3u8
+  `NAME` and other retained attribute copies to it, measures
+  shared BaseURL/supplemental-codecs strings before copying
+  them, caches prepared DASH segment templates for the whole
+  parse (including `$RepresentationID$` templates), and caps
+  F4M/SMIL sub-manifest nesting depth.
 - `--max-filesize SIZE` is now actually wired up in the CLI: it
   was defined in the options table but never parsed, so passing
   it was an unknown-option error. The value (yt-dlp `parse_bytes`
@@ -171,6 +179,52 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   (section structure, VERSION stamp, rule shape, rule counts)
   and writes nothing on invalid input, instead of embedding
   whatever it was fed.
+
+- Playlist-head detection reads on when a chunk ends in a bare
+  `<` (8191 spaces + `<MPD>` used to decide "not XML" at the
+  chunk boundary and let the DASH manifest through). Partial
+  prolog prefixes at a chunk tail are likewise undecided, not
+  allowed.
+- Manifest byte budgets are shared per extraction item
+  (`ExtractContext`), not reset at every top-level manifest
+  parse, and m3u8 `NAME`/`GROUP-ID` attributes are charged
+  like other retained attribute values. `BaseURL`,
+  supplemental-codec and similar strings are measured and
+  charged before they are copied, segment templates are
+  prepared once per parse instead of per representation, and
+  recursive F4M/SMIL manifests stop at depth 8.
+- The shared download budget is reservation-based: unknown-size
+  downloads reserve the remaining budget before transferring,
+  parallel downloads wait instead of overshooting, stripped
+  credit is capped, and failed transfers are charged for what
+  they actually received instead of refunding the budget. A
+  negative `media_budget` can no longer invert a size check.
+- Child processes run in their own process group (Job Object
+  on Windows) and the whole tree -- including `setsid`
+  grandchildren and double-forked daemons on Linux -- is
+  killed on watchdog, timeout, output-cap and normal exit.
+  Ctrl-C/SIGTERM/SIGHUP are forwarded to the child's group
+  before re-raising. Sidecar ffmpeg no longer runs from the
+  caller's cwd, child stdin is `/dev/null` unless explicitly
+  inherited (`--exec`, self-restart), captured output has a
+  finite default cap, and process runs have a finite default
+  timeout. Note: daemons spawned by `--exec` are now killed
+  when the command exits.
+- The ffmpeg scoped-cookie gate requires the libavformat
+  runtime to match the banner generation (a 9.x banner with a
+  62.x runtime stays on the safe form), and pre-release
+  detection is a distro-suffix allowlist instead of a
+  denylist that `~exp1`-style suffixes slipped past. The PSL
+  update script rejects exception rules without a wildcard
+  parent (e.g. a planted `!co.uk`), duplicate rules and
+  malformed labels.
+- Regex captures share one copy of the match instead of
+  copying per group, `subn` expansion is charged against a
+  cap before it is built, repeated searches share one
+  budget, and large counted repeats run on the VM instead of
+  the `std::regex` fallback. Concat image2 patterns, `%` in
+  temp stems/extensions, and truncate-before-validate in
+  `sanitize_open` are closed.
 
 ### Known limits
 

@@ -48,6 +48,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -119,13 +120,17 @@ public:
     bool real_download(const std::string& filename, const Value& info_dict) override;
 
     // Shared max_filesize budget (set_download_budget): begin
-    // rewrites params["max_filesize"] to the remaining budget
-    // for one download, so native tool caps, the watchdog and
-    // the post checks all enforce the remainder instead of the
-    // full limit per format; end charges the bytes produced
-    // and restores params.  begin returns false (active=false)
-    // when the budget is already spent; when no budget/limit is
-    // set it is a no-op with active=false.  Nested calls (real_
+    // reserves the remaining budget for one download (waiting
+    // for a parallel format's reservation instead of handing
+    // both the full remainder) and rewrites
+    // params["max_filesize"] to the reservation, so native
+    // tool caps, the watchdog and the post checks all enforce
+    // it instead of the full limit per format; end settles
+    // the reservation with the bytes produced or transferred
+    // -- discarded over-limit output included -- and restores
+    // params.  begin returns false (active=false) when the
+    // budget is already spent; when no budget/limit is set it
+    // is a no-op with active=false.  Nested calls (real_
     // download -> call_downloader) apply it once.
     bool begin_shared_budget(Value& saved_params, bool& active);
     void end_shared_budget(const Value& saved_params,
@@ -220,6 +225,21 @@ protected:
     std::function<bool()> size_watchdog_;
     bool stdout_size_cap_ = false;
     bool budget_applied_ = false;
+    long long budget_reserved_ = 0;
+    // Peak output observed for the current download (watchdog
+    // polls, discarded over-limit output, stdout payload).
+    // Shared with the watchdog lambda, which may run on the
+    // runner's thread.  Settled into the budget at end even
+    // when the output was discarded, so a failed over-limit
+    // attempt does not refill the budget for a retry.
+    std::shared_ptr<std::atomic<std::uintmax_t>> budget_peak_ =
+        std::make_shared<std::atomic<std::uintmax_t>>(0);
+    void note_budget_peak(std::uintmax_t bytes) const {
+        std::uintmax_t cur = budget_peak_->load();
+        while (bytes > cur &&
+               !budget_peak_->compare_exchange_weak(cur, bytes)) {
+        }
+    }
     // nopart: the tool writes the final name directly, so a
     // pre-existing final file larger than the limit is not the
     // tool's output yet.  The watchdog ignores that exact
@@ -335,9 +355,11 @@ public:
 // 9.1rc1), git/snapshot builds and anything unparseable are
 // treated as unscoped. lavf_runtime (the libavformat runtime
 // version from the banner, when known) vetoes a scoped verdict
-// when it is plainly from an older line than the banner claims
-// (a swapped-in old libavformat must not inherit the banner's
-// verdict); it never promotes an unscoped verdict on its own.
+// when its generation is older than the banner's line (8.x
+// ships libavformat 62, 9.x ships 63: a 62.x runtime under a
+// 9.1 banner is a swapped-in old libavformat and must not
+// inherit the banner's verdict); it never promotes an
+// unscoped verdict on its own.
 bool ffmpeg_supports_scoped_cookies(
     const std::optional<std::string>& version,
     const std::optional<std::string>& lavf_runtime = std::nullopt);

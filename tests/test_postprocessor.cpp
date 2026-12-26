@@ -4,8 +4,12 @@
 // the modules' own behaviour (no dedicated Python tests for the other two).
 #include "test_common.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <fcntl.h>
 #include <filesystem>
+#include <thread>
 #include <fstream>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -456,6 +460,162 @@ int main() {
         }
         CHECK_EQ(run_process({"/bin/true"}).returncode, 0);
     }
+
+
+    // ---- process-tree teardown / timeout / stdin ----
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Watchdog kill reaches a grandchild that called
+        // setsid itself (outside the child's process group).
+        std::string dir = tmpdir("setsid_watchdog");
+        std::string file = dir + "/out.bin";
+        write_file(file, "");
+        ProcessOptions opts;
+        opts.watchdog = [&] {
+            std::error_code ec;
+            auto size = fs::file_size(file, ec);
+            return !ec && size > 200;
+        };
+        auto t0 = std::chrono::steady_clock::now();
+        ProcessResult r = run_process(
+            {"/bin/sh", "-c",
+             "setsid /bin/sh -c 'while :; do echo xxxxxxxxxxxxxxxxxxxx >> \"$0\"; "
+             "sleep 0.01; done' \"$0\" & wait",
+             file},
+            opts);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(r.watchdog_killed);
+        CHECK(secs < 5.0);
+        std::error_code ec;
+        auto size1 = fs::file_size(file, ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK_EQ(fs::file_size(file, ec), size1);
+        fs::remove_all(dir);
+    }
+    {
+        // Normal exit: a double-forked, setsid daemon left
+        // behind is killed instead of orphaned still writing.
+        std::string dir = tmpdir("daemon_exit");
+        std::string file = dir + "/out.bin";
+        write_file(file, "");
+        ProcessResult r = run_process(
+            {"/bin/sh", "-c",
+             "(setsid /bin/sh -c 'while :; do echo xxxxxxxxxxxxxxxxxxxx >> \"$0\"; "
+             "sleep 0.01; done' \"$0\" &); echo done",
+             file});
+        CHECK_EQ(r.returncode, 0);
+        std::error_code ec;
+        auto size1 = fs::file_size(file, ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK_EQ(fs::file_size(file, ec), size1);
+        fs::remove_all(dir);
+    }
+    {
+        // Timeout: finite, reported, tree killed.
+        ProcessOptions opts;
+        opts.timeout = std::chrono::milliseconds(300);
+        auto t0 = std::chrono::steady_clock::now();
+        ProcessResult r = run_process({"/bin/sh", "-c", "sleep 10"}, opts);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(r.timed_out);
+        CHECK_EQ(r.term_signal, 9);
+        CHECK(secs < 3.0);
+    }
+    {
+        // stdin defaults to /dev/null: cat sees EOF at once
+        // instead of blocking on the terminal.
+        auto t0 = std::chrono::steady_clock::now();
+        ProcessResult r = run_process({"/bin/cat"});
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK_EQ(r.returncode, 0);
+        CHECK(r.stdout_text.empty());
+        CHECK(secs < 3.0);
+        // A child that never reads stdin cannot block the
+        // writer: 1 MiB of stdin_data to a sleeping child is
+        // cut off by the timeout, not by pipe capacity.
+        ProcessOptions opts;
+        opts.stdin_data = std::string(1 << 20, 'x');
+        opts.timeout = std::chrono::milliseconds(300);
+        t0 = std::chrono::steady_clock::now();
+        r = run_process({"/bin/sh", "-c", "sleep 10"}, opts);
+        secs = std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+        CHECK(r.timed_out);
+        CHECK(secs < 3.0);
+    }
+    {
+        // SIGINT to this process: forwarded to the child's
+        // group, a SIGINT-ignoring child and its setsid
+        // grandchild are SIGKILLed after the grace period,
+        // and the caller's own handler runs afterwards
+        // (re-raise), so Ctrl-C is neither swallowed nor
+        // leaves orphans.
+        static std::atomic<int> sigint_seen{0};
+        sigint_seen = 0;
+        struct sigaction action {};
+        action.sa_handler = [](int) { sigint_seen.fetch_add(1); };
+        sigemptyset(&action.sa_mask);
+        struct sigaction old_action {};
+        CHECK(::sigaction(SIGINT, &action, &old_action) == 0);
+        std::string dir = tmpdir("sigint_tree");
+        std::string file = dir + "/out.bin";
+        write_file(file, "");
+        std::thread sender([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            ::kill(::getpid(), SIGINT);
+        });
+        auto t0 = std::chrono::steady_clock::now();
+        ProcessResult r = run_process(
+            {"/bin/sh", "-c",
+             "trap '' INT; setsid /bin/sh -c 'while :; do "
+             "echo xxxxxxxxxxxxxxxxxxxx >> \"$0\"; sleep 0.01; done' \"$0\" & "
+             "while :; do sleep 1; done",
+             file});
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        sender.join();
+        ::sigaction(SIGINT, &old_action, nullptr);
+        CHECK_EQ(sigint_seen.load(), 1);
+        CHECK_EQ(r.term_signal, 9);
+        CHECK(secs < 6.0);
+        std::error_code ec;
+        auto size1 = fs::file_size(file, ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK_EQ(fs::file_size(file, ec), size1);
+        fs::remove_all(dir);
+    }
+    {
+        // StreamingChild wait() kills a setsid grandchild the
+        // child left behind.
+        std::string dir = tmpdir("stream_grandchild");
+        std::string file = dir + "/out.bin";
+        write_file(file, "");
+        auto child = spawn_streaming_child(
+            {"/bin/sh", "-c",
+             "setsid /bin/sh -c 'while :; do echo xxxxxxxxxxxxxxxxxxxx >> \"$0\"; "
+             "sleep 0.01; done' \"$0\" & cat > /dev/null",
+             file});
+        CHECK(child.has_value());
+        if (child) {
+            CHECK(child->write_stdin("x", 1));
+            child->close_stdin();
+            CHECK_EQ(child->wait(), 0);
+        }
+        std::error_code ec;
+        auto size1 = fs::file_size(file, ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK_EQ(fs::file_size(file, ec), size1);
+        fs::remove_all(dir);
+    }
+#endif
 
     return test_finish("postprocessor");
 }

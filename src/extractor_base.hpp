@@ -38,6 +38,33 @@ struct ExtractContext {
     // m3u8 extractor (fatal=False, like Python's jwplayer path); mpd/smil
     // are wired the same way by make_context (see extractor_manifests).
     ManifestExtractors manifests;
+    // One manifest construction budget for the whole extraction
+    // (see manifest_budget.hpp): every manifest parsed for this
+    // item -- through the helpers below, the JWPlayer callbacks,
+    // or a parser an extractor calls directly while this context
+    // is ambient -- draws from this pool, so several manifests
+    // cannot each spend a full allowance.  Created lazily;
+    // copies of the context share the same budget object.
+    mutable ManifestBudgetPtr manifest_budget;
+
+    // The shared budget, created on first use.  A context owns
+    // its pool outright (it does not adopt an ambient one).
+    ManifestBudgetPtr shared_manifest_budget() const {
+        if (!manifest_budget)
+            manifest_budget = std::make_shared<ManifestBudget>();
+        return manifest_budget;
+    }
+    // Fresh allowance for the next item when one context is
+    // reused across items (the CLI resets between playlist
+    // entries, whose formats are discarded after each entry).
+    // Reset in place: deps/callbacks already holding the budget
+    // pointer see the fresh counters.
+    void reset_manifest_budget() const {
+        if (manifest_budget) *manifest_budget = ManifestBudget{};
+    }
+    // ManifestDeps wired to this context (fetcher, warn sink,
+    // params, and the shared budget).
+    ManifestDeps manifest_deps() const;
 
     // Download helpers (Python: _download_webpage / _download_json /
     // _download_xml). Throw ExtractorError when fatal and the fetch fails.

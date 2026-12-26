@@ -110,12 +110,15 @@ struct FragCtx {
     // what let parallel DASH formats each spend the full limit).
     SharedDownloadBudgetPtr download_budget;
     // Downloaded fragment bytes not yet appended (this ctx), and
-    // the running total of downloaded bytes that were stripped
-    // before append (F4M box headers and the like).  The credit
-    // lets the next fragment's download cap allow for the same
-    // stripping, so charging generated header bytes to the
-    // budget (append_direct) does not reject an assembled file
-    // that fits the limit exactly.
+    // the bytes stripped from the most recently appended
+    // fragment (F4M box headers and the like), capped when
+    // used.  The credit lets the next fragment's download cap
+    // allow for the same stripping, so charging generated
+    // header bytes to the budget (append_direct) does not
+    // reject an assembled file that fits the limit exactly.
+    // It is replaced per fragment, never accumulated: a
+    // running total let each stripped fragment raise the next
+    // download cap (and the next credit) without bound.
     long long budget_inflight_bytes = 0;
     long long budget_stripped_credit = 0;
     // Progress hook registered by start_frag_download, kept so a

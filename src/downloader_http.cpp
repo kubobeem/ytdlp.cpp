@@ -363,6 +363,7 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
             retry(err.what());
         }
         byte_counter += (long long)data_block.size();
+        budget_peak_bytes_ = std::max(budget_peak_bytes_, byte_counter);
         if (data_block.empty()) break;
         // max_filesize is enforced on the bytes actually received,
         // not only on a Content-Length header: chunked responses
@@ -500,47 +501,55 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
 }
 
 bool HttpFD::real_download(const std::string& filename, const Value& info_dict) {
-    // Shared max_filesize budget: this download may use only
-    // what earlier formats of the item left, and what it
-    // produces is charged back.  The remaining budget is
-    // written into params for the duration so download_inner's
-    // own limit checks enforce it; params are restored after.
+    // Shared max_filesize budget: reserve everything earlier
+    // formats of the item left before transferring, so a
+    // parallel format waits instead of also being handed the
+    // full remaining limit.  The reservation is written into
+    // params for the duration so download_inner's own limit
+    // checks enforce it; params are restored after.  The
+    // guard settles with the bytes actually produced or
+    // transferred -- on failure too, and for stdout too -- so
+    // a discarded over-limit attempt cannot be retried
+    // against a refilled budget.
     struct BudgetGuard {
         HttpFD* fd;
         std::string filename;
         Value saved = Value();
         bool active = false;
         bool ok = false;
-        bool exhausted = false;
+        long long reserved = 0;
         ~BudgetGuard() {
             if (!active) return;
             fd->params_ = saved;
-            if (!fd->download_budget_ || filename == "-") return;
-            std::string path = ok ? filename : fd->temp_name(filename);
-            struct stat st {};
-            if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode))
-                fd->download_budget_->committed.fetch_add(
-                    (long long)st.st_size);
+            if (!fd->download_budget_) return;
+            long long actual = fd->budget_peak_bytes_;
+            if (filename != "-") {
+                std::string path =
+                    ok ? filename : fd->temp_name(filename);
+                struct stat st {};
+                if (::stat(path.c_str(), &st) == 0 &&
+                    S_ISREG(st.st_mode))
+                    actual = std::max(actual, (long long)st.st_size);
+            }
+            fd->download_budget_->settle_reservation(reserved, actual);
         }
     } budget_guard{this, filename};
     if (download_budget_) {
-        std::optional<long long> limit;
-        if (auto n = param_opt_number("max_filesize")) {
-            if (std::isfinite(*n) && *n >= 0) limit = (long long)*n;
-        } else if (auto str = param_opt_string("max_filesize")) {
-            limit = parse_bytes(*str);
-        }
-        if (limit) {
-            long long committed = download_budget_->committed.load();
-            long long remaining = *limit - committed;
-            if (remaining <= 0) {
+        if (auto limit = filesize_limit_param(params_, "max_filesize")) {
+            auto reserved =
+                download_budget_->reserve_remaining(*limit);
+            if (!reserved) {
                 report_error("File is larger than max-filesize (" +
-                             std::to_string(committed) + " bytes >= " +
-                             std::to_string(*limit) + " bytes). Aborting.");
+                             std::to_string(
+                                 download_budget_->total_bytes()) +
+                             " bytes >= " + std::to_string(*limit) +
+                             " bytes). Aborting.");
                 return false;
             }
+            budget_peak_bytes_ = 0;
             budget_guard.saved = params_;
-            params_.set("max_filesize", Value((double)remaining));
+            params_.set("max_filesize", Value((double)*reserved));
+            budget_guard.reserved = *reserved;
             budget_guard.active = true;
         }
     }

@@ -1785,7 +1785,13 @@ JSValue JSInterpreter::extract_object_inner(const std::string& objname,
     // `a.xy={}` when looking for `xy`).
     size_t search_from = 0;
     bool found = false;
-    while (re->search(code_, search_from, m)) {
+    // Shared allowance: each retry rescans the player code
+    // from the last candidate, so per-search budgets would
+    // multiply by the candidate count.
+    size_t budget = LinearRegex::step_budget(code_.size());
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(20);
+    while (re->search(code_, search_from, m, &budget, &deadline)) {
         size_t pos = static_cast<size_t>(m.position());
         if (pos == 0 || !(std::isalnum((unsigned char)code_[pos - 1]) || code_[pos - 1] == '$' ||
                           code_[pos - 1] == '_' || code_[pos - 1] == '.')) {
@@ -1812,7 +1818,12 @@ JSValue JSInterpreter::extract_object_inner(const std::string& objname,
     std::vector<std::pair<std::string, JSValue>> obj;
     RegexMatch fm;
     size_t field_off = 0;
-    while (field_re && field_re->search(fields, field_off, fm)) {
+    size_t field_budget = LinearRegex::step_budget(fields.size());
+    auto field_deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(20);
+    while (field_re &&
+           field_re->search(fields, field_off, fm, &field_budget,
+                            &field_deadline)) {
         field_off = static_cast<size_t>(fm.position()) +
                     static_cast<size_t>(fm.length());
         std::vector<std::string> argnames;

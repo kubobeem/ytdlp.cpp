@@ -24,13 +24,16 @@ TARGET = ROOT / "src" / "cookies_jar.cpp"
 
 # A rule is an optional "!" (exception) or "*." (wildcard)
 # prefix plus dot-separated labels of letters/digits/hyphens
-# (Unicode labels are punycode-encoded later). Anything else --
-# whitespace, quotes, parentheses, semicolons, the raw-string
-# terminator )PSL", HTML markup -- is not a PSL rule and must
-# never reach the generated C++ blob.
+# (Unicode labels are punycode-encoded later; an already-
+# punycode xn-- label is accepted and validated in to_alabel).
+# Anything else -- whitespace, quotes, parentheses,
+# semicolons, the raw-string terminator )PSL", HTML markup --
+# is not a PSL rule and must never reach the generated C++
+# blob.
+_LABEL = r"(?:(?i:xn--)[a-z0-9]+(?:-[a-z0-9]+)*" \
+         r"|[^\W_](?:[^\W_-]|-(?=[^\W_]))*)"
 RULE_RE = re.compile(
-    r"^(!|\*\.)?[^\W_](?:[^\W_-]|-(?=[^\W_]))*"
-    r"(?:\.[^\W_](?:[^\W_-]|-(?=[^\W_]))*)*$",
+    r"^(!|\*\.)?" + _LABEL + r"(?:\." + _LABEL + r")*$",
     re.UNICODE)
 # After punycode conversion every rule is plain ASCII.
 ALABEL_RE = re.compile(
@@ -48,6 +51,14 @@ def parse_rules(text):
     shape, and rule lines matching RULE_RE. Callers must not
     write anything when this raises.
     """
+    # The real file is a few hundred KiB of plain text. A huge
+    # or control-character-laden download is not a PSL file,
+    # whatever its rule lines look like.
+    if len(text) > 4 * 1024 * 1024:
+        raise ValueError("input too large: %d chars" % len(text))
+    for ch in text:
+        if (ord(ch) < 0x20 and ch not in "\n\r\t") or ord(ch) == 0x7F:
+            raise ValueError("control character in input: %r" % ch)
     version = None
     section = None
     seen = []
@@ -61,6 +72,8 @@ def parse_rules(text):
         "// ===END PRIVATE DOMAINS===": "private",
     }
     for raw_line in text.splitlines():
+        if len(raw_line) > 1024:
+            raise ValueError("line too long: %d chars" % len(raw_line))
         line = raw_line.strip()
         if line.startswith("// VERSION:"):
             if version is not None:
@@ -78,6 +91,18 @@ def parse_rules(text):
         elif section is not None and line and not line.startswith("//"):
             if len(line) > 253 or not RULE_RE.match(line):
                 raise ValueError("invalid PSL rule line: %r" % line[:80])
+            labels = line.lstrip("!").removeprefix("*.").split(".")
+            # RULE_RE already excludes these; check explicitly so
+            # the invariants survive a regex edit: no empty or
+            # over-long labels, no all-numeric final label (an
+            # IP-like rule is never a public suffix), and an
+            # exception needs a parent to be an exception to.
+            if any(not label or len(label) > 63 for label in labels):
+                raise ValueError("invalid PSL rule line: %r" % line[:80])
+            if labels[-1].isdigit():
+                raise ValueError("numeric final label: %r" % line[:80])
+            if line.startswith("!") and len(labels) < 2:
+                raise ValueError("exception without parent: %r" % line[:80])
             section.append(line)
     if version is None or not VERSION_RE.match(version):
         raise ValueError("missing or malformed VERSION stamp")
@@ -86,31 +111,79 @@ def parse_rules(text):
     return version, icann, private
 
 
-def validate_rules(icann, private, rules):
+def validate_rules(icann, private, icann_rules, private_rules):
     """Sanity-check counts and shape before anything is written.
 
     An empty file, an HTML error page, or a truncated download
     must fail here instead of overwriting the embedded list
     with a handful of rules. Thresholds are well below the
     current list (6953 ICANN + 3684 private, 326 wildcards,
-    8 exceptions) so legitimate updates pass.
+    8 exceptions) so legitimate updates pass; the upper bounds
+    and the structural checks below are what a crafted list
+    runs into. icann/private are the raw rules (for counts),
+    icann_rules/private_rules their punycode forms.
     """
-    if len(icann) < 5000:
-        raise ValueError("too few ICANN rules: %d" % len(icann))
-    if len(private) < 1000:
-        raise ValueError("too few private rules: %d" % len(private))
+    if not 5000 <= len(icann) <= 20000:
+        raise ValueError("implausible ICANN rule count: %d" % len(icann))
+    if not 1000 <= len(private) <= 20000:
+        raise ValueError("implausible private rule count: %d"
+                         % len(private))
+    rules = icann_rules + private_rules
+    if len(set(rules)) != len(rules):
+        raise ValueError("duplicate rules after punycode conversion")
     wildcards = sum(r.startswith("*.") for r in rules)
     exceptions = sum(r.startswith("!") for r in rules)
-    if wildcards < 100:
-        raise ValueError("too few wildcard rules: %d" % wildcards)
-    if exceptions < 1:
-        raise ValueError("no exception rules")
+    if not 100 <= wildcards <= 2000:
+        raise ValueError("implausible wildcard rule count: %d" % wildcards)
+    if not 1 <= exceptions <= 64:
+        raise ValueError("implausible exception rule count: %d"
+                         % exceptions)
     for rule in rules:
-        if not ALABEL_RE.match(rule):
+        if len(rule) > 253 or not ALABEL_RE.match(rule):
             raise ValueError("invalid rule after punycode: %r" % rule[:80])
-    for known in ("co.uk", "github.io", "*.sch.uk"):
+        labels = rule.lstrip("!").removeprefix("*.").split(".")
+        if any(len(label) > 63 for label in labels):
+            raise ValueError("label too long after punycode: %r"
+                             % rule[:80])
+        if labels[-1].isdigit() or len(labels[-1]) < 2:
+            raise ValueError("invalid final label: %r" % rule[:80])
+    for known in ("com", "org", "net", "uk", "co.uk", "ac.uk",
+                  "jp", "co.jp", "de", "au", "com.au", "io",
+                  "github.io", "appspot.com", "s3.amazonaws.com",
+                  "*.sch.uk", "!city.kawasaki.jp"):
         if known not in rules:
             raise ValueError("expected rule missing: %s" % known)
+    # Structural consistency, the part a crafted list abuses:
+    # an exception rule (!co.uk) makes its target registrable
+    # again, so it is only meaningful -- and only accepted --
+    # against a wildcard covering its siblings (*.kawasaki.jp
+    # for !city.kawasaki.jp) in the same section, and never
+    # for a domain that is itself a plain suffix rule. A
+    # wildcard parent is likewise never a plain rule, and no
+    # plain rule sits directly under one (it would already be
+    # covered); the real list satisfies all of this.
+    plain = {r for r in rules if not r.startswith(("!", "*."))}
+    wild_parents = {r[2:] for r in rules if r.startswith("*.")}
+    for section_rules in (icann_rules, private_rules):
+        section_wild = {r[2:] for r in section_rules
+                        if r.startswith("*.")}
+        for rule in section_rules:
+            if rule.startswith("!"):
+                target = rule[1:]
+                parent = target.split(".", 1)[1]
+                if target in plain:
+                    raise ValueError(
+                        "exception for a plain suffix rule: %r" % rule)
+                if parent not in section_wild:
+                    raise ValueError(
+                        "exception without wildcard parent: %r" % rule)
+    for parent in wild_parents:
+        if parent in plain:
+            raise ValueError("wildcard parent is a plain rule: %r"
+                             % parent)
+    for rule in plain:
+        if "." in rule and rule.split(".", 1)[1] in wild_parents:
+            raise ValueError("plain rule under a wildcard: %r" % rule)
 
 
 def to_alabel(rule):
@@ -121,6 +194,14 @@ def to_alabel(rule):
     for label in rule.split("."):
         if label == "*":
             labels.append(label)
+        elif label.lower().startswith("xn--"):
+            # Already an A-label: it must decode and re-encode
+            # to itself, or it is a broken rule no host lookup
+            # will ever produce.
+            decoded = label.encode("ascii").decode("idna")
+            if decoded.encode("idna").decode("ascii") != label.lower():
+                raise ValueError("invalid punycode label: %r" % label)
+            labels.append(label.lower())
         else:
             labels.append(label.encode("idna").decode("ascii"))
     return prefix + ".".join(labels)
@@ -148,22 +229,25 @@ def main():
                     help="exit non-zero if the embedded list is stale")
     args = ap.parse_args()
 
+    # Read at most the size parse_rules accepts, plus one byte
+    # so an oversized input is detected rather than truncated.
     if args.input:
-        raw = pathlib.Path(args.input).read_bytes()
+        with open(args.input, "rb") as f:
+            raw = f.read(4 * 1024 * 1024 + 1)
     else:
         with urllib.request.urlopen(URL, timeout=30) as resp:
-            raw = resp.read()
+            raw = resp.read(4 * 1024 * 1024 + 1)
     digest = hashlib.sha256(raw).hexdigest()
     # Validate everything before touching TARGET: on any error
     # the embedded list stays exactly as it was.
     try:
         version, icann, private = parse_rules(raw.decode("utf-8"))
-        rules = [to_alabel(r) for r in icann + private]
-        validate_rules(icann, private, rules)
+        icann_rules = [to_alabel(r) for r in icann]
+        private_rules = [to_alabel(r) for r in private]
+        validate_rules(icann, private, icann_rules, private_rules)
+        rules = icann_rules + private_rules
     except (ValueError, UnicodeError) as e:
         sys.exit("invalid public suffix list input: %s" % e)
-    if len(set(rules)) != len(rules):
-        sys.exit("duplicate rules after punycode conversion")
     wildcards = sum(r.startswith("*.") for r in rules)
     exceptions = sum(r.startswith("!") for r in rules)
     non_ascii = sum(any(ord(c) > 127 for c in r) for r in icann + private)

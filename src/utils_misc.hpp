@@ -256,7 +256,8 @@ class LockedFile {
 public:
     LockedFile(const std::string& filename, const std::string& mode, bool block = true);
     // Plain open without locking (sanitize_open fallback path).
-    // 'w' truncates immediately, like open().
+    // 'w' truncates after the regular-file/hardlink check,
+    // never before it.
     static LockedFile open_without_lock(const std::string& filename, const std::string& mode);
     ~LockedFile();
     LockedFile(const LockedFile&) = delete;

@@ -920,7 +920,7 @@ std::pair<std::vector<Value>, Value> theplatform_smil(ExtractContext& ctx,
             }
         }
     }
-    ManifestDeps deps{ctx.fetch, ctx.warn};
+    ManifestDeps deps = ctx.manifest_deps();
     ManifestOpts opts;
     opts.f4m_params = {{"g", "UXWGVKRWHFSP"}, {"hdcore", "3.0.3"}};
     return parse_smil_formats_and_subtitles(meta, smil_url, video_id, deps, opts);
@@ -2787,7 +2787,7 @@ IE_CLASS(NprIE, "Npr",
                             }
                             auto smil = parse_xml(smil_text);
                             if (smil) {
-                                ManifestDeps deps{ctx.fetch, ctx.warn};
+                                ManifestDeps deps = ctx.manifest_deps();
                                 ManifestOpts o;
                                 o.fatal = false;
                                 auto res = parse_smil_formats_and_subtitles(

@@ -87,6 +87,7 @@ std::optional<std::string> run_exe_version_output(
     ProcessOptions opts;
     opts.merge_stderr = true;
     opts.max_output_bytes = 64 * 1024;
+    opts.timeout = std::chrono::seconds(30);  // version probe
     ProcessResult res = run_process(cmd, opts);
     if (res.returncode == -1) return std::nullopt;  // not found / not runnable
     if (!ignore_return_code && res.returncode != 0) return std::nullopt;

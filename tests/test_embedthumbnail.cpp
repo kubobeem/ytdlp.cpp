@@ -51,14 +51,17 @@ bool has_pair(const std::vector<std::string>& argv, const std::string& a, const 
 
 struct FakeRunner {
     std::vector<std::vector<std::string>> calls;
+    std::vector<ProcessOptions> call_opts;
     std::string ffprobe_json =
         R"({"streams":[{"index":0,"codec_type":"video"}],"format":{}})";
     // ffprobe -show_streams without -of json: flat ini-like output.
     std::string ffprobe_flat =
         "[STREAM]\nindex=0\ncodec_name=h264\ncodec_type=video\n[/STREAM]\n";
 
-    ProcessResult operator()(const std::vector<std::string>& argv, const ProcessOptions&) {
+    ProcessResult operator()(const std::vector<std::string>& argv,
+                             const ProcessOptions& opts) {
         calls.push_back(argv);
+        call_opts.push_back(opts);
         ProcessResult r;
         if (argv.empty()) {
             r.returncode = -1;
@@ -214,8 +217,16 @@ int main() {
         EmbedThumbnailPP pp(&ydl, false, fake.as_runner(), std::string("AtomicParsley"));
         auto [del, out] = pp.run_wrapped(info_with_thumb(file, "mp4", thumb));
         bool ap = false;
-        for (const auto& c : fake.calls) {
-            if (!c.empty() && c[0] == "AtomicParsley" && has_pair(c, "--artwork", thumb)) ap = true;
+        for (size_t i = 0; i < fake.calls.size(); ++i) {
+            const auto& c = fake.calls[i];
+            if (!c.empty() && c[0] == "AtomicParsley" && has_pair(c, "--artwork", thumb)) {
+                ap = true;
+                // Captured output is capped (chatter only), not
+                // the unbounded default this path used to pass.
+                CHECK(fake.call_opts[i].max_output_bytes != 0);
+                CHECK(fake.call_opts[i].max_output_bytes <= (1u << 20));
+                CHECK(fake.call_opts[i].max_stderr_bytes != 0);
+            }
         }
         CHECK(ap);
         CHECK(fs::exists(file));

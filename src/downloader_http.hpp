@@ -89,6 +89,12 @@ protected:
 
     UrlOpener urlopen_;
     std::optional<long long> last_filetime_;
+    // Peak byte_counter of the current download (resume bytes
+    // plus everything received, including the block that
+    // crossed max_filesize and was not written).  The shared
+    // budget is settled with this on failure, so bytes that
+    // were transferred and then discarded still count.
+    long long budget_peak_bytes_ = 0;
 };
 
 }  // namespace ytdlp

@@ -819,6 +819,52 @@ int main() {
         CHECK(!fs::is_empty(dir));
     }
     {
+        // Negative media budget: a pre-existing thumbnail
+        // sidecar larger than --max-filesize spends the whole
+        // budget, so converting the already-downloaded media
+        // must fail instead of running ffmpeg uncapped (the
+        // negative budget used to invert the size checks).
+        bool have_ffmpeg =
+            run_process({"ffmpeg", "-version"}).returncode == 0;
+        if (have_ffmpeg) {
+            fs::path dir = tmp / "maxfs-negative-budget";
+            fs::create_directories(dir);
+            std::string media = (dir / "song.m4a").string();
+            CHECK_EQ(run_process({"ffmpeg", "-y", "-loglevel", "error",
+                                  "-f", "lavfi", "-i",
+                                  "sine=frequency=440:duration=1",
+                                  "-c:a", "aac", media})
+                         .returncode,
+                     0);
+            { std::ofstream fp(dir / "song.jpg");
+              fp << std::string(100, 'x'); }
+            CliDeps deps = fixture_deps();
+            deps.fetch = [](const FetchRequest& req)
+                -> std::optional<FetchResult> {
+                if (req.url == "https://example.com/neg.html")
+                    return FetchResult{
+                        "<html><head><meta property=\"og:image\" "
+                        "content=\"https://cdn.example.com/t.jpg\">"
+                        "</head><body><video>"
+                        "<source src=\"https://cdn.example.com/a.m4a\" "
+                        "type=\"audio/mp4\">"
+                        "</video></body></html>",
+                        req.url};
+                return std::nullopt;
+            };
+            std::ostringstream out, err;
+            int rc = run_cli({"--write-thumbnail", "--max-filesize",
+                              "10", "-x", "--audio-format", "mp3",
+                              "-o", (dir / "song.%(ext)s").string(),
+                              "https://example.com/neg.html"},
+                             deps, out, err);
+            CHECK(out.str().find("thumbnail is already present") !=
+                  std::string::npos);
+            CHECK_EQ(rc, 1);
+            CHECK(!fs::exists(dir / "song.mp3"));
+        }
+    }
+    {
         // --max-filesize on HLS: cumulative segment bytes (4 + 4);
         // a 7-byte limit aborts, 8 succeeds.
         fs::path dir = tmp / "maxfs-hls";

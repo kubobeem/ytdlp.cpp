@@ -19,6 +19,7 @@
 //    download directory is never executed by accident.
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -45,6 +46,8 @@ struct ProcessResult {
     // The watchdog predicate fired and the process tree was
     // killed (POSIX process group / Windows job object).
     bool watchdog_killed = false;
+    // The timeout expired and the process tree was killed.
+    bool timed_out = false;
 };
 
 struct ProcessOptions {
@@ -55,12 +58,17 @@ struct ProcessOptions {
                                   // stdin instead of /dev/null
     std::string cwd;              // empty: inherit the working directory
     std::map<std::string, std::string> env_extra;  // added to the environment
-    // Cap captured stdout at this many bytes (0 = unlimited).
-    // Excess output is drained and discarded so the child never
-    // blocks on a full pipe; the kept prefix is the beginning,
-    // and ProcessResult::output_limit_exceeded reports that
-    // anything was discarded.
-    size_t max_output_bytes = 0;
+    // Cap captured stdout at this many bytes (0 = unlimited,
+    // opt-in only). Excess output is drained and discarded so
+    // the child never blocks on a full pipe; the kept prefix
+    // is the beginning, and
+    // ProcessResult::output_limit_exceeded reports that
+    // anything was discarded. The default bounds a caller
+    // that forgot to set a cap: captured tool output is
+    // diagnostics or a small payload at every call site that
+    // does not set its own limit, and a runaway child must
+    // not grow the capture without bound.
+    size_t max_output_bytes = size_t(16) << 20;
     // Cap captured stderr likewise (0 = same as max_output_bytes).
     // Set separately when stdout is the payload (bounded by a
     // file-size limit) but stderr is only diagnostics: log
@@ -76,20 +84,35 @@ struct ProcessOptions {
     // stderr_text stays empty. Requires capture_stdout.
     bool merge_stderr = false;
     // Polled while the child runs (about every 10 ms); when it
-    // returns true the child's whole process tree is killed
-    // (POSIX: the child is put in its own session and the group
-    // is SIGKILLed; Windows: the child runs in a job object
-    // with KILL_ON_JOB_CLOSE and the job is terminated), so a
-    // grandchild cannot keep writing -- or hold the capture
-    // pipes open -- after the direct child dies.  After the
-    // child exits, captured pipes are drained for a short
-    // grace period only, never until a grandchild closes them.
+    // returns true the child's whole process tree is killed.
+    // The child always runs in its own session / job object
+    // (POSIX setsid, Windows KILL_ON_JOB_CLOSE), the tree is
+    // killed on watchdog / timeout / output-limit, on SIGINT /
+    // SIGTERM / SIGHUP to this process (forwarded to the tree,
+    // then SIGKILL after a short grace, then the signal is
+    // re-raised here), and any grandchild still alive when the
+    // direct child exits is killed instead of being orphaned
+    // -- including one that called setsid itself (Linux: the
+    // descendant list is taken from /proc, with a per-run
+    // environment token catching double-forked daemons that
+    // were reparented to us as subreaper).  After the child
+    // exits, captured pipes are drained for a short grace
+    // period only, never until a grandchild closes them.
     // Used to stop an external
     // downloader the moment its output file grows past
     // --max-filesize instead of letting it fill the disk and
     // measuring afterwards.  Must be cheap and thread-safe: on
     // Windows it runs on its own thread.
     std::function<bool()> watchdog;
+    // Wall-clock limit for the whole run; on expiry the whole
+    // process tree is killed and timed_out is set.  The default
+    // is a generous finite bound so a hung tool (or one waiting
+    // on stdin / a pipe nobody drains) can never block the
+    // caller forever; probes and other short-lived captures set
+    // a much smaller value.  Zero disables the limit and is
+    // reserved for the user's own interactive commands
+    // (--exec, the post-update restart).
+    std::chrono::milliseconds timeout = std::chrono::hours(24);
 };
 
 using ProcessRunner = std::function<ProcessResult(const std::vector<std::string>& cmd,
@@ -135,7 +158,11 @@ std::string windows_command_line(const std::vector<std::string>& cmd);
 // CLI's download-while-converting ffmpeg path). stdout/stderr
 // are inherited. The destructor closes stdin and reaps the
 // child, so an exception mid-stream cannot leak a zombie or a
-// child blocked on stdin.
+// child blocked on stdin. Like run_process, the child runs in
+// its own session / job object: SIGINT & friends are forwarded
+// to its tree, write_stdin never blocks forever on a child
+// that stopped reading, and wait() kills any grandchild left
+// behind instead of orphaning it.
 class StreamingChild {
 public:
     StreamingChild();

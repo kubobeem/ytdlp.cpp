@@ -1134,7 +1134,7 @@ Value instagram_extract_product_media(ExtractContext& ctx,
             ManifestOpts opts;
             opts.mpd_id = "dash";
             for (auto& f : parse_mpd_formats(*doc, "dash", "", std::nullopt,
-                                            ManifestDeps{ctx.fetch, ctx.warn},
+                                            ctx.manifest_deps(),
                                             opts))
                 formats.as_array().push_back(f);
         }

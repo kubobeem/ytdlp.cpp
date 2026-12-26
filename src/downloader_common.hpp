@@ -33,14 +33,18 @@
 //    unlocked (LockingUnsupportedError.msg), like Python.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -90,8 +94,146 @@ struct YdlHooks {
 // budgets.  Hand the same shared_ptr to every downloader /
 // FragCtx of one item via set_download_budget(); the limit
 // itself still comes from params["max_filesize"].
+//
+// Accounting is by reservation, not by after-the-fact charge:
+// a download of unknown size reserves the whole remaining
+// budget before it starts (reserve_remaining) and settles the
+// reservation with the bytes it actually produced or
+// transferred when it ends -- including on failure, so a
+// discarded over-limit attempt does not refill the budget for
+// the next retry.  While a reservation is held, other
+// downloads sharing the budget wait instead of each being
+// handed the full remaining limit (N parallel formats used to
+// transfer up to N times the limit before any of them was
+// charged).  Waiting, rather than refusing, keeps parallel
+// formats that fit the limit in total working: they take
+// turns holding the budget, fragment by fragment.
 struct SharedDownloadBudget {
     std::atomic<long long> committed{0};
+
+    long long committed_bytes() const {
+        return std::max<long long>(0, committed.load());
+    }
+    long long reserved_bytes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return reserved_;
+    }
+    // Committed plus reserved: what the budget is spoken for.
+    long long total_bytes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return saturating_add(committed_bytes(), reserved_);
+    }
+
+    // Reserve everything left of `limit` (plus `credit`, the
+    // caller's allowance for bytes expected to be stripped
+    // before append; credit is capped at the limit itself so
+    // a reservation can never exceed twice the limit).  Waits
+    // for any reservation already held by another download.
+    // Returns the reserved byte count -- the cap the download
+    // must enforce on itself -- or nullopt when nothing is
+    // left (or the limit is negative, which is treated as
+    // already spent, never as unlimited).  Every successful
+    // reservation must be settled exactly once.
+    std::optional<long long> reserve_remaining(long long limit,
+                                               long long credit = 0) {
+        if (limit < 0) return std::nullopt;
+        credit = std::clamp(credit, 0LL, limit);
+        std::unique_lock<std::mutex> lock(mutex_);
+        // A nested download on the holding thread (a progress
+        // hook starting another format, say) would wait on
+        // itself forever; refuse it instead of deadlocking.
+        if (reserved_ > 0 && has_owner_ &&
+            owner_ == std::this_thread::get_id())
+            return std::nullopt;
+        cv_.wait(lock, [this] { return reserved_ == 0; });
+        long long base = limit - committed_bytes();
+        long long remaining =
+            base > 0 && credit >
+                            std::numeric_limits<long long>::max() - base
+                ? std::numeric_limits<long long>::max()
+                : base + credit;
+        if (remaining <= 0) return std::nullopt;
+        reserved_ = remaining;
+        owner_ = std::this_thread::get_id();
+        has_owner_ = true;
+        return remaining;
+    }
+
+    // Settle a reservation: release it and charge `actual`
+    // bytes (produced or transferred, success or failure) to
+    // committed.  Actual may exceed the reservation by the
+    // block that crossed the cap; it is charged in full so
+    // the next download sees the budget as spent.
+    void settle_reservation(long long reserved, long long actual) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            reserved_ = std::max(0LL, reserved_ - std::max(0LL, reserved));
+            if (reserved_ == 0) has_owner_ = false;
+            charge_locked(actual);
+        }
+        cv_.notify_all();
+    }
+
+    // Charge bytes that are already spent (resume length,
+    // generated headers, a merged per-ctx counter).
+    void charge(long long bytes) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            charge_locked(bytes);
+        }
+        cv_.notify_all();
+    }
+
+    // Give bytes back (fragment bytes stripped before append,
+    // so they never reached the output).  Never below zero:
+    // a negative committed would hand the next download more
+    // than the limit.
+    void refund(long long bytes) {
+        if (bytes <= 0) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            committed.store(
+                std::max(0LL, committed_bytes() - bytes));
+        }
+        cv_.notify_all();
+    }
+
+    // Charge `bytes` only if they fit `limit` alongside what
+    // is already committed, waiting for any reservation in
+    // flight first (generated header bytes written while a
+    // parallel format holds the budget must not slip past
+    // the limit uncounted).  False when they do not fit, or
+    // the limit is negative.
+    bool charge_within(long long limit, long long bytes) {
+        if (limit < 0 || bytes < 0) return false;
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (reserved_ > 0 && has_owner_ &&
+            owner_ == std::this_thread::get_id())
+            return false;
+        cv_.wait(lock, [this] { return reserved_ == 0; });
+        if (bytes > limit - committed_bytes()) return false;
+        charge_locked(bytes);
+        lock.unlock();
+        cv_.notify_all();
+        return true;
+    }
+
+private:
+    static long long saturating_add(long long a, long long b) {
+        if (a > std::numeric_limits<long long>::max() - b)
+            return std::numeric_limits<long long>::max();
+        return a + b;
+    }
+    void charge_locked(long long bytes) {
+        if (bytes <= 0) return;
+        committed.store(saturating_add(committed_bytes(), bytes));
+    }
+
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    long long reserved_ = 0;
+    std::thread::id owner_{};
+    bool has_owner_ = false;
 };
 using SharedDownloadBudgetPtr = std::shared_ptr<SharedDownloadBudget>;
 

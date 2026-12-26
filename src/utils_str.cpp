@@ -3,6 +3,7 @@
 #include "infodict.hpp"
 #include "linear_regex.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <limits>
 #include <regex>
@@ -76,7 +77,14 @@ std::string linear_replace_fn(
     std::string out;
     size_t last = 0;
     RegexMatch m;
-    while (re->search(s, last, m)) {
+    // One allowance for the whole replacement loop: each
+    // search rescanning to the end would otherwise multiply
+    // the linear scan by the match count. Exhausting it
+    // stops replacing and keeps the rest as-is.
+    size_t budget = LinearRegex::step_budget(s.size());
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(20);
+    while (re->search(s, last, m, &budget, &deadline)) {
         size_t pos = static_cast<size_t>(m.position());
         out += s.substr(last, pos - last);
         out += fn(m);
@@ -361,7 +369,10 @@ std::map<std::string, std::string> parse_m3u8_attributes(const std::string& attr
     if (!re) return out;
     RegexMatch m;
     size_t off = 0;
-    while (re->search(attrib, off, m)) {
+    size_t budget = LinearRegex::step_budget(attrib.size());
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(20);
+    while (re->search(attrib, off, m, &budget, &deadline)) {
         std::string v = m[2].str();
         if (v.size() >= 2 && v[0] == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
         out[m[1].str()] = v;

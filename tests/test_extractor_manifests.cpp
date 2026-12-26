@@ -1106,5 +1106,146 @@ int main() {
         }
     }
 
+
+    // ---- Pre-charge copies, template re-preparation, and
+    // sub-manifest recursion depth. ----
+    {
+        // Shared supplementalCodecs retained in every
+        // format_note: charged before copying, so the retained
+        // budget binds instead of 1000 copies accumulating.
+        std::string supp(256 << 10, 's');
+        std::string xml =
+            "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+            "xmlns:x=\"urn:scte:dash:scte214-extensions\" "
+            "mediaPresentationDuration=\"PT60S\" type=\"static\">"
+            "<Period duration=\"PT60S\">"
+            "<AdaptationSet mimeType=\"video/mp4\" "
+            "contentType=\"video\" x:supplementalCodecs=\"" + supp +
+            "\"><SegmentTemplate timescale=\"1\" duration=\"6\" "
+            "media=\"seg-$Number$.m4s\" "
+            "initialization=\"init.m4s\"/>";
+        for (int i = 0; i < 1000; ++i)
+            xml += "<Representation id=\"v" + std::to_string(i) +
+                   "\" bandwidth=\"" +
+                   std::to_string(1000000 + i * 1000) +
+                   "\" codecs=\"avc1.64001f\"/>";
+        xml += "</AdaptationSet></Period></MPD>";
+        ManifestDeps deps;
+        auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+            must_parse(xml), std::nullopt, "",
+            "https://example.com/m.mpd", deps);
+        CHECK(!fmts.empty());
+        CHECK(fmts.size() < 300u);
+        CHECK(fmts[0].get_string("format_note").size() >= supp.size());
+    }
+    {
+        // Shared $RepresentationID$ media template: prepared
+        // once (sentinel form), materialised per representation
+        // only while the fragment budget can afford a fragment.
+        std::string media = "seg-$RepresentationID$-" +
+                            std::string(100000, 'm') +
+                            "-$Number$.m4s";
+        std::string xml =
+            "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+            "mediaPresentationDuration=\"PT60S\" type=\"static\">"
+            "<Period duration=\"PT60S\">"
+            "<AdaptationSet mimeType=\"video/mp4\" "
+            "contentType=\"video\">"
+            "<SegmentTemplate timescale=\"1\" duration=\"6\" media=\"" +
+            media + "\" initialization=\"init-$RepresentationID$.m4s\"/>";
+        for (int i = 0; i < 1000; ++i)
+            xml += "<Representation id=\"v" + std::to_string(i) +
+                   "\" bandwidth=\"" +
+                   std::to_string(1000000 + i * 1000) +
+                   "\" codecs=\"avc1.64001f\"/>";
+        xml += "</AdaptationSet></Period></MPD>";
+        ManifestDeps deps;
+        auto t0 = std::chrono::steady_clock::now();
+        auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+            must_parse(xml), std::nullopt, "",
+            "https://example.com/m.mpd", deps);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK_EQ(fmts.size(), 1000u);
+        size_t total_frags = 0;
+        for (const auto& f : fmts) {
+            const Value* frags = f.find("fragments");
+            if (frags) total_frags += frags->as_array().size();
+        }
+        CHECK(total_frags > 100u && total_frags < 1000u);
+        // The id was substituted into the first format's URLs.
+        const Value* frags0 = fmts[0].find("fragments");
+        CHECK(frags0 && !frags0->as_array().empty());
+        CHECK(frags0->as_array()[0]
+                  .get_string("path")
+                  .find("init-v0.m4s") != std::string::npos);
+        CHECK(frags0->as_array()[1]
+                  .get_string("path")
+                  .find("seg-v0-") != std::string::npos);
+    }
+    {
+        // Period-level template shared by many AdaptationSets:
+        // one preparation for the whole parse, fragments still
+        // bounded by the shared fragment budget.
+        std::string media = std::string(100000, 'm') + "-$Number$.m4s";
+        std::string xml =
+            "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+            "mediaPresentationDuration=\"PT60S\" type=\"static\">"
+            "<Period duration=\"PT60S\">"
+            "<SegmentTemplate timescale=\"1\" duration=\"6\" media=\"" +
+            media + "\" initialization=\"init.m4s\"/>";
+        for (int set = 0; set < 50; ++set) {
+            xml += "<AdaptationSet mimeType=\"video/mp4\" "
+                   "contentType=\"video\">";
+            for (int i = 0; i < 20; ++i)
+                xml += "<Representation id=\"v" +
+                       std::to_string(set * 20 + i) +
+                       "\" bandwidth=\"" +
+                       std::to_string(1000000 + (set * 20 + i) * 1000) +
+                       "\" codecs=\"avc1.64001f\"/>";
+            xml += "</AdaptationSet>";
+        }
+        xml += "</Period></MPD>";
+        ManifestDeps deps;
+        auto t0 = std::chrono::steady_clock::now();
+        auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+            must_parse(xml), std::nullopt, "",
+            "https://example.com/m.mpd", deps);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK_EQ(fmts.size(), 1000u);
+        size_t total_frags = 0;
+        for (const auto& f : fmts) {
+            const Value* frags = f.find("fragments");
+            if (frags) total_frags += frags->as_array().size();
+        }
+        CHECK(total_frags > 100u && total_frags < 1000u);
+    }
+    {
+        // Self-referential F4M: nesting depth is capped, so the
+        // fetch count stays small instead of recursing until
+        // the byte budget (or the stack) gives out.
+        int fetches = 0;
+        ManifestDeps deps;
+        deps.fetch = [&fetches](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            ++fetches;
+            return FetchResult{
+                "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">"
+                "<media bitrate=\"800\" url=\"self.f4m\"/>"
+                "</manifest>",
+                req.url};
+        };
+        auto fmts = extract_f4m_formats(
+            deps.fetch, "https://example.com/self.f4m", std::nullopt,
+            deps);
+        CHECK(fmts.empty());
+        CHECK(fetches >= 2 && fetches <= 10);
+    }
+
     return test_finish("test_extractor_manifests");
 }

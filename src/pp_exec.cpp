@@ -47,6 +47,8 @@ int run_shell_command(const std::string& cmd) {
     opts.capture_stdout = false;
     opts.capture_stderr = false;
     opts.inherit_stdin = true;
+    opts.timeout = std::chrono::milliseconds(0);  // user's own
+    // interactive command; no runner-imposed limit
     ProcessResult r = run_process({"/bin/sh", "-c", cmd}, opts);
     if (r.returncode < 0) return 1;  // shell could not be started
     return r.returncode;             // exit code, or 128+signal

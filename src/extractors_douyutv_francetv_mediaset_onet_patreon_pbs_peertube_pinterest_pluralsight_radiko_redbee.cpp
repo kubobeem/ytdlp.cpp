@@ -1294,7 +1294,7 @@ std::pair<std::vector<Value>, Value> a_theplatform_smil(
         break;  // find_xpath_attr: first ref with src only
     }
     a_mediaset_rewrite_smil(meta);
-    ManifestDeps deps{ctx.fetch, ctx.warn};
+    ManifestDeps deps = ctx.manifest_deps();
     ManifestOpts opts;
     // the parameters are from syfy.com, other sites may use
     // others, they also work for nbc.com (theplatform.py).
@@ -6223,9 +6223,7 @@ struct RedBeeBase {
                     ctx.mpd_formats_and_subtitles(
                         locator->as_string(), asset_id, opts);
             } else if (format == "SMOOTHSTREAMING") {
-                ManifestDeps deps;
-                deps.fetch = ctx.fetch;
-                deps.warn = ctx.warn;
+                ManifestDeps deps = ctx.manifest_deps();
                 std::tie(fmts, subs) =
                     extract_ism_formats_and_subtitles(
                         ctx.fetch, locator->as_string(), asset_id,

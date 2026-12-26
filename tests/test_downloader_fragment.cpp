@@ -851,7 +851,9 @@ int main() {
         CHECK_EQ(read_file(dir + "/out2.bin"), "HEADER12F1-data;");
     }
     // 27. Append rejection removes the temporary fragment file
-    // and deducts its budget charge.
+    // but keeps its budget charge: the bytes were transferred,
+    // and refunding them would let a retry transfer them again
+    // against a refilled budget.
     {
         std::string dir = tmpdir();
         auto ft = transport_with_frags(1);
@@ -872,7 +874,7 @@ int main() {
         CHECK_THROWS(fd.append_fragment(
             ctx, bytes_of("0123456789abcdef")));
         CHECK(!fs::exists(frag_file));
-        CHECK_EQ(budget->committed.load(), 0);
+        CHECK_EQ(budget->committed.load(), 16);
     }
     // 28. Concurrent fragments at exactly the limit succeed
     // (downloads are pre-charged; appends must not re-charge).
@@ -897,6 +899,54 @@ int main() {
                                                Value::object({})));
         CHECK_EQ(read_file(dir + "/out.bin"), "F1-data;F2-data;F3-data;");
         CHECK_EQ(budget->committed.load(), 24);
+    }
+
+    // 29. Stripped-bytes credit is capped and replaced, never
+    // accumulated, and a failed over-limit fragment stays
+    // charged.  Limit 16: fragment 1 downloads 16 and appends
+    // 1 (credit 15), fragment 2 may download 30 and appends 1
+    // (credit would be 29, capped at the 16-byte limit), so
+    // fragment 3's cap is still 30 -- a 31-byte fragment is
+    // refused, its reservation stays charged, and a retry is
+    // refused before any transfer.
+    {
+        std::string dir = tmpdir();
+        auto ft = std::make_shared<FakeTransport>();
+        ft->bodies["http://example.com/f1"] = std::string(16, 'a');
+        ft->bodies["http://example.com/f2"] = std::string(30, 'b');
+        ft->bodies["http://example.com/f3"] = std::string(31, 'c');
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(16)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        fd.set_download_budget(budget);
+        FragCtx ctx;
+        ctx.filename = dir + "/out.bin";
+        ctx.total_frags = 3;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        auto one = [&](long long idx, const char* url) {
+            ctx.fragment_index = idx;
+            CHECK(fd.download_fragment(ctx, url, Value::object({})));
+            auto content = fd.read_fragment(ctx);
+            CHECK(content && !content->empty());
+            fd.append_fragment(ctx, bytes_of("x"));
+        };
+        one(1, "http://example.com/f1");
+        CHECK_EQ(budget->committed.load(), 1);
+        CHECK_EQ(ctx.budget_stripped_credit, 15);
+        one(2, "http://example.com/f2");
+        CHECK_EQ(budget->committed.load(), 2);
+        CHECK_EQ(ctx.budget_stripped_credit, 16);  // capped
+        ctx.fragment_index = 3;
+        CHECK_THROWS(fd.download_fragment(
+            ctx, "http://example.com/f3", Value::object({})));
+        // Failed attempt charged its whole 30-byte reservation.
+        CHECK_EQ(budget->committed.load(), 32);
+        int calls = ft->calls.load();
+        ctx.fragment_index = 3;
+        CHECK_THROWS(fd.download_fragment(
+            ctx, "http://example.com/f3", Value::object({})));
+        CHECK_EQ(ft->calls.load(), calls);  // no refill, no transfer
     }
 
     return test_finish("downloader_fragment");

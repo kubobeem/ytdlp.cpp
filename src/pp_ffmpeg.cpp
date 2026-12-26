@@ -221,19 +221,42 @@ std::string random_temp_sibling(const std::string& path,
                   (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   counter.fetch_add(1, std::memory_order_relaxed));
-    fs::path p(path);
-    std::string ext = p.extension().string();
-    std::string stem = path.substr(0, path.size() - ext.size());
-    // A '%' in the stem ("img%03d") would make the claimed temp
-    // itself an image2 pattern: ffmpeg writes img001... next to
-    // it, the claimed file stays empty, and the generated files
-    // are left behind. Strip '%' from the temp stem (the final
-    // destination keeps its name; only the temp is renamed).
+    // Split directory / basename first: only the basename is
+    // ours to alter. Stripping '%' from the whole stem also
+    // rewrote a directory component ("shots%03d/out.mp4"
+    // claimed its temp in a different, usually nonexistent
+    // directory), and left the extension untouched, so
+    // "img.%03d" still claimed a temp that is itself an
+    // image2 pattern.
+    size_t slash = path.find_last_of("/\\");
+    std::string dir = slash == std::string::npos
+                          ? ""
+                          : path.substr(0, slash + 1);
+    std::string base = slash == std::string::npos
+                           ? path
+                           : path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    std::string stem = dot == std::string::npos || dot == 0
+                           ? base
+                           : base.substr(0, dot);
+    std::string ext = dot == std::string::npos || dot == 0
+                          ? ""
+                          : base.substr(dot);
+    // A '%' in the basename ("img%03d.jpg", "img.%03d") would
+    // make the claimed temp itself an image2 pattern: ffmpeg
+    // writes img001... next to it, the claimed file stays
+    // empty, and the generated files are left behind. Strip
+    // '%' from the temp basename, extension included (the
+    // final destination keeps its name; only the temp is
+    // renamed, and a '%'-bearing extension names no muxer).
     std::string clean;
-    clean.reserve(stem.size());
+    clean.reserve(stem.size() + ext.size());
     for (char c : stem)
         if (c != '%') clean += c;
-    return clean + buf + ext;
+    std::string clean_ext;
+    for (char c : ext)
+        if (c != '%') clean_ext += c;
+    return dir + clean + buf + clean_ext;
 }
 
 // RAII cleanup for temp files: removed on scope exit (exception or
@@ -446,6 +469,26 @@ void replace_file(const std::string& from, const std::string& to) {
     if (ec) throw std::system_error(ec, "os.replace " + from + " -> " + to);
 }
 
+// An image-sequence pattern ("%d", "%03d"; "%%" is a literal
+// percent) anywhere in a path handed to ffmpeg: the image2
+// demuxer expands it to the sibling sequence instead of
+// opening the one file that was checked.
+bool has_image2_pattern(const std::string& path) {
+    for (size_t k = 0; k < path.size(); ++k) {
+        if (path[k] != '%') continue;
+        if (k + 1 < path.size() && path[k + 1] == '%') {
+            ++k;
+            continue;
+        }
+        size_t j = k + 1;
+        while (j < path.size() &&
+               std::isdigit((unsigned char)path[j]))
+            ++j;
+        if (j < path.size() && path[j] == 'd') return true;
+    }
+    return false;
+}
+
 // ---- concat demuxer safety ----
 // The ffconcat spec is line-based: a newline (or other control char)
 // in a path or option value would break out of its directive and let
@@ -622,7 +665,17 @@ XmlRoot xml_root_kind(const std::string& s, bool eof) {
             else
                 break;
         }
-        if (j == i + 1) return XmlRoot::kOther;
+        // A bare '<' at the end of the chunk (8191 spaces of
+        // padding put it exactly there) has no name yet: the
+        // next chunk may complete it into <MPD>, so it is
+        // undecided, not "other". The partial prolog prefixes
+        // ("<!", "<!-", "<?", "</", "<!doctyp") already land in
+        // the undecided branches above. A bare '<' at EOF, or
+        // one followed by a non-name byte, is not an element
+        // start at all and stays allowed.
+        if (j == i + 1)
+            return (j >= s.size() && !eof) ? XmlRoot::kUndecided
+                                           : XmlRoot::kOther;
         if (j >= s.size() && !eof) return XmlRoot::kUndecided;
         std::string name = lower_str(s.substr(i + 1, j - i - 1));
         size_t colon = name.rfind(':');
@@ -1058,6 +1111,7 @@ std::optional<std::string> FFmpegPostProcessor::exe_version_output(
     ProcessOptions probe_opts;
     probe_opts.max_output_bytes = 1u << 20;
     probe_opts.max_stderr_bytes = 1u << 20;
+    probe_opts.timeout = std::chrono::seconds(30);  // version probe
     ProcessResult r = runner_(cmd, probe_opts);
     if (r.returncode == -1) return std::nullopt;
     return r.stdout_text + r.stderr_text;
@@ -1300,6 +1354,7 @@ std::optional<std::string> FFmpegPostProcessor::get_audio_codec(const std::strin
     opts.capture_stderr = true;
     opts.max_output_bytes = 1u << 20;
     opts.max_stderr_bytes = 1u << 20;
+    opts.timeout = std::chrono::seconds(60);  // header probe only
     ProcessResult r;
     try {
         r = runner_(cmd, opts);
@@ -1371,6 +1426,7 @@ Value FFmpegPostProcessor::get_metadata_object(const std::string& path,
     po.capture_stderr = true;
     po.max_output_bytes = 16u << 20;
     po.max_stderr_bytes = 1u << 20;
+    po.timeout = std::chrono::seconds(60);  // ffprobe metadata
     ProcessResult r = runner_(cmd, po);
     return parse_json(r.stdout_text);
 }
@@ -1530,8 +1586,10 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
                 "input: " +
                 *path);
         }
-        // An image-sequence pattern in the input name
-        // ("frame%03d.jpg") makes the image2 demuxer read the
+        // An image-sequence pattern in the input path
+        // ("frame%03d.jpg", or a "frame%03d/" directory -- the
+        // demuxer expands a pattern in any component, measured
+        // against ffmpeg) makes the image2 demuxer read the
         // whole sibling sequence as frames, even for a general
         // media input with no explicit format. Thumbnail paths
         // pass -pattern_type none; anything else is refused
@@ -1541,16 +1599,7 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
             for (size_t k = 0; k + 1 < opts.size(); ++k)
                 if (opts[k] == "-pattern_type" && opts[k + 1] == "none")
                     pattern_none = true;
-            std::string base = fs::path(*path).filename().string();
-            bool has_pattern = false;
-            for (size_t k = 0; k < base.size(); ++k) {
-                if (base[k] != '%') continue;
-                size_t j = k + 1;
-                while (j < base.size() &&
-                       std::isdigit((unsigned char)base[j]))
-                    ++j;
-                if (j < base.size() && base[j] == 'd') has_pattern = true;
-            }
+            bool has_pattern = has_image2_pattern(*path);
             if (has_pattern && !pattern_none) {
                 throw FFmpegPostProcessorError(
                     "Refusing image-sequence pattern input without "
@@ -1586,6 +1635,26 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
                 throw FFmpegPostProcessorError(
                     "Refusing playlist output extension '." + ext +
                     "' for: " + *path);
+            }
+        }
+        // The claimed temp keeps the destination's directory,
+        // so a pattern there ("frame%03d/out.jpg") makes the
+        // image2 muxer write the expanded sequence name
+        // instead of the claimed temp. The basename's '%'
+        // is stripped from the temp; the directory cannot be
+        // rewritten, so refuse image outputs under one.
+        static const char* const kImageExts[] = {
+            "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif",
+            "tiff", "avif", "heic", "heif", "jxl",
+        };
+        std::string dir = fs::path(*path).parent_path().string();
+        if (!dir.empty() && has_image2_pattern(dir)) {
+            for (const char* img : kImageExts) {
+                if (ext == img)
+                    throw FFmpegPostProcessorError(
+                        "Refusing image output in a directory "
+                        "with an image-sequence pattern: " +
+                        *path);
             }
         }
     }
@@ -1875,6 +1944,15 @@ void FFmpegPostProcessor::concat_files(
     // quote-escaped real paths with -safe 0.
     fs::path concat_dir = fs::path(concat_file).parent_path();
     if (concat_dir.empty()) concat_dir = ".";
+    // Entries are resolved against the spec's directory, so a
+    // pattern in that directory ("frame%03d/out.mp4") is part
+    // of every entry path ffmpeg opens and expands there too,
+    // safe alias names notwithstanding.
+    if (has_image2_pattern(concat_dir.string()))
+        throw PostProcessingError(
+            "Refusing concat in a directory with an "
+            "image-sequence pattern: " +
+            concat_dir.string());
     TempFileGuard link_guard;
     std::vector<std::string> entries;
     bool safe_mode = true;
@@ -1917,7 +1995,24 @@ void FFmpegPostProcessor::concat_files(
         }
         if (!linked) safe_mode = false;
     }
-    if (!safe_mode) entries = cleaned;
+    if (!safe_mode) {
+        // The -safe 0 spec names the real paths, so an entry
+        // whose path carries an image-sequence pattern
+        // ("frame%03d.jpg", or a "%03d" directory) would make
+        // the concat demuxer's fresh image2 demuxer read the
+        // whole sibling sequence -- files that were never
+        // checked -- instead of the one validated entry. The
+        // safe-symlink names above carry no pattern, so this
+        // only bites where symlinks are unavailable.
+        for (const auto& f : cleaned) {
+            if (has_image2_pattern(f))
+                throw PostProcessingError(
+                    "Refusing image-sequence pattern as concat "
+                    "input without safe aliases: " +
+                    f);
+        }
+        entries = cleaned;
+    }
 
     std::string spec = "ffconcat version 1.0\n";
     for (size_t i = 0; i < entries.size(); ++i) {

@@ -10,17 +10,30 @@
 
 namespace ytdlp {
 
+ManifestDeps ExtractContext::manifest_deps() const {
+    ManifestDeps d;
+    d.fetch = fetch;
+    d.warn = warn;
+    d.budget = shared_manifest_budget();
+    const Value* v = params.find("dynamic_mpd");
+    if (v && v->is_bool()) d.dynamic_mpd = v->as_bool();
+    const Value* ig = params.find("ignore_no_formats_error");
+    if (ig && ig->is_bool()) d.ignore_no_formats_error = ig->as_bool();
+    return d;
+}
+
 namespace {
 
 ManifestDeps deps_from_ctx(const ExtractContext& ctx) {
-    ManifestDeps d;
-    d.fetch = ctx.fetch;
-    d.warn = ctx.warn;
-    const Value* v = ctx.params.find("dynamic_mpd");
-    if (v && v->is_bool()) d.dynamic_mpd = v->as_bool();
-    const Value* ig = ctx.params.find("ignore_no_formats_error");
-    if (ig && ig->is_bool()) d.ignore_no_formats_error = ig->as_bool();
-    return d;
+    return ctx.manifest_deps();
+}
+
+// The caller's opts, with the context's budget filled in when
+// the caller did not supply one of its own.
+M3u8Opts opts_with_budget(const ExtractContext& ctx, const M3u8Opts& opts) {
+    M3u8Opts o = opts;
+    if (!o.budget) o.budget = ctx.shared_manifest_budget();
+    return o;
 }
 
 }  // namespace
@@ -52,15 +65,17 @@ std::optional<std::string> ExtractContext::xml(
 std::vector<Value> ExtractContext::m3u8_formats(
     const std::string& url, const std::optional<std::string>& video_id,
     const M3u8Opts& opts) const {
-    return extract_m3u8_formats(fetch, url, video_id, opts, std::nullopt,
+    return extract_m3u8_formats(fetch, url, video_id,
+                                opts_with_budget(*this, opts), std::nullopt,
                                 std::nullopt, {}, {}, warn);
 }
 
 std::pair<std::vector<Value>, Value> ExtractContext::m3u8_formats_and_subtitles(
     const std::string& url, const std::optional<std::string>& video_id,
     const M3u8Opts& opts) const {
-    return extract_m3u8_formats_and_subtitles(fetch, url, video_id, opts, std::nullopt,
-                                              std::nullopt, {}, {}, warn);
+    return extract_m3u8_formats_and_subtitles(
+        fetch, url, video_id, opts_with_budget(*this, opts), std::nullopt,
+        std::nullopt, {}, {}, warn);
 }
 
 std::vector<Value> ExtractContext::mpd_formats(
@@ -148,33 +163,45 @@ ExtractContext make_context(const WebpageFetcher& fetch, const Value& params,
     ctx.params = params;
     ctx.warn = warn;
     ctx.screen = screen;
-    ctx.manifests.m3u8 = [fetch, warn](const std::string& url,
-                                       const std::optional<std::string>& video_id,
-                                       const std::optional<std::string>& m3u8_id) {
+    // The JWPlayer callbacks share the context's one manifest
+    // budget: a page with many sources, each expanding a
+    // manifest, draws from a single pool.  The budget object is
+    // the context's own, so reset_manifest_budget() (in place)
+    // is visible through these captures too.
+    ManifestBudgetPtr budget = ctx.shared_manifest_budget();
+    ctx.manifests.m3u8 = [fetch, warn, budget](
+                             const std::string& url,
+                             const std::optional<std::string>& video_id,
+                             const std::optional<std::string>& m3u8_id) {
         M3u8Opts opts;
         opts.fatal = false;
         opts.m3u8_id = m3u8_id;
+        opts.budget = budget;
         return extract_m3u8_formats_and_subtitles(fetch, url, video_id, opts,
                                                   std::nullopt, std::nullopt, {}, {}, warn);
     };
     // Same fatal=False wiring for MPD and SMIL (JWPlayer path in Python).
-    ctx.manifests.mpd = [fetch, warn](const std::string& url,
-                                     const std::optional<std::string>& video_id,
-                                     const std::optional<std::string>& mpd_id) {
+    ctx.manifests.mpd = [fetch, warn, budget](
+                            const std::string& url,
+                            const std::optional<std::string>& video_id,
+                            const std::optional<std::string>& mpd_id) {
         ManifestDeps deps;
         deps.fetch = fetch;
         deps.warn = warn;
+        deps.budget = budget;
         ManifestOpts opts;
         opts.fatal = false;
         opts.mpd_id = mpd_id;
         return extract_mpd_formats_and_subtitles(fetch, url, video_id, deps, opts);
     };
-    ctx.manifests.smil = [fetch, warn](const std::string& url,
-                                       const std::optional<std::string>& video_id,
-                                       const std::optional<std::string>&) {
+    ctx.manifests.smil = [fetch, warn, budget](
+                             const std::string& url,
+                             const std::optional<std::string>& video_id,
+                             const std::optional<std::string>&) {
         ManifestDeps deps;
         deps.fetch = fetch;
         deps.warn = warn;
+        deps.budget = budget;
         ManifestOpts opts;
         opts.fatal = false;
         return extract_smil_formats_and_subtitles(fetch, url, video_id, deps, opts);
@@ -1112,6 +1139,12 @@ InfoExtractor* find_extractor(const std::string& url) {
 Value extract_url(const std::string& url, ExtractContext& ctx) {
     InfoExtractor* ie = find_extractor(url);
     if (!ie) throw UnsupportedError(url);
+    // The context's manifest budget is ambient for the whole
+    // extraction, so manifest parsers an extractor calls
+    // directly (fresh deps/opts, fetcher only) share the one
+    // pool with the context helpers instead of each resetting
+    // the allowance.
+    ScopedManifestBudget ambient(ctx.shared_manifest_budget());
     return ie->real_extract(url, ctx);
 }
 

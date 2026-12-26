@@ -1792,7 +1792,7 @@ std::pair<std::vector<Value>, Value> g111_tp_smil(ExtractContext& ctx,
     // ctx.smil_formats fetches again; serve via manifest opts is not
     // possible for already-fetched xml, so refetch through ctx (fixture
     // router is idempotent). Deviation: extra fetch.
-    ManifestDeps deps; deps.fetch = ctx.fetch; deps.warn = ctx.warn;
+    ManifestDeps deps = ctx.manifest_deps();
     auto pair = extract_smil_formats_and_subtitles(ctx.fetch, smil_url,
                                                    video_id, deps, mo);
     // CBS _parse_smil_subtitles params

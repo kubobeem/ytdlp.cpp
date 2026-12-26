@@ -676,9 +676,7 @@ std::pair<Value, Value> vrt_formats_and_subtitles(ExtractContext& ctx,
             } else if (format_type == "HSS") {
                 // ExtractContext has no ism+subtitles wrapper; use the
                 // manifest core directly.
-                ManifestDeps deps;
-                deps.fetch = ctx.fetch;
-                deps.warn = ctx.warn;
+                ManifestDeps deps = ctx.manifest_deps();
                 deps.dynamic_mpd = !ctx.params.is_object() ||
                                    !ctx.params.find("dynamic_mpd") ||
                                    ctx.params.find("dynamic_mpd")->truthy();
