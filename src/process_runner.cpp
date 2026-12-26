@@ -69,6 +69,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <sys/cygwin.h>
 #endif
 
 extern char** environ;
@@ -111,6 +112,24 @@ std::string windows_command_line(const std::vector<std::string>& cmd) {
         out += windows_quote_arg(cmd[i]);
     }
     return out;
+}
+
+std::string child_native_path(const std::string& path) {
+#if defined(__CYGWIN__)
+    if (path.size() > 1 && path[0] == '/') {
+        ssize_t need = cygwin_conv_path(CCP_POSIX_TO_WIN_A, path.c_str(),
+                                        nullptr, 0);
+        if (need > 0) {
+            std::string out(static_cast<size_t>(need), '\0');
+            if (cygwin_conv_path(CCP_POSIX_TO_WIN_A, path.c_str(),
+                                 out.data(), out.size()) == 0) {
+                out.resize(std::strlen(out.c_str()));
+                if (!out.empty()) return out;
+            }
+        }
+    }
+#endif
+    return path;
 }
 
 #if defined(_WIN32)

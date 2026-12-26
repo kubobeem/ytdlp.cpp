@@ -13,6 +13,7 @@
 #include <unordered_set>
 
 #include "pp_sponsorblock.hpp"
+#include "process_runner.hpp"
 
 namespace ytdlp {
 namespace {
@@ -136,9 +137,13 @@ std::string ModifyChaptersPP::quote_for_ffmpeg(const std::string& s) {
 }
 
 std::string ModifyChaptersPP::ffmpeg_filename_argument(const std::string& file) {
-    // ffmpeg.py _ffmpeg_filename_argument: 'file:' prefix for plain paths.
-    if (file.rfind("file:", 0) == 0) return file;
-    return "file:" + file;
+    // ffmpeg.py _ffmpeg_filename_argument: 'file:' prefix for plain
+    // paths. On MSYS2 the path itself is converted to Windows
+    // form first (child_native_path): a native ffmpeg.exe cannot
+    // open "file:/tmp/Title [id].mp4" -- the runtime's argv
+    // conversion leaves space/bracket paths unconverted.
+    std::string path = file.rfind("file:", 0) == 0 ? file.substr(5) : file;
+    return "file:" + child_native_path(path);
 }
 
 std::string ModifyChaptersPP::concat_spec(const std::vector<std::string>& in_files,

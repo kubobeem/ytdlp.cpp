@@ -1779,7 +1779,11 @@ std::optional<std::int64_t> download_format_to(
 // C:x.mp4) and paths with a directory component ('/' or '\')
 // are already unambiguous -- prefixing those would corrupt them
 // ("./C:\..." names a different file).
-std::string ffmpeg_local_path(const std::string& path) {
+std::string ffmpeg_local_path(const std::string& path_in) {
+    // MSYS2: POSIX absolute paths become Windows form first
+    // (see child_native_path); the drive/backslash checks below
+    // then leave them untouched.
+    std::string path = child_native_path(path_in);
     if (path.empty()) return path;
     bool drive = path.size() >= 2 &&
                  std::isalpha(static_cast<unsigned char>(path[0])) &&

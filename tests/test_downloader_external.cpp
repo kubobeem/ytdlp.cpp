@@ -9,6 +9,7 @@
 #include <fstream>
 
 #include "downloader_external.hpp"
+#include "process_runner.hpp"
 
 namespace fs = std::filesystem;
 using namespace ytdlp;
@@ -522,7 +523,7 @@ int main() {
         CHECK(has_pair(args, "-map", "0:0"));
         CHECK(has_pair(args, "-map", "1:0"));
         CHECK(has_pair(args, "-f", "mp4"));
-        CHECK_EQ(args.back(), "file:/tmp/out.mp4");
+        CHECK_EQ(args.back(), "file:" + child_native_path("/tmp/out.mp4"));
     }
     {
         // FFmpegFD ffmpeg_args: hls_use_mpegts -> mpegts; rtmp -> flv.

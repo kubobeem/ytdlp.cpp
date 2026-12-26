@@ -79,6 +79,18 @@ inline ProcessRunner default_process_runner() {
 // feeds the result to CreateProcessW. (cmd.exe metacharacters
 // such as & | % need no escaping here because no cmd.exe is
 // involved -- the string goes straight to CreateProcess.)
+// Convert a local file path to the form a native child process
+// (ffmpeg.exe) can open. Identity everywhere except MSYS2/
+// Cygwin, where a POSIX absolute path ("/tmp/...", "/c/...") is
+// converted to Windows form ("C:\\msys64\\tmp\\..."): the
+// MSYS2 runtime's argv conversion for native children is
+// heuristic and leaves such paths unconverted when they contain
+// spaces or brackets -- exactly what download titles look like
+// ("Title [id].mp4") -- so ffmpeg then opens a nonexistent
+// path. Relative paths need no conversion (forward slashes are
+// fine for native Windows programs).
+std::string child_native_path(const std::string& path);
+
 std::string windows_quote_arg(const std::string& arg);
 std::string windows_command_line(const std::vector<std::string>& cmd);
 
