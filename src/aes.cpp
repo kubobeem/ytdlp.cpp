@@ -36,7 +36,7 @@ static int b64val(char c) {
     if (c == '+') return 62; if (c == '/') return 63; return -1;
 }
 static Bytes b64decode(const std::string& s) {
-    Bytes out; int acc = 0, nbits = 0;
+    Bytes out; unsigned acc = 0; int nbits = 0;  // unsigned: signed << was UB (UBSan)
     for (char c : s) {
         if (c == '=') break;
         int v = b64val(c); if (v < 0) continue;

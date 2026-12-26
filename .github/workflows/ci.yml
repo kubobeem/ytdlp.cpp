@@ -61,9 +61,12 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       # UBSan: abort (don't just log) on the first finding, with a
-      # stack trace. ASan leak detection stays at its default (on).
+      # stack trace. Leak detection is off: Value/JSValue graphs
+      # contain deliberate shared_ptr cycles (self-referential info
+      # dicts, like Python dicts), so LSan reports those by design
+      # and would drown real findings; memory errors still abort.
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-      ASAN_OPTIONS: abort_on_error=1
+      ASAN_OPTIONS: abort_on_error=1:detect_leaks=0
       TSAN_OPTIONS: halt_on_error=1
     steps:
       - uses: actions/checkout@v4

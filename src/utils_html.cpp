@@ -93,7 +93,9 @@ struct ScannedTag {
 
 ScannedTag scan_tag(const std::string& html, size_t pos) {
     ScannedTag out;
-    if (pos + 1 >= html.size() || html[pos] != '<') return out;
+    // pos may be npos (find('<') found nothing): pos + 1 would
+    // wrap to 0 and html[pos] read before the buffer (ASan).
+    if (pos >= html.size() || pos + 1 >= html.size() || html[pos] != '<') return out;
     char c1 = html[pos + 1];
     if (c1 == '!' || c1 == '?') {
         // Comment / declaration / PI: skip to '>' (comments to '-->').
