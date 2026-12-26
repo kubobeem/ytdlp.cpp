@@ -11,6 +11,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include "utils_errors.hpp"
@@ -172,6 +173,23 @@ private:
                const std::string& expr, LocalNameSpace& local_vars, int allow_recursion);
     static std::pair<std::string, std::string> separate_at_paren(const std::string& expr,
                                                                   const std::string& delim = "");
+    // View-based core of separate()/separate_at_paren(): the nested
+    // function extraction recurses over subranges of the code, and
+    // copying each level's remainder made it quadratic.
+    static std::vector<std::string_view> separate_view(std::string_view expr,
+                                                       std::string_view delim,
+                                                       int max_split);
+    static std::pair<std::string_view, std::string_view> separate_at_paren_view(
+        std::string_view expr, std::string_view delim = "");
+    std::shared_ptr<JSFunction> extract_function_from_code(
+        const std::vector<std::string>& argnames, std::string_view code,
+        const std::vector<LocalNameSpace::ScopePtr>& global_stack, int depth);
+    std::pair<JSValue, bool> interpret_statement_inner(const std::string& stmt,
+                                                       LocalNameSpace& local_vars,
+                                                       int allow_recursion,
+                                                       bool is_var_declaration);
+    JSValue extract_object_inner(const std::string& objname,
+                                 const std::vector<LocalNameSpace::ScopePtr>& global_stack);
 };
 
 }  // namespace ytdlp

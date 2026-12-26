@@ -1,4 +1,5 @@
 #include "utils_url.hpp"
+#include "regex_stack.hpp"
 #include "utils_str.hpp"
 #include <algorithm>
 #include <cctype>
@@ -183,11 +184,12 @@ std::string url_encode(const std::vector<std::pair<std::string, std::vector<std:
 
 std::optional<std::string> sanitize_url(const std::string& url, const std::string& scheme) {
     if (url.rfind("//", 0) == 0) return scheme + ":" + url;
-    static const std::regex httpss(R"(^httpss://)");
-    static const std::regex rmtp(R"(^rmtp([es]?)://)");
-    if (std::regex_search(url, httpss)) return std::regex_replace(url, httpss, "https://");
-    std::smatch m;
-    if (std::regex_search(url, m, rmtp)) return std::regex_replace(url, rmtp, "rtmp$1://");
+    // ^httpss:// and ^rmtp([es]?):// as prefix checks: the regex
+    // versions recurse per character on long non-matching input.
+    if (url.rfind("httpss://", 0) == 0) return "https://" + url.substr(9);
+    if (url.rfind("rmtp://", 0) == 0) return "rtmp://" + url.substr(7);
+    if ((url.rfind("rmtpe://", 0) == 0 || url.rfind("rmtps://", 0) == 0))
+        return "rtmp" + url.substr(4, 1) + "://" + url.substr(8);
     return url;
 }
 
@@ -485,9 +487,13 @@ std::vector<std::string> read_batch_urls(const std::vector<std::string>& lines) 
         if (a == std::string::npos) continue;
         url = url.substr(a);
         if (url.empty() || url[0] == '#' || url[0] == ';' || url[0] == ']') continue;
-        std::smatch m;
-        static const std::regex hash_re(R"(\s#)");
-        if (std::regex_search(url, m, hash_re)) url = url.substr(0, (size_t)m.position());
+        // First \s# (comment start), hand scan.
+        for (size_t i = 0; i + 1 < url.size(); ++i) {
+            if (std::isspace(static_cast<unsigned char>(url[i])) && url[i + 1] == '#') {
+                url = url.substr(0, i);
+                break;
+            }
+        }
         size_t b = url.find_last_not_of(" \t\r\n");
         url = b == std::string::npos ? "" : url.substr(0, b + 1);
         if (!url.empty()) out.push_back(url);
@@ -604,7 +610,25 @@ ParseCodecsResult parse_codecs(const std::string& codecs_str) {
             std::stringstream ss(full_codec);
             std::string part;
             while (std::getline(ss, part, '.')) {
-                std::string p2 = std::regex_replace(part, std::regex(R"(0+(?=\d))"), "");
+                // re.sub(r'0+(?=\d)', '', part) hand scan: a zero run
+                // before a digit is dropped, except that an all-zero
+                // tail keeps its last zero (the lookahead then sees
+                // the final '0').
+                std::string p2;
+                for (size_t i = 0; i < part.size();) {
+                    if (part[i] != '0') { p2 += part[i++]; continue; }
+                    size_t j = i;
+                    while (j < part.size() && part[j] == '0') ++j;
+                    if (j < part.size() &&
+                        std::isdigit(static_cast<unsigned char>(part[j]))) {
+                        // drop the whole run
+                    } else if (j - i > 1) {
+                        p2 += '0';
+                    } else {
+                        p2 += '0';
+                    }
+                    i = j;
+                }
                 parts.push_back(p2);
             }
         }
@@ -795,8 +819,10 @@ bool is_html(const std::vector<uint8_t>& first_bytes) {
             else text += '?';
         }
     }
-    static const std::regex re(R"(^\s*<)");
-    return std::regex_search(text, re);
+    // ^\s*< hand scan (long whitespace prefix).
+    size_t i = 0;
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+    return i < text.size() && text[i] == '<';
 }
 
 bool age_restricted(std::optional<int> content_limit, std::optional<int> age_limit) {
@@ -843,9 +869,12 @@ std::string clean_podcast_url(const std::string& url) {
     if (url.size() > 8192) return url;
     static const std::regex prefixes(
         R"((?:(?:chtbl\.com/track|media\.blubrry\.com|play\.podtrac\.com|chrt\.fm/track|mgln\.ai/e)(?:/[^/.]+)?|(?:dts|www)\.podtrac\.com/(?:pts/)?redirect\.[0-9a-z]{3,4}|flex\.acast\.com|pd(?:cn\.co|st\.fm)/e|[0-9]\.gum\.fm|pscrb\.fm/rss/p)/)");
-    std::string out = std::regex_replace(url, prefixes, "");
-    static const std::regex dbl(R"(^\w+://(\w+://))");
-    out = std::regex_replace(out, dbl, "$1");
+    std::string out;
+    run_with_regex_stack(url.size(), [&] {
+        out = std::regex_replace(url, prefixes, "");
+        static const std::regex dbl(R"(^\w+://(\w+://))");
+        out = std::regex_replace(out, dbl, "$1");
+    });
     return out;
 }
 

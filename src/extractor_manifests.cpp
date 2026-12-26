@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cctype>
+#include <cstring>
 #include <set>
 
 #include "extractor_common.hpp"
@@ -604,6 +605,70 @@ struct MsInfo {
     bool has_fragments = false;
 };
 
+// Fragment budget for one manifest. A SegmentTimeline repeat count
+// (or a duration/segment-duration quotient, or an ISM repeat) is a
+// tiny input that expands to that many fragment entries, so an
+// untrusted manifest could otherwise force unbounded allocation
+// (r="100000000" in a ~400-byte MPD). One million fragments is far
+// above real VOD (24h at 1s segments is 86400); past the budget the
+// fragment list is truncated and a warning is reported. The budget
+// is shared across periods/representations/tracks of the manifest,
+// since each of them regenerates its own list.
+constexpr long long kMaxManifestFragments = 1000000;
+
+struct FragmentBudget {
+    long long remaining = kMaxManifestFragments;
+    bool warned = false;
+    // Take one fragment slot; false when the budget is exhausted.
+    bool take(const WarnFn2& warn) {
+        if (remaining > 0) {
+            --remaining;
+            return true;
+        }
+        if (!warned) {
+            warned = true;
+            if (warn)
+                warn("Manifest declares more than " +
+                     std::to_string(kMaxManifestFragments) +
+                     " fragments; truncating the fragment list");
+        }
+        return false;
+    }
+};
+
+// Saturating integer parse for manifest attributes: Python ints are
+// unbounded, so int("99999999999999999999") succeeds upstream and
+// only blows up later as a repeat count. Clamp instead of letting
+// std::stoll throw out of the parser.
+long long parse_ll_saturating(const std::string& s, long long fallback = 0) {
+    try {
+        size_t used = 0;
+        long long v = std::stoll(s, &used);
+        (void)used;
+        return v;
+    } catch (const std::out_of_range&) {
+        return (!s.empty() && s[0] == '-') ? -4000000000000LL : 4000000000000LL;
+    } catch (...) {
+        return fallback;
+    }
+}
+// a + b saturated to +-4e12 (manifest counts/times never legitimately
+// approach this; it only keeps hostile values out of UB territory).
+long long sat_add_ll(long long a, long long b) {
+    constexpr long long kSat = 4000000000000LL;
+    if (b > 0 && a > kSat - b) return kSat;
+    if (b < 0 && a < -kSat - b) return -kSat;
+    long long v = a + b;
+    return v > kSat ? kSat : (v < -kSat ? -kSat : v);
+}
+double parse_double_or(const std::string& s, double fallback = 0) {
+    try {
+        return std::stod(s);
+    } catch (...) {
+        return fallback;
+    }
+}
+
 // $...$ template -> %(...)d form, then apply with integer values.
 // Supports %d with optional zero-pad/width (e.g. %(Number)05d); a '%%'
 // left by the escaping step becomes a literal '%'.
@@ -659,12 +724,17 @@ std::string apply_template(const std::string& tmpl,
             auto it = vals.find(name);
             if (it != vals.end()) v = it->second;
             std::string num = std::to_string(v);
-            // Width / zero-pad from the spec (e.g. "05", "8").
+            // Width / zero-pad from the spec (e.g. "05", "8"). The
+            // width comes from the manifest template, so cap it:
+            // $Number%999999999d$ must not allocate a gigabyte of
+            // padding per fragment. 32 is far above any real width.
             bool zero_pad = !spec.empty() && spec[0] == '0';
-            std::string digits;
-            for (char c : spec)
-                if (std::isdigit(static_cast<unsigned char>(c))) digits += c;
-            long long width = digits.empty() ? 0 : std::stoll(digits);
+            long long width = 0;
+            for (char c : spec) {
+                if (!std::isdigit(static_cast<unsigned char>(c))) continue;
+                width = width * 10 + (c - '0');
+                if (width > 32) width = 32;
+            }
             if (width > 0 && static_cast<long long>(num.size()) < width) {
                 bool neg = !num.empty() && num[0] == '-';
                 std::string body = neg ? num.substr(1) : num;
@@ -695,19 +765,26 @@ MsInfo extract_multisegment_info(const XmlNode& element, const MsInfo& parent,
                     auto d = s->attr("d");
                     if (!d) continue;  // Python raises KeyError; skip instead
                     long long r = 0;
-                    if (auto rv = s->attr("r")) r = std::stoll(*rv);
-                    *ms.total_number += 1 + r;
+                    if (auto rv = s->attr("r")) r = parse_ll_saturating(*rv);
+                    // Saturate: r can be astronomically large. (r=-1,
+                    // "repeat until the next S" in the DASH spec, is
+                    // range(-1) == no repeats upstream, and stays so
+                    // in the generation loops below.)
+                    *ms.total_number = sat_add_ll(*ms.total_number, sat_add_ll(1, r));
                     SegS seg;
-                    seg.t = s->attr("t") ? std::stoll(*s->attr("t")) : 0;
-                    seg.d = std::stoll(*d);
+                    seg.t = s->attr("t") ? parse_ll_saturating(*s->attr("t")) : 0;
+                    seg.d = parse_ll_saturating(*d);
                     seg.r = r;
                     ms.s->push_back(seg);
                 }
             }
         }
-        if (auto v = source.attr("startNumber")) ms.start_number = std::stoll(*v);
-        if (auto v = source.attr("timescale")) ms.timescale = std::stoll(*v);
-        if (auto v = source.attr("duration")) ms.segment_duration = std::stod(*v);
+        if (auto v = source.attr("startNumber"))
+            ms.start_number = parse_ll_saturating(*v, ms.start_number);
+        if (auto v = source.attr("timescale"))
+            ms.timescale = parse_ll_saturating(*v, ms.timescale);
+        if (auto v = source.attr("duration"))
+            ms.segment_duration = parse_double_or(*v);
     };
     auto extract_init = [&](const XmlNode& source) {
         const XmlNode* init = source.find_child(add_ns("Initialization"));
@@ -760,6 +837,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
     if (auto d = mpd_doc.attr("mediaPresentationDuration")) mpd_duration = parse_duration(*d);
     std::string mpd_base_url = mpd_base_url_in;  // Python mutates this local
     std::map<std::string, long long> stream_numbers;
+    FragmentBudget budget;
 
     auto periods = mpd_doc.find_children(add_ns("Period"));
     for (size_t period_idx = 0; period_idx < periods.size(); ++period_idx) {
@@ -929,17 +1007,31 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                     if (media_template.find("%(Number") != std::string::npos && !rep_ms.s) {
                         std::optional<double> segment_duration;
                         if (!rep_ms.total_number && rep_ms.segment_duration) {
-                            double sd = *rep_ms.segment_duration / rep_ms.timescale;
-                            segment_duration = sd;
-                            double total = 0;
-                            if (period_duration && sd != 0) total = *period_duration / sd;
-                            rep_ms.total_number = static_cast<long long>(std::ceil(total));
+                            // timescale/duration of 0: float_or_none
+                            // upstream returns None, total becomes 0.
+                            if (rep_ms.timescale != 0) {
+                                double sd = *rep_ms.segment_duration / rep_ms.timescale;
+                                segment_duration = sd;
+                                double total = 0;
+                                if (period_duration && sd != 0)
+                                    total = *period_duration / sd;
+                                // Clamp before the cast: a tiny segment
+                                // duration over a huge period duration
+                                // overflows long long (UB) otherwise.
+                                if (!(total > 0)) total = 0;
+                                if (total > 4e12) total = 4e12;
+                                rep_ms.total_number =
+                                    static_cast<long long>(std::ceil(total));
+                            } else {
+                                rep_ms.total_number = 0;
+                            }
                         }
                         rep_ms.fragments.clear();
                         rep_ms.has_fragments = true;
                         long long total = rep_ms.total_number.value_or(0);
-                        for (long long n = rep_ms.start_number;
-                             n < total + rep_ms.start_number; ++n) {
+                        for (long long i = 0; i < total; ++i) {
+                            if (!budget.take(deps.warn)) break;
+                            long long n = sat_add_ll(rep_ms.start_number, i);
                             std::string u = apply_template(
                                 media_template,
                                 {{"Number", n}, {"Bandwidth", bandwidth.value_or(0)}});
@@ -956,6 +1048,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         std::optional<long long> segment_d;
                         long long segment_number = rep_ms.start_number;
                         auto add_segment = [&]() {
+                            if (!budget.take(deps.warn)) return false;
                             std::string u = apply_template(
                                 media_template,
                                 {{"Time", segment_time},
@@ -963,25 +1056,32 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                                  {"Number", segment_number}});
                             Value frag = Value::object({
                                 {media_key, Value(u)},
-                                {"duration", segment_d
+                                {"duration", segment_d && rep_ms.timescale != 0
                                                  ? Value(static_cast<double>(*segment_d) /
                                                          rep_ms.timescale)
                                                  : Value()},
                             });
                             rep_ms.fragments.push_back(frag);
+                            return true;
                         };
                         if (rep_ms.s) {
+                            bool exhausted = false;
                             for (const SegS& s : *rep_ms.s) {
+                                if (exhausted) break;
                                 segment_time = s.t != 0 ? s.t : segment_time;
                                 segment_d = s.d;
-                                add_segment();
-                                ++segment_number;
-                                for (long long i = 0; i < s.r; ++i) {
-                                    segment_time += segment_d.value_or(0);
-                                    add_segment();
-                                    ++segment_number;
+                                // r=-1 (or any negative) adds no repeats,
+                                // matching upstream range(r).
+                                long long count = s.r > 0 ? s.r + 1 : 1;
+                                for (long long i = 0; i < count; ++i) {
+                                    if (i > 0)
+                                        segment_time = sat_add_ll(
+                                            segment_time, segment_d.value_or(0));
+                                    if (!add_segment()) { exhausted = true; break; }
+                                    segment_number = sat_add_ll(segment_number, 1);
                                 }
-                                segment_time += segment_d.value_or(0);
+                                segment_time =
+                                    sat_add_ll(segment_time, segment_d.value_or(0));
                             }
                         }
                     }
@@ -990,10 +1090,14 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                     rep_ms.has_fragments = true;
                     size_t segment_index = 0;
                     for (const SegS& s : *rep_ms.s) {
-                        std::optional<double> duration =
-                            static_cast<double>(s.d) / rep_ms.timescale;
-                        for (long long i = 0; i < s.r + 1; ++i) {
+                        std::optional<double> duration;
+                        if (rep_ms.timescale != 0)
+                            duration = static_cast<double>(s.d) / rep_ms.timescale;
+                        // Upstream range(r + 1): r=-1 yields nothing here.
+                        long long count = s.r >= 0 ? s.r + 1 : 0;
+                        for (long long i = 0; i < count; ++i) {
                             if (segment_index >= rep_ms.segment_urls.size()) break;
+                            if (!budget.take(deps.warn)) break;
                             std::string uri = rep_ms.segment_urls[segment_index++];
                             rep_ms.fragments.push_back(Value::object({
                                 {location_key(uri), Value(uri)},
@@ -1005,9 +1109,10 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                     rep_ms.fragments.clear();
                     rep_ms.has_fragments = true;
                     std::optional<double> segment_duration;
-                    if (rep_ms.segment_duration)
+                    if (rep_ms.segment_duration && rep_ms.timescale != 0)
                         segment_duration = *rep_ms.segment_duration / rep_ms.timescale;
                     for (const std::string& u : rep_ms.segment_urls) {
+                        if (!budget.take(deps.warn)) break;
                         Value frag = Value::object({{location_key(u), Value(u)}});
                         if (segment_duration) frag.set("duration", Value(*segment_duration));
                         rep_ms.fragments.push_back(frag);
@@ -1185,7 +1290,11 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
     auto duration_v = ion_str(ism_doc.attr("Duration"));
     if (!duration_v) return {formats, subtitles};  // Python raises KeyError
     long long duration = *duration_v;
-    long long timescale = ion_str(ism_doc.attr("TimeScale")).value_or(10000000);
+    // Upstream `int_or_none(...) or 10000000`: 0 also falls back, and
+    // must not reach the division below.
+    long long timescale = ion_str(ism_doc.attr("TimeScale")).value_or(0);
+    if (timescale == 0) timescale = 10000000;
+    FragmentBudget budget;
 
     for (const XmlNode* stream : ism_doc.find_children("StreamIndex")) {
         std::string stream_type = stream->attr("Type").value_or("");
@@ -1193,9 +1302,16 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
             continue;
         auto url_pattern = stream->attr("Url");
         if (!url_pattern) continue;  // Python raises KeyError
-        long long stream_timescale =
-            ion_str(stream->attr("TimeScale")).value_or(timescale);
-        long long stream_duration = duration * stream_timescale / timescale;
+        long long stream_timescale = ion_str(stream->attr("TimeScale")).value_or(0);
+        if (stream_timescale == 0) stream_timescale = timescale;
+        // duration * stream_timescale can overflow long long on
+        // hostile values; compute in double and clamp (the result
+        // only feeds durations/download params).
+        double stream_duration_d =
+            static_cast<double>(duration) * stream_timescale / timescale;
+        if (!(stream_duration_d > -4e12)) stream_duration_d = -4e12;
+        if (stream_duration_d > 4e12) stream_duration_d = 4e12;
+        long long stream_duration = static_cast<long long>(stream_duration_d);
         std::optional<std::string> stream_name = stream->attr("Name");
         std::string stream_language = stream->attr("Language").value_or("und");
         if (stream_language.size() != 3) {
@@ -1257,14 +1373,24 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
                     frag_duration = (next_time - frag_time) / repeat;
                 }
                 for (long long i = 0; i < repeat; ++i) {
-                    std::string u = re_sub(R"(\{start[ _]time\})", std::to_string(frag_time),
-                                           track_url_pattern);
+                    if (!budget.take(warn)) break;
+                    // \{start[ _]time\} by hand: re_sub recompiled a
+                    // regex per fragment.
+                    std::string u = track_url_pattern;
+                    std::string time_str = std::to_string(frag_time);
+                    for (const char* token : {"{start time}", "{start_time}"}) {
+                        size_t p = 0;
+                        while ((p = u.find(token, p)) != std::string::npos) {
+                            u.replace(p, std::strlen(token), time_str);
+                            p += time_str.size();
+                        }
+                    }
                     fragments.push_back(Value::object({
                         {"url", Value(u)},
                         {"duration", Value(static_cast<double>(*frag_duration) /
                                           stream_timescale)},
                     }));
-                    frag_time += *frag_duration;
+                    frag_time = sat_add_ll(frag_time, *frag_duration);
                 }
             }
 

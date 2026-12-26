@@ -764,6 +764,8 @@ struct XmlParser {
             return XmlNode{};
         }
         std::string qname = parse_name();
+        if (qname.empty())
+            throw std::invalid_argument("Invalid dfxp/TTML subtitle");
         std::vector<std::pair<std::string, std::string>> raw_attrib;
         bool self_close = false;
         while (true) {
@@ -840,6 +842,8 @@ struct XmlParser {
     }
     XmlNode parse_document() {
         skip_misc();
+        if (pos >= s.size() || s[pos] != '<')
+            throw std::invalid_argument("Invalid dfxp/TTML subtitle");
         XmlNode root = parse_element();
         return root;
     }

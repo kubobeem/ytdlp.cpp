@@ -93,6 +93,270 @@ size_t find_ci(const std::string& haystack, const std::string& needle, size_t fr
     return std::string::npos;
 }
 
+// ---- Hand scans for the og:/title patterns ----
+//
+// These used to run through std::regex, whose matcher recurses once
+// per character a quantifier consumes: a page with a 30k-character
+// <title> or og:content value overflowed the stack and segfaulted
+// (the same failure rta_search already hand-scans around). The scans
+// below replicate the regexes exactly, including leftmost-match and
+// pattern-order semantics, in linear time:
+//
+//   og pattern 1: <meta[^>]+?PROPERTY[^>]+?CONTENT
+//   og pattern 2: <meta[^>]+?CONTENT[^>]+?PROPERTY
+//   PROPERTY = (?:name|property)=(?:'og(?:&#x3A;|[:-])PROP'
+//                                  |"og(?:&#x3A;|[:-])PROP"
+//                                  |\s*og(?:&#x3A;|[:-])PROP\b)
+//   CONTENT  = content=(?:"([^"]+?)"|'([^']+?)'|\s*([^\s"'=<>\`]+))
+//   title: (?s)<title\b[^>]*>([^<]+)</title>
+//
+// Key facts that make the scans simple: the [^>]+? runs cannot cross
+// a '>', so for a given "<meta" the first PROPERTY match after it is
+// the only one that can succeed in pattern 1 (any later one has a
+// strictly smaller window for CONTENT), and a CONTENT match either
+// works for pattern 2 (a PROPERTY follows it before the next '>')
+// or not, independent of which "<meta" precedes it.
+
+bool is_space_byte(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+bool is_word_byte(char c) {
+    unsigned char u = static_cast<unsigned char>(c);
+    return std::isalnum(u) || c == '_';
+}
+// Literal match at pos, optionally case-insensitive (SearchOpts.icase
+// used to prefix the regex with (?i)).
+bool lit_at(const std::string& s, size_t pos, const std::string& lit, bool icase) {
+    if (pos + lit.size() > s.size()) return false;
+    for (size_t k = 0; k < lit.size(); ++k) {
+        char a = s[pos + k], b = lit[k];
+        if (icase) {
+            a = static_cast<char>(std::tolower(static_cast<unsigned char>(a)));
+            b = static_cast<char>(std::tolower(static_cast<unsigned char>(b)));
+        }
+        if (a != b) return false;
+    }
+    return true;
+}
+size_t find_lit(const std::string& s, const std::string& lit, size_t from, bool icase) {
+    if (!icase) return s.find(lit, from);
+    return find_ci(s, lit, from);
+}
+
+struct OgMatch {
+    size_t start;  // start of the PROPERTY / CONTENT match
+    size_t end;    // one past its end
+    size_t value_begin;  // CONTENT capture (unused for PROPERTY)
+    size_t value_end;
+    bool quoted = false;  // CONTENT value was quoted
+};
+
+// PROPERTY match starting exactly at pos (pos at "name=" or
+// "property="); fills end and returns true on a match.
+bool og_property_at(const std::string& html, size_t pos, const std::string& prop,
+                    bool icase, size_t& end) {
+    size_t p = pos;
+    if (lit_at(html, p, "name=", icase)) p += 5;
+    else if (lit_at(html, p, "property=", icase)) p += 9;
+    else return false;
+    // 'og...PROP' / "og...PROP"
+    if (p < html.size() && (html[p] == '\'' || html[p] == '"')) {
+        char quote = html[p];
+        size_t q = p + 1;
+        if (!lit_at(html, q, "og", icase)) return false;
+        q += 2;
+        if (lit_at(html, q, "&#x3A;", icase)) q += 6;
+        else if (q < html.size() && (html[q] == ':' || html[q] == '-')) ++q;
+        else return false;
+        if (!lit_at(html, q, prop, icase)) return false;
+        q += prop.size();
+        if (q >= html.size() || html[q] != quote) return false;
+        end = q + 1;
+        return true;
+    }
+    // \s*og...PROP\b
+    size_t q = p;
+    while (q < html.size() && is_space_byte(html[q])) ++q;
+    if (!lit_at(html, q, "og", icase)) return false;
+    q += 2;
+    if (lit_at(html, q, "&#x3A;", icase)) q += 6;
+    else if (q < html.size() && (html[q] == ':' || html[q] == '-')) ++q;
+    else return false;
+    if (!lit_at(html, q, prop, icase)) return false;
+    q += prop.size();
+    // \b: prop ends in a word character in every real use; check the
+    // general boundary anyway.
+    bool before = q > 0 && is_word_byte(html[q - 1]);
+    bool after = q < html.size() && is_word_byte(html[q]);
+    if (before == after) return false;
+    end = q;
+    return true;
+}
+
+// CONTENT match starting exactly at pos (pos at "content=").
+bool og_content_at(const std::string& html, size_t pos, bool icase, OgMatch& out) {
+    if (!lit_at(html, pos, "content=", icase)) return false;
+    size_t p = pos + 8;
+    out.start = pos;
+    if (p < html.size() && (html[p] == '"' || html[p] == '\'')) {
+        char quote = html[p];
+        size_t close = html.find(quote, p + 1);
+        // ([^"]+?) needs at least one character before the quote.
+        if (close == std::string::npos || close == p + 1) return false;
+        out.value_begin = p + 1;
+        out.value_end = close;
+        out.end = close + 1;
+        out.quoted = true;
+        return true;
+    }
+    size_t q = p;
+    while (q < html.size() && is_space_byte(html[q])) ++q;
+    size_t v = q;
+    while (v < html.size() && !is_space_byte(html[v]) && html[v] != '"' &&
+           html[v] != '\'' && html[v] != '=' && html[v] != '<' && html[v] != '>' &&
+           html[v] != '`')
+        ++v;
+    if (v == q) return false;
+    out.value_begin = q;
+    out.value_end = v;
+    out.end = v;
+    return true;
+}
+
+// All PROPERTY matches (for prop) and CONTENT matches in the page, in
+// document order. Overlapping occurrences are all listed, like regex
+// backtracking would try them.
+std::vector<OgMatch> og_property_matches(const std::string& html, const std::string& prop,
+                                         bool icase) {
+    std::vector<OgMatch> out;
+    for (const char* lit : {"name=", "property="}) {
+        for (size_t pos = find_lit(html, lit, 0, icase); pos != std::string::npos;
+             pos = find_lit(html, lit, pos + 1, icase)) {
+            size_t end;
+            if (og_property_at(html, pos, prop, icase, end))
+                out.push_back({pos, end, 0, 0});
+        }
+    }
+    std::sort(out.begin(), out.end(),
+              [](const OgMatch& a, const OgMatch& b) { return a.start < b.start; });
+    return out;
+}
+std::vector<OgMatch> og_content_matches(const std::string& html, bool icase) {
+    std::vector<OgMatch> out;
+    for (size_t pos = find_lit(html, "content=", 0, icase); pos != std::string::npos;
+         pos = find_lit(html, "content=", pos + 1, icase)) {
+        OgMatch m;
+        if (og_content_at(html, pos, icase, m)) out.push_back(m);
+    }
+    return out;
+}
+
+// First match with start >= from, or nullptr.
+const OgMatch* og_first_from(const std::vector<OgMatch>& matches, size_t from) {
+    auto it = std::lower_bound(matches.begin(), matches.end(), from,
+                               [](const OgMatch& m, size_t v) { return m.start < v; });
+    return it == matches.end() ? nullptr : &*it;
+}
+
+// One og pattern (property_first selects pattern 1 vs 2) over the
+// page; returns the CONTENT capture of the leftmost match.
+std::optional<std::string> og_scan_one(const std::string& html, const std::string& prop,
+                                       bool icase, bool property_first) {
+    std::vector<OgMatch> props = og_property_matches(html, prop, icase);
+    if (props.empty()) return std::nullopt;
+    std::vector<OgMatch> contents = og_content_matches(html, icase);
+    if (contents.empty()) return std::nullopt;
+    auto capture = [&](const OgMatch& c) {
+        return html.substr(c.value_begin, c.value_end - c.value_begin);
+    };
+    if (!property_first) {
+        // Keep only CONTENT matches that a PROPERTY can follow.
+        std::vector<OgMatch> usable;
+        for (OgMatch c : contents) {
+            if (c.quoted) {
+                // Capture end is fixed by the closing quote: first
+                // PROPERTY at >= end+1 with no '>' in between.
+                const OgMatch* p = og_first_from(props, c.end + 1);
+                if (!p) continue;
+                size_t gt = html.find('>', c.end);
+                if (gt != std::string::npos && gt < p->start) continue;
+                usable.push_back(c);
+                continue;
+            }
+            // Unquoted capture is greedy but backtracks: if no
+            // PROPERTY follows the full value, the capture can
+            // shrink so that a PROPERTY overlapping its tail (e.g.
+            // content=valuename="og:title") still matches, with
+            // the shrunken tail as the [^>]+? filler. Greedy first:
+            // full value when a PROPERTY follows it before any '>'.
+            const OgMatch* p = og_first_from(props, c.value_end + 1);
+            size_t gt = html.find('>', c.value_end);
+            if (p && (gt == std::string::npos || gt >= p->start)) {
+                usable.push_back(c);
+                continue;
+            }
+            // Largest PROPERTY start inside the value (leaving at
+            // least one capture char and one filler char).
+            auto it = std::upper_bound(
+                props.begin(), props.end(), c.value_end,
+                [](size_t v, const OgMatch& m) { return v < m.start; });
+            const OgMatch* overlap =
+                it != props.begin() && (it - 1)->start >= c.value_begin + 2
+                    ? &*(it - 1)
+                    : nullptr;
+            if (overlap) {
+                c.value_end = overlap->start - 1;
+                usable.push_back(c);
+            }
+        }
+        contents = std::move(usable);
+        if (contents.empty()) return std::nullopt;
+    }
+    for (size_t meta = find_lit(html, "<meta", 0, icase); meta != std::string::npos;
+         meta = find_lit(html, "<meta", meta + 1, icase)) {
+        // [^>]+? after "<meta": the next piece starts at >= meta+6
+        // and at or before the first '>' after "<meta".
+        size_t gt = html.find('>', meta + 5);
+        size_t limit = gt == std::string::npos ? html.size() : gt;
+        if (property_first) {
+            const OgMatch* p = og_first_from(props, meta + 6);
+            if (!p || p->start > limit) continue;
+            const OgMatch* c = og_first_from(contents, p->end + 1);
+            if (c && c->start <= limit) return capture(*c);
+        } else {
+            const OgMatch* c = og_first_from(contents, meta + 6);
+            if (c && c->start <= limit) return capture(*c);
+        }
+    }
+    return std::nullopt;
+}
+
+// og_regexes(prop) tried in order, like _search_regex over the list.
+std::optional<std::string> og_scan(const std::string& html, const std::string& prop,
+                                   bool icase) {
+    if (auto v = og_scan_one(html, prop, icase, true)) return v;
+    return og_scan_one(html, prop, icase, false);
+}
+
+// (?s)<title\b[^>]*>([^<]+)</title>, leftmost match capture.
+std::optional<std::string> title_scan(const std::string& html, bool icase) {
+    for (size_t pos = find_lit(html, "<title", 0, icase); pos != std::string::npos;
+         pos = find_lit(html, "<title", pos + 1, icase)) {
+        size_t p = pos + 6;
+        // \b after "title"
+        bool after = p < html.size() && is_word_byte(html[p]);
+        if (after) continue;  // 'e' is a word char, so no boundary
+        size_t gt = html.find('>', p);
+        if (gt == std::string::npos) return std::nullopt;
+        size_t v = gt + 1;
+        size_t lt = html.find('<', v);
+        if (lt == std::string::npos || lt == v) continue;  // ([^<]+)
+        if (!lit_at(html, lt, "</title>", icase)) continue;
+        return html.substr(v, lt - v);
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 // ---- Result builders ----
@@ -284,17 +548,22 @@ std::optional<std::string> og_search_property(const std::vector<std::string>& pr
                                               const std::string& html,
                                               const std::optional<std::string>& name,
                                               const SearchOpts& opts) {
-    std::vector<std::string> patterns;
+    // Hand scan (see og_scan above) instead of the og_regexes()
+    // patterns: same matches, no std::regex stack overflow on long
+    // content values. Pattern order is preserved: for each prop in
+    // order, pattern 1 over the whole page, then pattern 2.
     for (const std::string& p : props) {
-        auto rs = og_regexes(p);
-        patterns.insert(patterns.end(), rs.begin(), rs.end());
+        if (auto v = og_scan(html, p, opts.icase)) return unescape_html(*v);
     }
     std::string display = name ? *name : "OpenGraph " + (props.empty() ? std::string() : props[0]);
-    SearchOpts o = opts;
-    o.dotall = true;
-    auto res = search_regex(patterns, html, display, o);
-    if (!res || !res->is_string()) return std::nullopt;
-    return unescape_html(res->as_string());
+    if (opts.default_value) {
+        if (opts.default_value->is_string())
+            return unescape_html(opts.default_value->as_string());
+        return std::nullopt;
+    }
+    if (opts.fatal) throw RegexNotFoundError("Unable to extract " + display);
+    if (opts.warn) opts.warn("unable to extract " + display);
+    return std::nullopt;
 }
 
 std::optional<std::string> og_search_thumbnail(const std::string& html, const SearchOpts& opts) {
@@ -317,18 +586,20 @@ std::optional<std::string> og_search_title(const std::string& html, const Search
 
 std::optional<std::string> og_search_video_url(const std::string& html, const std::string& name,
                                                bool secure, const SearchOpts& opts) {
-    std::vector<std::string> patterns;
-    if (secure) {
-        auto rs = og_regexes("video:secure_url");
-        patterns.insert(patterns.end(), rs.begin(), rs.end());
+    std::vector<std::string> props;
+    if (secure) props.push_back("video:secure_url");
+    props.push_back("video");
+    props.push_back("video:url");
+    for (const std::string& p : props) {
+        if (auto v = og_scan(html, p, opts.icase)) return clean_html(*v);
     }
-    for (const char* p : {"video", "video:url"}) {
-        auto rs = og_regexes(p);
-        patterns.insert(patterns.end(), rs.begin(), rs.end());
+    if (opts.default_value) {
+        if (opts.default_value->is_string()) return clean_html(opts.default_value->as_string());
+        return std::nullopt;
     }
-    auto res = html_search_regex(patterns, html, name, opts);
-    if (!res || !res->is_string()) return std::nullopt;
-    return res->as_string();
+    if (opts.fatal) throw RegexNotFoundError("Unable to extract " + name);
+    if (opts.warn) opts.warn("unable to extract " + name);
+    return std::nullopt;
 }
 
 std::optional<std::string> og_search_url(const std::string& html, const SearchOpts& opts) {
@@ -337,11 +608,15 @@ std::optional<std::string> og_search_url(const std::string& html, const SearchOp
 
 std::optional<std::string> html_extract_title(const std::string& html, const std::string& name,
                                               const SearchOpts& opts) {
-    SearchOpts o = opts;
-    o.fatal = false;
-    auto res = html_search_regex({R"((?s)<title\b[^>]*>([^<]+)</title>)"}, html, name, o);
-    if (!res || !res->is_string()) return std::nullopt;
-    return res->as_string();
+    // Hand scan (see title_scan above): a long <title> used to
+    // overflow the std::regex stack.
+    if (auto v = title_scan(html, opts.icase)) return clean_html(*v);
+    if (opts.default_value) {
+        if (opts.default_value->is_string()) return clean_html(opts.default_value->as_string());
+        return std::nullopt;
+    }
+    if (opts.warn) opts.warn("unable to extract " + name);
+    return std::nullopt;
 }
 
 std::optional<std::string> html_search_meta(const std::vector<std::string>& names,

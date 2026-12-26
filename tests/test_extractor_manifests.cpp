@@ -584,5 +584,95 @@ int main() {
                          "https://cdn.example.com/master.m3u8");
         }
     }
+    // ---- Hostile manifests: fragment amplification caps ----
+    {
+        auto mpd_with_timeline = [](const std::string& s_attrs,
+                                    const std::string& media) {
+            return must_parse(
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\">"
+                "<Period><AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate timescale=\"1\" media=\"" + media +
+                "\" initialization=\"init.m4s\"><SegmentTimeline><S " + s_attrs +
+                "/></SegmentTimeline></SegmentTemplate>"
+                "<Representation id=\"v1\" bandwidth=\"1000\"/>"
+                "</AdaptationSet></Period></MPD>");
+        };
+        // r=100000000 in a ~400-byte MPD used to expand without bound.
+        {
+            ManifestDeps deps;
+            int warnings = 0;
+            deps.warn = [&](const std::string&) { ++warnings; };
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                mpd_with_timeline("t=\"0\" d=\"6\" r=\"100000000\"", "seg-$Time$.m4s"),
+                std::nullopt, "", "https://example.com/m.mpd", deps);
+            CHECK_EQ(fmts.size(), 1u);
+            const Value* frags = fmts[0].find("fragments");
+            // 1M generated fragments + the initialization fragment.
+            CHECK(frags && frags->as_array().size() == 1000001u);
+            CHECK_EQ(warnings, 1);
+        }
+        // r=-1: upstream range(-1) == no repeats, exactly one segment.
+        {
+            ManifestDeps deps;
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                mpd_with_timeline("t=\"0\" d=\"6\" r=\"-1\"", "seg-$Time$.m4s"),
+                std::nullopt, "", "https://example.com/m.mpd", deps);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 2u);  // init + 1
+        }
+        // Absurd template width must not pad gigabytes per fragment.
+        {
+            ManifestDeps deps;
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                mpd_with_timeline("t=\"0\" d=\"6\" r=\"0\"",
+                                  "seg-$Number%999999999d$.m4s"),
+                std::nullopt, "", "https://example.com/m.mpd", deps);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 2u);
+            if (frags && frags->as_array().size() == 2u) {
+                std::string path = frags->as_array()[1].get_string("path");
+                CHECK(path.size() <= 64u);
+                CHECK(path.find("1.m4s") != std::string::npos);
+            }
+        }
+        // $Number$ total from a huge period / tiny segment duration.
+        {
+            ManifestDeps deps;
+            int warnings = 0;
+            deps.warn = [&](const std::string&) { ++warnings; };
+            XmlNode doc = must_parse(
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+                "mediaPresentationDuration=\"PT100000000S\" type=\"static\">"
+                "<Period duration=\"PT100000000S\">"
+                "<AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate timescale=\"1000000\" duration=\"1\" "
+                "media=\"seg-$Number$.m4s\" initialization=\"init.m4s\"/>"
+                "<Representation id=\"v1\" bandwidth=\"1000\"/>"
+                "</AdaptationSet></Period></MPD>");
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/m.mpd", deps);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 1000001u);
+            CHECK_EQ(warnings, 1);
+        }
+        // ISM repeat amplification + zero timescale (was SIGFPE).
+        {
+            int warnings = 0;
+            XmlNode doc = must_parse(
+                "<SmoothStreamingMedia Duration=\"600000000\" TimeScale=\"0\">"
+                "<StreamIndex Type=\"video\" Url=\"QualityLevels({bitrate})/"
+                "Fragments(video={start time})\" TimeScale=\"0\">"
+                "<QualityLevel Bitrate=\"1500000\" FourCC=\"H264\"/>"
+                "<c t=\"0\" d=\"20000000\" r=\"100000000\"/>"
+                "</StreamIndex></SmoothStreamingMedia>");
+            auto [fmts, subs] = parse_ism_formats_and_subtitles(
+                doc, "https://example.com/m.ism/Manifest", "mss",
+                [&](const std::string&) { ++warnings; });
+            CHECK_EQ(fmts.size(), 1u);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 1000000u);
+            CHECK_EQ(warnings, 1);
+        }
+    }
     return test_finish("test_extractor_manifests");
 }

@@ -366,5 +366,29 @@ int main() {
         inner = JSValue::undefined();
         CHECK(v.is_array() && v.length() == 2);
     }
+    // deeply nested anonymous functions: extraction recursed without
+    // a depth cap and segfaulted around depth 3000 (~54KB of code)
+    {
+        auto nested = [](int depth) {
+            std::string code = "function f(){return ";
+            for (int i = 0; i < depth; ++i) code += "function(){return ";
+            code += "42";
+            for (int i = 0; i < depth; ++i) code += "}()";
+            code += "}";
+            return code;
+        };
+        CHECK_EQ(call(nested(40)).num_, 42);
+        CHECK_THROWS(call(nested(3000)));
+    }
+    // function extraction over large trailing code (the old greedy
+    // [\s\S]+ regex recursed over the whole remainder)
+    {
+        std::string code = "function f(){return 42;}" + std::string(200000, 'a');
+        CHECK_EQ(call(code).num_, 42);
+        std::string code2 = "var f=function(a){return a+1;};" +
+                            std::string(200000, 'x');
+        JSInterpreter jsi(code2);
+        CHECK_EQ(jsi.call_function("f", {num(41)}).num_, 42);
+    }
     return test_finish("jsinterp");
 }

@@ -12,17 +12,21 @@
 // parser, plus a handful of large/deep boundary inputs).
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "test_common.hpp"
 #include "cookies.hpp"
 #include "devalue.hpp"
+#include "downloader_f4m.hpp"
 #include "downloader_hls.hpp"
+#include "extractor_common.hpp"
 #include "extractor_manifests.hpp"
 #include "extractor_net.hpp"
 #include "infodict.hpp"
 #include "jsinterp.hpp"
+#include "pp_metadataparser.hpp"
 #include "utils_html.hpp"
 #include "utils_misc.hpp"
 #include "utils_parse.hpp"
@@ -288,7 +292,7 @@ void test_url_and_filename() {
         swallow([&] { (void)sanitize_path(s, true, true); });
         swallow([&] { (void)sanitize_path(s, true, false); });
         swallow([&] { (void)replace_extension(s, s); });
-        swallow([&] { (void)prepend_extension(s, s); });
+        swallow([&] { (void)prepend_extension(s, s, std::nullopt); });
     });
     // Boundary: very long names/URLs, dot-only and device names.
     std::string huge(100000, 'a');
@@ -394,6 +398,110 @@ void test_numeric_parsers() {
     CHECK(true);
 }
 
+// Targeted hostile inputs from the security audit: each of these
+// segfaulted, hung or allocated without bound before its fix.
+void test_hostile_inputs() {
+    // std::regex stack overflow via long title / og:content / meta.
+    {
+        std::string long_value(100000, 'a');
+        auto og = og_search_title("<meta property=\"og:title\" content=\"" +
+                                  long_value + "\">");
+        CHECK(og && og->size() == 100000);
+        auto title = html_extract_title("<title>" + std::string(30000, 'b') +
+                                        "</title>");
+        CHECK(title && title->size() == 30000);
+        SearchOpts nf;
+        nf.fatal = false;
+        auto meta = html_search_meta(
+            {"description"},
+            "<meta name=\"description\" content=\"" + std::string(50000, 'c') +
+                "\">",
+            std::nullopt, nf);
+        CHECK(meta && meta->size() == 50000);
+    }
+    // PyRegex over long text (metadataparser / search_regex /
+    // suitable paths): greedy and alternation patterns.
+    {
+        std::string text = std::string(200000, 'a') + "b";
+        PyRegex greedy(R"((a+)b)");
+        RegexMatch m;
+        CHECK(greedy.search_match(text, m));
+        CHECK(m[1].length() == 200000);
+        PyRegex alt(R"((a|aa)+b)");
+        CHECK(alt.search_match(text, m));
+        std::string mid = std::string(30000, 'a') + "b";
+        CHECK(greedy.search_match(mid, m));
+        CHECK(m[1].length() == 30000);
+        auto [subbed, n] = greedy.subn("x", text);
+        CHECK(n == 1 && subbed == "x");
+        // Backreference patterns fall back to std::regex; matching
+        // them over long text runs on a stack sized to the input.
+        PyRegex backref(R"((a+)b\1)");
+        CHECK(!backref.linear());
+        std::string halves = std::string(30000, 'a') + "b" +
+                             std::string(30000, 'a');
+        CHECK(backref.search_match(halves, m));
+        CHECK(m[1].length() == 30000);
+    }
+    // devalue: cycle, deep chain and exponential DAG must be
+    // rejected, not crash dump/destruction.
+    {
+        auto [v1, e1] = devalue_parse_iter(parse_json(R"([[1],{"a":0}])"));
+        CHECK(!e1.empty());
+        std::string chain = "[";
+        for (int i = 0; i < 5000; ++i) {
+            if (i) chain += ",";
+            chain += "[" + std::to_string(i + 1) + "]";
+        }
+        chain += ",\"x\"]";
+        auto [v2, e2] = devalue_parse_iter(parse_json(chain));
+        CHECK(!e2.empty());
+        std::string dag = "[";
+        for (int i = 0; i < 40; ++i) {
+            if (i) dag += ",";
+            dag += "[" + std::to_string(i + 1) + "," + std::to_string(i + 1) + "]";
+        }
+        dag += ",\"x\"]";
+        auto [v3, e3] = devalue_parse_iter(parse_json(dag));
+        CHECK(!e3.empty());
+        // A normal payload still resolves.
+        auto [v4, e4] = devalue_parse_iter(parse_json(R"([{"a":1},"hello"])"));
+        CHECK(e4.empty());
+        CHECK(v4.find("a") && v4.find("a")->as_string() == "hello");
+    }
+    // dfxp/TTML deep nesting is depth-capped instead of
+    // overflowing the stack (best-effort output, no crash/hang).
+    {
+        std::string deep = repeat("<a>", 100000) + repeat("</a>", 100000);
+        swallow([&] { (void)dfxp2srt(deep); });
+        CHECK(true);
+    }
+    // js_to_json nested new Map recursion is capped.
+    {
+        std::string code;
+        for (int i = 0; i < 5000; ++i) code += "new Map([[\"k\",";
+        code += "1";
+        for (int i = 0; i < 5000; ++i) code += "]])";
+        swallow([&] { (void)js_to_json(code); });
+        CHECK(true);
+    }
+    // F4M bootstrap segment-run amplification is rejected before
+    // allocating per claimed fragment.
+    {
+        FlvReader::BootInfo boot;
+        FlvReader::AsrtInfo asrt;
+        asrt.segment_run.emplace_back(1, 4000000000u);
+        boot.segments.push_back(asrt);
+        FlvReader::AfrtInfo afrt;
+        FlvReader::AfrtFragment frag;
+        frag.first = 1;
+        afrt.fragments.push_back(frag);
+        boot.fragments.push_back(afrt);
+        CHECK_THROWS(build_fragments_list(boot));
+    }
+    CHECK(true);
+}
+
 }  // namespace
 
 int main() {
@@ -409,5 +517,7 @@ int main() {
     test_xml_html_vtt_cookies();
     std::printf("[fuzz] test_numeric_parsers\n"); std::fflush(stdout);
     test_numeric_parsers();
+    std::printf("[fuzz] test_hostile_inputs\n"); std::fflush(stdout);
+    test_hostile_inputs();
     return test_finish("fuzz_parsers");
 }

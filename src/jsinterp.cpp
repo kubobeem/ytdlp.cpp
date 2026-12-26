@@ -1,5 +1,6 @@
 #include "jsinterp.hpp"
 #include "infodict.hpp"
+#include "regex_stack.hpp"
 #include "utils_date.hpp"
 #include "utils_str.hpp"
 #include <algorithm>
@@ -424,9 +425,18 @@ JSInterpreter::Exception::Exception(const std::string& msg, const std::string& e
 
 // --- _separate: faithful port of the Python generator ---
 std::vector<std::string> JSInterpreter::separate(const std::string& expr, const std::string& delim, int max_split) {
+    std::vector<std::string> out;
+    for (std::string_view part : separate_view(expr, delim, max_split))
+        out.emplace_back(part);
+    return out;
+}
+
+std::vector<std::string_view> JSInterpreter::separate_view(std::string_view expr,
+                                                           std::string_view delim,
+                                                           int max_split) {
     static const std::string OP_CHARS = "+-*/%&|^=<>!,;{}:[";
     static const std::string QUOTES = "'\"/";
-    std::vector<std::string> out;
+    std::vector<std::string_view> out;
     if (expr.empty()) return out;
     std::map<char, int> counters;
     for (char c : std::string(")}]")) counters[c] = 0;
@@ -659,14 +669,32 @@ JSValue JSInterpreter::op(const std::string& op, const JSValue& left, const std:
 }
 
 std::pair<std::string, std::string> JSInterpreter::separate_at_paren(const std::string& expr, const std::string& delim) {
-    std::string d = delim.empty() ? std::string(1, [&] {
+    auto [inner, rest] = separate_at_paren_view(expr, delim);
+    return {std::string(inner), std::string(rest)};
+}
+
+namespace {
+std::string_view trim_view(std::string_view s) {
+    size_t a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string_view::npos) return s.substr(s.size());
+    size_t b = s.find_last_not_of(" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+}  // namespace
+
+std::pair<std::string_view, std::string_view> JSInterpreter::separate_at_paren_view(
+    std::string_view expr, std::string_view delim) {
+    std::string d;
+    if (delim.empty()) {
         static const std::map<char, char> m = {{'(', ')'}, {'{', '}'}, {'[', ']'}};
         auto it = m.find(expr.empty() ? '(' : expr[0]);
-        return it == m.end() ? ')' : it->second;
-    }()) : delim;
-    auto separated = separate(expr, d, 1);
-    if (separated.size() < 2) throw Exception("No terminating paren " + d, expr);
-    return {trim_str(separated[0].substr(1)), trim_str(separated[1])};
+        d = std::string(1, it == m.end() ? ')' : it->second);
+        delim = d;
+    }
+    auto separated = separate_view(expr, delim, 1);
+    if (separated.size() < 2)
+        throw Exception("No terminating paren " + std::string(delim), std::string(expr));
+    return {trim_view(separated[0].substr(1)), trim_view(separated[1])};
 }
 
 JSValue JSInterpreter::interpret_expression(const std::string& expr, LocalNameSpace& local_vars, int allow_recursion) {
@@ -677,6 +705,20 @@ JSValue JSInterpreter::interpret_expression(const std::string& expr, LocalNameSp
 
 std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& stmt_in, LocalNameSpace& local_vars,
                                                             int allow_recursion, bool is_var_declaration) {
+    // Statement evaluation runs several std::regexes over the
+    // statement text (assign/final/ctrl patterns with greedy
+    // quantifiers); size the stack to the statement like PyRegex
+    // does. Nested statements are smaller and run inline.
+    std::pair<JSValue, bool> result;
+    run_with_regex_stack(stmt_in.size(), [&] {
+        result = interpret_statement_inner(stmt_in, local_vars, allow_recursion,
+                                           is_var_declaration);
+    });
+    return result;
+}
+
+std::pair<JSValue, bool> JSInterpreter::interpret_statement_inner(const std::string& stmt_in, LocalNameSpace& local_vars,
+                                                                  int allow_recursion, bool is_var_declaration) {
     if (allow_recursion < 0) throw Exception("Recursion limit reached");
     // Outermost evaluation starts a fresh loop/time budget; nested
     // statements and JS function calls share the same budget, so a
@@ -1326,22 +1368,114 @@ std::vector<std::string> split_comma(const std::string& s) {
 
 std::pair<std::vector<std::string>, std::string> JSInterpreter::extract_function_code(const std::string& funcname) {
     if (!valid_js_name(funcname)) throw Exception("Invalid JS function name");
-    std::string pat = R"((?:function\s+)" + regex_escape(funcname) +
-        R"(|[{;,]\s*)" + regex_escape(funcname) + R"(\s*=\s*function|(?:var|const|let)\s+)" +
-        regex_escape(funcname) + R"(\s*=\s*function)\s*\(([^)]*)\)\s*(\{[\s\S]+\}))";
-    std::regex re(pat);
-    std::smatch m;
-    if (!std::regex_search(code_, m, re)) throw Exception("Could not find JS function \"" + funcname + "\"");
-    std::vector<std::string> args;
-    for (auto& a : split_comma(m[1].str())) args.push_back(trim_str(a));
-    auto [code, rest] = separate_at_paren(m[2].str());
-    (void)rest;
-    return {args, code};
+    // Hand scan for the old regex
+    //   (?:function\s+NAME|[{;,]\s*NAME\s*=\s*function
+    //    |(?:var|const|let)\s+NAME\s*=\s*function)\s*\(([^)]*)\)\s*(\{[\s\S]+\})
+    // whose greedy [\s\S]+ recursed once per character of the rest
+    // of the player code and segfaulted on large inputs. Candidates
+    // are tried in leftmost order (alternative order at a given
+    // position), like regex backtracking.
+    std::string_view code(code_);
+    auto is_ws = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    auto skip_ws = [&](size_t p, bool required) -> std::optional<size_t> {
+        size_t q = p;
+        while (q < code.size() && is_ws(code[q])) ++q;
+        if (required && q == p) return std::nullopt;
+        return q;
+    };
+    auto lit = [&](size_t p, std::string_view s) {
+        return code.substr(p, s.size()) == s;
+    };
+    // Try to parse "(args){...}" at p (after the definition head);
+    // on success returns {args, body}.
+    auto parse_tail = [&](size_t p)
+        -> std::optional<std::pair<std::vector<std::string>, std::string>> {
+        auto q = skip_ws(p, false);
+        if (!q || *q >= code.size() || code[*q] != '(') return std::nullopt;
+        size_t args_begin = *q + 1;
+        size_t args_end = code.find(')', args_begin);
+        if (args_end == std::string_view::npos) return std::nullopt;
+        auto brace = skip_ws(args_end + 1, false);
+        if (!brace || *brace >= code.size() || code[*brace] != '{')
+            return std::nullopt;
+        // \{[\s\S]+\}: some '}' must exist at least two chars past
+        // the '{' (the greedy body plus the closing brace).
+        size_t last_close = code.rfind('}');
+        if (last_close == std::string_view::npos || last_close <= *brace + 1)
+            return std::nullopt;
+        std::vector<std::string> args;
+        for (auto& a : split_comma(
+                 std::string(code.substr(args_begin, args_end - args_begin))))
+            args.push_back(trim_str(a));
+        auto [body, rest] = separate_at_paren_view(code.substr(*brace));
+        (void)rest;
+        return std::make_pair(args, std::string(body));
+    };
+    // Candidate start positions, from the anchors of each
+    // alternative, merged in order.
+    std::vector<size_t> candidates;
+    for (const char* anchor : {"function", "var", "const", "let"}) {
+        for (size_t p = code.find(anchor); p != std::string_view::npos;
+             p = code.find(anchor, p + 1))
+            candidates.push_back(p);
+    }
+    for (size_t p = 0; p < code.size(); ++p) {
+        if (code[p] == '{' || code[p] == ';' || code[p] == ',')
+            candidates.push_back(p);
+    }
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()),
+                     candidates.end());
+    for (size_t start : candidates) {
+        // Alternative 1: function\s+NAME
+        if (lit(start, "function")) {
+            if (auto p = skip_ws(start + 8, true)) {
+                if (lit(*p, funcname)) {
+                    if (auto r = parse_tail(*p + funcname.size())) return *r;
+                }
+            }
+        }
+        // Alternative 2: [{;,]\s*NAME\s*=\s*function
+        if (code[start] == '{' || code[start] == ';' || code[start] == ',') {
+            if (auto p = skip_ws(start + 1, false)) {
+                if (lit(*p, funcname)) {
+                    if (auto eq = skip_ws(*p + funcname.size(), false)) {
+                        if (*eq < code.size() && code[*eq] == '=') {
+                            if (auto fn = skip_ws(*eq + 1, false)) {
+                                if (lit(*fn, "function")) {
+                                    if (auto r = parse_tail(*fn + 8)) return *r;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Alternative 3: (?:var|const|let)\s+NAME\s*=\s*function
+        for (const char* kw : {"var", "const", "let"}) {
+            size_t kw_len = std::strlen(kw);
+            if (!lit(start, kw)) continue;
+            if (auto p = skip_ws(start + kw_len, true)) {
+                if (lit(*p, funcname)) {
+                    if (auto eq = skip_ws(*p + funcname.size(), false)) {
+                        if (*eq < code.size() && code[*eq] == '=') {
+                            if (auto fn = skip_ws(*eq + 1, false)) {
+                                if (lit(*fn, "function")) {
+                                    if (auto r = parse_tail(*fn + 8)) return *r;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    throw Exception("Could not find JS function \"" + funcname + "\"");
 }
 
 std::shared_ptr<JSFunction> JSInterpreter::extract_function(const std::string& funcname) {
-    auto fn = extract_function_from_code(extract_function_code(funcname).first,
-                                         extract_function_code(funcname).second);
+    auto [argnames, code] = extract_function_code(funcname);
+    auto fn = extract_function_from_code(argnames, code);
     fn->repr = "F<" + funcname + ">";
     return fn;
 }
@@ -1362,28 +1496,67 @@ std::shared_ptr<JSFunction> JSInterpreter::extract_function_from_code(const std:
 std::shared_ptr<JSFunction> JSInterpreter::extract_function_from_code(const std::vector<std::string>& argnames,
                                                                       const std::string& code,
                                                                       const std::vector<LocalNameSpace::ScopePtr>& global_stack) {
+    return extract_function_from_code(argnames, std::string_view(code), global_stack, 0);
+}
+
+std::shared_ptr<JSFunction> JSInterpreter::extract_function_from_code(
+    const std::vector<std::string>& argnames, std::string_view code,
+    const std::vector<LocalNameSpace::ScopePtr>& global_stack, int depth) {
+    // Nesting depth cap: the extraction recurses per nested function,
+    // so a few thousand nested `function(){...}` (tens of KB) used to
+    // overflow the stack. Real player code nests a handful deep.
+    if (depth > 100) throw Exception("JS functions nested too deep");
     auto local_vars = std::make_shared<LocalNameSpace::Scope>();
-    std::string code2 = code;
-    static const std::regex nested_re(R"(function\(([^)]*)\)\s*\{)");
-    for (size_t nested_guard = 0;; ++nested_guard) {
-        if (nested_guard > 10000) throw Exception("Too many nested JS functions");
-        std::smatch m;
-        if (!std::regex_search(code2, m, nested_re)) break;
-        size_t start = (size_t)m.position();
-        size_t body_start = start + m.length();
-        auto [body, remaining] = separate_at_paren(code2.substr(body_start - 1));
+    // Replace each nested `function(args){body}` with a generated
+    // name, scanning left to right over views of the original code.
+    // (The previous version rescanned and recopied the whole string
+    // per nested function: quadratic, on top of the unbounded
+    // recursion.) A candidate that does not parse as
+    // function\([^)]*\)\s*\{ is left in place and scanning resumes
+    // one character later, like regex backtracking.
+    std::string code2;
+    code2.reserve(code.size());
+    size_t pos = 0;        // scan position
+    size_t copied = 0;     // code[..copied) is already in code2
+    size_t nested_count = 0;
+    while (true) {
+        size_t start = code.find("function(", pos);
+        if (start == std::string_view::npos) break;
+        size_t args_begin = start + 9;  // strlen("function(")
+        size_t args_end = code.find(')', args_begin);
+        if (args_end == std::string_view::npos) break;
+        size_t brace = args_end + 1;
+        while (brace < code.size() &&
+               std::isspace(static_cast<unsigned char>(code[brace])))
+            ++brace;
+        if (brace >= code.size() || code[brace] != '{') {
+            pos = start + 1;
+            continue;
+        }
+        if (++nested_count > 10000) throw Exception("Too many nested JS functions");
+        auto [body, remaining] = separate_at_paren_view(code.substr(brace));
         std::vector<std::string> nested_args;
-        for (auto& a : split_comma(m[1].str())) nested_args.push_back(trim_str(a));
+        for (auto& a : split_comma(std::string(code.substr(args_begin, args_end - args_begin))))
+            nested_args.push_back(trim_str(a));
         std::vector<LocalNameSpace::ScopePtr> stack;
         stack.push_back(local_vars);
         for (auto& s : global_stack) stack.push_back(s);
-        auto nested_fn = extract_function_from_code(nested_args, body, stack);
+        auto nested_fn = extract_function_from_code(nested_args, body, stack, depth + 1);
         named_object_counter_ += 1;
         std::string name = "__yt_dlp_jsinterp_obj" + std::to_string(named_object_counter_);
         nested_fn->repr = "F<" + std::to_string(named_object_counter_) + ">";
         (*local_vars)[name] = JSValue::function(nested_fn);
-        code2 = code2.substr(0, start) + name + remaining;
+        code2 += code.substr(copied, start - copied);
+        code2 += name;
+        // Resume after the closing brace; `remaining` is the trimmed
+        // remainder, so recompute the offset from its position.
+        size_t after = static_cast<size_t>(remaining.data() - code.data());
+        // The old code spliced in the trimmed remainder, dropping
+        // whitespace between '}' and the next token; keep that.
+        copied = after;
+        pos = after;
     }
+    code2 += code.substr(copied);
     std::vector<LocalNameSpace::ScopePtr> stack;
     stack.push_back(local_vars);
     for (auto& s : global_stack) stack.push_back(s);
@@ -1422,6 +1595,15 @@ JSValue JSInterpreter::extract_object(const std::string& objname) {
 }
 JSValue JSInterpreter::extract_object(const std::string& objname,
                                       const std::vector<LocalNameSpace::ScopePtr>& global_stack) {
+    // The object/field regexes run over the whole player code.
+    JSValue result;
+    run_with_regex_stack(code_.size(),
+                         [&] { result = extract_object_inner(objname, global_stack); });
+    return result;
+}
+
+JSValue JSInterpreter::extract_object_inner(const std::string& objname,
+                                            const std::vector<LocalNameSpace::ScopePtr>& global_stack) {
     if (!valid_js_name(objname)) throw Exception("Invalid JS object name");
     std::string pat = regex_escape(objname) + R"(\s*=\s*\{)";
     std::regex re(pat);

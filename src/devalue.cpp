@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
+#include <utility>
 #include <variant>
 
 #include "cookies.hpp"  // base64_decode_bytes
@@ -154,6 +156,9 @@ std::pair<Value, std::string> devalue_parse_iter(
     const Value::Array& parsed_arr = parsed.as_array();
 
     Value return_value = Value::array({Value()});
+    // Identities of containers created here (not aliased from the
+    // parsed input), for dismantling a rejected result below.
+    std::unordered_set<const void*> created_containers;
     std::vector<Frame> stack;
     stack.push_back(Frame{return_value, 0LL, false, 0, "", 0, nullptr});
 
@@ -190,6 +195,7 @@ std::pair<Value, std::string> devalue_parse_iter(
         const Value& value = parsed_arr[static_cast<size_t>(source)];
 
         Value result;
+        bool created_container = false;
         if (value.is_array()) {
             const Value::Array& arr = value.as_array();
             if (!arr.empty() && arr[0].is_string()) {
@@ -221,6 +227,7 @@ std::pair<Value, std::string> devalue_parse_iter(
                     result = arr.size() > 1 && arr[1].is_string() ? Value(arr[1].as_string()) : Value();
                 } else if (type_name == "Set") {
                     result = Value::Array(arr.size() - 1, Value());
+                    created_container = true;
                     for (size_t off = 0; off + 1 < arr.size(); ++off) {
                         auto src = as_int(arr[off + 1]);
                         if (!src) { note_error("invalid index in Set"); continue; }
@@ -228,6 +235,7 @@ std::pair<Value, std::string> devalue_parse_iter(
                     }
                 } else if (type_name == "Map") {
                     result = Value::array({});
+                    created_container = true;
                     for (size_t off = 1; off + 1 < arr.size(); off += 2) {
                         auto k = as_int(arr[off]);
                         auto v = as_int(arr[off + 1]);
@@ -254,6 +262,7 @@ std::pair<Value, std::string> devalue_parse_iter(
                     }
                 } else if (type_name == "null") {
                     result = Value::object({});
+                    created_container = true;
                     for (size_t off = 1; off + 1 < arr.size(); off += 2) {
                         if (!arr[off].is_string()) { note_error("invalid key in null-object"); continue; }
                         auto v = as_int(arr[off + 1]);
@@ -356,6 +365,7 @@ std::pair<Value, std::string> devalue_parse_iter(
                 }
             } else {
                 result = Value::Array(arr.size(), Value());
+                created_container = true;
                 for (size_t off = 0; off < arr.size(); ++off) {
                     auto src = as_int(arr[off]);
                     if (!src) { note_error("invalid index in array"); continue; }
@@ -364,6 +374,7 @@ std::pair<Value, std::string> devalue_parse_iter(
             }
         } else if (value.is_object()) {
             result = Value::object({});
+            created_container = true;
             for (const auto& [key, child] : value.as_object()) {
                 auto src = as_int(child);
                 if (!src) { note_error("invalid index in object"); continue; }
@@ -375,6 +386,68 @@ std::pair<Value, std::string> devalue_parse_iter(
 
         assign(frame.target, frame.index, result);
         resolved[source] = result;
+        if (created_container) {
+            created_containers.insert(result.is_array()
+                                          ? static_cast<const void*>(&result.as_array())
+                                          : static_cast<const void*>(&result.as_object()));
+        }
+    }
+
+    // The index graph can describe structures the JSON parser would
+    // never produce: cycles ([[1],{"a":0}]), nesting far past the
+    // JSON depth cap (a chain of 100k single-element arrays), and
+    // DAGs that expand exponentially when serialized ([[1,1],[2,2],
+    // ...]). Value::dump/deep_copy/destruction recurse over the
+    // result, so validate it iteratively before handing it out:
+    // depth at most the JSON cap, expanded node count bounded.
+    {
+        constexpr int kMaxDepth = 512;
+        constexpr size_t kMaxExpandedNodes = size_t(1) << 20;
+        bool too_deep = false;
+        bool too_large = false;
+        size_t visits = 0;
+        std::vector<std::pair<Value, int>> walk;
+        walk.emplace_back(return_value.as_array().at(0), 0);
+        while (!walk.empty() && !too_deep && !too_large) {
+            auto [v, depth] = std::move(walk.back());
+            walk.pop_back();
+            if (++visits > kMaxExpandedNodes) { too_large = true; break; }
+            if (depth > kMaxDepth) { too_deep = true; break; }
+            if (v.is_array()) {
+                for (const Value& e : v.as_array()) walk.emplace_back(e, depth + 1);
+            } else if (v.is_object()) {
+                for (const auto& kv : v.as_object()) walk.emplace_back(kv.second, depth + 1);
+            }
+        }
+        if (too_deep || too_large) {
+            note_error(too_deep ? "devalue data nested too deep"
+                                : "devalue data expands too large");
+            // Dismantle the containers created here so destroying
+            // the cyclic/deep graph does not recurse either. Each
+            // is also held by `resolved`, so clearing one cannot
+            // cascade into destroying the next.
+            std::vector<Value> pending;
+            std::unordered_set<const void*> seen;
+            pending.push_back(return_value.as_array().at(0));
+            while (!pending.empty()) {
+                Value v = std::move(pending.back());
+                pending.pop_back();
+                const void* id = v.is_array()
+                                     ? static_cast<const void*>(&v.as_array())
+                                     : v.is_object()
+                                           ? static_cast<const void*>(&v.as_object())
+                                           : nullptr;
+                if (!id || !seen.insert(id).second) continue;
+                if (v.is_array()) {
+                    for (const Value& e : v.as_array()) pending.push_back(e);
+                    if (created_containers.count(id)) v.as_array().clear();
+                } else {
+                    for (const auto& kv : v.as_object()) pending.push_back(kv.second);
+                    if (created_containers.count(id)) v.as_object().clear();
+                }
+            }
+            return {Value(), first_error};
+        }
     }
 
     return {return_value.as_array().at(0), first_error};

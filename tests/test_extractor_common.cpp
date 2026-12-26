@@ -167,6 +167,55 @@ int main() {
         CHECK(!og_search_description("<html></html>"));
     }
     {
+        // og hand-scan edge cases (must match the old regexes):
+        // pattern 1 (property first) wins over an earlier pattern-2
+        // match, because patterns are tried in order.
+        std::string both =
+            R"(<meta content="early" property="og:title">)"
+            R"(<meta property="og:title" content="late">)";
+        CHECK_EQ(*og_search_title(both), "late");
+        // '>' inside a quoted content value does not end the tag.
+        CHECK_EQ(*og_search_title(
+                     R"(<meta property="og:title" content="a>b">)"),
+                 "a>b");
+        CHECK_EQ(*og_search_title(
+                     R"(<meta content="a>b" property="og:title">)"),
+                 "a>b");
+        // Empty content never matches; the next tag is used.
+        CHECK_EQ(*og_search_title(
+                     R"(<meta property="og:title" content="">)"
+                     R"(<meta property="og:title" content="second">)"),
+                 "second");
+        // Unquoted property: \b after the prop name.
+        CHECK_EQ(*og_search_title(R"(<meta property=og:title-foo content="x">)"),
+                 "x");
+        CHECK(!og_search_title(R"(<meta property=og:title2 content="x">)"));
+        // Quoted property must match exactly.
+        CHECK(!og_search_title(R"(<meta property="og:title2" content="x">)"));
+        // Case-sensitive by default, like the regex was.
+        CHECK(!og_search_title(R"(<META PROPERTY="og:title" CONTENT="x">)"));
+        // A property in a later tag does not pair with content in an
+        // earlier one (the [^>]+? runs cannot cross '>').
+        CHECK(!og_search_title(
+            R"(<meta content="x"><meta property="og:title">)"));
+        // Long values: these segfaulted the std::regex version
+        // (30k title / 100k og:content on a default stack).
+        std::string long_value(100000, 'a');
+        auto og = og_search_title("<meta property=\"og:title\" content=\"" +
+                                  long_value + "\">");
+        CHECK(og && og->size() == 100000);
+        auto og2 = og_search_title("<meta content=\"" + long_value +
+                                   "\" property=\"og:title\">");
+        CHECK(og2 && og2->size() == 100000);
+        auto title = html_extract_title("<title>" + std::string(30000, 'b') +
+                                        "</title>");
+        CHECK(title && title->size() == 30000);
+        // Long non-matching runs must not hang or crash either.
+        CHECK(!og_search_title("<meta property=\"og:title\" " +
+                               std::string(100000, 'a')));
+        CHECK(!html_extract_title("<title>" + std::string(100000, 'a')));
+    }
+    {
         // html_extract_title.
         CHECK_EQ(*html_extract_title("<title>My &amp; Title</title>"), "My & Title");
         CHECK(!html_extract_title("<html></html>"));

@@ -1,6 +1,7 @@
 #include "utils_str.hpp"
 #include "safe_parse.hpp"
 #include "infodict.hpp"
+#include "regex_stack.hpp"
 #include <algorithm>
 #include <cctype>
 #include <limits>
@@ -432,7 +433,54 @@ std::string strip_jsonp(const std::string& code) {
     return inner;
 }
 
-std::string js_to_json(const std::string& code_in, const std::map<std::string, std::string>& vars, bool strict) {
+namespace {
+std::string js_to_json_inner(const std::string& code_in,
+                             const std::map<std::string, std::string>& vars, bool strict);
+}  // namespace
+
+std::string js_to_json(const std::string& code_in,
+                       const std::map<std::string, std::string>& vars, bool strict) {
+    // The new Map([...]) rewriting recurses per nesting level, and
+    // the rewriting regexes recurse per character over untrusted
+    // page text: cap the former, stack-size the latter.
+    static thread_local int depth = 0;
+    if (depth > 100) return "{}";
+    if (depth == 0) {
+        // Deeply nested input (e.g. new Map([[k, new Map(...)]]]
+        // thousands of levels) makes the lazy rewriting regexes
+        // quadratic long before the recursion cap above helps.
+        // JSON itself is depth-capped at 512, so reject deeper
+        // bracket nesting up front with a linear scan.
+        int bracket_depth = 0;
+        char quote = 0;
+        for (size_t i = 0; i < code_in.size(); ++i) {
+            char c = code_in[i];
+            if (quote) {
+                if (c == '\\') ++i;
+                else if (c == quote) quote = 0;
+                continue;
+            }
+            if (c == '"' || c == '\'' || c == '`') { quote = c; continue; }
+            if (c == '[' || c == '{' || c == '(') {
+                if (++bracket_depth > 512) return "{}";
+            } else if (c == ']' || c == '}' || c == ')') {
+                if (bracket_depth > 0) --bracket_depth;
+            }
+        }
+    }
+    ++depth;
+    struct DepthGuard {
+        int& d;
+        ~DepthGuard() { --d; }
+    } guard{depth};
+    std::string out;
+    run_with_regex_stack(code_in.size(),
+                         [&] { out = js_to_json_inner(code_in, vars, strict); });
+    return out;
+}
+
+namespace {
+std::string js_to_json_inner(const std::string& code_in, const std::map<std::string, std::string>& vars, bool strict) {
     // Hex/octal literals come from untrusted page text: std::stoll throws
     // std::out_of_range on huge literals (and invalid_argument on an
     // empty hex body like "0x"). Clamp to LLONG_MAX / 0 instead of
@@ -596,5 +644,6 @@ std::string js_to_json(const std::string& code_in, const std::map<std::string, s
     }
     return out;
 }
+}  // namespace
 
 }  // namespace ytdlp

@@ -3,11 +3,25 @@
 #include <algorithm>
 
 #include <cctype>
+#include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <regex>
 #include <stdexcept>
 #include <unordered_map>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace ytdlp {
 namespace {
@@ -356,6 +370,135 @@ std::string py_re_escape(const std::string& s) {
     return out;
 }
 
+namespace {
+
+// Stack budget for regex matching: base plus per-character allowance
+// (see run_with_regex_stack in the header for the measurements).
+constexpr size_t kRegexStackBase = size_t(16) << 20;
+constexpr size_t kRegexStackPerChar = 1536;
+constexpr size_t kRegexStackCap = size_t(16) << 30;
+// Inputs at most this large are matched inline: even a quantified
+// alternation stays well inside a default 8 MiB stack.
+constexpr size_t kRegexInlineLimit = 4096;
+
+// Stack size of the run_with_regex_stack thread this thread is
+// running on, or 0 when not inside one.
+thread_local size_t regex_stack_size = 0;
+
+// Size of the stack this thread was created with, when queryable;
+// 0 when unknown (the caller then spawns to be safe).
+size_t current_stack_size() {
+#if defined(__linux__) && defined(__GLIBC__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    size_t size = 0;
+    pthread_attr_getstacksize(&attr, &size);
+    pthread_attr_destroy(&attr);
+    return size;
+#elif defined(__APPLE__)
+    return pthread_get_stacksize_np(pthread_self());
+#else
+    return 0;
+#endif
+}
+
+}  // namespace
+
+void run_with_regex_stack(size_t input_size, const std::function<void()>& fn) {
+    static const bool opted_out = std::getenv("YTDLP_CPP_NO_BIG_STACK") != nullptr;
+    if (input_size <= kRegexInlineLimit || opted_out) {
+        fn();
+        return;
+    }
+    size_t needed =
+        input_size > (kRegexStackCap - kRegexStackBase) / kRegexStackPerChar
+            ? kRegexStackCap
+            : kRegexStackBase + input_size * kRegexStackPerChar;
+    // Already on a stack we sized for an outer regex, or on another
+    // large stack (the CLI worker thread): run inline. A thread's
+    // stack size never changes, so query it once per thread.
+    static thread_local size_t own_stack_size = current_stack_size();
+    if (regex_stack_size >= needed || own_stack_size >= needed) {
+        fn();
+        return;
+    }
+    struct Job {
+        const std::function<void()>* fn;
+        size_t stack_size;
+        std::exception_ptr error;
+    };
+    // Retry with half the stack when creation fails (address-space or
+    // platform limits); below 64 MiB the margin over a default stack
+    // is too small to bother, and failing loudly beats segfaulting.
+    for (size_t stack_size = needed;; stack_size /= 2) {
+        Job job{&fn, stack_size, nullptr};
+        bool ran = false;
+#if defined(__unix__) || defined(__APPLE__)
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) == 0) {
+            pthread_attr_setstacksize(&attr, stack_size);
+            pthread_t thread;
+            struct Trampoline {
+                static void* run(void* p) {
+                    auto* job = static_cast<Job*>(p);
+                    regex_stack_size = job->stack_size;
+                    try {
+                        (*job->fn)();
+                    } catch (...) {
+                        job->error = std::current_exception();
+                    }
+                    regex_stack_size = 0;
+                    return nullptr;
+                }
+            };
+            if (pthread_create(&thread, &attr, &Trampoline::run, &job) == 0) {
+                pthread_join(thread, nullptr);
+                ran = true;
+            }
+            pthread_attr_destroy(&attr);
+        }
+#elif defined(_WIN32)
+        struct Trampoline {
+            static DWORD WINAPI run(void* p) {
+                auto* job = static_cast<Job*>(p);
+                regex_stack_size = job->stack_size;
+                try {
+                    (*job->fn)();
+                } catch (...) {
+                    job->error = std::current_exception();
+                }
+                regex_stack_size = 0;
+                return 0;
+            }
+        };
+        HANDLE thread = CreateThread(nullptr, stack_size, &Trampoline::run, &job,
+                                     STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        if (thread) {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+            ran = true;
+        }
+#else
+        // No thread API on this platform: match inline and accept the
+        // default stack, as before.
+        regex_stack_size = stack_size;
+        try {
+            fn();
+        } catch (...) {
+            job.error = std::current_exception();
+        }
+        regex_stack_size = 0;
+        ran = true;
+#endif
+        if (ran) {
+            if (job.error) std::rethrow_exception(job.error);
+            return;
+        }
+        if (stack_size / 2 < (size_t(64) << 20)) break;
+    }
+    throw std::runtime_error("regex input too large to match safely");
+}
+
 PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
     translated_ = eliminate_quote_backrefs(
         translate_pattern(pattern, names_, name_index_, icase_));
@@ -364,13 +507,17 @@ PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
     // hangs on nested quantifiers. Patterns outside the linear
     // subset (backreferences, repeats of nullable bodies) fall
     // back to std::regex, which also surfaces genuine syntax
-    // errors as std::regex_error like before.
+    // errors as std::regex_error like before. Compiling a deeply
+    // nested fallback pattern recurses in std::regex too, so size
+    // the stack by the pattern length the same way as matching.
     linear_ = LinearRegex::compile(translated_, icase_);
     if (!linear_) {
-        re_ = std::regex(translated_,
-                         std::regex::ECMAScript |
-                             (icase_ ? std::regex::icase
-                                     : std::regex::flag_type(0)));
+        run_with_regex_stack(translated_.size(), [this] {
+            re_ = std::regex(translated_,
+                             std::regex::ECMAScript |
+                                 (icase_ ? std::regex::icase
+                                         : std::regex::flag_type(0)));
+        });
     }
 }
 
@@ -424,12 +571,18 @@ bool PyRegex::search_match_from(const std::string& text, size_t start,
                                 RegexMatch& m) const {
     if (linear_) return linear_->search(text, start, m);
     if (start > text.size()) return false;
+    // std::regex fallback (backreference patterns): its matcher
+    // recurses per consumed character, so run it on a stack sized
+    // to the text instead of overflowing the caller's.
     std::smatch sm;
+    bool matched = false;
     auto flags = start > 0 ? std::regex_constants::match_prev_avail
                            : std::regex_constants::match_flag_type(0);
-    if (!std::regex_search(text.begin() + static_cast<long>(start),
-                           text.end(), sm, *re_, flags))
-        return false;
+    run_with_regex_stack(text.size() - start, [&] {
+        matched = std::regex_search(text.begin() + static_cast<long>(start),
+                                    text.end(), sm, *re_, flags);
+    });
+    if (!matched) return false;
     m = to_regex_match(sm, static_cast<long>(start));
     return true;
 }
@@ -437,7 +590,11 @@ bool PyRegex::search_match_from(const std::string& text, size_t start,
 bool PyRegex::match(const std::string& text, RegexMatch& m) const {
     if (linear_) return linear_->fullmatch(text, 0, m);
     std::smatch sm;
-    if (!std::regex_match(text, sm, *re_)) return false;
+    bool matched = false;
+    run_with_regex_stack(text.size(), [&] {
+        matched = std::regex_match(text, sm, *re_);
+    });
+    if (!matched) return false;
     m = to_regex_match(sm, 0);
     return true;
 }
@@ -457,6 +614,17 @@ bool PyRegex::search(const std::string& text, std::map<std::string, std::string>
 
 std::pair<std::string, int> PyRegex::subn(const std::string& replacement,
                                           const std::string& text) const {
+    // The linear engine needs no extra stack; only the std::regex
+    // fallback does (search_match_from also guards, this keeps the
+    // whole loop on one sized stack).
+    if (linear_) return subn_inner(replacement, text);
+    std::pair<std::string, int> result;
+    run_with_regex_stack(text.size(), [&] { result = subn_inner(replacement, text); });
+    return result;
+}
+
+std::pair<std::string, int> PyRegex::subn_inner(const std::string& replacement,
+                                                const std::string& text) const {
     // Manual expansion: std::regex_replace's format language does not
     // cover Python's \g<name> / \N backrefs, so expand them ourselves.
     auto expand = [&](const RegexMatch& m) {

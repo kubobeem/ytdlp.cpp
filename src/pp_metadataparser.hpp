@@ -32,6 +32,7 @@
 #include "infodict.hpp"
 #include "linear_regex.hpp"
 #include "postprocessor.hpp"
+#include "regex_stack.hpp"
 
 namespace ytdlp {
 
@@ -77,6 +78,8 @@ public:
                                      const std::string& text) const;
 
 private:
+    std::pair<std::string, int> subn_inner(const std::string& replacement,
+                                           const std::string& text) const;
     std::string pattern_;
     std::vector<std::string> names_;
     // Named group -> absolute capture index (1-based).

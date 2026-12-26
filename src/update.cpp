@@ -228,8 +228,11 @@ void skip_ws(const std::string& s, size_t& i) {
     while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
 }
 
-// Skip one JSON value starting at s[i]; advances i past it.
-bool skip_json_value(const std::string& s, size_t& i) {
+// Skip one JSON value starting at s[i]; advances i past it. The
+// input is a remote update-check response, so cap the recursion
+// depth like the JSON parser does.
+bool skip_json_value(const std::string& s, size_t& i, int depth = 0) {
+    if (depth > 512) return false;
     skip_ws(s, i);
     if (i >= s.size()) return false;
     char c = s[i];
@@ -253,7 +256,7 @@ bool skip_json_value(const std::string& s, size_t& i) {
                 if (i >= s.size() || s[i] != ':') return false;
                 ++i;
             }
-            if (!skip_json_value(s, i)) return false;
+            if (!skip_json_value(s, i, depth + 1)) return false;
             skip_ws(s, i);
             if (i < s.size() && s[i] == ',') { ++i; continue; }
             if (i < s.size() && s[i] == close) { ++i; return true; }

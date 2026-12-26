@@ -16,7 +16,9 @@
 //    returned here where Python would not match it at all.
 //  - _og_regexes' trailing (?=\s|/?>) lookahead is dropped: the value
 //    character class already excludes every terminator, so a greedy
-//    match is equivalent.
+//    match is equivalent. The og:/title searches themselves are hand
+//    scans replicating those patterns, because std::regex recurses
+//    per character and segfaults on long title/content values.
 //  - _hidden_inputs strips HTML comments with a manual scan instead of
 //    the (?!<!--) lookahead regex; nested '<!--' restarts the comment
 //    the same way re.search would find the next start.
