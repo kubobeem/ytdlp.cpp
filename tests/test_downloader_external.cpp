@@ -542,26 +542,18 @@ int main() {
         CHECK(has_pair(args2, "-f", "flv"));
         CHECK(has_pair(args2, "-protocol_whitelist",
                        "rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,tcp,tls"));
-        // file: URL without enable_file_urls fails closed (no
-        // file protocol in the whitelist), and metadata
-        // ffmpeg_args cannot widen the whitelist (ours is last).
+        // file: URL without enable_file_urls is rejected, and
+        // metadata ffmpeg_args cannot widen that.
         Value file_info = base_info("file:///etc/passwd", "http");
         file_info.set("downloader_options",
                       Value::object({{"ffmpeg_args",
                                       Value::array({Value(
                                           "-protocol_whitelist"),
                                           Value("file")})}}));
-        auto args3 = fd2.ffmpeg_args("/tmp/out.mp4", file_info, ffpp);
-        // The whitelist governing the input is the one right
-        // before -i (metadata ffmpeg_args are also echoed on the
-        // output side, upstream-style, where they cannot affect
-        // input protocols).
-        size_t input_at = 0;
-        for (size_t i = 0; i < args3.size(); ++i)
-            if (args3[i] == "-i") input_at = i;
-        CHECK(input_at >= 2);
-        CHECK_EQ(args3[input_at - 2], "-protocol_whitelist");
-        CHECK_EQ(args3[input_at - 1], "http,https,tcp,tls,crypto");
+        // Rejected outright: no command line is built for a
+        // file: input without the opt-in, whatever the metadata
+        // ffmpeg_args claim.
+        CHECK_THROWS(fd2.ffmpeg_args("/tmp/out.mp4", file_info, ffpp));
     }
     {
         // FFmpegFD with cookies: -cookies argv exposure is warned
@@ -656,7 +648,7 @@ int main() {
             "/tmp/o.mp4", base_info("https://example.com/v.m3u8", "m3u8"),
             ffpp);
         CHECK(has_pair(args, "-protocol_whitelist",
-                       "http,https,tcp,tls,crypto,data"));
+                       "http,https,tcp,tls,crypto"));
         Value file_params =
             Value::object({{"enable_file_urls", Value(true)}});
         FFmpegFD ff_file(YdlHooks(), file_params, nullptr,

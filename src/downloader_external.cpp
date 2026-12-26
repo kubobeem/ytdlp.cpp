@@ -956,10 +956,6 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             throw DownloadError(
                 "Unsupported URL scheme for ffmpeg downloader");
         if (is_http) {
-            // Segments/keys named by a playlist must stay on
-            // http/https too (no file: segment disclosure).
-            args += {"-protocol_whitelist",
-                     "http,https,tcp,tls,crypto,data"};
             std::vector<Cookie> cookies = cookies_for_url(url);
             if (!cookies.empty()) {
                 argv_credentials = true;
@@ -1041,9 +1037,6 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             whitelist = "file,crypto,data,http,https,tcp,tls";
         } else if (url.rfind("rtmp", 0) == 0) {
             whitelist = "rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,tcp,tls";
-        } else if (url.rfind("ftp://", 0) == 0 ||
-                   url.rfind("ftps://", 0) == 0) {
-            whitelist = "ftp,tcp,tls";
         } else {
             // http/https (and anything else, which then fails
             // closed instead of reaching a local-file protocol).
