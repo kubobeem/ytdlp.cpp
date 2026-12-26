@@ -206,7 +206,7 @@ static std::string b64_trailing_digits(const std::string& encoded) {
     static const std::string kTable =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string decoded;
-    int val = 0, bits = -8;
+    unsigned val = 0; int bits = -8;  // unsigned: signed << was UB (UBSan)
     for (char c : encoded) {
         size_t pos = kTable.find(c);
         if (pos == std::string::npos) continue;
