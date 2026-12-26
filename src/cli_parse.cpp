@@ -161,9 +161,27 @@ bool path_is_symlink(const std::string& path) {
 // lexically. nullopt on a symlink loop / unreadable link.
 std::optional<std::string> resolve_path_symlinks(const std::string& path) {
     namespace fs = std::filesystem;
+    // On MSYS2 a native symlink's target comes back in Windows
+    // form (C:\...) while absolute() yields POSIX form (/c/...);
+    // comparing the two lexically would wave an escaping link
+    // through. Normalize drive-letter paths to /<drive>/... so
+    // both sides share one spelling (symlink_status accepts it).
+    auto normalize_drive = [](std::string s) {
+        for (char& c : s)
+            if (c == '\\') c = '/';
+        if (s.size() >= 3 && s[1] == ':' && s[2] == '/' &&
+            ((s[0] >= 'a' && s[0] <= 'z') ||
+             (s[0] >= 'A' && s[0] <= 'Z'))) {
+            s[0] = static_cast<char>(
+                s[0] >= 'A' && s[0] <= 'Z' ? s[0] - 'A' + 'a' : s[0]);
+            s = "/" + s.substr(0, 1) + s.substr(2);
+        }
+        return s;
+    };
     std::error_code ec;
     fs::path abs = fs::absolute(fs::path(path), ec);
     if (ec) return std::nullopt;
+    abs = fs::path(normalize_drive(abs.string()));
     fs::path resolved = abs.root_path();
     std::deque<std::string> pending;
     for (const auto& c : abs.relative_path())
@@ -185,6 +203,7 @@ std::optional<std::string> resolve_path_symlinks(const std::string& path) {
             if (++links > 40) return std::nullopt;
             fs::path target = fs::read_symlink(candidate, ec);
             if (ec) return std::nullopt;
+            target = fs::path(normalize_drive(target.string()));
             std::deque<std::string> spliced;
             for (const auto& c : target.relative_path())
                 if (!c.empty()) spliced.push_back(c.string());

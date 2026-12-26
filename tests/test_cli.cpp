@@ -825,9 +825,15 @@ int main() {
         write(outside / "victim.txt", "keep-me");
         fs::create_symlink(outside / "victim.txt", dl / "esc.mp4", ec);
         CHECK(!ec);
+        // MSYS2 winsymlinks:nativestrict cannot create a dangling
+        // native link (it stats the target to pick file/dir);
+        // only exercise the dangling case where creation works.
+        ec.clear();
         fs::create_symlink(outside / "newfile.txt", dl / "dangle.mp4", ec);
-        CHECK(!ec);
+        const bool have_dangle = !ec;
+        ec.clear();
         for (const char* name : {"esc", "dangle"}) {
+            if (std::string(name) == "dangle" && !have_dangle) continue;
             std::ostringstream out, err;
             int rc = run_cli({"--force-overwrites", "-o",
                               (dl / (std::string(name) + ".%(ext)s")).string(),
@@ -838,9 +844,11 @@ int main() {
         CHECK_EQ(read_file((outside / "victim.txt").string()), "keep-me");
         CHECK(!fs::exists(outside / "newfile.txt"));
         // Dangling directory symlink: no outside directory created.
+        ec.clear();
         fs::create_directory_symlink(outside / "newdir", dl / "sub", ec);
-        CHECK(!ec);
-        {
+        const bool have_sub = !ec;
+        ec.clear();
+        if (have_sub) {
             std::ostringstream out, err;
             int rc = run_cli({"-o", (dl / "sub" / "x.%(ext)s").string(),
                               "https://example.com/video.mp4"},
