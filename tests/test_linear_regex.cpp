@@ -697,6 +697,36 @@ int main() {
         for (int i = 0; i < 10000; ++i) many_text += "ab";
         CHECK(PyRegex(many).search_match(many_text, m));
         CHECK_EQ(m.length(), 20000L);
+        // A pattern that is simply long is not amplification:
+        // PeerTube's _VALID_URL alternates ~1000 instance
+        // hostnames in 27k characters, past both engines'
+        // program cap, and must still compile on the fallback
+        // (it aborted the extractor test when the aggregate
+        // check compared against the bare program cap).
+        std::string hosts = "https?://(?:";
+        for (int i = 0; i < 1500; ++i) {
+            if (i) hosts += '|';
+            hosts += "tube" + std::to_string(i) + "\\.example\\.org";
+        }
+        hosts += ")/w/([\\da-zA-Z]{22})";
+        CHECK(hosts.size() > 20000);
+        PyRegex big(hosts);
+        CHECK(big.fallback());
+        CHECK(big.search_match(
+            "https://tube1499.example.org/w/abcdefghijklmnopqrstuv",
+            m));
+        CHECK_EQ(m[1].str(), "abcdefghijklmnopqrstuv");
+        CHECK(!big.search_match(
+            "https://nope.example.org/w/abcdefghijklmnopqrstuv", m));
+        // Padding an amplified repeat with literal text does
+        // not smuggle it past the check.
+        std::string padded = "(?:";
+        for (int i = 0; i < 1500; ++i) {
+            if (i) padded += '|';
+            padded += "tube" + std::to_string(i) + "\\.example\\.org";
+        }
+        padded += ")|\\Q" + many;
+        CHECK_THROWS(PyRegex(padded));
         // A genuine syntax error on the fallback is also the
         // typed error, not a leaked std::regex_error.
         typed = false;

@@ -1858,12 +1858,18 @@ int main() {
                 write_file(frag, std::string(9999, 'y'));
                 // A rewrite at the same size moves the mtime;
                 // make that explicit so the test does not
-                // depend on timestamp granularity.
+                // depend on timestamp granularity.  The offset
+                // grows per call: a fixed +1s lands on the
+                // same value again when both writes fall in
+                // one Windows clock tick (~15ms, and this fake
+                // runner is instant), so the rewrite looked
+                // like no progress and a third attempt ran.
                 std::error_code ec;
                 auto t = fs::last_write_time(frag, ec);
                 if (!ec)
                     fs::last_write_time(
-                        frag, t + std::chrono::seconds(1), ec);
+                        frag,
+                        t + std::chrono::seconds(2 * calls), ec);
                 ProcessResult r;
                 r.returncode = 1;
                 return r;

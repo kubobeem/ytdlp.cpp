@@ -579,15 +579,28 @@ namespace {
 // would materialise that many captures). Counted repeats
 // the engines can run -- single-character runs and counter
 // repeats -- never get here.
+//
+// The expanded-size limit is the larger of the program cap
+// and the pattern's own length: what is refused is
+// amplification, a small pattern expanding into a huge NFA.
+// A pattern that is simply long -- PeerTube's _VALID_URL
+// alternates ~1000 instance hostnames in 27k characters,
+// past both engines' program cap -- materialises no more
+// states than the caller already wrote down, and std::regex
+// compiled it fine before this check existed. Padding an
+// amplified repeat with literal text does not help it past:
+// the padding counts toward the expanded size too, so the
+// total stays over the length it was padded to.
 bool fallback_shape_unsafe(const std::string& pat) {
     // Saturating expanded-size estimate, capped just past
-    // the budgeted engines' program cap.
-    constexpr size_t kCap = 20001;
-    auto sat_add = [](size_t a, size_t b) {
+    // the limit it is compared against.
+    const size_t limit = std::max<size_t>(20000, pat.size());
+    const size_t kCap = limit + 1;
+    auto sat_add = [&](size_t a, size_t b) {
         size_t total = a + b;
         return total > kCap ? kCap : total;
     };
-    auto sat_mul = [](size_t a, size_t b) {
+    auto sat_mul = [&](size_t a, size_t b) {
         if (a != 0 && b > kCap / a) return kCap;
         return a * b;
     };
@@ -745,7 +758,7 @@ bool fallback_shape_unsafe(const std::string& pat) {
     size_t expanded = 0;
     for (const Frame& f : stack)
         expanded = sat_add(expanded, sat_add(f.total, f.branch));
-    return expanded > 20000 || groups > 10000;
+    return expanded > limit || groups > 10000;
 }
 }  // namespace
 

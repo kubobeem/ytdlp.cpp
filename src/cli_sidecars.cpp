@@ -533,10 +533,27 @@ struct PrivateTempDir {
             // random name, never uses the planted directory.
             if (::mkdir(cand.c_str(), 0700) == 0) {
                 struct stat st {};
+#if defined(__CYGWIN__) || defined(__MSYS__)
+                // MSYS2 mounts are noacl by default: mode bits
+                // are synthesised (0755/0777 whatever mkdir
+                // asked for) and chmod does not touch the
+                // ACL, so the exact-0700 check below would
+                // refuse every directory and with it every
+                // ffmpeg run.  Privacy there is the temp
+                // directory's ACL inheritance, as on native
+                // Windows; the exclusive mkdir under a random
+                // name is what keeps a planted directory out.
+                // Best effort: tighten the ACL where the
+                // mount does honour it.
+                ::chmod(cand.c_str(), 0700);
+                if (::lstat(cand.c_str(), &st) == 0 &&
+                    S_ISDIR(st.st_mode)) {
+#else
                 if (::lstat(cand.c_str(), &st) == 0 &&
                     S_ISDIR(st.st_mode) &&
                     st.st_uid == ::getuid() &&
                     (st.st_mode & 0777) == 0700) {
+#endif
                     path = cand.string();
                     return;
                 }
@@ -552,11 +569,21 @@ struct PrivateTempDir {
                 std::filesystem::permissions(
                     cand, std::filesystem::perms::owner_all,
                     std::filesystem::perm_options::replace, ec);
+#if !defined(_WIN32)
                 if (ec) {
                     std::error_code rec;
                     std::filesystem::remove_all(cand, rec);
                     return;  // not private: fail closed
                 }
+#else
+                // On Windows permissions() only toggles the
+                // read-only attribute (meaningless on a
+                // directory) and cannot express privacy;
+                // that comes from the temp directory's ACL
+                // inheritance.  Failing closed on its error
+                // would refuse every ffmpeg run instead.
+                ec.clear();
+#endif
                 path = cand.string();
                 return;
             }
