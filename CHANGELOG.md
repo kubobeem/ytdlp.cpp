@@ -8,6 +8,18 @@ becomes the GitHub Release notes when its tag is pushed, so add a
 
 ### Added
 
+- Subtitles and thumbnails in the CLI: `--write-subs`,
+  `--write-auto-subs`, `--all-subs`, `--sub-langs` (regex, `all`,
+  `-lang` exclusion), `--sub-format`, `--list-subs`,
+  `--convert-subs`, `--embed-subs`, `--write-thumbnail`,
+  `--write-all-thumbnails`, `--list-thumbnails`,
+  `--convert-thumbnails`, `--embed-thumbnail` and
+  `--skip-download`. Embedding/conversion use ffmpeg.
+- `--no-cookies` / `--no-cookies-from-browser`. Username/password,
+  netrc and OAuth login options are now refused with an explicit
+  message pointing at the cookie options instead of "unknown
+  option".
+
 - Windows ffmpeg integration: merge (`bestvideo+bestaudio`), `-x`
   audio conversion (including download-while-converting streaming)
   and the ffmpeg postprocessors (subtitle/thumbnail embed, merger,

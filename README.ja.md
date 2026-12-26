@@ -35,6 +35,19 @@ ctest --test-dir build --output-on-failure
 
 # 出力ファイル名テンプレート
 ./build/ytdlp-cpp -o '%(title)s [%(id)s].%(ext)s' URL
+
+# 字幕とサムネイルをメディアファイルの横に保存
+./build/ytdlp-cpp --write-subs --write-auto-subs --sub-langs 'en.*,ja' \
+    --sub-format 'srt/vtt/best' --write-thumbnail URL
+./build/ytdlp-cpp --list-subs URL        # --list-thumbnails も可
+./build/ytdlp-cpp --skip-download --write-subs URL   # サイドカーのみ
+
+# 字幕・カバーアートの埋め込み（ffmpeg が必要）
+./build/ytdlp-cpp --embed-subs --embed-thumbnail URL
+
+# ログイン必須コンテンツ: ブラウザのセッション cookie を渡す
+./build/ytdlp-cpp --cookies-from-browser chrome URL
+./build/ytdlp-cpp --cookies cookies.txt URL
 ```
 
 ## Update check
@@ -53,8 +66,12 @@ ctest --test-dir build --output-on-failure
 
 ## Limitations
 
-- signature / n チャレンジ解決と PO token が必須のフォーマットは落とす
-- 字幕・サムネイルの後処理、ログインは未対応
+- PO token が必須の一部フォーマットは落とす
+- ログインは cookie 方式のみ（`--cookies` / `--cookies-from-browser`）。
+  ユーザー名/パスワード、netrc、OAuth ログインは未対応。ブラウザで
+  ログインして、その cookie を渡すこと
+- 字幕・サムネイルの埋め込みと変換には ffmpeg が必要。json3/srv 形式の
+  字幕は埋め込めない（`--sub-format vtt` か `--convert-subs srt` を使う）
 - 一部サイトは upstream と挙動が違う（各抽出器のコメント参照）
 
 ## License

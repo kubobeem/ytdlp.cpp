@@ -36,6 +36,19 @@ command when libcurl is absent).
 
 # Output filename template
 ./build/ytdlp-cpp -o '%(title)s [%(id)s].%(ext)s' URL
+
+# Subtitles and thumbnail next to the media file
+./build/ytdlp-cpp --write-subs --write-auto-subs --sub-langs 'en.*,ja' \
+    --sub-format 'srt/vtt/best' --write-thumbnail URL
+./build/ytdlp-cpp --list-subs URL        # or --list-thumbnails
+./build/ytdlp-cpp --skip-download --write-subs URL   # sidecars only
+
+# Embed subtitles / cover art (needs ffmpeg)
+./build/ytdlp-cpp --embed-subs --embed-thumbnail URL
+
+# Login-required content: pass your browser session cookies
+./build/ytdlp-cpp --cookies-from-browser chrome URL
+./build/ytdlp-cpp --cookies cookies.txt URL
 ```
 
 ## Update check
@@ -55,8 +68,13 @@ the embedded version.
 
 ## Limitations
 
-- Formats that need signature / n-challenge solving or a PO token are dropped
-- No subtitle/thumbnail post-processing, no login
+- Some formats that need a PO token are dropped
+- Login is cookie-based only (`--cookies` / `--cookies-from-browser`).
+  Username/password, netrc and OAuth login are not supported; log in
+  in your browser and pass its cookies instead
+- Subtitle/thumbnail embedding and conversion need ffmpeg;
+  json3/srv subtitle formats cannot be embedded (use
+  `--sub-format vtt` or `--convert-subs srt`)
 - Some sites differ from upstream (see the comments in each extractor)
 
 ## License

@@ -53,6 +53,7 @@
 #define O_CLOEXEC 0
 #endif
 
+#include "cli_sidecars.hpp"
 #include "extractor_base.hpp"
 #include "process_runner.hpp"
 #include "http_fetcher.hpp"
@@ -455,6 +456,30 @@ std::string cli_help_text() {
         "                          edge, opera, vivaldi, whale, safari)\n"
         "      --force-overwrites  Re-download even if the file exists\n"
         "  -x, --extract-audio     Extract audio (needs ffmpeg)\n"
+        "      --write-subs        Write subtitle file\n"
+        "      --write-auto-subs   Write automatically generated subtitles\n"
+        "      --all-subs          Download all subtitle languages\n"
+        "      --list-subs         List available subtitles and exit\n"
+        "      --sub-langs LANGS   Subtitle languages, comma-separated;\n"
+        "                          regexes, \"all\" and \"-lang\" exclusion\n"
+        "                          are supported (e.g. \"en.*,ja\")\n"
+        "      --sub-format FMT    Subtitle format preference, e.g.\n"
+        "                          \"srt\" or \"ass/srt/best\" (default best)\n"
+        "      --convert-subs FMT  Convert subtitles (ass, lrc, srt, vtt;\n"
+        "                          needs ffmpeg)\n"
+        "      --embed-subs        Embed subtitles in the video\n"
+        "                          (mp4, webm and mkv; needs ffmpeg)\n"
+        "      --write-thumbnail   Write thumbnail image to disk\n"
+        "      --write-all-thumbnails\n"
+        "                          Write all thumbnail formats to disk\n"
+        "      --list-thumbnails   List available thumbnails and exit\n"
+        "      --convert-thumbnails FMT\n"
+        "                          Convert thumbnails (jpg, png, webp;\n"
+        "                          needs ffmpeg)\n"
+        "      --embed-thumbnail   Embed thumbnail as cover art\n"
+        "                          (needs ffmpeg)\n"
+        "      --skip-download     Do not download the video; write\n"
+        "                          subtitles/thumbnails only\n"
         "      --audio-format FMT  mp3, wav, m4a, opus, flac, best\n"
         "  -h, --help              Show this help\n"
         "      --version           Show version\n"
@@ -464,7 +489,9 @@ std::string cli_help_text() {
         "natively. DASH/RTMP and live streams are not supported yet and\n"
         "fail with an explicit error. Cookies (--cookies /\n"
         "--cookies-from-browser) are sent on extraction, downloads and\n"
-        "redirects; use them for login/age-restricted content.\n";
+        "redirects; use them for login/age-restricted content.\n"
+        "Username/password, netrc and OAuth login are not supported;\n"
+        "log in in your browser and pass its cookies instead.\n";
 }
 
 CliParseResult parse_cli_args(const std::vector<std::string>& args) {
@@ -500,10 +527,51 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             else if (name == "--get-url") o.get_url = true;
             else if (name == "--force-overwrites") o.force_overwrites = true;
             else if (name == "--extract-audio") o.extract_audio = true;
+            else if (name == "--write-subs" || name == "--write-srt")
+                o.write_subs = true;
+            else if (name == "--no-write-subs" || name == "--no-write-srt")
+                o.write_subs = false;
+            else if (name == "--write-auto-subs" ||
+                     name == "--write-automatic-subs")
+                o.write_auto_subs = true;
+            else if (name == "--no-write-auto-subs" ||
+                     name == "--no-write-automatic-subs")
+                o.write_auto_subs = false;
+            else if (name == "--all-subs") o.all_subs = true;
+            else if (name == "--list-subs") o.list_subs = true;
+            else if (name == "--embed-subs") o.embed_subs = true;
+            else if (name == "--no-embed-subs") o.embed_subs = false;
+            else if (name == "--write-thumbnail") o.write_thumbnail = true;
+            else if (name == "--no-write-thumbnail") {
+                o.write_thumbnail = false;
+                o.write_all_thumbnails = false;
+            } else if (name == "--write-all-thumbnails")
+                o.write_all_thumbnails = true;
+            else if (name == "--list-thumbnails") o.list_thumbnails = true;
+            else if (name == "--embed-thumbnail") o.embed_thumbnail = true;
+            else if (name == "--no-embed-thumbnail")
+                o.embed_thumbnail = false;
+            else if (name == "--skip-download") o.skip_download = true;
+            else if (name == "--no-cookies") o.cookies_file.clear();
+            else if (name == "--no-cookies-from-browser")
+                o.cookies_from_browser.clear();
+            else if (name == "--username" || name == "--password" ||
+                     name == "--video-password" || name == "--netrc" ||
+                     name == "--netrc-location" || name == "--netrc-cmd" ||
+                     name == "--ap-username" || name == "--ap-password")
+                return {std::nullopt,
+                        "username/password, netrc and OAuth login are not "
+                        "supported; log in in your browser and pass its "
+                        "cookies with --cookies-from-browser BROWSER or "
+                        "--cookies FILE"};
             else if (name == "--format" || name == "--output" ||
                      name == "--user-agent" || name == "--cookies" ||
                      name == "--cookies-from-browser" ||
-                     name == "--audio-format") {
+                     name == "--audio-format" || name == "--sub-langs" ||
+                     name == "--srt-langs" || name == "--sub-format" ||
+                     name == "--convert-subs" || name == "--convert-sub" ||
+                     name == "--convert-subtitles" ||
+                     name == "--convert-thumbnails") {
                 auto v = take_value(name, inline_val);
                 if (!v) return {std::nullopt, "option " + name + " requires a value"};
                 if (name == "--format") o.format_spec = *v;
@@ -511,6 +579,22 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                 else if (name == "--cookies") o.cookies_file = *v;
                 else if (name == "--cookies-from-browser")
                     o.cookies_from_browser = *v;
+                else if (name == "--sub-langs" || name == "--srt-langs") {
+                    size_t pos = 0;
+                    while (pos <= v->size()) {
+                        size_t comma = v->find(',', pos);
+                        std::string lang = trim(v->substr(pos, comma - pos));
+                        if (!lang.empty()) o.sub_langs.push_back(lang);
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
+                } else if (name == "--sub-format") o.sub_format = *v;
+                else if (name == "--convert-subs" ||
+                         name == "--convert-sub" ||
+                         name == "--convert-subtitles")
+                    o.convert_subs = *v;
+                else if (name == "--convert-thumbnails")
+                    o.convert_thumbnails = *v;
                 else if (name == "--audio-format") {
                     o.audio_format = *v;
                     o.extract_audio = true;
@@ -531,6 +615,12 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             else if (c == 's') o.simulate = true;
             else if (c == 'g') o.get_url = true;
             else if (c == 'x') o.extract_audio = true;
+            else if (c == 'u' || c == 'p' || c == 'n')
+                return {std::nullopt,
+                        "username/password, netrc and OAuth login are not "
+                        "supported; log in in your browser and pass its "
+                        "cookies with --cookies-from-browser BROWSER or "
+                        "--cookies FILE"};
             else if (c == 'f' || c == 'o') {
                 std::string inline_val = a.substr(j + 1);
                 auto v = take_value(std::string("-") + c, inline_val);
@@ -1902,6 +1992,22 @@ int process_video(const Value& info_in, const std::string& extractor,
                   const CliOptions& opts, const CliDeps& deps,
                   std::ostream& out, std::ostream& err) {
     const Value& info = info_in;
+    {
+        std::string cs = lower(opts.convert_subs);
+        if (!cs.empty() && cs != "none" && cs != "ass" && cs != "lrc" &&
+            cs != "srt" && cs != "vtt") {
+            err << "ERROR: unsupported --convert-subs '" << opts.convert_subs
+                << "' (ass, lrc, srt, vtt)\n";
+            return 1;
+        }
+        std::string ct = lower(opts.convert_thumbnails);
+        if (!ct.empty() && ct != "none" && ct != "jpg" && ct != "png" &&
+            ct != "webp") {
+            err << "ERROR: unsupported --convert-thumbnails '"
+                << opts.convert_thumbnails << "' (jpg, png, webp)\n";
+            return 1;
+        }
+    }
     if (opts.extract_audio && !opts.audio_format.empty() &&
         !valid_audio_format(lower(opts.audio_format))) {
         err << "ERROR: unsupported --audio-format '" << opts.audio_format
@@ -1910,6 +2016,11 @@ int process_video(const Value& info_in, const std::string& extractor,
     }
     if (opts.dump_json) {
         out << info.dump() << "\n";
+        return 0;
+    }
+    if (opts.list_subs || opts.list_thumbnails) {
+        if (opts.list_subs) out << format_subtitles_table(info);
+        if (opts.list_thumbnails) out << format_thumbnails_table(info);
         return 0;
     }
     if (!opts.get_url) out << format_info_summary(info, extractor);
@@ -1991,6 +2102,9 @@ int process_video(const Value& info_in, const std::string& extractor,
                 << fstr(selected[i], "ext") << " ("
                 << format_protocol(selected[i]) << ")";
         out << "\n";
+        if (sidecars_requested(opts))
+            out << "  Sidecars: subtitles/thumbnail would be written "
+                   "next to the media file\n";
         return 0;
     }
     if (opts.extract_audio && selected.size() > 1)
@@ -2019,6 +2133,18 @@ int process_video(const Value& info_in, const std::string& extractor,
     std::filesystem::path fpath(path);
     if (fpath.has_parent_path())
         std::filesystem::create_directories(fpath.parent_path(), ec);
+    SidecarFiles sidecars;
+    int sidecar_rc = 0;
+    if (sidecars_requested(opts))
+        sidecar_rc = write_sidecars(info, path, opts, deps, out, err,
+                                    &sidecars);
+    auto finish = [&](const std::string& media_path) {
+        int rc = sidecar_rc;
+        if (!opts.skip_download)
+            rc |= embed_sidecars(media_path, sidecars, opts, out, err);
+        return rc;
+    };
+    if (opts.skip_download) return sidecar_rc;
     // symlink_status, not exists(): a dangling symlink at the
     // destination counts as present (exists() said no, and the
     // download then created the link's outside target).
@@ -2037,9 +2163,10 @@ int process_video(const Value& info_in, const std::string& extractor,
                     return 1;
                 }
                 out << "[ExtractAudio] " << converted << "\n";
+                return finish(converted);
             }
         }
-        return 0;
+        return finish(path);
     }
     err << "[download] Destination: " << path << "\n";
     if (!merging) {
@@ -2053,7 +2180,7 @@ int process_video(const Value& info_in, const std::string& extractor,
                     info, selected[0], path, want, deps, err);
                 if (!converted.empty()) {
                     out << "[ExtractAudio] " << converted << "\n";
-                    return 0;
+                    return finish(converted);
                 }
             }
         }
@@ -2096,9 +2223,10 @@ int process_video(const Value& info_in, const std::string& extractor,
                 }
                 remove_partial_output(fpath.string());
                 out << "[ExtractAudio] " << converted << "\n";
+                return finish(converted);
             }
         }
-        return 0;
+        return finish(path);
     }
     // Merge: download both parts, mux with ffmpeg.
     auto part_ext = [](const Value& f) {
@@ -2152,7 +2280,7 @@ int process_video(const Value& info_in, const std::string& extractor,
         out << "[download] 100% of "
             << human_bytes(static_cast<double>(size)) << " in " << path
             << "\n";
-        return 0;
+        return finish(path);
     }
     // No ffmpeg / mux failed: keep the video part rather than lose it.
     err << "WARNING: ffmpeg muxing failed (is ffmpeg installed?); "
@@ -2164,7 +2292,7 @@ int process_video(const Value& info_in, const std::string& extractor,
         return 1;
     }
     out << "[download] 100% (video only) in " << path << "\n";
-    return 0;
+    return finish(path);
 }
 
 int process_info(Value info, const std::string& extractor,

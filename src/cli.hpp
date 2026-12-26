@@ -21,6 +21,15 @@
 //                            load cookies from a browser profile
 //                            (chrome/chromium/firefox/brave/edge/...)
 //         --force-overwrites re-download even if the file exists
+//         --write-subs / --write-auto-subs [--sub-langs LANGS]
+//                            [--sub-format FMT] [--convert-subs FMT]
+//                            [--embed-subs] / --list-subs
+//         --write-thumbnail / --write-all-thumbnails
+//                            [--convert-thumbnails FMT]
+//                            [--embed-thumbnail] / --list-thumbnails
+//         --skip-download    write sidecars only, no media download
+//   Login is cookie-based only (--cookies / --cookies-from-browser);
+//   username/password/netrc/OAuth login is not supported.
 //     -h, --help / --version
 //   Bare URL = info summary + download best format (like yt-dlp).
 //   Direct HTTP(S) files and HLS (VOD, incl. AES-128) download
@@ -59,6 +68,22 @@ struct CliOptions {
     std::string user_agent;
     std::string cookies_file;         // --cookies FILE (load + save back)
     std::string cookies_from_browser; // --cookies-from-browser SPEC
+    // Subtitles (yt-dlp names in comments).
+    bool write_subs = false;        // --write-subs
+    bool write_auto_subs = false;   // --write-auto-subs
+    bool all_subs = false;          // --all-subs
+    bool list_subs = false;         // --list-subs
+    std::vector<std::string> sub_langs;  // --sub-langs (comma-split)
+    std::string sub_format = "best";     // --sub-format
+    std::string convert_subs;            // --convert-subs FMT
+    bool embed_subs = false;             // --embed-subs
+    // Thumbnails.
+    bool write_thumbnail = false;        // --write-thumbnail
+    bool write_all_thumbnails = false;   // --write-all-thumbnails
+    bool list_thumbnails = false;        // --list-thumbnails
+    std::string convert_thumbnails;      // --convert-thumbnails FMT
+    bool embed_thumbnail = false;        // --embed-thumbnail
+    bool skip_download = false;          // --skip-download
 };
 
 struct CliParseResult {
