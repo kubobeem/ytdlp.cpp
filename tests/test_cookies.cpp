@@ -957,7 +957,7 @@ int main() {
               jar2.cookies().empty() ||
               jar2.cookies()[0].value.value_or("") == "b");
     }
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__MINGW32__) && !defined(__CYGWIN__)
     {
         // Atomic save: result is 0600 even if the replaced file was
         // world-readable, and no temp file is left behind.
