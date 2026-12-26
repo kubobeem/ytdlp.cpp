@@ -6,7 +6,21 @@ becomes the GitHub Release notes when its tag is pushed, so add a
 
 ## Unreleased
 
+### Added
+
+- YouTube signature/`n` solving: tv_samsung cipher formats and
+  web_safari HLS formats are merged into the ios/android_vr
+  result (30 -> 37 formats on the reference video). The built-in
+  JS interpreter solves classic players; current players are
+  solved by running a filtered player harness in deno with no
+  permissions granted (skipped when deno is unavailable;
+  `YTDLP_CPP_NO_YT_SIG=1` disables).
+
 ### Fixed
+
+- JS interpreter: a long operator chain (`1+1+...` x 20000)
+  segfaulted in `std::regex` instead of hitting the recursion
+  limit; it now throws normally.
 
 - Cookie handling no longer trusts malformed URLs: a crafted URL
   could previously make the jar send another site's cookies, or

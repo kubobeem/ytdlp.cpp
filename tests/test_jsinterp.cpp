@@ -390,5 +390,27 @@ int main() {
         JSInterpreter jsi(code2);
         CHECK_EQ(jsi.call_function("f", {num(41)}).num_, 42);
     }
+    // Long operator chains hit the recursion limit as a normal
+    // throw, not a stack overflow: 1+1+... x 20000 used to
+    // segfault in std::regex (extract_function_code and the
+    // expression regexes) before allow_recursion could fire.
+    for (int terms : {200, 4000, 20000}) {
+        std::string expr = "1";
+        for (int i = 1; i < terms; ++i) expr += "+1";
+        CHECK_THROWS(call("function f(){return " + expr + ";}"));
+    }
+    // A chain within the budget still evaluates.
+    {
+        std::string expr = "1";
+        for (int i = 1; i < 50; ++i) expr += "+1";
+        CHECK_EQ(call("function f(){return " + expr + ";}").num_, 50);
+    }
+    // Deeply nested parens likewise throw instead of crashing.
+    {
+        std::string expr(5000, '(');
+        expr += "1";
+        expr += std::string(5000, ')');
+        CHECK_THROWS(call("function f(){return " + expr + ";}"));
+    }
     return test_finish("jsinterp");
 }

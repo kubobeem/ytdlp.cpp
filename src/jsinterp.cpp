@@ -54,7 +54,14 @@ namespace {
 
 // Caps for untrusted JS / regex inputs (generous vs. real player code).
 constexpr size_t kMaxCodeSize = 16u << 20;      // whole JS source
-constexpr size_t kMaxRegexExprSize = 256u << 10;  // expr fed to backtracking regexes
+// Expr fed to backtracking regexes. std::regex recurses per input
+// character on patterns like `(.+)$`, so a long operator chain
+// (1+1+... x 20000) overflowed the stack before the recursion
+// limit could fire; 8 KiB is far above any real decipher-function
+// statement and keeps regex stack use bounded. Longer expressions
+// still reach the operator splitter below, which enforces the
+// recursion limit against the operand count directly.
+constexpr size_t kMaxRegexExprSize = 8u << 10;
 constexpr size_t kMaxStringSize = 16u << 20;    // concat/join result
 constexpr size_t kMaxArraySize = 1000000;
 constexpr size_t kMaxNameSize = 256;            // function/object name in a pattern
@@ -720,6 +727,10 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
 std::pair<JSValue, bool> JSInterpreter::interpret_statement_inner(const std::string& stmt_in, LocalNameSpace& local_vars,
                                                                   int allow_recursion, bool is_var_declaration) {
     if (allow_recursion < 0) throw Exception("Recursion limit reached");
+    // Hard depth cap independent of the caller's allow_recursion:
+    // a caller passing a huge budget must not turn nested
+    // expressions into unbounded C++ stack frames.
+    if (statement_depth_ > 200) throw Exception("Recursion limit reached");
     // Outermost evaluation starts a fresh loop/time budget; nested
     // statements and JS function calls share the same budget, so a
     // try/catch inside the JS cannot reset it.
@@ -740,6 +751,11 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement_inner(const std::str
     if (sub_statements.empty()) sub_statements.push_back("");
     std::string stmt = trim_str(sub_statements.back());
     sub_statements.pop_back();
+    // A single statement this long is an operator/nesting chain
+    // far beyond the recursion budget (real decipher statements
+    // are orders of magnitude smaller); reject it before the
+    // O(n) splitters and regexes below grind through it.
+    if (stmt.size() > 32768) throw Exception("Recursion limit reached");
     std::string expr = stmt;
     for (auto& sub_stmt : sub_statements) {
         auto [ret, sr] = interpret_statement(sub_stmt, local_vars, allow_recursion);
@@ -1040,6 +1056,7 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement_inner(const std::str
     // ++/-- : loop until no more matches, rewriting expr each time (like Python's finditer+rewrite, but sequential).
     for (size_t incdec_guard = 0;; ++incdec_guard) {
         if (incdec_guard > kMaxArraySize) throw Exception("Loop iteration limit exceeded", expr);
+        if (expr.size() > kMaxRegexExprSize) break;  // see cap note above
         std::smatch m;
         if (!std::regex_search(expr, m, incdec_re)) break;
         std::string var = m[2].matched ? m[2].str() : m[3].str();
@@ -1121,6 +1138,14 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement_inner(const std::str
             }
         }
         if (separated.empty()) continue;
+        // A left-associative chain recurses once per operand, so a
+        // chain longer than the remaining recursion budget can
+        // never finish: throw now instead of recursing (and
+        // re-splitting/regexing the whole chain) until the budget
+        // or the C++ stack runs out. This is what makes the
+        // recursion limit effective on 1+1+... x 20000.
+        if (separated.size() > static_cast<size_t>(allow_recursion) + 2)
+            throw Exception("Recursion limit reached", expr);
         std::string left_expr;
         for (size_t i = 0; i < separated.size(); ++i) { if (i) left_expr += opstr; left_expr += separated[i]; }
         JSValue left_val = interpret_expression(left_expr, local_vars, allow_recursion);

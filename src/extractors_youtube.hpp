@@ -2,7 +2,9 @@
 // See extractors_youtube.cpp for the deviation list.
 #pragma once
 
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,5 +27,54 @@ Value youtube_info_from_player_response(const Value& player_response,
                                         const std::string& video_id,
                                         const std::string& client_name,
                                         const std::string& user_agent);
+
+// ---- player JS signature / n-parameter solver ----
+// Solves signatureCipher `s` values and `n` challenges using the
+// player JS. The built-in JS interpreter is tried first (classic
+// standalone decipher functions); when the player does not carry
+// those (current players), a filtered copy of the player plus a
+// harness is run in deno with no permissions granted. See
+// extractors_youtube.cpp for the extraction details.
+struct YoutubeSolveResult {
+    std::map<std::string, std::string> sig;  // challenge -> solved
+    std::map<std::string, std::string> n;    // challenge -> solved
+    std::string engine;  // "jsinterp", "deno", or "" when unsolved
+};
+
+class YoutubePlayerSolver {
+public:
+    // Prepare from raw player JS. nullopt when neither a
+    // signatureTimestamp nor a classic decipher function is found.
+    static std::optional<YoutubePlayerSolver> from_player_js(
+        std::string player_js);
+    // Prepare from a previously generated deno harness script
+    // (see deno_script()) plus its signatureTimestamp.
+    static std::optional<YoutubePlayerSolver> from_cached_script(
+        std::string script, long long sts);
+
+    std::optional<long long> sts() const { return sts_; }
+    bool jsinterp_available() const { return !classic_code_.empty(); }
+    // The generated deno harness body (setup + filtered player +
+    // _solve), built lazily; empty when it cannot be built.
+    const std::string& deno_script();
+
+    // Batch-solve challenges. Unsolved challenges are simply
+    // absent from the result maps.
+    YoutubeSolveResult solve(const std::vector<std::string>& sig_challenges,
+                             const std::vector<std::string>& n_challenges);
+
+private:
+    std::optional<long long> sts_;
+    std::string player_js_;
+    std::string classic_code_;
+    std::string classic_sig_name_;
+    std::string classic_n_name_;
+    std::string deno_script_;
+    bool deno_script_tried_ = false;
+};
+
+// True when a supported deno (>= 2.3, as in jsruntime) is
+// available; YTDLP_CPP_DENO overrides the executable path.
+bool youtube_deno_available(std::string* path_out = nullptr);
 
 }  // namespace ytdlp

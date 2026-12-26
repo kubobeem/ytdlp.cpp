@@ -943,8 +943,34 @@ bool YoutubeFormatProcessor::process_manifest_format(
 // ---- _extract_formats_and_subtitles body (https loop / manifests) ----
 namespace {
 // urllib.parse.parse_qs on a bare query string (signatureCipher).
+// Parsed directly: routing through parse_qs("?" + qs) misdetects a
+// scheme in values containing ':' (the cipher's url=https%3A...
+// made urlparse treat "?s=...&url=https%3A" as a scheme, yielding
+// no items and dropping every real cipher format).
 QueryParams parse_qs_bare(const std::string& qs) {
-  return parse_qs("?" + qs);
+  QueryParams out;
+  size_t pos = 0;
+  while (pos <= qs.size()) {
+    size_t amp = qs.find('&', pos);
+    std::string field =
+        qs.substr(pos, amp == std::string::npos ? std::string::npos
+                                                : amp - pos);
+    size_t eq = field.find('=');
+    if (eq != std::string::npos) {
+      std::string name = url_unquote_plus(field.substr(0, eq));
+      std::string value = url_unquote_plus(field.substr(eq + 1));
+      if (!value.empty()) {
+        auto* ex = out.get(name);
+        if (ex)
+          const_cast<std::vector<std::string>*>(ex)->push_back(value);
+        else
+          out.items.emplace_back(name, std::vector<std::string>{value});
+      }
+    }
+    if (amp == std::string::npos) break;
+    pos = amp + 1;
+  }
+  return out;
 }
 std::optional<std::string> qs_first(const QueryParams& q,
                                     const std::string& key) {
