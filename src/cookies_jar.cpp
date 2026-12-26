@@ -17,6 +17,7 @@
 // - Cookie domain is lowercased in set_cookie(), mirroring
 //   http.cookiejar.Cookie.__init__.
 #include "cookies.hpp"
+#include "utils_networking.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -156,47 +157,28 @@ struct NetscapeEntry {
     bool httponly = false;
 };
 
-// ---- URL parsing (small, by hand) ----------------------------------------
-// Mirrors urllib.parse.urlparse + request_host/request_path closely enough
-// for cookie matching: scheme/host/path, port stripped, host lowercased.
-// No "://" means no host (urllib leaves netloc empty); a leading "//" is
-// protocol-relative and sanitize_url() gives it http:.
-struct ParsedUrl {
+// ---- URL parsing ----------------------------------------------------------
+// Shared with the HTTP fetcher (parse_url_authority) so cookie matching
+// and fetching can never disagree about the host: the authority ends
+// at the first '/', '?' or '#', so "https://evil.example?@victim.example/"
+// names evil.example, not victim.example. A URL whose authority does
+// not parse (host containing '?', '#', '@', whitespace or controls,
+// a non-numeric port, ...) is outside cookie scope entirely: no
+// cookies are sent to it and none are accepted from it.
+struct CookieUrl {
+    bool valid = false;
     std::string scheme;  // lowercased, may be empty
     std::string host;    // lowercased, port stripped, may be empty
     std::string path;    // always starts with '/'
 };
 
-ParsedUrl parse_url(const std::string& url) {
-    ParsedUrl out;
-    std::string rest = url;
-    size_t scheme_end = url.find("://");
-    if (scheme_end != std::string::npos) {
-        out.scheme = to_lower_str(url.substr(0, scheme_end));
-        rest = url.substr(scheme_end + 3);
-    } else if (starts_with(url, "//")) {
-        out.scheme = "http";
-        rest = url.substr(2);
-    }
-    size_t slash = rest.find('/');
-    std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
-    std::string after = slash == std::string::npos ? "" : rest.substr(slash);
-    size_t at = authority.rfind('@');
-    if (at != std::string::npos) authority = authority.substr(at + 1);
-    // cut_port_re = :\d+$ (applied to the host part, like request_host)
-    size_t colon = authority.rfind(':');
-    if (colon != std::string::npos && colon + 1 < authority.size()) {
-        bool all_digits = true;
-        for (size_t i = colon + 1; i < authority.size(); ++i)
-            if (!std::isdigit((unsigned char)authority[i])) all_digits = false;
-        if (all_digits) authority = authority.substr(0, colon);
-    }
-    out.host = to_lower_str(authority);
-    size_t q = after.find_first_of("?#");
-    std::string path = q == std::string::npos ? after : after.substr(0, q);
-    if (path.empty()) path = "/";
-    if (path[0] != '/') path = "/" + path;
-    out.path = path;
+CookieUrl parse_url(const std::string& url) {
+    UrlAuthority a = parse_url_authority(url);
+    CookieUrl out;
+    out.valid = a.valid;
+    out.scheme = a.scheme;
+    out.host = a.host;
+    out.path = a.path.empty() ? "/" : a.path;
     return out;
 }
 
@@ -831,7 +813,8 @@ std::vector<Cookie> YoutubeDLCookieJar::get_cookies_for_url(
     const std::string& url, int64_t now_seconds) const {
     const int64_t now =
         now_seconds < 0 ? (int64_t)std::time(nullptr) : now_seconds;
-    ParsedUrl u = parse_url(url);
+    CookieUrl u = parse_url(url);
+    if (!u.valid) return {};
     const std::string erhn = effective_request_host(u.host);
     std::vector<Cookie> out;
     for (const auto& cookie : cookies_) {
@@ -962,6 +945,31 @@ bool host_suffix_match(const std::string& host, const std::string& domain) {
            host[host.size() - domain.size() - 1] == '.';
 }
 
+std::string bare_domain(std::string domain) {
+    if (!domain.empty() && domain[0] == '.') domain.erase(0, 1);
+    return domain;
+}
+
+// https/wss, plus loopback (browsers treat it as trustworthy, so a
+// local dev server may set Secure cookies over http).
+bool is_secure_context(const CookieUrl& u) {
+    if (u.scheme == "https" || u.scheme == "wss") return true;
+    return u.host == "localhost" || ends_with(u.host, ".localhost") ||
+           u.host == "127.0.0.1" || u.host == "[::1]";
+}
+
+bool is_ip_host(const std::string& host) {
+    if (!host.empty() && host[0] == '[') return true;
+    for (char c : host)
+        if (!std::isdigit((unsigned char)c) && c != '.') return false;
+    return host.find('.') != std::string::npos;
+}
+
+bool has_prefix_ci(const std::string& name, const std::string& prefix) {
+    return name.size() >= prefix.size() &&
+           to_lower_str(name.substr(0, prefix.size())) == prefix;
+}
+
 }  // namespace
 
 bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
@@ -970,8 +978,8 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
     const int64_t now =
         now_seconds < 0 ? (int64_t)std::time(nullptr) : now_seconds;
     if (set_cookie.size() > kMaxCookieFieldBytes) return false;
-    ParsedUrl u = parse_url(url);
-    if (u.host.empty()) return false;
+    CookieUrl u = parse_url(url);
+    if (!u.valid || u.host.empty()) return false;
     std::vector<std::string> parts = split_char(set_cookie, ';');
     if (parts.empty()) return false;
     std::string pair = trim_ws(parts[0]);
@@ -999,6 +1007,7 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
             c.path = u.path.substr(0, slash);
     }
     std::optional<int64_t> max_age;
+    bool saw_domain_attr = false;
     for (size_t i = 1; i < parts.size(); ++i) {
         std::string attr = trim_ws(parts[i]);
         size_t aeq = attr.find('=');
@@ -1007,10 +1016,35 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
             aeq == std::string::npos ? "" : trim_ws(attr.substr(aeq + 1));
         if (key == "domain" && !val.empty()) {
             if (field_has_forbidden_char(val, true)) return false;
-            std::string domain = to_lower_str(val);
-            if (!domain.empty() && domain[0] == '.') domain.erase(0, 1);
+            saw_domain_attr = true;
+            std::string domain = bare_domain(to_lower_str(val));
+            if (domain.size() > 1 && domain.back() == '.')
+                domain.pop_back();
+            // Domain must be a plain host name: no empty labels, no
+            // characters a host cannot contain.
+            if (domain.empty() || domain.front() == '.' ||
+                domain.back() == '.' ||
+                domain.find("..") != std::string::npos)
+                return false;
+            for (unsigned char ch : domain) {
+                if (ch >= 0x80) continue;
+                if (!std::isalnum(ch) && ch != '-' && ch != '.' &&
+                    ch != '_')
+                    return false;
+            }
             // A server may only set cookies for its own domain suffix.
             if (!host_suffix_match(u.host, domain)) return false;
+            // No public-suffix list here, but a single-label Domain
+            // (Domain=com from evil.com) is always a public suffix
+            // or a TLD, never a registrable domain: reject it unless
+            // it is the host itself (intranet/localhost names). This
+            // stops Domain=com cookies from reaching every .com.
+            // Two-label public suffixes (co.uk) are not caught.
+            if (domain.find('.') == std::string::npos && domain != u.host)
+                return false;
+            // An IP host may only set cookies for itself, not for a
+            // numeric suffix of its address.
+            if (is_ip_host(u.host) && domain != u.host) return false;
             // Keep the leading dot (browser/Netscape convention) so
             // save/reload preserves subdomain matching.
             c.domain = "." + domain;
@@ -1031,6 +1065,34 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
             c.secure = true;
         } else if (key == "httponly") {
             c.httponly = true;
+        }
+    }
+    const bool secure_context = is_secure_context(u);
+    // A Secure cookie may only be set from a secure context;
+    // otherwise any http origin could plant one for the https site.
+    if (c.secure && !secure_context) return false;
+    // RFC 6265bis cookie name prefixes (case-insensitive).
+    if (has_prefix_ci(c.name, "__secure-")) {
+        if (!c.secure || !secure_context) return false;
+    }
+    if (has_prefix_ci(c.name, "__host-")) {
+        if (!c.secure || !secure_context || saw_domain_attr ||
+            !c.path_specified || c.path != "/")
+            return false;
+    }
+    if (!secure_context) {
+        // An insecure origin must not overwrite (or delete) a Secure
+        // cookie: same name with overlapping domain and path.
+        std::string new_domain = bare_domain(c.domain);
+        for (const auto& existing : jar.cookies()) {
+            if (!existing.secure || existing.name != c.name) continue;
+            std::string old_domain = bare_domain(existing.domain);
+            bool domain_overlap =
+                host_suffix_match(new_domain, old_domain) ||
+                host_suffix_match(old_domain, new_domain);
+            bool path_overlap = path_return_ok(existing.path, c.path) ||
+                                path_return_ok(c.path, existing.path);
+            if (domain_overlap && path_overlap) return false;
         }
     }
     if (max_age) {

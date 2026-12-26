@@ -264,11 +264,11 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
 
     if (data_len) *data_len += ctx.resume_len;
 
+    auto max_filesize = param_opt_number("max_filesize");
     if (data_len) {
         // data_len already includes resume_len (added above).
         long long total = *data_len;
         auto min_filesize = param_opt_number("min_filesize");
-        auto max_filesize = param_opt_number("max_filesize");
         if (min_filesize && total < (long long)*min_filesize) {
             to_screen("\r[download] File is smaller than min-filesize (" +
                       std::to_string(total) + " bytes < " +
@@ -315,6 +315,18 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
         }
         byte_counter += (long long)data_block.size();
         if (data_block.empty()) break;
+        // max_filesize is enforced on the bytes actually received,
+        // not only on a Content-Length header: chunked responses
+        // have none, and a Content-Encoding body expands past its
+        // declared length. The excess block is not written.
+        if (max_filesize && byte_counter > (long long)*max_filesize) {
+            to_screen("\r[download] File is larger than max-filesize (" +
+                      std::to_string(byte_counter) + " bytes > " +
+                      std::to_string((long long)*max_filesize) +
+                      " bytes). Aborting.");
+            close_stream(ctx);
+            return false;
+        }
 
         if (!ctx.stream.open()) {
             try {

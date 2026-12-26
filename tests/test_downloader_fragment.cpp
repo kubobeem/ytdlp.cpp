@@ -552,5 +552,38 @@ int main() {
         CHECK_THROWS(fd.download_and_append_fragments_multiple(
             {{nullptr, frags, Value::object({})}, {&ctx, frags, Value::object({})}}));
     }
+
+    // 20. max_filesize applies to the assembled file: fragments
+    // each under the limit (8 bytes) must not add up past it.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(3);  // 8 bytes each, 24 total
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(20)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 3;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2"),
+                                       frag(3, "http://example.com/frag3")};
+        CHECK_THROWS(fd.download_and_append_fragments(ctx, frags,
+                                                      Value::object({})));
+        CHECK(!fs::exists(fn));
+        // A limit covering the total succeeds.
+        std::string fn2 = dir + "/out2.bin";
+        FragmentFD fd2(YdlHooks{},
+                       Value::object({{"max_filesize", Value(24)}}),
+                       [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx2;
+        ctx2.filename = fn2;
+        ctx2.total_frags = 3;
+        fd2.prepare_and_start_frag_download(ctx2, Value::object({}));
+        CHECK(fd2.download_and_append_fragments(ctx2, frags,
+                                                Value::object({})));
+        CHECK_EQ(read_file(fn2), "F1-data;F2-data;F3-data;");
+    }
     return test_finish("downloader_fragment");
 }

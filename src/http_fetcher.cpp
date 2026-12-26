@@ -1,6 +1,7 @@
 // Real HTTP fetching: libcurl via dlopen, `curl` CLI fallback.
 // See http_fetcher.hpp for the contract.
 #include "http_fetcher.hpp"
+#include "utils_networking.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -395,30 +396,14 @@ bool starts_with_ci(const std::string& s, const std::string& prefix) {
            lower(s.substr(0, prefix.size())) == lower(prefix);
 }
 
-// Host part of an http(s) URL, lowercased, without port/userinfo.
-std::string url_host(const std::string& url) {
-    size_t p = url.find("://");
-    if (p == std::string::npos) return "";
-    std::string rest = url.substr(p + 3);
-    size_t end = rest.find_first_of("/?#");
-    std::string auth = rest.substr(0, end);
-    size_t at = auth.rfind('@');
-    if (at != std::string::npos) auth = auth.substr(at + 1);
-    if (!auth.empty() && auth[0] == '[') {  // IPv6 literal
-        size_t close = auth.find(']');
-        return lower(auth.substr(0, close == std::string::npos ? auth.size() : close + 1));
-    }
-    size_t colon = auth.find(':');
-    return lower(auth.substr(0, colon));
-}
-
-// Origin (scheme, host, effective port) of an http(s) URL.
-// Authorization may only survive a redirect within the same
-// origin: an https->http downgrade on the same host would put
-// the credential on the wire in cleartext, and a port change
-// on the same host reaches a different service that never
-// asked for it. Browsers and curl both strip it in those
-// cases, not just cross-host. An explicit default port
+// Origin (scheme, host, effective port) of an http(s) URL, from the
+// authority parser shared with the cookie jar. Credentials
+// (Authorization, Proxy-Authorization, a caller-supplied Cookie) may
+// only survive a redirect within the same origin: an https->http
+// downgrade on the same host would put them on the wire in
+// cleartext, and a port change on the same host reaches a different
+// service that never asked for them. Browsers and curl both strip
+// them in those cases, not just cross-host. An explicit default port
 // (https://h:443) equals the implicit one.
 struct UrlOrigin {
     std::string scheme;
@@ -430,33 +415,8 @@ struct UrlOrigin {
     bool operator!=(const UrlOrigin& o) const { return !(*this == o); }
 };
 UrlOrigin url_origin(const std::string& url) {
-    UrlOrigin o;
-    size_t p = url.find("://");
-    if (p == std::string::npos) return o;
-    o.scheme = lower(url.substr(0, p));
-    o.host = url_host(url);
-    o.port = o.scheme == "https" ? 443 : o.scheme == "http" ? 80 : -1;
-    std::string rest = url.substr(p + 3);
-    std::string auth = rest.substr(0, rest.find_first_of("/?#"));
-    size_t at = auth.rfind('@');
-    if (at != std::string::npos) auth = auth.substr(at + 1);
-    size_t colon = std::string::npos;
-    if (!auth.empty() && auth[0] == '[') {  // IPv6: port after ']'
-        size_t close = auth.find(']');
-        if (close != std::string::npos && close + 1 < auth.size() &&
-            auth[close + 1] == ':')
-            colon = close + 1;
-    } else {
-        colon = auth.find(':');
-    }
-    if (colon != std::string::npos && colon + 1 < auth.size()) {
-        std::string digits = auth.substr(colon + 1);
-        bool numeric = true;
-        for (char c : digits) numeric &= std::isdigit(
-            static_cast<unsigned char>(c)) != 0;
-        if (numeric) o.port = std::atol(digits.c_str());
-    }
-    return o;
+    UrlAuthority a = parse_url_authority(url);
+    return UrlOrigin{a.scheme, a.host, a.port};
 }
 
 // ---- cookie jar (YoutubeDLCookieJar: domain/path/expiry/secure) ----
@@ -483,21 +443,32 @@ struct PreparedRequest {
     std::map<std::string, std::string> headers;       // as sent (UA+Cookie incl.)
     std::map<std::string, std::string> base_headers;  // without Cookie (redirects)
     std::string explicit_cookie;  // caller-supplied Cookie header, if any
+    // Origin the explicit cookie was supplied for; it is only sent
+    // to that origin, never across a redirect to another one.
+    UrlOrigin explicit_cookie_origin;
 };
 
 // Build the sent headers for one hop: base headers + UA/Accept-Language
 // defaults + Cookie (explicit caller cookie wins per-name; jar cookies
-// for this URL fill in the rest).
-PreparedRequest prepare_hop(const std::string& url,
-                            const std::optional<std::string>& data,
-                            std::map<std::string, std::string> base,
-                            const std::string& explicit_cookie,
-                            const HttpOptions& opts, SessionJar* jar) {
+// for this URL fill in the rest). nullopt when the URL is not a valid
+// http/https URL or any header name/value is invalid (CR/LF/NUL in a
+// value would smuggle a second header; extractor-supplied headers
+// are untrusted input here).
+std::optional<PreparedRequest> prepare_hop(
+    const std::string& url, const std::optional<std::string>& data,
+    std::map<std::string, std::string> base,
+    const std::string& explicit_cookie, const UrlOrigin& explicit_origin,
+    const HttpOptions& opts, SessionJar* jar) {
+    if (!is_http_or_https_url(url)) return std::nullopt;
+    if (!valid_http_headers(base) ||
+        !valid_http_header_value(explicit_cookie))
+        return std::nullopt;
     PreparedRequest p;
     p.url = url;
     p.data = data;
     p.base_headers = base;
     p.explicit_cookie = explicit_cookie;
+    p.explicit_cookie_origin = explicit_origin;
     p.headers = std::move(base);
     bool has_ua = false, has_accept_lang = false;
     for (const auto& [k, v] : p.headers) {
@@ -510,7 +481,10 @@ PreparedRequest prepare_hop(const std::string& url,
         p.headers["User-Agent"] =
             opts.user_agent.empty() ? default_user_agent() : opts.user_agent;
     if (!has_accept_lang) p.headers["Accept-Language"] = "en-us,en;q=0.5";
-    std::string cookie = explicit_cookie;
+    // The explicit cookie belongs to the origin it was supplied
+    // for; a redirect elsewhere gets only jar cookies for that URL.
+    std::string cookie =
+        url_origin(url) == explicit_origin ? explicit_cookie : "";
     if (jar) {
         std::string jar_cookie = jar->header_for(url);
         if (!jar_cookie.empty()) {
@@ -545,19 +519,24 @@ PreparedRequest prepare_hop(const std::string& url,
         }
     }
     if (!cookie.empty()) p.headers["Cookie"] = cookie;
+    // Final check covers the defaults added above (a configured
+    // User-Agent with CR/LF) and jar cookie values.
+    if (!valid_http_headers(p.headers)) return std::nullopt;
     return p;
 }
 
-PreparedRequest prepare(const FetchRequest& req, const HttpOptions& opts,
-                        SessionJar* jar) {
+std::optional<PreparedRequest> prepare(const FetchRequest& req,
+                                       const HttpOptions& opts,
+                                       SessionJar* jar) {
     std::map<std::string, std::string> base;
     std::string explicit_cookie;
     for (const auto& [k, v] : req.headers) {
         if (lower(k) == "cookie") explicit_cookie = v;
         else base[k] = v;
     }
-    return prepare_hop(build_url_with_query(req.url, req.query), req.data,
-                       std::move(base), explicit_cookie, opts, jar);
+    std::string url = build_url_with_query(req.url, req.query);
+    return prepare_hop(url, req.data, std::move(base), explicit_cookie,
+                       url_origin(url), opts, jar);
 }
 
 struct RawResponse {
@@ -726,6 +705,11 @@ constexpr int kOptHttpVersion = 84;
 constexpr int kOptShare = 10100;
 constexpr int kOptCaInfo = 10065;  // CURLOPT_CAINFO
 constexpr int kOptTcpFastOpen = 244;
+constexpr int kOptProtocols = 181;        // CURLOPT_PROTOCOLS (bitmask)
+constexpr int kOptRedirProtocols = 182;   // CURLOPT_REDIR_PROTOCOLS
+constexpr int kOptProtocolsStr = 10318;   // CURLOPT_PROTOCOLS_STR (7.85+)
+constexpr int kOptRedirProtocolsStr = 10319;
+constexpr long kProtoHttpHttps = (1L << 0) | (1L << 1);
 constexpr long kHttpVersion2Tls = 4;  // CURL_HTTP_VERSION_2TLS
 constexpr int kInfoResponseCode = 0x200002;   // CURLINFO_RESPONSE_CODE
 constexpr int kInfoEffectiveUrl = 0x100001;   // CURLINFO_EFFECTIVE_URL
@@ -853,6 +837,16 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     ProgressCtx pctx{progress, abort_flag};
 
     api.easy_setopt(curl, kOptUrl, p.url.c_str());
+    // Only http/https, ever (file/ftp/dict/gopher/... are not
+    // download schemes here). The manual scheme check in
+    // prepare_hop/raw_fetch_redirects is the primary gate; this is
+    // defence in depth inside libcurl, including for any redirect
+    // it might follow itself. The _STR forms need libcurl 7.85+;
+    // on older versions the setopt fails and the bitmask applies.
+    api.easy_setopt(curl, kOptProtocols, kProtoHttpHttps);
+    api.easy_setopt(curl, kOptRedirProtocols, kProtoHttpHttps);
+    api.easy_setopt(curl, kOptProtocolsStr, "http,https");
+    api.easy_setopt(curl, kOptRedirProtocolsStr, "http,https");
     // Explicit CA bundle (env override or ca-bundle.crt next to
     // the exe): the MSYS2 libcurl in the Windows zip defaults to
     // /usr/ssl/certs/ca-bundle.crt, which is absent outside
@@ -970,6 +964,11 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     }
     std::vector<std::string> args = {
         "curl", "-sS",  // no -L: redirects are followed manually (cookies)
+        // http/https only, for the request and any redirect curl
+        // itself might follow (defence in depth; hops are checked
+        // manually too).
+        "--proto", "=http,https",
+        "--proto-redir", "=http,https",
         "--compressed",
         "-o", meta_path,
         "-w", "%{http_code}\n%{url_effective}\n",
@@ -999,6 +998,14 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     if (opts.connect_timeout_sec > 0) {
         args.push_back("--connect-timeout");
         args.push_back(std::to_string(opts.connect_timeout_sec));
+    }
+    if (body_cap >= 0) {
+        // Stop the transfer at the cap instead of filling the temp
+        // file first and measuring afterwards. This bounds the
+        // transferred (compressed) size; the decompressed size is
+        // checked against the cap below.
+        args.push_back("--max-filesize");
+        args.push_back(std::to_string(body_cap));
     }
     for (const auto& [k, v] : p.headers) {
         args.push_back("-H");
@@ -1087,6 +1094,15 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     if (resp.final_url.empty()) resp.final_url = p.url;
     if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
         cleanup_temps();  // partial body discarded, target intact
+        // Exit 63 is --max-filesize: report it as body overflow
+        // (like the libcurl sink) so a redirect hop can still be
+        // followed and a capped webpage fails as overflow, not as
+        // a network error worth retrying.
+        if (body_cap >= 0 && WIFEXITED(wstatus) &&
+            WEXITSTATUS(wstatus) == 63 && resp.status != 0) {
+            resp.body_overflow = true;
+            return resp;
+        }
         return std::nullopt;
     }
     if (body_cap >= 0) {
@@ -1193,9 +1209,11 @@ std::optional<RawResponse> raw_fetch_once(const PreparedRequest& p,
 }
 
 // One request with manual redirect following: Cookie is recomputed
-// for every hop (no leaking to other domains), Set-Cookie is stored
-// per hop, Authorization is dropped whenever the origin changes
-// (host, scheme downgrade, or port; see url_origin), and
+// for every hop (no leaking to other domains; a caller-supplied
+// Cookie is bound to its original origin), Set-Cookie is stored
+// per hop, Authorization/Proxy-Authorization are dropped whenever
+// the origin changes (host, scheme downgrade, or port; see
+// url_origin), redirects to non-http/https URLs fail, and
 // 301/302/303 turn POST into GET like browsers/curl -L do.
 std::optional<RawResponse> raw_fetch_redirects(
     const PreparedRequest& p, const HttpOptions& opts, std::FILE* file_out,
@@ -1206,6 +1224,11 @@ std::optional<RawResponse> raw_fetch_redirects(
     std::int64_t file_start = -1;
     if (file_out) file_start = file_tell64(file_out);
     for (long hop = 0;; ++hop) {
+        // Every hop, including headers added after prepare()
+        // (Range), must stay a valid http/https request.
+        if (!is_http_or_https_url(cur.url) ||
+            !valid_http_headers(cur.headers))
+            return std::nullopt;
         auto resp = raw_fetch_once(cur, opts, file_out, file_path, progress,
                                    abort_flag, body_cap);
         if (!resp) return resp;
@@ -1233,9 +1256,8 @@ std::optional<RawResponse> raw_fetch_redirects(
         }
         if (hop >= opts.max_redirects) return std::nullopt;
         std::string next_url = resolve_url(cur.url, resp->location);
-        if (!starts_with_ci(next_url, "http://") &&
-            !starts_with_ci(next_url, "https://"))
-            return resp;
+        // A redirect must not bounce the client to file:/ftp:/...
+        if (!is_http_or_https_url(next_url)) return std::nullopt;
         // Discard the redirect body if this hop actually wrote
         // one to the file (libcurl path). The curl-CLI path
         // commits only kept responses, so its file position is
@@ -1283,14 +1305,18 @@ std::optional<RawResponse> raw_fetch_redirects(
         }
         if (url_origin(next_url) != url_origin(cur.url)) {
             for (auto it = base.begin(); it != base.end();) {
-                if (lower(it->first) == "authorization")
+                std::string lk = lower(it->first);
+                if (lk == "authorization" || lk == "proxy-authorization")
                     it = base.erase(it);
                 else
                     ++it;
             }
         }
-        cur = prepare_hop(next_url, data, std::move(base),
-                          cur.explicit_cookie, opts, jar);
+        auto next = prepare_hop(next_url, data, std::move(base),
+                                cur.explicit_cookie,
+                                cur.explicit_cookie_origin, opts, jar);
+        if (!next) return std::nullopt;
+        cur = std::move(*next);
     }
 }
 
@@ -1539,12 +1565,13 @@ WebpageFetcher HttpSession::fetcher() {
     HttpOptions opts = impl_->opts;
     auto jar = impl_->jar;
     return [opts, jar](const FetchRequest& req) -> std::optional<FetchResult> {
-        if (!starts_with_ci(req.url, "http://") &&
-            !starts_with_ci(req.url, "https://"))
-            return std::nullopt;
-        PreparedRequest p = prepare(req, opts, jar.get());
-        auto resp = raw_fetch(p, opts, nullptr, "", nullptr, jar.get());
-        if (!resp) return std::nullopt;
+        auto p = prepare(req, opts, jar.get());
+        if (!p) return std::nullopt;
+        std::int64_t cap =
+            opts.max_webpage_bytes > 0 ? opts.max_webpage_bytes : -1;
+        auto resp =
+            raw_fetch(*p, opts, nullptr, "", nullptr, jar.get(), nullptr, cap);
+        if (!resp || resp->body_overflow) return std::nullopt;
         if (resp->status >= 400) return std::nullopt;
         return FetchResult{resp->body, resp->final_url};
     };
@@ -1556,11 +1583,14 @@ std::optional<std::string> HttpSession::get_bytes(
     FetchRequest req;
     req.url = url;
     req.headers = headers;
-    PreparedRequest p = prepare(req, impl_->opts, impl_->jar.get());
+    auto p = prepare(req, impl_->opts, impl_->jar.get());
+    if (!p) return std::nullopt;
     HttpOptions o = impl_->opts;
     if (o.timeout_sec == 30) o.timeout_sec = 60;
-    auto resp = raw_fetch(p, o, nullptr, "", nullptr, impl_->jar.get());
-    if (!resp) return std::nullopt;
+    std::int64_t cap = o.max_get_bytes > 0 ? o.max_get_bytes : -1;
+    auto resp =
+        raw_fetch(*p, o, nullptr, "", nullptr, impl_->jar.get(), nullptr, cap);
+    if (!resp || resp->body_overflow) return std::nullopt;
     if (resp->status >= 400) return std::nullopt;
     return resp->body;
 }
@@ -2650,8 +2680,10 @@ std::optional<std::int64_t> HttpSession::download_file(
     FetchRequest req;
     req.url = url;
     req.headers = headers;
+    auto prepared = prepare(req, impl_->opts, impl_->jar.get());
+    if (!prepared) return std::nullopt;  // bad scheme/headers: no file touched
     ChunkedDownload dl;
-    dl.p = prepare(req, impl_->opts, impl_->jar.get());
+    dl.p = std::move(*prepared);
     dl.opts = impl_->opts;
     dl.opts.timeout_sec = 0;  // downloads may be long; connect timeout stays
     dl.opts.allow_http2 = false;  // media: HTTP/1.1 chunks (see HttpOptions)
@@ -2672,8 +2704,10 @@ std::optional<std::int64_t> HttpSession::download_stream(
     FetchRequest req;
     req.url = url;
     req.headers = headers;
+    auto prepared = prepare(req, impl_->opts, impl_->jar.get());
+    if (!prepared) return std::nullopt;
     ChunkedDownload dl;
-    dl.p = prepare(req, impl_->opts, impl_->jar.get());
+    dl.p = std::move(*prepared);
     dl.opts = impl_->opts;
     dl.opts.timeout_sec = 0;
     dl.opts.allow_http2 = false;

@@ -73,6 +73,9 @@ struct FragCtx {
     // default-constructed ctx; copies share the same mutex.
     std::shared_ptr<std::mutex> io_mutex = std::make_shared<std::mutex>();
     long long complete_frags_downloaded_bytes = 0;
+    // Bytes already in the destination (resume length plus every
+    // appended fragment), for cumulative max_filesize enforcement.
+    long long appended_bytes = 0;
     double started = 0;
     double speed = 0;
     std::optional<long long> max_progress;

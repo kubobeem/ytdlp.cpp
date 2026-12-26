@@ -290,5 +290,48 @@ int main() {
         CHECK(!should_strip_sensitive_headers("https://example.com:443/a", "https://example.com/b"));
     }
 
+
+    // ---- parse_url_authority / is_http_or_https_url / headers ----
+    {
+        auto a = parse_url_authority("https://evil.example?@victim.example/x");
+        CHECK(a.valid);
+        CHECK_EQ(a.host, std::string("evil.example"));
+        CHECK_EQ(a.path, std::string("/"));
+        CHECK_EQ(a.port, 443L);
+        a = parse_url_authority("http://user:pass@Example.COM:8080/a/b?x#y");
+        CHECK(a.valid);
+        CHECK_EQ(a.host, std::string("example.com"));
+        CHECK_EQ(a.path, std::string("/a/b"));
+        CHECK_EQ(a.port, 8080L);
+        a = parse_url_authority("https://[::1]:8443/");
+        CHECK(a.valid);
+        CHECK_EQ(a.host, std::string("[::1]"));
+        CHECK_EQ(a.port, 8443L);
+        CHECK(!parse_url_authority("https://example.com:bad/").valid);
+        CHECK(!parse_url_authority("https://example.com:99999/").valid);
+        CHECK(!parse_url_authority("https://exa mple.com/").valid);
+        CHECK(!parse_url_authority("https://example.com\\@evil.example/").valid);
+        CHECK(!parse_url_authority("example.com/path").valid);
+        CHECK(parse_url_authority("//example.com/path").valid);
+
+        CHECK(is_http_or_https_url("https://example.com/x"));
+        CHECK(is_http_or_https_url("HTTP://example.com/x"));
+        CHECK(!is_http_or_https_url("file:///etc/passwd"));
+        CHECK(!is_http_or_https_url("ftp://example.com/x"));
+        CHECK(!is_http_or_https_url("dict://example.com/x"));
+        CHECK(!is_http_or_https_url("https://example.com/\r\nInjected: 1"));
+        CHECK(!is_http_or_https_url("//example.com/x"));
+
+        CHECK(valid_http_header_name("X-Custom_1"));
+        CHECK(!valid_http_header_name(""));
+        CHECK(!valid_http_header_name("Bad Name"));
+        CHECK(!valid_http_header_name("Bad:Name"));
+        CHECK(valid_http_header_value("ok value"));
+        CHECK(!valid_http_header_value("x\r\nCookie: y"));
+        CHECK(!valid_http_header_value(std::string("x\0y", 3)));
+        CHECK(valid_http_headers({{"Accept", "*/*"}}));
+        CHECK(!valid_http_headers({{"Accept", "x\ny"}}));
+    }
+
     return test_finish("test_utils_networking");
 }

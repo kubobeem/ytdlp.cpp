@@ -16,6 +16,7 @@
 #endif
 
 #include "utils_misc.hpp"
+#include "utils_networking.hpp"
 #include "utils_str.hpp"
 #include "utils_url.hpp"
 
@@ -45,17 +46,22 @@ std::string header_value_str(const Value& v) {
 // values must not contain CR/LF/NUL (a value like "x\r\nCookie: y"
 // would smuggle a second header into curl/wget/ffmpeg/... argv).
 // The offending value is never echoed (it may be a credential).
+// Shared with the in-process fetcher (utils_networking).
 bool valid_header_name(const std::string& n) {
-    if (n.empty()) return false;
-    for (unsigned char c : n) {
-        if (std::isalnum(c)) continue;
-        if (std::string("!#$%&'*+-.^_`|~").find((char)c) == std::string::npos) return false;
-    }
-    return true;
+    return valid_http_header_name(n);
 }
 void check_header_value(const std::string& v) {
-    if (v.find_first_of("\r\n") != std::string::npos || v.find('\0') != std::string::npos)
+    if (!valid_http_header_value(v))
         throw DownloadError("Invalid http header value (CR/LF/NUL not allowed)");
+}
+// External downloaders only fetch http/https. Anything else
+// (file:, ftp:, dict:, gopher:, a bare path, ...) is rejected at
+// the entry point, before a command line is built; the URL itself
+// is not echoed (it may carry credentials).
+void require_http_url(const std::string& url) {
+    if (!is_http_or_https_url(url))
+        throw DownloadError("Unsupported URL scheme for external downloader "
+                            "(only http/https)");
 }
 std::string header_arg(const std::string& name, const Value& value,
                        const std::string& sep = ": ") {
@@ -218,7 +224,7 @@ ExternalFD::~ExternalFD() {
 std::string ExternalFD::get_basename() const { return "external"; }
 
 std::vector<std::string> ExternalFD::supported_protocols() const {
-    return {"http", "https", "ftp", "ftps"};
+    return {"http", "https"};
 }
 
 bool ExternalFD::available_for(const std::string& exe, const std::string& opt,
@@ -318,6 +324,12 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
 }
 
 int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& info_dict) {
+    require_http_url(info_dict.get_string("url"));
+    if (const Value* frags = info_dict.find("fragments");
+        frags && frags->is_array()) {
+        for (const auto& frag : frags->as_array())
+            require_http_url(frag.get_string("url"));
+    }
     std::vector<std::string> cmd = make_cmd(tmpfilename, info_dict);
     debug_cmd(cmd);
 
@@ -353,6 +365,8 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         return -1;
     }
     const auto& frag_list = fragments->as_array();
+    auto max_filesize = param_opt_number("max_filesize");
+    long long assembled_bytes = 0;
     for (size_t frag_index = 0; frag_index < frag_list.size(); ++frag_index) {
         std::string fragment_filename = tmpfilename + "-Frag" + std::to_string(frag_index);
         OpenedFile src_opened = sanitize_open(fragment_filename, "rb");
@@ -369,6 +383,18 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         Fragment frag = fragment_from_value(frag_list[frag_index], (long long)frag_index);
         std::optional<std::vector<uint8_t>> out = decrypt_fragment(frag, data);
         if (out) {
+            // max_filesize applies to the assembled file, not to
+            // each fragment on its own.
+            assembled_bytes += (long long)out->size();
+            if (max_filesize &&
+                assembled_bytes > (long long)*max_filesize) {
+                report_error("File is larger than max-filesize (" +
+                             std::to_string(assembled_bytes) + " bytes > " +
+                             std::to_string((long long)*max_filesize) +
+                             " bytes). Aborting.");
+                dest_opened.file->close();
+                return -1;
+            }
             dest_opened.file->write(*out);
         }
         if (!param_bool("keep_fragments", false)) {
@@ -559,7 +585,10 @@ std::string CurlFD::available_with_runner(const ProcessRunner& runner) const {
 
 std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
                                           const Value& info_dict) {
-    std::vector<std::string> cmd = {exe(), "--location", "-o", tmpfilename, "--compressed"};
+    require_http_url(info_dict.get_string("url"));
+    std::vector<std::string> cmd = {exe(), "--location", "--proto", "=http,https",
+                                    "--proto-redir", "=http,https", "-o",
+                                    tmpfilename, "--compressed"};
 
     if (curl_version_ >= kMinVersionForStdinCookies) {
         cmd += {"--cookie", "-"};
@@ -627,6 +656,7 @@ ProcessResult CurlFD::call_process(const std::vector<std::string>& cmd, const Va
 
 std::vector<std::string> AxelFD::make_cmd(const std::string& tmpfilename,
                                           const Value& info_dict) {
+    require_http_url(info_dict.get_string("url"));
     std::vector<std::string> cmd = {exe(), "-o", tmpfilename};
     bool argv_credentials = false;
     const Value* headers = info_dict.find("http_headers");
@@ -653,6 +683,7 @@ std::vector<std::string> AxelFD::make_cmd(const std::string& tmpfilename,
 
 std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
                                           const Value& info_dict) {
+    require_http_url(info_dict.get_string("url"));
     std::vector<std::string> cmd = {exe(), "-O", tmpfilename, "-nv", "--compression=auto"};
     cmd += {"--load-cookies", write_cookies()};
     const Value* headers = info_dict.find("http_headers");
@@ -692,6 +723,7 @@ std::string Aria2cFD::aria2c_filename(const std::string& fn) {
 
 std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
                                             const Value& info_dict) {
+    require_http_url(info_dict.get_string("url"));
     std::vector<std::string> cmd = {exe(), "--no-conf", "--auto-save-interval=10",
                                     "--console-log-level=warn", "--summary-interval=0",
                                     "--download-result=hide", "--http-accept-gzip=true",
@@ -738,6 +770,7 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
 
 std::vector<std::string> HttpieFD::make_cmd(const std::string& tmpfilename,
                                             const Value& info_dict) {
+    require_http_url(info_dict.get_string("url"));
     // Sensitive headers (Cookie/Authorization/...) go in a 0600
     // session file (--session-read-only=<path>), never in argv.
     // Non-sensitive headers stay as request items.
@@ -790,10 +823,6 @@ std::string num_str(double d) {
     return buf;
 }
 
-bool starts_with_http(const std::string& url) {
-    return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
-}
-
 // traverse_obj(info, ('downloader_options', 'ffmpeg_args', ...)):
 // the list of ffmpeg_args strings, or empty.
 std::vector<std::string> ffmpeg_args_from(const Value& info) {
@@ -811,7 +840,7 @@ std::vector<std::string> ffmpeg_args_from(const Value& info) {
 }  // namespace
 
 std::vector<std::string> FFmpegFD::supported_protocols() const {
-    return {"http", "https", "ftp", "ftps", "m3u8", "m3u8_native", "rtmp", "rtmp_ffmpeg",
+    return {"http", "https", "m3u8", "m3u8_native", "rtmp", "rtmp_ffmpeg",
             "http_dash_segments"};
 }
 
@@ -894,8 +923,31 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
     for (size_t i = 0; i < selected_formats.size(); ++i) {
         const Value& fmt = selected_formats[i];
         std::string url = fmt.get_string("url");
-        bool is_http = starts_with_http(url);
+        bool is_http = is_http_or_https_url(url);
+        // ffmpeg inputs are allowlisted: http/https, RTMP (only as
+        // an explicit rtmp format), file: only with the user's
+        // --enable-file-urls opt-in, and stdin. Everything else
+        // (concat:, subfile:, ftp:, data:, a bare local path, ...)
+        // is rejected before a command line is built.
+        std::string fmt_protocol = fmt.get_string("protocol");
+        UrlAuthority authority = parse_url_authority(url);
+        bool is_rtmp = (fmt_protocol == "rtmp" ||
+                        fmt_protocol == "rtmp_ffmpeg") &&
+                       authority.valid &&
+                       (authority.scheme == "rtmp" ||
+                        authority.scheme == "rtmpe" ||
+                        authority.scheme == "rtmps");
+        bool is_file = param_bool("enable_file_urls", false) &&
+                       lower_str_local(url).rfind("file:", 0) == 0;
+        bool is_pipe = url == "-" || url == "pipe:";
+        if (!is_http && !is_rtmp && !is_file && !is_pipe)
+            throw DownloadError(
+                "Unsupported URL scheme for ffmpeg downloader");
         if (is_http) {
+            // Segments/keys named by a playlist must stay on
+            // http/https too (no file: segment disclosure).
+            args += {"-protocol_whitelist",
+                     "http,https,tcp,tls,crypto,data"};
             std::vector<Cookie> cookies = cookies_for_url(url);
             if (!cookies.empty()) {
                 argv_credentials = true;

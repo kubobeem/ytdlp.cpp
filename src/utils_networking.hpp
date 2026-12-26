@@ -97,6 +97,35 @@ void clean_headers(HTTPHeaderDict& headers);
 struct ParsedUrl {
     std::string scheme, netloc, path, params, query, fragment;
 };
+
+// Authority parsing shared by the cookie jar and the HTTP fetcher, so
+// the two can never disagree about which host a URL names. The
+// authority ends at the first '/', '?' or '#' (a '?'/'#' before any
+// '/' starts the query/fragment, it is not part of the host: in
+// "https://evil.example?@victim.example/" the host is evil.example).
+// valid=false when there is no "://" (or leading "//"), the scheme is
+// not a token, the host is empty or contains whitespace/control/'@'/
+// '?'/'#'/'\\' or other non-host characters, or the port is not a
+// number in range. Callers must not send or accept cookies for, or
+// fetch, a URL whose authority does not parse.
+struct UrlAuthority {
+    bool valid = false;
+    std::string scheme;  // lowercased; "http" for protocol-relative
+    std::string host;    // lowercased, no port/userinfo, [] kept for IPv6
+    std::string path;    // always starts with '/'
+    long port = -1;      // explicit port, else the scheme default, else -1
+};
+UrlAuthority parse_url_authority(const std::string& url);
+// http/https URL with a parseable authority and no control characters
+// anywhere (a CR/LF in a redirect target is header smuggling).
+bool is_http_or_https_url(const std::string& url);
+
+// RFC 9110 header field validation, shared by the in-process fetcher
+// and the external downloaders: token names, and values without
+// CR/LF/NUL (which would smuggle a second header).
+bool valid_http_header_name(const std::string& name);
+bool valid_http_header_value(const std::string& value);
+bool valid_http_headers(const std::map<std::string, std::string>& headers);
 ParsedUrl url_parse(const std::string& raw_url);
 std::string url_unparse(const ParsedUrl& p);
 // IDNA (ToASCII) encoding of a whole netloc, as in normalize_url.

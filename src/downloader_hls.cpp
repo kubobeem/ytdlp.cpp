@@ -201,14 +201,8 @@ bool is_http_url(const std::string& url) {
     for (unsigned char c : url) {
         if (c <= ' ' || c == 0x7f) return false;
     }
-    std::string lower = lower_local(url.substr(0, std::min<size_t>(url.size(), 8)));
-    size_t scheme_len = 0;
-    if (lower.rfind("https://", 0) == 0) scheme_len = 8;
-    else if (lower.rfind("http://", 0) == 0) scheme_len = 7;
-    else return false;
-    if (url.size() <= scheme_len) return false;
-    char host_first = url[scheme_len];
-    return host_first != '/' && host_first != '?' && host_first != '#';
+    // Shared authority parsing with the fetcher/cookie jar.
+    return is_http_or_https_url(url);
 }
 
 // double (from JSON state) -> long long clamped to [lo, hi], no UB

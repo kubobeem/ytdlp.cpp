@@ -239,6 +239,7 @@ void FragmentFD::prepare_frag_download(FragCtx& ctx) {
     ctx.dest_stream = sink;
     ctx.tmpfilename = opened.filename;
     ctx.complete_frags_downloaded_bytes = resume_len;
+    ctx.appended_bytes = resume_len;
 }
 
 double FragmentFD::start_frag_download(FragCtx& ctx, const Value& info_dict) {
@@ -442,9 +443,23 @@ std::optional<std::vector<uint8_t>> FragmentFD::read_fragment(FragCtx& ctx) {
 
 void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_content) {
     if (!ctx.dest_stream) throw DownloadError("FragmentFD: append_fragment before prepare");
+    // max_filesize applies to the assembled file: fragments that
+    // are each under the limit must not add up past it.
+    if (auto max_filesize = param_opt_number("max_filesize");
+        max_filesize &&
+        ctx.appended_bytes + (long long)frag_content.size() >
+            (long long)*max_filesize) {
+        throw DownloadError("File is larger than max-filesize (" +
+                            std::to_string(ctx.appended_bytes +
+                                           (long long)frag_content.size()) +
+                            " bytes > " +
+                            std::to_string((long long)*max_filesize) +
+                            " bytes). Aborting.");
+    }
     auto lock = lock_ctx_io(ctx);
     try {
         ctx.dest_stream->write(frag_content);
+        ctx.appended_bytes += (long long)frag_content.size();
     } catch (...) {
         // The finally block below still runs (Python try/finally).
         if (do_ytdl_file(ctx)) write_ytdl_file(ctx);
@@ -740,8 +755,15 @@ bool FragmentFD::download_and_append_fragments(FragCtx& ctx, std::vector<Fragmen
         if (!tail.empty()) {
             if (!ctx.dest_stream)
                 throw DownloadError("FragmentFD: finish_func before prepare");
+            if (auto max_filesize = param_opt_number("max_filesize");
+                max_filesize &&
+                ctx.appended_bytes + (long long)tail.size() >
+                    (long long)*max_filesize)
+                throw DownloadError(
+                    "File is larger than max-filesize. Aborting.");
             auto lock = lock_ctx_io(ctx);
             ctx.dest_stream->write(tail);
+            ctx.appended_bytes += (long long)tail.size();
         }
     }
     return finish_frag_download(ctx, info_dict);

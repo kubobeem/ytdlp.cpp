@@ -64,6 +64,16 @@ struct HttpOptions {
     // Set-Cookie responses update this same jar, so the caller can
     // save it back after the run. Null = fresh empty session jar.
     std::shared_ptr<YoutubeDLCookieJar> cookie_jar;
+    // In-memory body caps (decompressed size; a gzip bomb counts at
+    // its expanded size). Webpages/manifests are at most a few MiB
+    // in practice (player JSON, playlists), so 64 MiB leaves large
+    // headroom while bounding memory. get_bytes also carries HLS
+    // segments/keys and fragments, hence the larger cap; a single
+    // segment beyond 256 MiB does not belong in memory anyway.
+    // download_file/download_stream (media to disk/sink) are NOT
+    // capped by these. <= 0 disables the cap.
+    std::int64_t max_webpage_bytes = 64 << 20;
+    std::int64_t max_get_bytes = 256 << 20;
 };
 
 // Directory containing the running executable ("" when unknown).

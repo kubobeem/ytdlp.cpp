@@ -880,12 +880,113 @@ static void test_sqlite_extraction() {
     fs::remove_all(outdir, ec);
 }
 
+static void test_cookie_url_and_set_cookie_security() {
+    const int64_t now = 1700000000LL;
+    // Authority ends at the first '/', '?' or '#': the host in
+    // "https://evil.example?@victim.example/" is evil.example, so
+    // victim cookies must not be sent there (and vice versa).
+    {
+        YoutubeDLCookieJar j;
+        j.set_cookie(mk_cookie("v", "1", ".victim.example", "/", false,
+                               1893456000LL));
+        j.set_cookie(mk_cookie("e", "2", ".evil.example", "/", false,
+                               1893456000LL));
+        CHECK_EQ(j.get_cookie_header("https://evil.example?@victim.example/", now),
+                 std::optional<std::string>("e=2"));
+        CHECK_EQ(j.get_cookie_header("https://evil.example#@victim.example/", now),
+                 std::optional<std::string>("e=2"));
+        CHECK_EQ(j.get_cookie_header("https://victim.example?@evil.example/", now),
+                 std::optional<std::string>("v=1"));
+        CHECK_EQ(j.get_cookie_header("https://user@victim.example/", now),
+                 std::optional<std::string>("v=1"));
+        // Unparseable authorities are outside cookie scope.
+        CHECK(!j.get_cookie_header("https://victim.example%40evil.example/", now));
+        CHECK(!j.get_cookie_header("https://victim.example:badport/", now));
+        CHECK(!j.get_cookie_header("https://victim .example/", now));
+        CHECK(!j.get_cookie_header("https://victim.example\\@evil.example/", now));
+        // Set-Cookie from a confused URL cannot plant for the victim.
+        CHECK(!add_set_cookie_header(j, "https://evil.example?@victim.example/",
+                                     "X=1; Domain=victim.example; Path=/", now));
+        CHECK(add_set_cookie_header(j, "https://evil.example?@victim.example/",
+                                    "X=1; Domain=evil.example; Path=/", now));
+        auto h = j.get_cookie_header("https://victim.example/", now);
+        CHECK(h && h->find("X=") == std::string::npos);
+    }
+    // Single-label Domain (a public suffix) is rejected.
+    {
+        YoutubeDLCookieJar j;
+        CHECK(!add_set_cookie_header(j, "https://evil.com/",
+                                     "X=1; Domain=com; Path=/", now));
+        CHECK(!add_set_cookie_header(j, "https://evil.com/",
+                                     "X=1; Domain=.com; Path=/", now));
+        CHECK(j.empty());
+        CHECK(!j.get_cookie_header("https://google.com/", now));
+        CHECK(add_set_cookie_header(j, "https://sub.example.com/",
+                                    "X=1; Domain=example.com; Path=/", now));
+        // The host itself as a single label is fine (intranet).
+        YoutubeDLCookieJar jl;
+        CHECK(add_set_cookie_header(jl, "http://localhost/",
+                                    "X=1; Domain=localhost; Path=/", now));
+        // An IP host cannot set cookies for a numeric suffix.
+        YoutubeDLCookieJar ji;
+        CHECK(!add_set_cookie_header(ji, "https://127.0.0.1/",
+                                     "X=1; Domain=0.1; Path=/", now));
+    }
+    // http must not overwrite or delete a Secure cookie, nor plant
+    // a Secure cookie of its own.
+    {
+        YoutubeDLCookieJar j;
+        CHECK(add_set_cookie_header(j, "https://example.com/",
+                                    "SID=good; Path=/; Secure", now));
+        CHECK(!add_set_cookie_header(j, "http://example.com/",
+                                     "SID=evil; Path=/", now));
+        CHECK(!add_set_cookie_header(j, "http://example.com/",
+                                     "SID=; Path=/; Max-Age=0", now));
+        CHECK(!add_set_cookie_header(j, "http://sub.example.com/",
+                                     "SID=evil; Domain=example.com; Path=/",
+                                     now));
+        CHECK_EQ(j.get_cookie_header("https://example.com/", now),
+                 std::optional<std::string>("SID=good"));
+        CHECK(add_set_cookie_header(j, "http://example.com/",
+                                    "OTHER=1; Path=/", now));
+        CHECK(!add_set_cookie_header(j, "http://example.com/",
+                                     "NEW=1; Path=/; Secure", now));
+    }
+    // __Secure- / __Host- prefix conditions.
+    {
+        YoutubeDLCookieJar j;
+        CHECK(!add_set_cookie_header(j, "https://example.com/",
+                                     "__Secure-A=1; Path=/", now));
+        CHECK(!add_set_cookie_header(j, "http://example.com/",
+                                     "__Secure-A=1; Path=/; Secure", now));
+        CHECK(add_set_cookie_header(j, "https://example.com/",
+                                    "__Secure-A=1; Path=/; Secure", now));
+        CHECK(add_set_cookie_header(j, "https://example.com/",
+                                    "__Host-B=1; Path=/; Secure", now));
+        CHECK(!add_set_cookie_header(
+            j, "https://example.com/",
+            "__Host-C=1; Path=/; Secure; Domain=example.com", now));
+        CHECK(!add_set_cookie_header(j, "https://example.com/",
+                                     "__Host-D=1; Path=/acme; Secure", now));
+        CHECK(!add_set_cookie_header(j, "https://example.com/acme/page",
+                                     "__Host-E=1; Secure", now));
+        CHECK(!add_set_cookie_header(j, "https://example.com/",
+                                     "__Host-F=1; Secure", now));
+        CHECK(!add_set_cookie_header(j, "http://example.com/",
+                                     "__Host-G=1; Path=/; Secure", now));
+        CHECK(!add_set_cookie_header(j, "https://example.com/",
+                                     "__host-H=1; Path=/", now));
+    }
+}
+
+
 int main() {
     test_pbkdf2_and_derive();
     test_desktop_environment();
     test_chrome_decryptors();
     test_safari();
     test_jar();
+    test_cookie_url_and_set_cookie_security();
     test_lenient();
     test_sqlite_extraction();
     // --- hardening: injection, caps, atomic save ---

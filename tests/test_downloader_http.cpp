@@ -385,5 +385,42 @@ int main() {
         CHECK(ret.first);
         CHECK_EQ(read_file(fn), "hello world");
     }
+
+    // 19. max_filesize is enforced on received bytes even without
+    // Content-Length (chunked) or with Content-Encoding (expanded
+    // body), not only from the header.
+    {
+        std::string dir = tmpdir();
+        HookCapture hc;
+        auto ft = std::make_shared<FakeTransport>();
+        ft->omit_content_length = true;  // chunked shape
+        HttpFD fd(hc.hooks, Value::object({{"max_filesize", Value(5)}}),
+                  [ft](const Request& r) { return (*ft)(r); });
+        auto ret = fd.download(dir + "/a.bin",
+                               Value::object({{"url", Value("http://example.com/f.bin")}}));
+        CHECK(!ret.first);
+        CHECK(!fs::exists(dir + "/a.bin"));
+        // Exactly at the limit still succeeds.
+        HttpFD fd2(hc.hooks, Value::object({{"max_filesize", Value(11)}}),
+                   [ft](const Request& r) { return (*ft)(r); });
+        auto ret2 = fd2.download(dir + "/b.bin",
+                                 Value::object({{"url", Value("http://example.com/f.bin")}}));
+        CHECK(ret2.first);
+        CHECK_EQ(read_file(dir + "/b.bin"), "hello world");
+        // Content-Encoding present: declared length is not trusted.
+        HttpFD fd3(hc.hooks, Value::object({{"max_filesize", Value(5)}}),
+                   [](const Request& r) {
+                       return std::make_shared<Response>(
+                           bytes_of("hello world"), r.url(),
+                           std::vector<std::pair<std::string, std::string>>{
+                               {"Content-Length", "5"},
+                               {"Content-Encoding", "gzip"}},
+                           200, std::string("OK"));
+                   });
+        auto ret3 = fd3.download(dir + "/c.bin",
+                                 Value::object({{"url", Value("http://example.com/f.bin")}}));
+        CHECK(!ret3.first);
+        CHECK(!fs::exists(dir + "/c.bin"));
+    }
     return test_finish("downloader_http");
 }

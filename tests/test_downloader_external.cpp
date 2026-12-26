@@ -339,8 +339,8 @@ int main() {
         CHECK(session_json.find("Bearer t") != std::string::npos);
         // '--' guards the URL against option parsing.
         CHECK(has_pair(cmd, "--", "https://example.com/v.mp4"));
-        auto cmd2 = fd.make_cmd("/tmp/out.mp4", base_info("-evil"));
-        CHECK(has_pair(cmd2, "--", "-evil"));
+        // A non-http(s) "URL" never reaches the command line.
+        CHECK_THROWS(fd.make_cmd("/tmp/out.mp4", base_info("-evil")));
     }
     {
         // axel has no cookie-file channel: argv exposure is warned
@@ -560,6 +560,90 @@ int main() {
         int rc = fd2.call_downloader("/tmp/out.mp4", info);
         CHECK_EQ(rc, -1);
         (void)fd;
+    }
+
+
+    {
+        // Non-http/https URLs are rejected at the entry point for
+        // every external downloader, before any command runs.
+        FakeRunner fake;
+        for (const char* url :
+             {"file:///etc/passwd", "ftp://example.com/v.mp4",
+              "dict://example.com/x", "gopher://example.com/x",
+              "/etc/passwd", "https://example.com:bad/v.mp4"}) {
+            Value info = base_info(url);
+            CurlFD curl(YdlHooks(), Value::object({}), nullptr,
+                        fake.as_runner());
+            CHECK_THROWS(curl.make_cmd("/tmp/o.part", info));
+            AxelFD axel(YdlHooks(), Value::object({}), nullptr,
+                        fake.as_runner());
+            CHECK_THROWS(axel.make_cmd("/tmp/o.part", info));
+            WgetFD wget(YdlHooks(), Value::object({}), nullptr,
+                        fake.as_runner());
+            CHECK_THROWS(wget.make_cmd("/tmp/o.part", info));
+            Aria2cFD aria(YdlHooks(), Value::object({}), nullptr,
+                          fake.as_runner());
+            CHECK_THROWS(aria.make_cmd("/tmp/o.part", info));
+            HttpieFD httpie(YdlHooks(), Value::object({}), nullptr,
+                            fake.as_runner());
+            CHECK_THROWS(httpie.make_cmd("/tmp/o.part", info));
+            FFmpegFD ff(YdlHooks(), Value::object({}), nullptr,
+                        fake.as_runner());
+            PpYdl ydl;
+            FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+            CHECK_THROWS(ff.ffmpeg_args("/tmp/o.mp4", info, ffpp));
+        }
+        // curl external downloader pins protocols incl. redirects.
+        CurlFD curl(YdlHooks(), Value::object({}), nullptr,
+                    fake.as_runner());
+        curl.available_with_runner(fake.as_runner());
+        auto cmd = curl.make_cmd("/tmp/o.part",
+                                 base_info("https://example.com/v.mp4"));
+        CHECK(has_pair(cmd, "--proto", "=http,https"));
+        CHECK(has_pair(cmd, "--proto-redir", "=http,https"));
+        // ffmpeg http input pins the segment protocol whitelist;
+        // file: needs the explicit opt-in.
+        FFmpegFD ff(YdlHooks(), Value::object({}), nullptr,
+                    fake.as_runner());
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        auto args = ff.ffmpeg_args(
+            "/tmp/o.mp4", base_info("https://example.com/v.m3u8", "m3u8"),
+            ffpp);
+        CHECK(has_pair(args, "-protocol_whitelist",
+                       "http,https,tcp,tls,crypto,data"));
+        Value file_params =
+            Value::object({{"enable_file_urls", Value(true)}});
+        FFmpegFD ff_file(YdlHooks(), file_params, nullptr,
+                         fake.as_runner());
+        auto fargs = ff_file.ffmpeg_args(
+            "/tmp/o.mp4", base_info("file:///tmp/in.mp4", "http"), ffpp);
+        CHECK(has_arg(fargs, "file:/tmp/in.mp4"));
+        // Fragment URLs are checked too, and max_filesize applies
+        // to the assembled fragments.
+        std::string dir = tmpdir("ext_frag_max");
+        FakeRunner fake2;
+        fake2.make_fragments = true;
+        CurlFD curl2(YdlHooks(),
+                     Value::object({{"max_filesize", Value(10)}}), nullptr,
+                     fake2.as_runner());
+        curl2.available_with_runner(fake2.as_runner());
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("fragments",
+                 Value::array({
+                     Value::object({{"url", Value("https://example.com/f0")}}),
+                     Value::object({{"url", Value("https://example.com/f1")}}),
+                 }));
+        // frag0; + frag1; = 12 bytes > 10.
+        CHECK(!curl2.real_download(dir + "/v.mp4", info));
+        Value bad = base_info("https://example.com/v.mp4");
+        bad.set("fragments",
+                Value::array({Value::object(
+                    {{"url", Value("file:///etc/passwd")}})}));
+        CurlFD curl3(YdlHooks(), Value::object({}), nullptr,
+                     fake2.as_runner());
+        curl3.available_with_runner(fake2.as_runner());
+        CHECK_THROWS(curl3.real_download(dir + "/w.mp4", bad));
     }
 
     return test_finish("downloader_external");

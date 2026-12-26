@@ -1061,6 +1061,227 @@ int main() {
         h = jar.get_cookie_header("http://example.com/");
         CHECK(!h || h->find("D=") == std::string::npos);
     }
+
+    // ---- HTTP fetcher: scheme/header validation, credential
+    // stripping on cross-origin redirect, in-memory body caps ----
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        struct SecServer {
+            std::atomic<bool> stop{false};
+            std::mutex mu;
+            std::vector<std::string> requests;  // raw request heads
+            int listen_fd = -1;
+            int listen_fd2 = -1;  // second port = second origin
+            int port = 0;
+            int port2 = 0;
+        };
+        auto srv = std::make_shared<SecServer>();
+        srv->listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(srv->listen_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(::bind(srv->listen_fd,
+                     reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(::listen(srv->listen_fd, 32) == 0);
+        socklen_t alen = sizeof(addr);
+        ::getsockname(srv->listen_fd,
+                      reinterpret_cast<sockaddr*>(&addr), &alen);
+        srv->port = ntohs(addr.sin_port);
+        srv->listen_fd2 = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(srv->listen_fd2 >= 0);
+        addr.sin_port = 0;
+        CHECK(::bind(srv->listen_fd2,
+                     reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        CHECK(::listen(srv->listen_fd2, 32) == 0);
+        alen = sizeof(addr);
+        ::getsockname(srv->listen_fd2,
+                      reinterpret_cast<sockaddr*>(&addr), &alen);
+        srv->port2 = ntohs(addr.sin_port);
+        std::signal(SIGPIPE, SIG_IGN);
+        std::thread accept_thread([srv]() {
+            const std::string big(4096, 'x');
+            const char gz_bytes[] = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\xed\xc1\x01\x0d\x00\x00\x00\xc2\xa0\xda\x8f\x6f\x0f\x07\x14\x00\x00\x00\xf0\x6e\xc1\x77\x10\x3e\x00\x10\x00\x00";
+            const std::string gz(gz_bytes, sizeof(gz_bytes) - 1);
+            while (!srv->stop.load()) {
+                fd_set rf;
+                FD_ZERO(&rf);
+                FD_SET(srv->listen_fd, &rf);
+                FD_SET(srv->listen_fd2, &rf);
+                timeval tv{0, 100000};
+                int maxfd = srv->listen_fd > srv->listen_fd2
+                                ? srv->listen_fd
+                                : srv->listen_fd2;
+                if (::select(maxfd + 1, &rf, nullptr, nullptr, &tv) <= 0)
+                    continue;
+                int ready = FD_ISSET(srv->listen_fd, &rf)
+                                ? srv->listen_fd
+                                : srv->listen_fd2;
+                int fd = ::accept(ready, nullptr, nullptr);
+                if (fd < 0) continue;
+                std::thread([srv, fd, big, gz]() {
+                    std::string req;
+                    char buf[4096];
+                    while (req.find("\r\n\r\n") == std::string::npos) {
+                        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                        if (n <= 0) { ::close(fd); return; }
+                        req.append(buf, static_cast<size_t>(n));
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(srv->mu);
+                        srv->requests.push_back(req);
+                    }
+                    auto send_all = [&](const std::string& s) {
+                        size_t sent = 0;
+                        while (sent < s.size()) {
+                            ssize_t n = ::send(fd, s.data() + sent,
+                                               s.size() - sent,
+                                               MSG_NOSIGNAL);
+                            if (n <= 0) return;
+                            sent += static_cast<size_t>(n);
+                        }
+                    };
+                    auto respond = [&](const std::string& status,
+                                       const std::string& extra,
+                                       const std::string& body) {
+                        send_all("HTTP/1.1 " + status + "\r\n" + extra +
+                                 "Content-Length: " +
+                                 std::to_string(body.size()) +
+                                 "\r\nConnection: close\r\n\r\n" + body);
+                    };
+                    if (req.find(" /echo ") != std::string::npos) {
+                        respond("200 OK", "", "echo");
+                    } else if (req.find(" /redir-same ") !=
+                               std::string::npos) {
+                        respond("302 Found", "Location: /echo\r\n", "");
+                    } else if (req.find(" /redir-cross ") !=
+                               std::string::npos) {
+                        respond("302 Found",
+                                "Location: http://127.0.0.1:" +
+                                    std::to_string(srv->port2) + "/echo\r\n",
+                                "");
+                    } else if (req.find(" /redir-file ") !=
+                               std::string::npos) {
+                        respond("302 Found",
+                                "Location: file:///etc/passwd\r\n", "");
+                    } else if (req.find(" /big ") != std::string::npos) {
+                        respond("200 OK", "", big);
+                    } else if (req.find(" /gzipbig ") !=
+                               std::string::npos) {
+                        respond("200 OK", "Content-Encoding: gzip\r\n", gz);
+                    } else {
+                        respond("404 Not Found", "", "");
+                    }
+                    ::close(fd);
+                }).detach();
+            }
+        });
+        const std::string base =
+            "http://127.0.0.1:" + std::to_string(srv->port);
+        auto request_count = [&]() {
+            std::lock_guard<std::mutex> lock(srv->mu);
+            return srv->requests.size();
+        };
+        auto last_request = [&]() {
+            std::lock_guard<std::mutex> lock(srv->mu);
+            return srv->requests.empty() ? std::string()
+                                         : srv->requests.back();
+        };
+        const std::map<std::string, std::string> creds = {
+            {"Cookie", "explicit=1"},
+            {"Authorization", "Bearer token"},
+            {"Proxy-Authorization", "Basic abc"},
+        };
+        {
+            HttpSession session;
+            auto fetch = session.fetcher();
+            FetchRequest req;
+            req.headers = creds;
+            req.url = base + "/redir-same";
+            auto r = fetch(req);
+            CHECK(r && r->content == "echo");
+            // Same origin: credentials survive the redirect.
+            CHECK(last_request().find("explicit=1") != std::string::npos);
+            CHECK(last_request().find("Bearer token") !=
+                  std::string::npos);
+            req.url = base + "/redir-cross";
+            r = fetch(req);
+            CHECK(r && r->content == "echo");
+            // Cross origin: explicit Cookie and both Authorization
+            // headers are stripped.
+            CHECK(last_request().find("explicit=1") == std::string::npos);
+            CHECK(last_request().find("Bearer token") ==
+                  std::string::npos);
+            CHECK(last_request().find("Basic abc") == std::string::npos);
+            // Redirect to file: fails, no local file content.
+            req.url = base + "/redir-file";
+            CHECK(!fetch(req));
+        }
+        {
+            // Non-http/https schemes are rejected at every entry
+            // point (get_bytes is also the HLS segment path), and a
+            // rejected download does not touch the target file.
+            HttpSession session;
+            std::string sentinel = (tmp / "sentinel.bin").string();
+            { std::ofstream fp(sentinel); fp << "keep"; }
+            for (const char* url :
+                 {"file:///etc/passwd", "ftp://127.0.0.1/x",
+                  "dict://127.0.0.1/x", "gopher://127.0.0.1/x"}) {
+                CHECK(!session.get_bytes(url, {}));
+                CHECK(!session.download_file(url, {}, sentinel));
+                CHECK(!session.download_stream(
+                    url, {}, [](const char*, size_t) { return true; }));
+                FetchRequest req;
+                req.url = url;
+                CHECK(!session.fetcher()(req));
+            }
+            CHECK_EQ(read_file(sentinel), "keep");
+            // Invalid headers are rejected before any request.
+            size_t before = request_count();
+            FetchRequest req;
+            req.url = base + "/echo";
+            req.headers = {{"X-Test", "ok\r\nCookie: smuggled"}};
+            CHECK(!session.fetcher()(req));
+            req.headers = {{"Bad Name", "ok"}};
+            CHECK(!session.fetcher()(req));
+            CHECK(!session.get_bytes(base + "/echo",
+                                     {{"X-Test", "a\nb"}}));
+            CHECK(!session.download_file(base + "/echo",
+                                         {{"X-Test", "a\rb"}}, sentinel));
+            CHECK_EQ(request_count(), before);
+            CHECK_EQ(read_file(sentinel), "keep");
+        }
+        {
+            // In-memory caps: webpage and get_bytes, at the
+            // decompressed size; media download_file is not capped.
+            HttpOptions opts;
+            opts.max_webpage_bytes = 1024;
+            opts.max_get_bytes = 1024;
+            HttpSession session(opts);
+            FetchRequest req;
+            req.url = base + "/big";
+            CHECK(!session.fetcher()(req));
+            CHECK(!session.get_bytes(base + "/big", {}));
+            req.url = base + "/gzipbig";  // ~50 bytes -> 4096 expanded
+            CHECK(!session.fetcher()(req));
+            std::string out = (tmp / "big.bin").string();
+            auto bytes = session.download_file(base + "/big", {}, out);
+            CHECK(bytes && *bytes == 4096);
+            CHECK_EQ(read_file(out).size(), 4096u);
+            HttpOptions roomy;
+            roomy.max_webpage_bytes = 8192;
+            HttpSession session2(roomy);
+            auto r = session2.fetcher()(req);
+            CHECK(r && r->content.size() == 4096u);
+        }
+        srv->stop = true;
+        accept_thread.join();
+        ::close(srv->listen_fd);
+        ::close(srv->listen_fd2);
+    }
+#endif
+
     // ---- hedging: slow chunk re-requested on a new connection ----
 #if defined(__unix__) || defined(__APPLE__)
     {

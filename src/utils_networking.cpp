@@ -428,6 +428,141 @@ std::string idna_encode_netloc(const std::string& netloc) {
     return idna_encode(netloc);
 }
 
+UrlAuthority parse_url_authority(const std::string& url) {
+    UrlAuthority out;
+    std::string rest;
+    size_t scheme_end = url.find("://");
+    if (scheme_end != std::string::npos) {
+        std::string scheme = url.substr(0, scheme_end);
+        if (scheme.empty() || !is_ascii_letter(scheme[0])) return out;
+        for (char c : scheme) {
+            unsigned char u = static_cast<unsigned char>(c);
+            if (!std::isalnum(u) && c != '+' && c != '-' && c != '.')
+                return out;
+        }
+        out.scheme = to_lower_ascii(scheme);
+        rest = url.substr(scheme_end + 3);
+    } else if (url.rfind("//", 0) == 0) {
+        out.scheme = "http";  // protocol-relative, as sanitize_url()
+        rest = url.substr(2);
+    } else {
+        return out;  // no authority
+    }
+    // The authority ends at the first '/', '?' or '#'.
+    size_t auth_end = rest.find_first_of("/?#");
+    std::string authority = rest.substr(0, auth_end);
+    std::string after =
+        auth_end == std::string::npos ? "" : rest.substr(auth_end);
+    // Userinfo ends at the last '@' inside the authority. Whitespace,
+    // controls and backslashes anywhere in the authority are parser
+    // confusion (browsers treat '\\' as '/' in special schemes, curl
+    // does not): reject instead of guessing which host was meant.
+    for (unsigned char c : authority) {
+        if (c <= 0x20 || c == 0x7f || c == '\\') return out;
+    }
+    size_t at = authority.rfind('@');
+    std::string hostport =
+        at == std::string::npos ? authority : authority.substr(at + 1);
+    std::string host;
+    std::string port_str;
+    bool has_port = false;
+    if (!hostport.empty() && hostport[0] == '[') {  // IPv6 literal
+        size_t close = hostport.find(']');
+        if (close == std::string::npos || close == 1) return out;
+        host = hostport.substr(0, close + 1);
+        for (size_t i = 1; i < close; ++i) {
+            unsigned char c = static_cast<unsigned char>(hostport[i]);
+            if (!std::isxdigit(c) && hostport[i] != ':' &&
+                hostport[i] != '.')
+                return out;
+        }
+        if (close + 1 < hostport.size()) {
+            if (hostport[close + 1] != ':') return out;
+            has_port = true;
+            port_str = hostport.substr(close + 2);
+        }
+    } else {
+        size_t colon = hostport.find(':');
+        host = hostport.substr(0, colon);
+        if (colon != std::string::npos) {
+            has_port = true;
+            port_str = hostport.substr(colon + 1);
+        }
+        // Host characters: letters/digits (incl. UTF-8 IDN bytes),
+        // '-', '.', '_'. Anything else ('?', '#', '@', '%', ...)
+        // means this was not a host at all.
+        for (unsigned char c : host) {
+            if (c >= 0x80) continue;
+            if (!std::isalnum(c) && c != '-' && c != '.' && c != '_')
+                return out;
+        }
+        if (host.size() > 1 && host.back() == '.')
+            host.pop_back();  // FQDN root dot names the same host
+        if (host.empty() || host.front() == '.' || host.back() == '.' ||
+            host.find("..") != std::string::npos)
+            return out;
+    }
+    out.host = to_lower_ascii(host);
+    out.port = out.scheme == "https" || out.scheme == "wss" ? 443
+               : out.scheme == "http" || out.scheme == "ws" ? 80
+                                                             : -1;
+    if (has_port && !port_str.empty()) {
+        long port = 0;
+        for (char c : port_str) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) return out;
+            port = port * 10 + (c - '0');
+            if (port > 65535) return out;
+        }
+        out.port = port;
+    }
+    std::string path = after;
+    if (!path.empty() && path[0] != '/') path = "/";
+    size_t q = path.find_first_of("?#");
+    if (q != std::string::npos) path = path.substr(0, q);
+    out.path = path.empty() ? "/" : path;
+    out.valid = true;
+    return out;
+}
+
+bool is_http_or_https_url(const std::string& url) {
+    for (unsigned char c : url) {
+        if (c < 0x20 || c == 0x7f) return false;
+    }
+    // parse_url_authority treats a protocol-relative "//host"
+    // as http for cookie matching; a fetchable URL must carry
+    // its scheme explicitly.
+    size_t sep = url.find("://");
+    if (sep == std::string::npos) return false;
+    std::string scheme = to_lower_ascii(url.substr(0, sep));
+    if (scheme != "http" && scheme != "https") return false;
+    UrlAuthority a = parse_url_authority(url);
+    return a.valid && a.scheme == scheme;
+}
+
+bool valid_http_header_name(const std::string& name) {
+    if (name.empty()) return false;
+    for (unsigned char c : name) {
+        if (std::isalnum(c)) continue;
+        if (std::string("!#$%&'*+-.^_`|~").find(static_cast<char>(c)) ==
+            std::string::npos)
+            return false;
+    }
+    return true;
+}
+
+bool valid_http_header_value(const std::string& value) {
+    return value.find_first_of("\r\n") == std::string::npos &&
+           value.find('\0') == std::string::npos;
+}
+
+bool valid_http_headers(const std::map<std::string, std::string>& headers) {
+    for (const auto& [name, value] : headers) {
+        if (!valid_http_header_name(name) || !valid_http_header_value(value))
+            return false;
+    }
+    return true;
+}
+
 // ---------- HTTPHeaderDict ----------
 
 std::string HTTPHeaderDict::title_case(const std::string& key) { return title_ascii(key); }
