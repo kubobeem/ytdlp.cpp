@@ -24,6 +24,7 @@
 #endif
 
 #include "http_fetcher.hpp"
+#include "process_runner.hpp"
 #include "test_common.hpp"
 
 using namespace ytdlp;
@@ -975,6 +976,127 @@ int main() {
         }
     }
 #endif
+    {
+        // Real ffmpeg paths (merge + -x streaming convert) with
+        // lavfi-generated media. Runs wherever ffmpeg is on PATH
+        // -- including the Windows CI job, where ffmpeg is the
+        // native mingw build and this exe reaches it through the
+        // MSYS2 fork/exec path (or CreateProcessW natively).
+        // Skipped, not failed, when ffmpeg is absent.
+        bool have_ffmpeg =
+            run_process({"ffmpeg", "-version"}).returncode == 0;
+        if (have_ffmpeg) {
+            fs::path dir = tmp / "ffmpeg-real";
+            fs::create_directories(dir);
+            std::string vpart = (dir / "v.mp4").string();
+            std::string apart = (dir / "a.m4a").string();
+            CHECK_EQ(run_process({"ffmpeg", "-y", "-loglevel", "error",
+                                  "-f", "lavfi", "-i",
+                                  "testsrc=duration=1:size=128x96:rate=10",
+                                  "-c:v", "mpeg4", vpart})
+                         .returncode,
+                     0);
+            CHECK_EQ(run_process({"ffmpeg", "-y", "-loglevel", "error",
+                                  "-f", "lavfi", "-i",
+                                  "sine=frequency=440:duration=1",
+                                  "-c:a", "aac", apart})
+                         .returncode,
+                     0);
+            auto copy_file = [](const std::string& from,
+                                const std::string& to) {
+                std::ifstream in(from, std::ios::binary);
+                std::ofstream out(to, std::ios::binary);
+                out << in.rdbuf();
+                out.close();
+                std::error_code ec;
+                return std::optional<std::int64_t>(
+                    static_cast<std::int64_t>(fs::file_size(to, ec)));
+            };
+            CliDeps deps = fixture_deps();
+            auto base_fetch = deps.fetch;
+            deps.fetch = [base_fetch](const FetchRequest& req)
+                -> std::optional<FetchResult> {
+                if (req.url == "https://example.com/merge.html")
+                    return FetchResult{
+                        "<html><body><video>"
+                        "<source src=\"https://cdn.example.com/v.mp4\" "
+                        "type=\"video/mp4\">"
+                        "<source src=\"https://cdn.example.com/a.m4a\" "
+                        "type=\"audio/mp4\">"
+                        "</video></body></html>",
+                        req.url};
+                return base_fetch(req);
+            };
+            deps.download_file = [copy_file, vpart, apart](
+                                     const std::string& url,
+                                     const std::map<std::string,
+                                                    std::string>&,
+                                     const std::string& path,
+                                     const std::function<void(
+                                         std::int64_t, std::int64_t)>&) {
+                return copy_file(url.find("a.m4a") != std::string::npos
+                                     ? apart
+                                     : vpart,
+                                 path);
+            };
+            // Merge: bestvideo+bestaudio muxed by ffmpeg. The
+            // output name contains a space and brackets, the
+            // classic argv-quoting trap on Windows.
+            {
+                std::ostringstream out, err;
+                int rc = run_cli({"-f", "bestvideo+bestaudio", "-o",
+                                  (dir / "merged [x].%(ext)s").string(),
+                                  "https://example.com/merge.html"},
+                                 deps, out, err);
+                CHECK_EQ(rc, 0);
+                fs::path merged = dir / "merged [x].mp4";
+                CHECK(fs::exists(merged));
+                CHECK(fs::file_size(merged) > 0);
+                ProcessResult probe = run_process(
+                    {"ffmpeg", "-i", merged.string()});
+                CHECK(probe.stderr_text.find("Video:") !=
+                      std::string::npos);
+                CHECK(probe.stderr_text.find("Audio:") !=
+                      std::string::npos);
+            }
+            // -x mp3: streamed into ffmpeg's stdin while
+            // "downloading" (download_stream feeds the m4a bytes).
+            {
+                CliDeps sdeps = deps;
+                std::string audio = read_file(apart);
+                sdeps.download_stream =
+                    [audio](const std::string&,
+                            const std::map<std::string, std::string>&,
+                            const std::function<bool(const char*, size_t)>&
+                                sink,
+                            const std::function<void(std::int64_t,
+                                                     std::int64_t)>&,
+                            std::int64_t) -> std::optional<std::int64_t> {
+                    size_t off = 0;
+                    while (off < audio.size()) {
+                        size_t chunk =
+                            std::min<size_t>(4096, audio.size() - off);
+                        if (!sink(audio.data() + off, chunk))
+                            return std::nullopt;
+                        off += chunk;
+                    }
+                    return static_cast<std::int64_t>(audio.size());
+                };
+                std::ostringstream out, err;
+                int rc = run_cli({"-x", "--audio-format", "mp3", "-o",
+                                  (dir / "song.%(ext)s").string(),
+                                  "https://example.com/video.mp4"},
+                                 sdeps, out, err);
+                CHECK_EQ(rc, 0);
+                CHECK(fs::exists(dir / "song.mp3"));
+                CHECK(fs::file_size(dir / "song.mp3") > 0);
+                ProcessResult probe = run_process(
+                    {"ffmpeg", "-i", (dir / "song.mp3").string()});
+                CHECK(probe.stderr_text.find("Audio: mp3") !=
+                      std::string::npos);
+            }
+        }
+    }
     {
         std::ostringstream out, err;
         int rc = run_cli({"-f", "no-such-format",

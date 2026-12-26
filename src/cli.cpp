@@ -54,6 +54,7 @@
 #endif
 
 #include "extractor_base.hpp"
+#include "process_runner.hpp"
 #include "http_fetcher.hpp"
 #include "utils_errors.hpp"
 
@@ -1673,73 +1674,57 @@ std::optional<std::int64_t> download_format_to(
 }
 
 // --- ffmpeg subprocess helpers -------------------------------------
+// ffmpeg is spawned through process_runner (fork/exec on
+// POSIX/MSYS2, CreateProcessW on native Windows; a bare
+// "ffmpeg" is also found next to this exe on Windows), so merge,
+// -x conversion and the streaming convert below behave the same
+// on every platform. No shell is involved anywhere.
+//
 // A local path handed to ffmpeg must not be reinterpreted as a
 // protocol ("file:...", "pipe:...", "concat:...") or an option
 // ("-y"). Prefixing "./" forces plain-file interpretation for
 // relative paths whose first component contains ':' or that
-// start with '-'. Absolute paths and paths with a directory
-// component are already unambiguous.
+// start with '-'. Absolute paths, Windows drive/UNC paths
+// (C:\dir\x.mp4, C:/x.mp4, \\server\share\x.mp4, drive-relative
+// C:x.mp4) and paths with a directory component ('/' or '\')
+// are already unambiguous -- prefixing those would corrupt them
+// ("./C:\..." names a different file).
 std::string ffmpeg_local_path(const std::string& path) {
     if (path.empty()) return path;
-    size_t slash = path.find('/');
-    if (slash != std::string::npos) return path;
+    bool drive = path.size() >= 2 &&
+                 std::isalpha(static_cast<unsigned char>(path[0])) &&
+                 path[1] == ':';
+    if (drive) return path;
+    if (path.find_first_of("/\\") != std::string::npos) return path;
     if (path[0] == '-' || path.find(':') != std::string::npos)
         return "./" + path;
     return path;
 }
+// Run ffmpeg with inherited stdout/stderr (its -loglevel error
+// diagnostics stay visible) and stdin closed, so it can never
+// consume terminal input. Exit code, or -1 when not started.
+int run_ffmpeg(const std::vector<std::string>& args) {
+    ProcessOptions opts;
+    opts.stdin_data = "";
+    opts.capture_stdout = false;
+    opts.capture_stderr = false;
+    return run_process(args, opts).returncode;
+}
 bool valid_audio_format(const std::string& format) {
     return format == "mp3" || format == "wav" || format == "m4a" ||
            format == "opus" || format == "flac" || format == "best";
-}
-// Why ffmpeg integration cannot run, or "" when it can. Windows
-// has no fork/exec path here yet; callers must say so instead of
-// the misleading "is ffmpeg installed?".
-const char* ffmpeg_unavailable_reason() {
-#if defined(__unix__) || defined(__APPLE__)
-    return "";
-#else
-    return "ffmpeg integration is not supported on this platform yet";
-#endif
-}
-#if defined(__unix__) || defined(__APPLE__)
-// Wait for exactly this child, retrying on EINTR. Returns the
-// exit status, or -1 when the child could not be reaped / did
-// not exit normally. (A single waitpid() whose failure was
-// ignored left status==0, i.e. a fake "exit 0", and a SIGCHLD
-// handler or another thread reaping first made that reachable.)
-int wait_child(pid_t pid) {
-    int status = 0;
-    pid_t r;
-    do {
-        r = waitpid(pid, &status, 0);
-    } while (r < 0 && errno == EINTR);
-    if (r != pid) return -1;
-    if (!WIFEXITED(status)) return -1;
-    return WEXITSTATUS(status);
-}
-// Child-side, between fork and exec: only async-signal-safe
-// calls, no heap allocation (argv is built before fork). Drop
-// every inherited fd above stderr (sockets, cookie files, ...)
-// so ffmpeg does not hold them open, and restore SIGPIPE.
-void child_before_exec() {
-    std::signal(SIGPIPE, SIG_DFL);
-#if defined(__linux__) && defined(SYS_close_range)
-    ::syscall(SYS_close_range, 3u, ~0u, 0u);
-#endif
 }
 bool ffmpeg_output_ok(const std::string& out_path) {
     std::error_code ec;
     auto size = std::filesystem::file_size(out_path, ec);
     return !ec && size > 0;
 }
-#endif
 
 // Mux video+audio files with ffmpeg (-c copy, re-encode audio as a
 // fallback). False when ffmpeg is missing or muxing fails.
 bool mux_with_ffmpeg(const std::string& video_path,
                      const std::string& audio_path,
                      const std::string& out_path) {
-#if defined(__unix__) || defined(__APPLE__)
     // ffmpeg -y truncates whatever out_path names, following a
     // pre-planted symlink; write to a temp sibling and rename.
     // Inputs are local files only: -protocol_whitelist file stops
@@ -1748,7 +1733,6 @@ bool mux_with_ffmpeg(const std::string& video_path,
     std::string tmp_path = make_temp_sibling(out_path);
     if (tmp_path.empty()) return false;
     for (int attempt = 0; attempt < 2; ++attempt) {
-        // Build argv before fork: the child must not allocate.
         std::vector<std::string> args = {
             "ffmpeg", "-y", "-loglevel", "error",
             "-protocol_whitelist", "file",
@@ -1759,17 +1743,8 @@ bool mux_with_ffmpeg(const std::string& video_path,
             "-c:v", "copy",
             "-c:a", attempt == 0 ? "copy" : "aac",
             ffmpeg_local_path(tmp_path)};
-        std::vector<char*> argv;
-        for (auto& a : args) argv.push_back(a.data());
-        argv.push_back(nullptr);
-        pid_t pid = fork();
-        if (pid < 0) break;
-        if (pid == 0) {
-            child_before_exec();
-            execvp("ffmpeg", argv.data());
-            _exit(127);
-        }
-        int rc = wait_child(pid);
+        int rc = run_ffmpeg(args);
+        if (rc < 0) break;  // ffmpeg not started: retrying cannot help
         if (rc == 0 && ffmpeg_output_ok(tmp_path) &&
             rename_replace(tmp_path, out_path))
             return true;
@@ -1777,10 +1752,6 @@ bool mux_with_ffmpeg(const std::string& video_path,
     std::error_code ec;
     std::filesystem::remove(tmp_path, ec);
     return false;
-#else
-    (void)video_path; (void)audio_path; (void)out_path;
-    return false;
-#endif
 }
 
 
@@ -1814,7 +1785,6 @@ std::string audio_out_path(const std::string& in_path,
 // Returns the output path, or empty on failure.
 std::string convert_audio_with_ffmpeg(const std::string& in_path,
                                       const std::string& format) {
-#if defined(__unix__) || defined(__APPLE__)
     if (!valid_audio_format(format) || format == "best") return "";
     std::string out_path = audio_out_path(in_path, format);
     if (out_path == in_path) return out_path;
@@ -1829,31 +1799,13 @@ std::string convert_audio_with_ffmpeg(const std::string& in_path,
     auto codec = audio_codec_args(format);
     args.insert(args.end(), codec.begin(), codec.end());
     args.push_back(ffmpeg_local_path(tmp_path));
-    std::vector<char*> argv;
-    for (auto& a : args) argv.push_back(a.data());
-    argv.push_back(nullptr);
-    pid_t pid = fork();
-    if (pid < 0) {
-        std::error_code ec;
-        std::filesystem::remove(tmp_path, ec);
-        return "";
-    }
-    if (pid == 0) {
-        child_before_exec();
-        execvp("ffmpeg", argv.data());
-        _exit(127);
-    }
-    int rc = wait_child(pid);
+    int rc = run_ffmpeg(args);
     if (rc == 0 && ffmpeg_output_ok(tmp_path) &&
         rename_replace(tmp_path, out_path))
         return out_path;
     std::error_code ec;
     std::filesystem::remove(tmp_path, ec);
     return "";
-#else
-    (void)in_path; (void)format;
-    return "";
-#endif
 }
 
 // Download one format straight into ffmpeg's stdin, converting
@@ -1868,7 +1820,6 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
                                        const std::string& format,
                                        const CliDeps& deps,
                                        std::ostream& err) {
-#if defined(__unix__) || defined(__APPLE__)
     std::string protocol = format_protocol(fmt);
     const Value* fragments = fmt.find("fragments");
     if (!deps.download_stream || !valid_audio_format(format) ||
@@ -1881,7 +1832,6 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
     if (out_path == path) return "";
     std::string tmp_path = make_temp_sibling(out_path);
     if (tmp_path.empty()) return "";
-    // Build argv before fork: the child must not allocate.
     // Whitelist pipe only: the streamed container must not make
     // ffmpeg open file/http references from its metadata.
     std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
@@ -1890,50 +1840,16 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
     auto codec = audio_codec_args(format);
     args.insert(args.end(), codec.begin(), codec.end());
     args.push_back(ffmpeg_local_path(tmp_path));
-    std::vector<char*> argv;
-    for (auto& a : args) argv.push_back(a.data());
-    argv.push_back(nullptr);
-    int pipefd[2];
-    if (pipe(pipefd) != 0) {
+    // Spawn failure (no ffmpeg) returns before any download, so
+    // the caller falls back to download-then-convert at once.
+    auto child = spawn_streaming_child(args);
+    if (!child) {
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);
         return "";
     }
-    // Neither end may leak into other children we spawn later.
-    for (int fd : pipefd) {
-        int flags = fcntl(fd, F_GETFD);
-        if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-    }
-    // A dead ffmpeg must not kill us with SIGPIPE mid-download.
-    static std::once_flag sigpipe_once;
-    std::call_once(sigpipe_once,
-                   [] { std::signal(SIGPIPE, SIG_IGN); });
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        std::error_code ec;
-        std::filesystem::remove(tmp_path, ec);
-        return "";
-    }
-    if (pid == 0) {
-        if (dup2(pipefd[0], STDIN_FILENO) < 0) _exit(127);
-        close(pipefd[0]);
-        close(pipefd[1]);
-        child_before_exec();
-        execvp("ffmpeg", argv.data());
-        _exit(127);
-    }
-    close(pipefd[0]);
     auto sink = [&](const char* data, size_t size) {
-        while (size > 0) {
-            ssize_t w = write(pipefd[1], data, size);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) return false;
-            data += w;
-            size -= static_cast<size_t>(w);
-        }
-        return true;
+        return child->write_stdin(data, size);
     };
     std::int64_t last_shown = -1;
     auto progress = [&](std::int64_t done, std::int64_t total) {
@@ -1962,28 +1878,24 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
                                      progress,
                                      expected > 0 ? expected : -1);
     } catch (...) {
-        // Never leak the pipe fd or leave a zombie / a ffmpeg
-        // blocked on stdin, whatever the downloader throws.
-        close(pipefd[1]);
-        (void)wait_child(pid);
+        // Never leave a zombie / a ffmpeg blocked on stdin,
+        // whatever the downloader throws (the child's destructor
+        // would also close stdin and reap).
+        child->close_stdin();
+        (void)child->wait();
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);
         throw;
     }
     err << "\n";
-    close(pipefd[1]);
-    int rc = wait_child(pid);
+    child->close_stdin();
+    int rc = child->wait();
     if (bytes && rc == 0 && ffmpeg_output_ok(tmp_path) &&
         rename_replace(tmp_path, out_path))
         return out_path;
     std::error_code ec;
     std::filesystem::remove(tmp_path, ec);
     return "";
-#else
-    (void)info; (void)fmt; (void)path; (void)format; (void)deps;
-    (void)err;
-    return "";
-#endif
 }
 
 int process_video(const Value& info_in, const std::string& extractor,
@@ -2120,11 +2032,8 @@ int process_video(const Value& info_in, const std::string& extractor,
                 std::string converted =
                     convert_audio_with_ffmpeg(path, want);
                 if (converted.empty()) {
-                    err << "ERROR: audio conversion failed ("
-                        << (ffmpeg_unavailable_reason()[0]
-                                ? ffmpeg_unavailable_reason()
-                                : "is ffmpeg installed?")
-                        << ")\n";
+                    err << "ERROR: audio conversion failed (is ffmpeg "
+                           "installed?)\n";
                     return 1;
                 }
                 out << "[ExtractAudio] " << converted << "\n";
@@ -2181,11 +2090,8 @@ int process_video(const Value& info_in, const std::string& extractor,
                 std::string converted =
                     convert_audio_with_ffmpeg(path, want);
                 if (converted.empty()) {
-                    err << "ERROR: audio conversion failed ("
-                        << (ffmpeg_unavailable_reason()[0]
-                                ? ffmpeg_unavailable_reason()
-                                : "is ffmpeg installed?")
-                        << ")\n";
+                    err << "ERROR: audio conversion failed (is ffmpeg "
+                           "installed?)\n";
                     return 1;
                 }
                 remove_partial_output(fpath.string());
@@ -2249,11 +2155,7 @@ int process_video(const Value& info_in, const std::string& extractor,
         return 0;
     }
     // No ffmpeg / mux failed: keep the video part rather than lose it.
-    err << "WARNING: ffmpeg muxing failed ("
-        << (ffmpeg_unavailable_reason()[0]
-                ? ffmpeg_unavailable_reason()
-                : "is ffmpeg installed?")
-        << "); "
+    err << "WARNING: ffmpeg muxing failed (is ffmpeg installed?); "
            "keeping video-only file\n";
     std::filesystem::remove(audio_part, ec);
     if (!rename_replace(video_part, path)) {

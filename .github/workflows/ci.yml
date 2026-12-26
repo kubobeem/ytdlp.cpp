@@ -178,6 +178,7 @@ jobs:
             git
             python
             mingw-w64-x86_64-ffmpeg
+            mingw-w64-x86_64-gcc
             ccache
             gdb
             zip
@@ -208,6 +209,46 @@ jobs:
       - name: Test
         id: test
         run: PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)"
+
+      # Native-Windows ffmpeg path: compile the process runner
+      # with mingw-w64 (defines _WIN32, so this is the
+      # CreateProcessW branch the MSYS2 build never compiles)
+      # into a native exe and run it from cmd.exe -- a native
+      # parent, like Explorer/PowerShell -- against the native
+      # mingw ffmpeg. Covers merge, -x stdin-streaming convert,
+      # subtitle/thumbnail embed, argv quoting with spaces /
+      # brackets / non-ASCII names, and ffmpeg.exe lookup next
+      # to the exe with PATH stripped. The shipped MSYS2 exe
+      # reaches the same ffmpeg via fork/exec; that direction is
+      # covered by test_cli's real-ffmpeg block in the ctest run
+      # above (PATH includes /mingw64/bin there).
+      - name: Windows ffmpeg smoke (native CreateProcess)
+        run: |
+          mkdir -p win-smoke
+          /mingw64/bin/g++ -std=c++17 -O2 -static -Wall -Wextra -Isrc \
+            tests/windows_ffmpeg_smoke.cpp src/process_runner.cpp \
+            -o win-smoke/windows_ffmpeg_smoke.exe
+          cp win-smoke/windows_ffmpeg_smoke.exe win-smoke/ffmpeg.exe
+          cat > win-smoke-exedir.bat <<'BAT'
+          @echo off
+          set PATH=C:\Windows\System32;C:\Windows
+          win-smoke\windows_ffmpeg_smoke.exe exedir
+          set RC=%ERRORLEVEL%
+          echo exedir-rc=%RC%
+          exit /b %RC%
+          BAT
+          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-exedir.bat
+          rm win-smoke/ffmpeg.exe
+          cat > win-smoke-full.bat <<'BAT'
+          @echo off
+          set PATH=C:\msys64\mingw64\bin;C:\Windows\System32;C:\Windows
+          win-smoke\windows_ffmpeg_smoke.exe full "win-smoke\work dir"
+          set RC=%ERRORLEVEL%
+          echo full-rc=%RC%
+          exit /b %RC%
+          BAT
+          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-full.bat
+          ls -la "win-smoke/work dir"
 
       # Only when the test step failed AND test_cookies itself is
       # the one failing; unrelated failures (or a build failure

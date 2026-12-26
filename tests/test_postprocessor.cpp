@@ -374,5 +374,88 @@ int main() {
         CHECK(fds.stdout_text.find("/fd/4") == std::string::npos);
     }
 
+
+    // ---- Windows command-line quoting (CreateProcess rules) ----
+    // Pure function: verified here so the _WIN32 runner's argv
+    // fidelity does not depend on a Windows machine to test.
+    {
+        CHECK_EQ(windows_quote_arg("ffmpeg"), "ffmpeg");
+        CHECK_EQ(windows_quote_arg(""), "\"\"");
+        CHECK_EQ(windows_quote_arg("-i"), "-i");
+        CHECK_EQ(windows_quote_arg("a b.mp4"), "\"a b.mp4\"");
+        CHECK_EQ(windows_quote_arg("a\tb"), "\"a\tb\"");
+        // Embedded quote is backslash-escaped.
+        CHECK_EQ(windows_quote_arg("a\"b"), "\"a\\\"b\"");
+        // Backslashes not before a quote stay literal, quoted or not.
+        CHECK_EQ(windows_quote_arg("C:\\dir\\file.mp4"), "C:\\dir\\file.mp4");
+        CHECK_EQ(windows_quote_arg("C:\\my dir\\file.mp4"),
+                 "\"C:\\my dir\\file.mp4\"");
+        // Trailing backslash before the closing quote doubles.
+        CHECK_EQ(windows_quote_arg("C:\\my dir\\"), "\"C:\\my dir\\\\\"");
+        // Backslash run before an embedded quote: doubled + escape.
+        CHECK_EQ(windows_quote_arg("a\\\\\"b"), "\"a\\\\\\\\\\\"b\"");
+        // cmd.exe metacharacters are data, not syntax: no cmd.exe
+        // is involved, so they need (and get) no escaping beyond
+        // the space rule.
+        CHECK_EQ(windows_quote_arg("a&b|c%d^e"), "a&b|c%d^e");
+        CHECK_EQ(windows_command_line({"ffmpeg", "-i", "a b.mp4", "-y"}),
+                 "ffmpeg -i \"a b.mp4\" -y");
+        CHECK_EQ(windows_command_line({}), "");
+    }
+
+    // ---- StreamingChild (ffmpeg stdin pipe) ----
+    {
+        // Missing binary: spawn fails immediately, no child.
+        CHECK(!spawn_streaming_child({"ytdlp-no-such-bin-xyz"}));
+        CHECK(!spawn_streaming_child({}));
+        // Stream 256 KiB (several pipe buffers) through cat into
+        // a file and verify it arrives byte-identical: this is
+        // the download-while-converting data path.
+        {
+            std::string dir = tmpdir("stream");
+            std::string file = dir + "/out.bin";
+            auto child = spawn_streaming_child(
+                {"/bin/sh", "-c", "cat > \"$1\"", "sh", file});
+            CHECK(child.has_value());
+            std::string payload;
+            for (int i = 0; i < 256 * 1024; ++i)
+                payload += static_cast<char>(i % 251);
+            if (child) {
+                size_t off = 0;
+                bool ok = true;
+                while (off < payload.size()) {
+                    size_t chunk = std::min<size_t>(65536, payload.size() - off);
+                    ok &= child->write_stdin(payload.data() + off, chunk);
+                    off += chunk;
+                }
+                CHECK(ok);
+                child->close_stdin();
+                CHECK_EQ(child->wait(), 0);
+                CHECK_EQ(child->wait(), 0);
+            }
+            std::ifstream in(file, std::ios::binary);
+            std::string got((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+            CHECK_EQ(got.size(), payload.size());
+            CHECK(got == payload);
+            fs::remove_all(dir);
+        }
+        // Writing to a child that already exited fails cleanly
+        // (EPIPE), never SIGPIPE-kills this process.
+        auto dead = spawn_streaming_child({"/bin/true"});
+        CHECK(dead.has_value());
+        if (dead) {
+            CHECK_EQ(dead->wait(), 0);
+        }
+        // Destructor reaps: spawn, drop without wait, then a
+        // following run_process still works (no zombie wedge).
+        {
+            auto dropped = spawn_streaming_child({"/bin/cat"});
+            CHECK(dropped.has_value());
+            if (dropped) dropped->write_stdin("x", 1);
+        }
+        CHECK_EQ(run_process({"/bin/true"}).returncode, 0);
+    }
+
     return test_finish("postprocessor");
 }

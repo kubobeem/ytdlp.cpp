@@ -1,6 +1,8 @@
 // Shared child-process runner (Python's Popen.run), used by the
 // external downloaders and FFmpegPostProcessor. The runner is
-// injected (tests use a fake); the default is fork/exec on POSIX.
+// injected (tests use a fake); the default is fork/exec on POSIX
+// (including the MSYS2 runtime in the Windows zip) and
+// CreateProcessW on native Windows (_WIN32).
 //
 // Differences from Python (deliberate):
 //  - run_process returns returncode -1 (instead of raising OSError)
@@ -9,10 +11,18 @@
 //  - `text` mode: stdout/stderr are returned as std::string (bytes
 //    in Python when text=False); callers that need bytes use the
 //    string as a byte container.
+//  - On Windows/MSYS2 a bare program name ("ffmpeg") is also
+//    looked up next to this executable (where users drop
+//    ffmpeg.exe beside yt-dlp.exe) before PATH, with an ".exe"
+//    suffix tried; the current directory is NOT searched unless
+//    PATH itself contains it, so a planted ffmpeg.exe in a
+//    download directory is never executed by accident.
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -48,7 +58,9 @@ struct ProcessOptions {
 using ProcessRunner = std::function<ProcessResult(const std::vector<std::string>& cmd,
                                                   const ProcessOptions& opts)>;
 
-// Default runner: fork/exec with pipes (POSIX).
+// Default runner: fork/exec with pipes (POSIX/MSYS2),
+// CreateProcessW with pipes (native Windows). argv is passed
+// verbatim on both: no shell is ever involved.
 ProcessResult run_process(const std::vector<std::string>& cmd, const ProcessOptions& opts = {});
 
 inline ProcessRunner default_process_runner() {
@@ -56,5 +68,54 @@ inline ProcessRunner default_process_runner() {
         return run_process(cmd, opts);
     };
 }
+
+// Quote one argument for a Windows command line, following the
+// CommandLineToArgvW / MSVC CRT parsing rules CreateProcess
+// children use: quote only when the argument is empty or contains
+// space, tab or '"'; inside quotes a run of backslashes before a
+// '"' (or the closing quote) is doubled and '"' itself is
+// backslash-escaped. Pure function, compiled everywhere so the
+// rules are unit-tested on Linux too; only the _WIN32 runner
+// feeds the result to CreateProcessW. (cmd.exe metacharacters
+// such as & | % need no escaping here because no cmd.exe is
+// involved -- the string goes straight to CreateProcess.)
+std::string windows_quote_arg(const std::string& arg);
+std::string windows_command_line(const std::vector<std::string>& cmd);
+
+// A child whose stdin is a pipe the caller streams into (the
+// CLI's download-while-converting ffmpeg path). stdout/stderr
+// are inherited. The destructor closes stdin and reaps the
+// child, so an exception mid-stream cannot leak a zombie or a
+// child blocked on stdin.
+class StreamingChild {
+public:
+    StreamingChild();
+    ~StreamingChild();
+    StreamingChild(const StreamingChild&) = delete;
+    StreamingChild& operator=(const StreamingChild&) = delete;
+    StreamingChild(StreamingChild&& other) noexcept;
+    StreamingChild& operator=(StreamingChild&& other) noexcept;
+
+    // Write all bytes to the child's stdin. False when the child
+    // is gone / the pipe broke (further writes also fail).
+    bool write_stdin(const char* data, size_t size);
+    void close_stdin();
+    // Close stdin (if still open) and wait. Exit code, 128+signal
+    // on POSIX signal death, -1 when the child could not be reaped.
+    // Idempotent: later calls return the same code.
+    int wait();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    friend std::optional<StreamingChild> spawn_streaming_child(
+        const std::vector<std::string>& cmd, const ProcessOptions& opts);
+};
+
+// Spawn cmd with a stdin pipe (opts.stdin_data / capture_* /
+// inherit_stdin are ignored; cwd and env_extra apply). nullopt
+// when the process could not be started.
+std::optional<StreamingChild> spawn_streaming_child(
+    const std::vector<std::string>& cmd, const ProcessOptions& opts = {});
 
 }  // namespace ytdlp

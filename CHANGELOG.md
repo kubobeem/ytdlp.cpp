@@ -8,6 +8,16 @@ becomes the GitHub Release notes when its tag is pushed, so add a
 
 ### Added
 
+- Windows ffmpeg integration: merge (`bestvideo+bestaudio`), `-x`
+  audio conversion (including download-while-converting streaming)
+  and the ffmpeg postprocessors (subtitle/thumbnail embed, merger,
+  extract-audio) now run on Windows through a native
+  `CreateProcessW` process runner with correct command-line
+  quoting; a bare `ffmpeg` is also found next to the executable
+  (`ffmpeg.exe` beside `yt-dlp.exe`) before `PATH`. Windows
+  drive/UNC/backslash paths are no longer mangled by the
+  local-path safety prefix.
+
 - YouTube signature/`n` solving: tv_samsung cipher formats and
   web_safari HLS formats are merged into the ios/android_vr
   result (30 -> 37 formats on the reference video). The built-in
