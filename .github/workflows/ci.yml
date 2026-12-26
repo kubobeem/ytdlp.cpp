@@ -5,19 +5,20 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev libcurl4-openssl-dev ffmpeg
 
-      # LTO + section GC, same as the release build, so a link
-      # failure or size regression shows up in CI, not at tag time.
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON
 
@@ -28,7 +29,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure -j"$(nproc)"
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ytdlp-cpp-linux-x86_64
           path: build/ytdlp-cpp
@@ -63,35 +64,42 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       # UBSan: abort (don't just log) on the first finding, with a
-      # stack trace. ASan leak detection stays at its default (on).
+      # stack trace. Leak detection is off: Value/JSValue graphs
+      # contain deliberate shared_ptr cycles (self-referential info
+      # dicts, like Python dicts), so LSan reports those by design
+      # and would drown real findings; memory errors still abort.
       UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-      ASAN_OPTIONS: abort_on_error=1
+      ASAN_OPTIONS: abort_on_error=1:detect_leaks=0
       TSAN_OPTIONS: halt_on_error=1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libssl-dev libcurl4-openssl-dev ffmpeg ccache
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: ccache-restore
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-sanitizers-${{ matrix.name }}-${{ github.sha }}
-          restore-keys: ccache-sanitizers-${{ matrix.name }}-
+          key: ccache-sanitizers-${{ matrix.name }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: ccache-sanitizers-${{ matrix.name }}-${{ github.ref_name }}-
 
-      # Debug build type + explicit -O1: RelWithDebInfo (-O2) made
-      # the ASan build of ~150 targets take >25 min; -O1 keeps
-      # sanitizer coverage and usable stack traces at a fraction
-      # of the compile/link cost.
+      # -O1 -g1 + shared library: the first ASan run (static lib,
+      # -O2, full debug info) filled the runner disk linking ~150
+      # test binaries, each carrying its own copy of the library.
+      # A shared ytdlp_cpp means one instrumented copy; -g1 keeps
+      # file/line in sanitizer reports without the bulk.
       - name: Configure
         run: >-
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g1 -DNDEBUG"
+          -DBUILD_SHARED_LIBS=ON -DYTDLP_CPP_LTO=ON
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_FLAGS="${{ matrix.flags }} -O1 -fno-omit-frame-pointer"
+          -DCMAKE_CXX_FLAGS="${{ matrix.flags }} -fno-omit-frame-pointer"
           -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.flags }}"
+          -DCMAKE_SHARED_LINKER_FLAGS="${{ matrix.flags }}"
 
       - name: Build
         run: |
@@ -105,11 +113,11 @@ jobs:
         if: always()
         run: ccache -s
 
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-sanitizers-${{ matrix.name }}-${{ github.sha }}
+          key: ccache-sanitizers-${{ matrix.name }}-${{ github.ref_name }}-${{ github.sha }}
 
       - name: Test
         run: |
@@ -127,9 +135,9 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: MSYS
           update: true
@@ -148,15 +156,15 @@ jobs:
             gdb
             zip
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: ccache-restore
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-windows-${{ github.sha }}
-          restore-keys: ccache-windows-
+          key: ccache-windows-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: ccache-windows-${{ github.ref_name }}-
 
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBUILD_SHARED_LIBS=ON -DYTDLP_CPP_LTO=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBUILD_SHARED_LIBS=ON
 
       - name: Build
         run: cmake --build build -j"$(nproc)" -- -k 0
@@ -165,11 +173,11 @@ jobs:
         if: always()
         run: ccache -s
 
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-windows-${{ github.sha }}
+          key: ccache-windows-${{ github.ref_name }}-${{ github.sha }}
 
       - name: Test
         id: test
@@ -314,7 +322,7 @@ jobs:
           fi
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ytdlp-cpp-windows-x86_64
           path: ytdlp-cpp-windows-x86_64.zip

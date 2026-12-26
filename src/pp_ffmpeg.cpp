@@ -617,9 +617,14 @@ std::optional<std::string> FFmpegPostProcessor::get_audio_codec(const std::strin
         cmd = {probe_executable(), "-show_streams"};
         base = probe_basename();
     } else {
-        cmd = {executable(), "-i"};
+        cmd = {executable()};
         base = basename();
     }
+    // Local file only: embedded references (concat/http/...)
+    // in a crafted container must not be followed.
+    cmd.push_back("-protocol_whitelist");
+    cmd.push_back("file");
+    if (!use_ffprobe) cmd.push_back("-i");
     cmd.push_back(ffmpeg_filename_argument(path));
     write_debug(base + " command line: " + shell_quote(cmd));
     ProcessOptions opts;
@@ -668,6 +673,8 @@ Value FFmpegPostProcessor::get_metadata_object(const std::string& path,
     std::vector<std::string> cmd = {probe_executable(), "-hide_banner", "-show_format",
                                     "-show_streams", "-print_format", "json"};
     cmd.insert(cmd.end(), opts.begin(), opts.end());
+    cmd.push_back("-protocol_whitelist");
+    cmd.push_back("file");
     cmd.push_back(ffmpeg_filename_argument(path));
     write_debug("ffprobe command line: " + shell_quote(cmd));
     ProcessOptions po;
@@ -811,7 +818,14 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
         }
         std::vector<std::string> cfg = configuration_args(basename(), keys);
         out.insert(out.end(), cfg.begin(), cfg.end());
-        if (name == "i") out.push_back("-i");
+        if (name == "i") {
+            // After user/metadata args so they cannot widen it:
+            // postprocessor inputs are local files, and embedded
+            // concat/http references must not be followed.
+            out.push_back("-protocol_whitelist");
+            out.push_back("file");
+            out.push_back("-i");
+        }
         out.push_back(ffmpeg_filename_argument(*file));
         return out;
     };
