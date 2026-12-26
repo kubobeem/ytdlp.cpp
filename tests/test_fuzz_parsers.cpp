@@ -329,12 +329,14 @@ void test_xml_html_vtt_cookies() {
         swallow([&] { (void)get_elements_by_class("x", s); });
         swallow([&] { (void)get_element_by_id("x", s); });
     });
+    std::printf("[fuzz] xml boundary\n"); std::fflush(stdout);
     // Boundary: deep XML nesting must fail cleanly, not overflow.
     swallow([] { (void)parse_xml(repeat("<a>", 100000) + repeat("</a>", 100000)); });
     swallow([] { (void)parse_xml("<r>" + repeat("<a x=\"1\"/>", 100000) + "</r>"); });
     swallow([] { (void)unescape_html(repeat("&#x110000;", 10000)); });
     swallow([] { (void)unescape_html(repeat("&", 100000)); });
 
+    std::printf("[fuzz] webvtt\n"); std::fflush(stdout);
     static const std::vector<std::string> vtt_corpus = {
         "WEBVTT\n\n00:00:01.000 --> 00:00:04.000\nHello <b>world</b>\n\n"
         "00:00:05.000 --> 00:00:08.000 align:start\nSecond\n",
@@ -348,6 +350,7 @@ void test_xml_html_vtt_cookies() {
         swallow([&] { (void)dfxp2srt(s); });
     });
 
+    std::printf("[fuzz] cookies\n"); std::fflush(stdout);
     // Cookie header / base64: classic attacker-controlled byte soup.
     fuzz("cookies", {"a=b; c=d; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT",
                      "session=abc123; Secure; HttpOnly"},
