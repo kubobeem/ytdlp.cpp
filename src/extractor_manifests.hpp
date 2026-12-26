@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "extractor_net.hpp"
+#include "manifest_budget.hpp"
 #include "infodict.hpp"
 #include "xml_mini.hpp"
 
@@ -51,6 +52,16 @@ namespace ytdlp {
 struct ManifestDeps {
     WebpageFetcher fetch;
     WarnFn2 warn = nullptr;
+    // Shared manifest construction budget (format/track count,
+    // retained format bytes, fragment bytes; see
+    // manifest_budget.hpp).  Mutable and created lazily on
+    // first use, so every sub-manifest reached through these
+    // deps draws from one pool instead of a fresh full
+    // allowance per sub-manifest.  A library caller parsing
+    // several manifests for one item can pre-seed the same
+    // budget into each deps to share it across parses; reusing
+    // one ManifestDeps likewise shares (and does not reset) it.
+    mutable ManifestBudgetPtr budget;
     // Python: get_param('dynamic_mpd', True) / 'ignore_no_formats_error'.
     bool dynamic_mpd = true;
     bool ignore_no_formats_error = false;
@@ -110,7 +121,9 @@ Value parse_smil(const XmlNode& smil, const std::string& smil_url,
                  const ManifestDeps& deps, const ManifestOpts& opts = {});
 Value parse_smil_subtitles(const XmlNode& smil,
                            const std::optional<std::string>& ns = std::nullopt,
-                           const std::string& subtitles_lang = "en");
+                           const std::string& subtitles_lang = "en",
+                           ManifestBudgetPtr budget = nullptr,
+                           WarnFn2 warn = nullptr);
 std::pair<std::vector<Value>, Value> extract_smil_formats_and_subtitles(
     const WebpageFetcher& fetch, const std::string& smil_url,
     const std::optional<std::string>& video_id, const ManifestDeps& deps,
@@ -174,7 +187,7 @@ std::optional<long long> extract_mpd_vod_duration(
 std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
     const XmlNode& ism_doc, const std::string& ism_url,
     const std::optional<std::string>& ism_id = std::nullopt,
-    WarnFn2 warn = nullptr);
+    WarnFn2 warn = nullptr, ManifestBudgetPtr budget = nullptr);
 std::pair<std::vector<Value>, Value> extract_ism_formats_and_subtitles(
     const WebpageFetcher& fetch, const std::string& ism_url,
     const std::optional<std::string>& video_id, const ManifestDeps& deps,

@@ -4,8 +4,11 @@
 #include <cmath>
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "extractor_common.hpp"
 #include "iso639_map.hpp"
@@ -146,6 +149,67 @@ ManifestOpts sub_opts(const ManifestOpts& o) {
     return s;
 }
 
+// The shared budget for these deps, created on first use so
+// sub-manifests reached through the same deps share one pool.
+ManifestBudgetPtr budget_of(const ManifestDeps& deps) {
+    return manifest_budget_or_new(deps.budget);
+}
+
+// Cap on a BaseURL (MPD element text, F4M baseURL): it is a
+// directory URL, and every format built under it retains a copy,
+// so a shared ~1 MB BaseURL with 1000 representations retained
+// ~1 GB.  32 KiB is far above any real (even signed) base URL;
+// past it the format is skipped rather than retained.
+constexpr size_t kMaxBaseUrlBytes = 32768;
+
+// 128-bit FNV-1a pair, for dedup/stream-number keys over long
+// shared strings: keying a std::set/map by the string itself
+// retains another full copy of every distinct URL (and compares
+// long keys repeatedly), which is the same amplification the
+// budget exists to stop.  Two independent 64-bit hashes make an
+// accidental collision negligible; a collision would only merge
+// two dedup/stream-number entries.
+struct Hash128 {
+    uint64_t a = 0, b = 0;
+    bool operator==(const Hash128& o) const { return a == o.a && b == o.b; }
+};
+struct Hash128Hasher {
+    size_t operator()(const Hash128& h) const {
+        return static_cast<size_t>(h.a ^ (h.b << 1));
+    }
+};
+Hash128 hash128_of(std::string_view sv) {
+    uint64_t a = 1469598103934665603ULL, b = 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL;
+    for (unsigned char c : sv) {
+        a = (a ^ c) * 1099511628211ULL;
+        b = (b ^ (c + 0x9e3779b97f4a7c15ULL + (b << 6) + (b >> 2))) *
+            14029467366897019727ULL;
+    }
+    a ^= sv.size() + 0x9e3779b97f4a7c15ULL;
+    b ^= sv.size() * 0xbf58476d1ce4e5b9ULL;
+    return {a, b};
+}
+
+// Attribute value without copying it (XmlNode::attr copies);
+// nullptr when absent.  The pointer borrows from the XML tree.
+const std::string* attr_ptr(const XmlNode& node, const char* name) {
+    auto it = node.attrib.find(name);
+    return it == node.attrib.end() ? nullptr : &it->second;
+}
+long long size_of(const std::string* s) {
+    return s ? static_cast<long long>(s->size()) : 0;
+}
+long long size_of(const std::optional<std::string>& s) {
+    return s ? static_cast<long long>(s->size()) : 0;
+}
+
+// Move-append sub-manifest formats (inserting by copy duplicated
+// every retained string of every sub-format).
+void append_formats(std::vector<Value>& out, std::vector<Value>&& sub) {
+    out.reserve(out.size() + sub.size());
+    for (Value& f : sub) out.push_back(std::move(f));
+}
+
 }  // namespace
 
 // ---- shared download ----
@@ -205,6 +269,16 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
         manifest.xpath_text({"{http://ns.adobe.com/f4m/1.0}baseURL",
                              "{http://ns.adobe.com/f4m/2.0}baseURL"});
     if (manifest_base_url) manifest_base_url = trim_str(*manifest_base_url);
+    // Every media format retains a copy of the base URL (in both
+    // url and manifest_url); an over-long shared base is the
+    // amplification, so refuse it instead of copying it per media.
+    if (manifest_base_url && manifest_base_url->size() > kMaxBaseUrlBytes) {
+        if (deps.warn)
+            deps.warn("F4M baseURL is implausibly long; ignoring the "
+                      "manifest");
+        return formats;
+    }
+    ManifestBudgetPtr budget = budget_of(deps);
 
     const XmlNode* bootstrap_info = manifest.find_child_any(
         {"{http://ns.adobe.com/f4m/1.0}bootstrapInfo",
@@ -226,10 +300,24 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
             "-");
         std::string cur_manifest_url = manifest_url;
         if (!bootstrap_info) {
-            std::optional<std::string> media_url;
-            if (manifest_version == "2.0") media_url = media_el.attr("href");
-            if (!media_url) media_url = media_el.attr("url");
-            if (!media_url || media_url->empty()) continue;
+            const std::string* media_url_ptr = nullptr;
+            if (manifest_version == "2.0")
+                media_url_ptr = attr_ptr(media_el, "href");
+            if (!media_url_ptr) media_url_ptr = attr_ptr(media_el, "url");
+            if (!media_url_ptr || media_url_ptr->empty()) continue;
+            // Charge the hop before copying the shared base/media
+            // URL into cur_manifest_url (and possibly fetching a
+            // sub-manifest): nested f4m/m3u8 hops draw from the
+            // same budget, so a self-referential manifest chain
+            // exhausts it instead of recursing without bound.
+            // Direct formats below charge their own slot; the
+            // sub-parsers charge theirs.
+            long long hop_bytes =
+                size_of(manifest_base_url) +
+                static_cast<long long>(media_url_ptr->size()) +
+                static_cast<long long>(manifest_url.size());
+            if (!budget->take_retained(deps.warn, hop_bytes)) continue;
+            std::optional<std::string> media_url = *media_url_ptr;
             cur_manifest_url =
                 starts_with_http(*media_url)
                     ? *media_url
@@ -263,7 +351,7 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
                     if (tbr) f.set("format_id", Value(format_id));
                     f.set("vcodec", str_or_null(vcodec));
                 }
-                formats.insert(formats.end(), f4m_formats.begin(), f4m_formats.end());
+                append_formats(formats, std::move(f4m_formats));
                 continue;
             }
             if (ext && *ext == "m3u8") {
@@ -273,17 +361,24 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
                 mo.quality = opts.quality;
                 mo.m3u8_id = opts.m3u8_id;
                 mo.fatal = fatal;
+                mo.budget = budget;
                 auto sub = extract_m3u8_formats(deps.fetch, cur_manifest_url, video_id,
                                                 mo, std::nullopt, std::nullopt, {}, {},
                                                 deps.warn);
-                formats.insert(formats.end(), sub.begin(), sub.end());
+                append_formats(formats, std::move(sub));
                 continue;
             }
         }
+        // url and manifest_url both retain cur_manifest_url.
+        if (!budget->take_format(
+                deps.warn,
+                2 * static_cast<long long>(cur_manifest_url.size()) +
+                    static_cast<long long>(format_id.size())))
+            continue;
         Value f = Value::object({
             {"format_id", Value(format_id)},
             {"url", Value(cur_manifest_url)},
-            {"manifest_url", Value(cur_manifest_url)},
+            {"manifest_url", Value(std::move(cur_manifest_url))},
             {"ext", bootstrap_info ? Value("flv") : Value()},
             {"protocol", Value("f4m")},
             {"tbr", ll_or_null(tbr)},
@@ -328,6 +423,22 @@ void merge_subs_into(Value& target, const Value& src) {
         }
     }
 }
+// Move version for a subtitles value the caller is done with:
+// copying it duplicated every retained subtitle URL.
+void merge_subs_into(Value& target, Value&& src) {
+    if (!src.is_object()) return;
+    if (!target.is_object()) target = Value::object({});
+    for (auto& [lang, items] : src.as_object()) {
+        if (!items.is_array()) continue;
+        Value* cur = target.find(lang);
+        if (!cur) {
+            target.set(lang, std::move(items));
+        } else if (cur->is_array()) {
+            for (Value& it : items.as_array())
+                cur->as_array().push_back(std::move(it));
+        }
+    }
+}
 
 std::string smil_video_id(const std::string& smil_url) {
     std::string base = url_basename(smil_url);
@@ -340,13 +451,19 @@ std::string smil_video_id(const std::string& smil_url) {
 
 Value parse_smil_subtitles(const XmlNode& smil,
                            const std::optional<std::string>& ns,
-                           const std::string& subtitles_lang) {
+                           const std::string& subtitles_lang,
+                           ManifestBudgetPtr budget_in, WarnFn2 warn) {
+    ManifestBudgetPtr budget = manifest_budget_or_new(budget_in);
     Value subtitles = Value::object({});
-    std::set<std::string> urls;
+    std::unordered_set<Hash128, Hash128Hasher> urls;
     for (const XmlNode* ts : smil.findall_path(xpath_ns(".//textstream", ns))) {
-        auto src = ts->attr("src");
-        if (!src || src->empty() || urls.count(*src)) continue;
-        urls.insert(*src);
+        const std::string* src_ptr = attr_ptr(*ts, "src");
+        if (!src_ptr || src_ptr->empty()) continue;
+        if (!urls.insert(hash128_of(*src_ptr)).second) continue;
+        if (!budget->take_format(
+                warn, static_cast<long long>(src_ptr->size()) + 64))
+            continue;
+        std::optional<std::string> src = *src_ptr;
         std::optional<std::string> ext = ts->attr("ext");
         if (!ext) ext = mimetype2ext(ts->attr("type"));
         if (!ext) ext = determine_ext(*src);
@@ -358,8 +475,8 @@ Value parse_smil_subtitles(const XmlNode& smil,
             {"ext", str_or_null(ext)},
         });
         Value* cur = subtitles.find(lang);
-        if (!cur) subtitles.set(lang, Value::array({entry}));
-        else cur->as_array().push_back(entry);
+        if (!cur) subtitles.set(lang, Value::array({std::move(entry)}));
+        else cur->as_array().push_back(std::move(entry));
     }
     return subtitles;
 }
@@ -376,10 +493,11 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
         if (b && !b->empty()) { base = *b; break; }
     }
 
+    ManifestBudgetPtr budget = budget_of(deps);
     std::vector<Value> formats;
     Value subtitles = Value::object({});
     long long rtmp_count = 0, http_count = 0, m3u8_count = 0, imgs_count = 0;
-    std::set<std::string> srcs;
+    std::unordered_set<Hash128, Hash128Hasher> srcs;
 
     std::vector<const XmlNode*> media;
     for (const char* p : {".//video", ".//audio", ".//media"}) {
@@ -387,9 +505,18 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
         media.insert(media.end(), found.begin(), found.end());
     }
     for (const XmlNode* medium : media) {
-        auto src = medium->attr("src");
-        if (!src || src->empty() || srcs.count(*src)) continue;
-        srcs.insert(*src);
+        const std::string* src_ptr = attr_ptr(*medium, "src");
+        if (!src_ptr || src_ptr->empty()) continue;
+        if (!srcs.insert(hash128_of(*src_ptr)).second) continue;
+        // Charge the hop (shared base + src copies, possibly a
+        // sub-manifest fetch) before building anything from it;
+        // direct formats charge their slot below and sub-parsers
+        // charge theirs, all from this one budget.
+        if (!budget->take_retained(
+                deps.warn,
+                static_cast<long long>(src_ptr->size() + base.size())))
+            continue;
+        std::optional<std::string> src = *src_ptr;
 
         // Python: medium.get('system-bitrate') or medium.get('systemBitrate')
         // (empty values fall through, like `or`).
@@ -413,6 +540,10 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
         auto streamer = medium->attr("streamer").value_or(base);
 
         if ((proto && *proto == "rtmp") || starts_with(streamer, "rtmp")) {
+            if (!budget->take_format(
+                    deps.warn,
+                    static_cast<long long>(streamer.size() + src->size())))
+                continue;
             ++rtmp_count;
             long long fid_n = bitrate ? static_cast<long long>(*bitrate) : rtmp_count;
             formats.push_back(Value::object({
@@ -436,11 +567,12 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
             mo.ext = ext.value_or("mp4");
             mo.m3u8_id = "hls";
             mo.fatal = false;
+            mo.budget = budget;
             auto [m3u8_formats, m3u8_subs] =
                 extract_m3u8_formats_and_subtitles(deps.fetch, src_url, video_id, mo,
                                                    std::nullopt, std::nullopt, {}, {},
                                                    deps.warn);
-            merge_subs_into(subtitles, m3u8_subs);
+            merge_subs_into(subtitles, std::move(m3u8_subs));
             if (m3u8_formats.size() == 1) {
                 ++m3u8_count;
                 long long fid_n = bitrate ? static_cast<long long>(*bitrate) : m3u8_count;
@@ -449,7 +581,7 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
                 m3u8_formats[0].set("width", ll_or_null(width));
                 m3u8_formats[0].set("height", ll_or_null(height));
             }
-            formats.insert(formats.end(), m3u8_formats.begin(), m3u8_formats.end());
+            append_formats(formats, std::move(m3u8_formats));
         } else if (src_ext && *src_ext == "f4m") {
             std::string f4m_url = src_url;
             std::map<std::string, std::string> params = opts.f4m_params;
@@ -460,22 +592,25 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
             ManifestOpts sub = sub_opts(opts);
             sub.f4m_id = "hds";
             auto f4m_formats = extract_f4m_formats(deps.fetch, f4m_url, video_id, deps, sub);
-            formats.insert(formats.end(), f4m_formats.begin(), f4m_formats.end());
+            append_formats(formats, std::move(f4m_formats));
         } else if (src_ext && *src_ext == "mpd") {
             ManifestOpts sub = sub_opts(opts);
             sub.mpd_id = "dash";
             auto [mpd_formats, mpd_subs] =
                 extract_mpd_formats_and_subtitles(deps.fetch, src_url, video_id, deps, sub);
-            formats.insert(formats.end(), mpd_formats.begin(), mpd_formats.end());
-            merge_subs_into(subtitles, mpd_subs);
+            append_formats(formats, std::move(mpd_formats));
+            merge_subs_into(subtitles, std::move(mpd_subs));
         } else if (re_search(R"(\.ism/[Mm]anifest)", src_url)) {
             ManifestOpts sub = sub_opts(opts);
             sub.ism_id = "mss";
             auto [ism_formats, ism_subs] =
                 extract_ism_formats_and_subtitles(deps.fetch, src_url, video_id, deps, sub);
-            formats.insert(formats.end(), ism_formats.begin(), ism_formats.end());
-            merge_subs_into(subtitles, ism_subs);
+            append_formats(formats, std::move(ism_formats));
+            merge_subs_into(subtitles, std::move(ism_subs));
         } else if (starts_with(src_url, "http") && is_valid_url(deps.fetch, *src, video_id)) {
+            if (!budget->take_format(
+                    deps.warn, static_cast<long long>(src_url.size())))
+                continue;
             ++http_count;
             long long fid_n = (bitrate && *bitrate != 0)
                                   ? static_cast<long long>(*bitrate)
@@ -493,9 +628,13 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
     }
 
     for (const XmlNode* medium : smil.findall_path(xpath_ns(".//imagestream", ns))) {
-        auto src = medium->attr("src");
-        if (!src || src->empty() || srcs.count(*src)) continue;
-        srcs.insert(*src);
+        const std::string* src_ptr = attr_ptr(*medium, "src");
+        if (!src_ptr || src_ptr->empty()) continue;
+        if (!srcs.insert(hash128_of(*src_ptr)).second) continue;
+        if (!budget->take_format(
+                deps.warn, static_cast<long long>(src_ptr->size())))
+            continue;
+        std::optional<std::string> src = *src_ptr;
         ++imgs_count;
         formats.push_back(Value::object({
             {"format_id", Value("imagestream-" + std::to_string(imgs_count))},
@@ -509,7 +648,7 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
         }));
     }
 
-    merge_subs_into(subtitles, parse_smil_subtitles(smil, ns));
+    merge_subs_into(subtitles, parse_smil_subtitles(smil, ns, "en", budget, deps.warn));
     return {formats, subtitles};
 }
 
@@ -530,9 +669,14 @@ Value parse_smil(const XmlNode& smil, const std::string& smil_url,
         else if (!upload_date && *name == "date") upload_date = unified_strdate(*content);
     }
     Value thumbnails = Value::array({});
+    ManifestBudgetPtr budget = budget_of(deps);
     for (const XmlNode* image : smil.findall_path(xpath_ns(".//image", ns))) {
-        auto src = image->attr("src");
-        if (!src || src->empty()) continue;
+        const std::string* src_ptr = attr_ptr(*image, "src");
+        if (!src_ptr || src_ptr->empty()) continue;
+        if (!budget->take_retained(
+                deps.warn, static_cast<long long>(src_ptr->size())))
+            continue;
+        std::optional<std::string> src = *src_ptr;
         thumbnails.as_array().push_back(Value::object({
             {"id", str_or_null(image->attr("type"))},
             {"url", Value(*src)},
@@ -591,76 +735,40 @@ struct SegS {
     long long r = 0;
 };
 
+// Multisegment info inherited Period -> AdaptationSet ->
+// Representation.  The heavy fields are shared pointers: copying
+// MsInfo per representation used to copy the shared media /
+// initialization templates and the whole SegmentList URL vector
+// (and timeline) for every representation, which is exactly the
+// shared-string amplification the budget stops -- a ~1 MB media
+// template or a long SegmentList times 1000 representations,
+// all before any fragment was charged.  Sharing also gives the
+// prepared-template cache a stable identity to key on.
 struct MsInfo {
     std::optional<long long> total_number;
-    std::optional<std::vector<SegS>> s;
+    std::shared_ptr<const std::vector<SegS>> s;
     long long start_number = 1;
     long long timescale = 1;
     std::optional<double> segment_duration;
-    std::optional<std::string> initialization_url;
-    std::vector<std::string> segment_urls;
+    std::shared_ptr<const std::string> initialization_url;
+    std::shared_ptr<const std::vector<std::string>> segment_urls;
     bool has_segment_urls = false;
-    std::optional<std::string> media;
-    std::optional<std::string> initialization;
+    std::shared_ptr<const std::string> media;
+    std::shared_ptr<const std::string> initialization;
     std::vector<Value> fragments;
     bool has_fragments = false;
 };
 
-// Fragment budget for one manifest. A SegmentTimeline repeat count
-// (or a duration/segment-duration quotient, or an ISM repeat) is a
-// tiny input that expands to that many fragment entries, so an
-// untrusted manifest could otherwise force unbounded allocation
-// (r="100000000" in a ~400-byte MPD). One million fragments is far
-// above real VOD (24h at 1s segments is 86400); past the budget the
-// fragment list is truncated and a warning is reported. The budget
-// is shared across periods/representations/tracks of the manifest,
-// since each of them regenerates its own list.
-constexpr long long kMaxManifestFragments = 1000000;
-// Byte budget as well as count: 10k fragments with 10 KB URLs are
-// 100 MB of fragment list from a small manifest, and the count cap
-// alone allows ~10 GB. Every fragment is charged its expanded URL
-// length plus a fixed per-entry overhead against 64 MiB. The
-// length charged is the URL after template expansion, not the
-// template -- %(Number)32d repeated 16 times is a 192-char
-// template that expands to a 512-char URL per fragment, which a
-// template-length charge priced at zero. The overhead is added,
-// not floored: a fragment entry is a Value in the list plus its
-// object (two key/value slots) plus the URL string allocation,
-// roughly 500 bytes beyond the URL text itself, and charging
-// max(length, 256) measured out at about twice the budget in
-// real RSS. With the additive charge the byte budget binds first
-// at ~131072 short-URL fragments total across representations,
-// still far above a real VOD manifest (a 3h title at 2s segments
-// is 5400 fragments per representation; 24h at 1s is 86400); the
-// count cap stays as a backstop.
-constexpr long long kMaxManifestFragmentBytes = 64LL << 20;
-constexpr long long kFragmentOverheadCharge = 512;
-
-struct FragmentBudget {
-    long long remaining = kMaxManifestFragments;
-    long long remaining_bytes = kMaxManifestFragmentBytes;
-    bool warned = false;
-    // Take one fragment slot, charged by its expanded URL length
-    // plus per-entry overhead; false when exhausted. Call before
-    // expanding/allocating the fragment.
-    bool take(const WarnFn2& warn, long long expanded_url_bytes = 0) {
-        long long charge = expanded_url_bytes + kFragmentOverheadCharge;
-        if (remaining > 0 && remaining_bytes >= charge) {
-            --remaining;
-            remaining_bytes -= charge;
-            return true;
-        }
-        if (!warned) {
-            warned = true;
-            if (warn)
-                warn("Manifest declares more than " +
-                     std::to_string(kMaxManifestFragments) +
-                     " fragments (or too many fragment bytes); "
-                     "truncating the fragment list");
-        }
-        return false;
-    }
-};
+// Fragment charging lives in ManifestBudget (manifest_budget.hpp):
+// a SegmentTimeline repeat count (or a duration/segment-duration
+// quotient, or an ISM repeat) is a tiny input that expands to
+// that many fragment entries, so each fragment is charged its
+// expanded URL length plus per-entry overhead against the shared
+// fragment pool before it is allocated.  Format/track count and
+// retained format bytes are charged to the same budget object
+// (separate pools) before each format is built, since the shared
+// BaseURL/template strings a format retains were previously
+// uncharged until -- and unless -- fragments were generated.
 
 // Saturating integer parse for manifest attributes: Python ints are
 // unbounded, so int("99999999999999999999") succeeds upstream and
@@ -704,7 +812,7 @@ double parse_double_or(const std::string& s, double fallback = 0) {
 // a 555 MB template (and ~1 GB RSS) before the first fragment was
 // charged. 1 MiB is far above any real template and bounds the
 // pre-charge allocation; fragments built from a template at the
-// cap are still charged per expanded URL by FragmentBudget.
+// cap are still charged per expanded URL by the budget.
 constexpr size_t kMaxTemplateBytes = size_t(1) << 20;
 
 // $...$ template -> %(...)d form, then apply with integer values.
@@ -894,36 +1002,42 @@ MsInfo extract_multisegment_info(const XmlNode& element, const MsInfo& parent,
             auto s_els = timeline->find_children(add_ns("S"));
             if (!s_els.empty()) {
                 ms.total_number = 0;
-                ms.s = std::vector<SegS>();
+                auto segs = std::make_shared<std::vector<SegS>>();
+                segs->reserve(s_els.size());
                 for (const XmlNode* s : s_els) {
-                    auto d = s->attr("d");
+                    const std::string* d = attr_ptr(*s, "d");
                     if (!d) continue;  // Python raises KeyError; skip instead
                     long long r = 0;
-                    if (auto rv = s->attr("r")) r = parse_ll_saturating(*rv);
+                    if (const std::string* rv = attr_ptr(*s, "r"))
+                        r = parse_ll_saturating(*rv);
                     // Saturate: r can be astronomically large. (r=-1,
                     // "repeat until the next S" in the DASH spec, is
                     // range(-1) == no repeats upstream, and stays so
                     // in the generation loops below.)
                     *ms.total_number = sat_add_ll(*ms.total_number, sat_add_ll(1, r));
                     SegS seg;
-                    seg.t = s->attr("t") ? parse_ll_saturating(*s->attr("t")) : 0;
+                    const std::string* t = attr_ptr(*s, "t");
+                    seg.t = t ? parse_ll_saturating(*t) : 0;
                     seg.d = parse_ll_saturating(*d);
                     seg.r = r;
-                    ms.s->push_back(seg);
+                    segs->push_back(seg);
                 }
+                ms.s = std::move(segs);
             }
         }
-        if (auto v = source.attr("startNumber"))
+        if (const std::string* v = attr_ptr(source, "startNumber"))
             ms.start_number = parse_ll_saturating(*v, ms.start_number);
-        if (auto v = source.attr("timescale"))
+        if (const std::string* v = attr_ptr(source, "timescale"))
             ms.timescale = parse_ll_saturating(*v, ms.timescale);
-        if (auto v = source.attr("duration"))
+        if (const std::string* v = attr_ptr(source, "duration"))
             ms.segment_duration = parse_double_or(*v);
     };
     auto extract_init = [&](const XmlNode& source) {
         const XmlNode* init = source.find_child(add_ns("Initialization"));
         if (init) {
-            if (auto u = init->attr("sourceURL")) ms.initialization_url = *u;
+            if (const std::string* u = attr_ptr(*init, "sourceURL"))
+                ms.initialization_url =
+                    std::make_shared<const std::string>(*u);
         }
     };
     const XmlNode* seg_list = element.find_child(add_ns("SegmentList"));
@@ -932,22 +1046,54 @@ MsInfo extract_multisegment_info(const XmlNode& element, const MsInfo& parent,
         extract_init(*seg_list);
         auto urls = seg_list->find_children(add_ns("SegmentURL"));
         if (!urls.empty()) {
-            ms.segment_urls.clear();
+            auto seg_urls =
+                std::make_shared<std::vector<std::string>>();
+            seg_urls->reserve(urls.size());
             ms.has_segment_urls = true;
             for (const XmlNode* u : urls)
-                if (auto m = u->attr("media")) ms.segment_urls.push_back(*m);
+                if (const std::string* m = attr_ptr(*u, "media"))
+                    seg_urls->push_back(*m);
+            ms.segment_urls = std::move(seg_urls);
         }
     } else {
         const XmlNode* tmpl = element.find_child(add_ns("SegmentTemplate"));
         if (tmpl) {
             extract_common(*tmpl);
-            if (auto m = tmpl->attr("media")) ms.media = *m;
-            if (auto in = tmpl->attr("initialization")) ms.initialization = *in;
+            if (const std::string* m = attr_ptr(*tmpl, "media"))
+                ms.media = std::make_shared<const std::string>(*m);
+            if (const std::string* in = attr_ptr(*tmpl, "initialization"))
+                ms.initialization =
+                    std::make_shared<const std::string>(*in);
             else extract_init(*tmpl);
         }
     }
     return ms;
 }
+
+// Prepared-template cache for one AdaptationSet.  The media /
+// initialization template is shared by every representation in
+// the set, and prepare_template copies it (plus regex passes
+// over it) each time: a ~1 MB shared template with 1000
+// representations was 1000 preparations of 1 MB before the
+// fragment budget -- which truncates after ~64 such fragments
+// -- could stop it.  Keyed by the shared template string's
+// identity (MsInfo shares it), one entry per kind; a template
+// mentioning $RepresentationID$ prepares differently per
+// representation and is not cached.  approx_expanded is the
+// expanded length of one fragment from the cached template, so
+// once the fragment budget cannot afford even one, preparation
+// (and fragment generation) is omitted entirely.
+struct PreparedTemplate {
+    const std::string* src = nullptr;
+    std::optional<std::string> prepared;
+    bool rejected = false;
+    bool has_rep_token = false;
+    long long approx_expanded = 0;
+};
+struct AdaptTemplateCache {
+    PreparedTemplate media;
+    PreparedTemplate init;
+};
 
 }  // namespace
 
@@ -970,14 +1116,25 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
     std::optional<double> mpd_duration;
     if (auto d = mpd_doc.attr("mediaPresentationDuration")) mpd_duration = parse_duration(*d);
     std::string mpd_base_url = mpd_base_url_in;  // Python mutates this local
-    std::map<std::string, long long> stream_numbers;
-    FragmentBudget budget;
+    // Keyed by URL hash, not the URL: retaining a copy of every
+    // distinct (possibly shared-and-long) format URL as a map
+    // key was its own amplification.
+    std::unordered_map<Hash128, long long, Hash128Hasher> stream_numbers;
+    ManifestBudgetPtr budget = budget_of(deps);
+    bool warned_base_url = false;
 
     auto periods = mpd_doc.find_children(add_ns("Period"));
     for (size_t period_idx = 0; period_idx < periods.size(); ++period_idx) {
         const XmlNode& period = *periods[period_idx];
         MpdPeriod entry;
         entry.id = period.attr("id").value_or("period-" + std::to_string(period_idx));
+        // Period entries are retained too; a manifest of nothing
+        // but empty Period elements must not accumulate them
+        // uncharged.  The budget only shrinks, so exhaustion
+        // ends the parse.
+        if (!budget->take_retained(
+                deps.warn, static_cast<long long>(entry.id.size())))
+            break;
         std::optional<double> period_duration;
         if (auto d = period.attr("duration")) period_duration = parse_duration(*d);
         if (!period_duration) period_duration = mpd_duration;
@@ -985,26 +1142,59 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
 
         for (const XmlNode* adaptation_set : period.find_children(add_ns("AdaptationSet"))) {
             MsInfo adapt_ms = extract_multisegment_info(*adaptation_set, period_ms, add_ns);
+            AdaptTemplateCache template_cache;
+            // parse_codecs over a shared long codecs attribute,
+            // cached by attribute identity within the set.
+            std::unordered_map<const std::string*, ParseCodecsResult>
+                codecs_cache;
             for (const XmlNode* representation : adaptation_set->find_children(add_ns("Representation"))) {
-                std::map<std::string, std::string> rattrib = adaptation_set->attrib;
-                for (const auto& [k, v] : representation->attrib) rattrib[k] = v;
-                auto geta = [&](const std::string& k) -> std::optional<std::string> {
-                    auto it = rattrib.find(k);
-                    return it == rattrib.end() ? std::nullopt : std::optional<std::string>(it->second);
+                // Representation attributes win over AdaptationSet
+                // ones, looked up in place: copying the merged
+                // attribute map per representation duplicated every
+                // shared attribute string (a long shared codecs /
+                // mimeType value times the representation count).
+                auto geta_ptr = [&](const char* k) -> const std::string* {
+                    if (const std::string* v = attr_ptr(*representation, k))
+                        return v;
+                    return attr_ptr(*adaptation_set, k);
                 };
-                auto mime_it = rattrib.find("mimeType");
-                if (mime_it == rattrib.end()) continue;  // Python raises KeyError
-                std::string mime_type = mime_it->second;
-                std::string content_type = geta("contentType").value_or([&] {
-                    size_t slash = mime_type.find('/');
-                    return slash == std::string::npos ? mime_type : mime_type.substr(0, slash);
-                }());
-                std::string codec_str = geta("codecs").value_or("");
+                auto geta = [&](const char* k) -> std::optional<std::string> {
+                    const std::string* v = geta_ptr(k);
+                    return v ? std::optional<std::string>(*v) : std::nullopt;
+                };
+                const std::string* mime_ptr = geta_ptr("mimeType");
+                if (!mime_ptr) continue;  // Python raises KeyError
+                // A mime type is a short token; an implausibly long
+                // shared one is retained/copied per representation
+                // (and echoed in warnings), so skip it outright.
+                if (mime_ptr->size() > 256) continue;
+                std::string mime_type = *mime_ptr;
+                const std::string* content_ptr = geta_ptr("contentType");
+                std::string content_type =
+                    content_ptr && content_ptr->size() <= 64
+                        ? *content_ptr
+                        : [&] {
+                              size_t slash = mime_type.find('/');
+                              return slash == std::string::npos
+                                         ? mime_type
+                                         : mime_type.substr(0, slash);
+                          }();
+                const std::string* codec_ptr = geta_ptr("codecs");
+                std::string codec_str =
+                    codec_ptr && codec_ptr->size() <= 4096 ? *codec_ptr : "";
                 auto supplemental = geta("{urn:scte:dash:scte214-extensions}supplementalCodecs");
                 ParseCodecsResult codecs;
                 bool rawcc = false;
                 if (mime_type == "application/x-rawcc") {
                     rawcc = true;
+                } else if (codec_ptr) {
+                    auto cit = codecs_cache.find(codec_ptr);
+                    if (cit != codecs_cache.end()) {
+                        codecs = cit->second;
+                    } else {
+                        codecs = parse_codecs(codec_str);
+                        codecs_cache.emplace(codec_ptr, codecs);
+                    }
                 } else {
                     codecs = parse_codecs(codec_str);
                 }
@@ -1030,22 +1220,73 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                     }
                 }
 
-                std::string base_url;
-                for (const XmlNode* el : {representation, adaptation_set, &period, &mpd_doc}) {
-                    const XmlNode* b = el->find_child(add_ns("BaseURL"));
-                    if (b && !b->text.empty()) {
-                        base_url = b->text + base_url;
-                        if (starts_with_http(base_url)) break;
+                // BaseURL chain, measured before it is copied:
+                // the shared Period/AdaptationSet text is retained
+                // in every format under it, so its length is
+                // charged (and capped) before building the string.
+                // Levels are prepended innermost-first until the
+                // result is an absolute http(s) URL, as before.
+                const std::string* base_parts[4] = {nullptr, nullptr,
+                                                    nullptr, nullptr};
+                size_t base_part_count = 0;
+                long long base_len = 0;
+                bool base_too_long = false;
+                {
+                    std::string prefix;  // first chars of the concatenation
+                    for (const XmlNode* el :
+                         {representation, adaptation_set, &period, &mpd_doc}) {
+                        const XmlNode* b = el->find_child(add_ns("BaseURL"));
+                        if (!b || b->text.empty()) continue;
+                        if (b->text.size() > kMaxBaseUrlBytes)
+                            base_too_long = true;
+                        base_parts[base_part_count++] = &b->text;
+                        base_len += static_cast<long long>(b->text.size());
+                        prefix = (b->text + prefix).substr(0, 8);
+                        if (starts_with_http(prefix)) break;
                     }
                 }
+                if (base_too_long || base_len > (long long)kMaxBaseUrlBytes) {
+                    if (!warned_base_url) {
+                        warned_base_url = true;
+                        if (deps.warn)
+                            deps.warn("DASH BaseURL is implausibly long; "
+                                      "skipping its representations");
+                    }
+                    continue;
+                }
+                const std::string* rep_id_ptr = geta_ptr("id");
+                const std::string* lang_ptr = geta_ptr("lang");
+                // Charge the format slot and the strings it will
+                // retain (base URL in url/fragment_base_url, the
+                // manifest URL, id, language, supplemental codecs)
+                // before copying any of them.  This is the charge
+                // that was missing: previously only generated
+                // fragments were priced, so shared-string formats
+                // accumulated without bound.
+                long long retained_estimate =
+                    2 * base_len +
+                    static_cast<long long>(mpd_base_url.size()) +
+                    size_of(mpd_url) + size_of(rep_id_ptr) +
+                    size_of(lang_ptr) + size_of(supplemental) +
+                    static_cast<long long>(codec_str.size()) + 256;
+                if (!budget->take_format(deps.warn, retained_estimate))
+                    continue;
+                std::string base_url;
+                base_url.reserve(static_cast<size_t>(base_len));
+                for (size_t i = base_part_count; i-- > 0;)
+                    base_url += *base_parts[i];
                 if (!mpd_base_url.empty() && !base_url.empty() && base_url[0] == '/') {
                     base_url = join_url(mpd_base_url, base_url);
                 } else if (!mpd_base_url.empty() && !starts_with_http(base_url)) {
                     if (mpd_base_url.empty() || mpd_base_url.back() != '/') mpd_base_url += '/';
                     base_url = mpd_base_url + base_url;
                 }
-                std::optional<std::string> representation_id = geta("id");
-                std::optional<std::string> lang = geta("lang");
+                std::optional<std::string> representation_id =
+                    rep_id_ptr ? std::optional<std::string>(*rep_id_ptr)
+                               : std::nullopt;
+                std::optional<std::string> lang =
+                    lang_ptr ? std::optional<std::string>(*lang_ptr)
+                             : std::nullopt;
                 const XmlNode* url_el = representation->find_child(add_ns("BaseURL"));
                 std::optional<long long> filesize;
                 if (url_el) {
@@ -1121,41 +1362,143 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                     f.set("has_drm", Value(true));
 
                 MsInfo rep_ms = extract_multisegment_info(*representation, adapt_ms, add_ns);
-                if (rep_ms.initialization) {
-                    if (bandwidth) {
-                        auto tmpl = prepare_template(*rep_ms.initialization,
-                                                     representation_id, {"Bandwidth"});
-                        if (tmpl) {
-                            rep_ms.initialization_url = apply_template(
-                                *tmpl, {{"Bandwidth", *bandwidth}});
-                        } else if (deps.warn) {
-                            deps.warn("Initialization template expands too "
-                                      "large; ignoring it");
+                // Prepared templates, cached per AdaptationSet by
+                // shared-template identity (see AdaptTemplateCache).
+                // `spent_for` lets the caller omit preparation
+                // entirely once the fragment budget cannot afford
+                // one more fragment from this template.
+                auto prepared_template =
+                    [&](PreparedTemplate& slot,
+                        const std::shared_ptr<const std::string>& src,
+                        const std::vector<std::string>& identifiers,
+                        const std::map<std::string, long long>& approx_vals)
+                    -> const std::string* {
+                    if (slot.src != src.get()) {
+                        slot = PreparedTemplate{};
+                        slot.src = src.get();
+                        slot.has_rep_token =
+                            src->find("$RepresentationID$") !=
+                            std::string::npos;
+                        if (!slot.has_rep_token) {
+                            slot.prepared = prepare_template(
+                                *src, std::nullopt, identifiers);
+                            slot.rejected = !slot.prepared;
+                            if (slot.prepared)
+                                slot.approx_expanded =
+                                    template_expanded_length(
+                                        *slot.prepared, approx_vals);
                         }
+                    }
+                    if (slot.has_rep_token) return nullptr;  // per-rep path
+                    return slot.prepared ? &*slot.prepared : nullptr;
+                };
+                bool init_charged = false;
+                if (rep_ms.initialization && bandwidth &&
+                    (rep_ms.media || rep_ms.has_segment_urls)) {
+                    const std::string* tmpl = nullptr;
+                    std::optional<std::string> own_tmpl;
+                    tmpl = prepared_template(
+                        template_cache.init, rep_ms.initialization,
+                        {"Bandwidth"}, {{"Bandwidth", *bandwidth}});
+                    if (!tmpl && template_cache.init.has_rep_token) {
+                        own_tmpl = prepare_template(
+                            *rep_ms.initialization, representation_id,
+                            {"Bandwidth"});
+                        tmpl = own_tmpl ? &*own_tmpl : nullptr;
+                    }
+                    if (tmpl) {
+                        // The init URL is retained as a fragment;
+                        // charge it before expanding the template
+                        // into a copy.  (Charged here, not below:
+                        // expansion is the allocation.)
+                        long long init_len = template_expanded_length(
+                            *tmpl, {{"Bandwidth", *bandwidth}});
+                        if (budget->take_fragment(deps.warn, init_len)) {
+                            init_charged = true;
+                            rep_ms.initialization_url =
+                                std::make_shared<const std::string>(
+                                    apply_template(
+                                        *tmpl, {{"Bandwidth", *bandwidth}}));
+                        } else {
+                            rep_ms.initialization_url.reset();
+                        }
+                    } else if (deps.warn) {
+                        deps.warn("Initialization template expands too "
+                                  "large; ignoring it");
                     }
                 }
                 auto location_key = [](const std::string& loc) {
                     return starts_with_http(loc) ? "url" : "path";
                 };
 
-                std::optional<std::string> media_template;
+                // Media template: omit preparation (and fragment
+                // generation) once the fragment budget is spent
+                // for a fragment of this template's expanded size.
+                const std::string* media_template = nullptr;
+                std::optional<std::string> own_media_template;
+                bool media_template_rejected = false;
+                bool media_template_spent = false;
                 if (!rep_ms.has_segment_urls && rep_ms.media) {
-                    media_template =
-                        prepare_template(*rep_ms.media, representation_id,
-                                         {"Number", "Bandwidth", "Time"});
-                    if (!media_template && deps.warn)
+                    PreparedTemplate& slot = template_cache.media;
+                    bool cache_hit = slot.src == rep_ms.media.get() &&
+                                     !slot.has_rep_token;
+                    if (cache_hit && !slot.rejected &&
+                        budget->fragment_budget_spent_for(
+                            slot.approx_expanded)) {
+                        media_template_spent = true;
+                    } else if (cache_hit) {
+                        media_template =
+                            slot.prepared ? &*slot.prepared : nullptr;
+                        media_template_rejected = slot.rejected;
+                    } else {
+                        media_template = prepared_template(
+                            slot, rep_ms.media,
+                            {"Number", "Bandwidth", "Time"},
+                            {{"Number", rep_ms.start_number},
+                             {"Bandwidth", bandwidth.value_or(0)},
+                             {"Time", 0}});
+                        if (!media_template && slot.has_rep_token) {
+                            own_media_template = prepare_template(
+                                *rep_ms.media, representation_id,
+                                {"Number", "Bandwidth", "Time"});
+                            media_template = own_media_template
+                                                 ? &*own_media_template
+                                                 : nullptr;
+                            media_template_rejected = !media_template;
+                        } else if (!media_template) {
+                            media_template_rejected = true;
+                        }
+                        if (media_template && slot.src == rep_ms.media.get() &&
+                            !slot.has_rep_token &&
+                            budget->fragment_budget_spent_for(
+                                slot.approx_expanded)) {
+                            // Prepared once for the cache, but no
+                            // fragment from it can be charged any
+                            // more: omit generation for this and
+                            // (via the cache) every later rep.
+                            media_template = nullptr;
+                            media_template_spent = true;
+                        }
+                    }
+                    if (media_template_rejected && deps.warn)
                         deps.warn("Media template expands too large; "
                                   "ignoring its fragments");
+                }
+                if (media_template_spent) {
+                    // Same shape as budget-exhausted generation:
+                    // an (empty) fragment list the init fragment
+                    // can still attach to, not a bare base URL.
+                    rep_ms.fragments.clear();
+                    rep_ms.has_fragments = true;
                 }
                 // The initialization fragment is a fragment like any
                 // other: charge it, or a long init URL per
                 // representation bypasses the budget entirely.
                 // Reserve before generating media fragments so they
                 // cannot spend the budget out from under it.
-                bool init_charged = false;
-                if (rep_ms.initialization_url &&
+                if (!init_charged && rep_ms.initialization_url &&
                     (rep_ms.media || rep_ms.has_segment_urls)) {
-                    init_charged = budget.take(
+                    init_charged = budget->take_fragment(
                         deps.warn,
                         (long long)rep_ms.initialization_url->size());
                 }
@@ -1190,7 +1533,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                             long long n = sat_add_ll(rep_ms.start_number, i);
                             std::map<std::string, long long> vals{
                                 {"Number", n}, {"Bandwidth", bandwidth.value_or(0)}};
-                            if (!budget.take(deps.warn,
+                            if (!budget->take_fragment(deps.warn,
                                              template_expanded_length(*media_template, vals)))
                                 break;
                             std::string u = apply_template(*media_template, vals);
@@ -1198,7 +1541,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                                 {media_key, Value(u)},
                                 {"duration", num_or_null(segment_duration)},
                             });
-                            rep_ms.fragments.push_back(frag);
+                            rep_ms.fragments.push_back(std::move(frag));
                         }
                     } else {
                         rep_ms.fragments.clear();
@@ -1211,7 +1554,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                                 {"Time", segment_time},
                                 {"Bandwidth", bandwidth.value_or(0)},
                                 {"Number", segment_number}};
-                            if (!budget.take(deps.warn,
+                            if (!budget->take_fragment(deps.warn,
                                              template_expanded_length(*media_template, vals)))
                                 return false;
                             std::string u = apply_template(*media_template, vals);
@@ -1222,7 +1565,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                                                          rep_ms.timescale)
                                                  : Value()},
                             });
-                            rep_ms.fragments.push_back(frag);
+                            rep_ms.fragments.push_back(std::move(frag));
                             return true;
                         };
                         if (rep_ms.s) {
@@ -1255,19 +1598,25 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                     rep_ms.fragments.clear();
                     rep_ms.has_fragments = true;
                     size_t segment_index = 0;
+                    const std::vector<std::string>& seg_urls =
+                        *rep_ms.segment_urls;
+                    bool spent = false;
                     for (const SegS& s : *rep_ms.s) {
+                        if (spent) break;
                         std::optional<double> duration;
                         if (rep_ms.timescale != 0)
                             duration = static_cast<double>(s.d) / rep_ms.timescale;
                         // Upstream range(r + 1): r=-1 yields nothing here.
                         long long count = s.r >= 0 ? s.r + 1 : 0;
                         for (long long i = 0; i < count; ++i) {
-                            if (segment_index >= rep_ms.segment_urls.size()) break;
-                            if (!budget.take(
+                            if (segment_index >= seg_urls.size()) break;
+                            if (!budget->take_fragment(
                                     deps.warn,
-                                    (long long)rep_ms.segment_urls[segment_index].size()))
+                                    (long long)seg_urls[segment_index].size())) {
+                                spent = true;
                                 break;
-                            std::string uri = rep_ms.segment_urls[segment_index++];
+                            }
+                            std::string uri = seg_urls[segment_index++];
                             rep_ms.fragments.push_back(Value::object({
                                 {location_key(uri), Value(uri)},
                                 {"duration", num_or_null(duration)},
@@ -1280,57 +1629,72 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                     std::optional<double> segment_duration;
                     if (rep_ms.segment_duration && rep_ms.timescale != 0)
                         segment_duration = *rep_ms.segment_duration / rep_ms.timescale;
-                    for (const std::string& u : rep_ms.segment_urls) {
-                        if (!budget.take(deps.warn, (long long)u.size())) break;
+                    for (const std::string& u : *rep_ms.segment_urls) {
+                        if (!budget->take_fragment(deps.warn, (long long)u.size())) break;
                         Value frag = Value::object({{location_key(u), Value(u)}});
                         if (segment_duration) frag.set("duration", Value(*segment_duration));
-                        rep_ms.fragments.push_back(frag);
+                        rep_ms.fragments.push_back(std::move(frag));
                     }
                 }
 
+                // Period duration from fragment durations, before
+                // the fragment list is moved into the format.
+                if (rep_ms.has_fragments && !period_duration) {
+                    double sum = 0;
+                    bool all = true;
+                    for (const auto& fr : rep_ms.fragments) {
+                        const Value* d = fr.find("duration");
+                        if (!d || !d->is_number()) { all = false; break; }
+                        sum += d->as_number();
+                    }
+                    if (all && !rep_ms.fragments.empty())
+                        period_duration = sum;
+                }
                 if (rep_ms.has_fragments) {
                     f.set("url", Value(mpd_url.value_or(base_url)));
                     f.set("fragment_base_url", Value(base_url));
-                    Value frags = Value::array({});
+                    // Move the fragment list in: copying it duplicated
+                    // every fragment URL a second time.
+                    Value frags(std::move(rep_ms.fragments));
                     if (rep_ms.initialization_url) {
-                        std::string init_url = *rep_ms.initialization_url;
+                        const std::string& init_url =
+                            *rep_ms.initialization_url;
                         // Python: if not f.get('url'): f['url'] = init url
                         if (f.get_string("url").empty())
                             f.set("url", Value(init_url));
                         if (init_charged)
-                            frags.as_array().push_back(Value::object(
-                                {{location_key(init_url), Value(init_url)}}));
+                            frags.as_array().insert(
+                                frags.as_array().begin(),
+                                Value::object({{location_key(init_url),
+                                                Value(init_url)}}));
                     }
-                    for (const auto& fr : rep_ms.fragments) frags.as_array().push_back(fr);
-                    f.set("fragments", frags);
+                    f.set("fragments", std::move(frags));
                     f.set("protocol", Value((mime_type == "image/avif" || mime_type == "image/jpeg")
                                                 ? "mhtml"
                                                 : "http_dash_segments"));
-                    if (!period_duration) {
-                        double sum = 0;
-                        bool all = true;
-                        for (const auto& fr : rep_ms.fragments) {
-                            const Value* d = fr.find("duration");
-                            if (!d || !d->is_number()) { all = false; break; }
-                            sum += d->as_number();
-                        }
-                        if (all && !rep_ms.fragments.empty()) period_duration = sum;
-                    }
                 } else {
                     f.set("url", Value(base_url));
                 }
 
                 if (content_type == "video" || content_type == "audio" ||
                     content_type == "image/avif" || content_type == "image/jpeg") {
-                    std::string url_key = f.get_string("url");
-                    f.set("manifest_stream_number", Value(static_cast<double>(stream_numbers[url_key])));
+                    const Value* url_v = f.find("url");
+                    Hash128 url_key = hash128_of(
+                        url_v && url_v->is_string() ? url_v->as_string()
+                                                    : std::string_view{});
+                    f.set("manifest_stream_number",
+                          Value(static_cast<double>(
+                              stream_numbers[url_key])));
                     stream_numbers[url_key] += 1;
-                    entry.formats.push_back(f);
+                    entry.formats.push_back(std::move(f));
                 } else if (content_type == "text") {
                     std::string lang_key = (lang && !lang->empty()) ? *lang : "und";
                     Value* cur = entry.subtitles.find(lang_key);
-                    if (!cur) entry.subtitles.set(lang_key, Value::array({f}));
-                    else cur->as_array().push_back(f);
+                    if (!cur)
+                        entry.subtitles.set(
+                            lang_key, Value::array({std::move(f)}));
+                    else
+                        cur->as_array().push_back(std::move(f));
                 }
             }
         }
@@ -1342,31 +1706,113 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
 std::pair<std::vector<Value>, Value> merge_mpd_periods(
     const std::vector<MpdPeriod>& periods, WarnFn2 warn) {
     std::vector<Value> formats;
-    std::map<std::string, size_t> by_key;
     Value subtitles = Value::object({});
     bool warned_multi_subs = false;
-    for (const MpdPeriod& period : periods) {
-        for (Value f : period.formats) {
-            f.set("is_dash_periods", Value(true));
-            // Key: all items except format_id/fragments/manifest_stream_number.
-            Value key_obj = Value::object({});
-            for (const auto& [k, v] : f.as_object()) {
-                if (k == "format_id" || k == "fragments" || k == "manifest_stream_number")
-                    continue;
-                key_obj.set(k, v);
+    // Merge key: all items except format_id / fragments /
+    // manifest_stream_number (and is_dash_periods, added below).
+    // The key used to be materialised as a JSON dump of the
+    // format and retained in a std::map: with a shared long
+    // BaseURL/manifest URL in every format that retained another
+    // full copy per distinct format, and map comparisons over
+    // long keys made merging quadratic in key length.  Hash the
+    // key fields incrementally instead (no copy, no retained
+    // key), bucket by the 128-bit hash, and confirm equality
+    // against the retained format itself.
+    auto key_excluded = [](const std::string& k) {
+        return k == "format_id" || k == "fragments" ||
+               k == "manifest_stream_number" || k == "is_dash_periods";
+    };
+    std::function<void(Hash128&, const Value&, int)> hash_value =
+        [&](Hash128& h, const Value& v, int depth) {
+            auto mix = [&h](std::string_view sv) {
+                Hash128 part = hash128_of(sv);
+                h.a = (h.a ^ part.a) * 1099511628211ULL;
+                h.b = (h.b ^ part.b) * 14029467366897019727ULL;
+            };
+            if (depth > 32) {
+                mix("deep");
+            } else if (v.is_string()) {
+                mix("s");
+                mix(v.as_string());
+            } else if (v.is_number()) {
+                double d = v.as_number();
+                mix("n");
+                mix(std::string_view(
+                    reinterpret_cast<const char*>(&d), sizeof(d)));
+            } else if (v.is_bool()) {
+                mix(v.as_bool() ? "t" : "f");
+            } else if (v.is_array()) {
+                mix("[");
+                for (const Value& e : v.as_array()) hash_value(h, e, depth + 1);
+                mix("]");
+            } else if (v.is_object()) {
+                mix("{");
+                for (const auto& kv : v.as_object()) {
+                    mix(kv.first);
+                    hash_value(h, kv.second, depth + 1);
+                }
+                mix("}");
+            } else {
+                mix("0");
             }
-            std::string key = key_obj.dump();
-            auto it = by_key.find(key);
-            if (it == by_key.end()) {
-                by_key[key] = formats.size();
-                formats.push_back(f);
-            } else if (f.find("fragments")) {
-                Value* existing = &formats[it->second];
+        };
+    auto format_hash = [&](const Value& f) {
+        Hash128 h{1469598103934665603ULL, 1099511628211ULL};
+        if (f.is_object()) {
+            for (const auto& kv : f.as_object()) {
+                if (key_excluded(kv.first)) continue;
+                Hash128 part = hash128_of(kv.first);
+                h.a = (h.a ^ part.a) * 1099511628211ULL;
+                h.b = (h.b ^ part.b) * 14029467366897019727ULL;
+                hash_value(h, kv.second, 0);
+            }
+        }
+        return h;
+    };
+    auto key_equal = [&](const Value& a, const Value& b) {
+        if (!a.is_object() || !b.is_object()) return a == b;
+        size_t count_a = 0, count_b = 0;
+        for (const auto& kv : a.as_object())
+            if (!key_excluded(kv.first)) ++count_a;
+        for (const auto& kv : b.as_object())
+            if (!key_excluded(kv.first)) ++count_b;
+        if (count_a != count_b) return false;
+        for (const auto& kv : a.as_object()) {
+            if (key_excluded(kv.first)) continue;
+            const Value* bv = b.find(kv.first);
+            if (!bv || !(*bv == kv.second)) return false;
+        }
+        return true;
+    };
+    std::unordered_map<Hash128, std::vector<size_t>, Hash128Hasher>
+        by_hash;
+    for (const MpdPeriod& period : periods) {
+        for (const Value& f : period.formats) {
+            Hash128 h = format_hash(f);
+            size_t found = formats.size();
+            auto it = by_hash.find(h);
+            if (it != by_hash.end()) {
+                for (size_t idx : it->second) {
+                    if (key_equal(formats[idx], f)) {
+                        found = idx;
+                        break;
+                    }
+                }
+            }
+            if (found == formats.size()) {
+                Value merged = f;  // one copy, only for a new format
+                merged.set("is_dash_periods", Value(true));
+                by_hash[h].push_back(formats.size());
+                formats.push_back(std::move(merged));
+            } else if (const Value* nf = f.find("fragments")) {
+                Value* existing = &formats[found];
                 Value* ef = existing->find("fragments");
-                const Value* nf = f.find("fragments");
-                if (ef && nf && ef->is_array() && nf->is_array()) {
-                    for (const auto& fr : nf->as_array()) ef->as_array().push_back(fr);
-                } else if (!ef && nf) {
+                if (ef && nf->is_array() && ef->is_array()) {
+                    ef->as_array().reserve(ef->as_array().size() +
+                                           nf->as_array().size());
+                    for (const auto& fr : nf->as_array())
+                        ef->as_array().push_back(fr);
+                } else if (!ef) {
                     existing->set("fragments", *nf);
                 }
             }
@@ -1453,7 +1899,8 @@ std::optional<long long> extract_mpd_vod_duration(
 
 std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
     const XmlNode& ism_doc, const std::string& ism_url,
-    const std::optional<std::string>& ism_id, WarnFn2 warn) {
+    const std::optional<std::string>& ism_id, WarnFn2 warn,
+    ManifestBudgetPtr budget_in) {
     std::vector<Value> formats;
     Value subtitles = Value::object({});
     if (ism_doc.attr("IsLive").value_or("") == "TRUE") return {formats, subtitles};
@@ -1464,14 +1911,28 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
     // must not reach the division below.
     long long timescale = ion_str(ism_doc.attr("TimeScale")).value_or(0);
     if (timescale == 0) timescale = 10000000;
-    FragmentBudget budget;
+    ManifestBudgetPtr budget = manifest_budget_or_new(budget_in);
 
     for (const XmlNode* stream : ism_doc.find_children("StreamIndex")) {
         std::string stream_type = stream->attr("Type").value_or("");
         if (stream_type != "video" && stream_type != "audio" && stream_type != "text")
             continue;
-        auto url_pattern = stream->attr("Url");
+        const std::string* url_pattern = attr_ptr(*stream, "Url");
         if (!url_pattern) continue;  // Python raises KeyError
+        // The Url pattern is shared by every QualityLevel track
+        // and retained (expanded) in each track's fragment URLs
+        // and download params; a ~100 KB pattern with 10000
+        // tracks was 10000 retained formats after the fragment
+        // budget was spent.  The pattern itself is capped at the
+        // template cap, and each track is charged for retaining
+        // it below, so the aggregate is bounded by the retained
+        // budget however many tracks share the pattern.
+        if (url_pattern->size() > kMaxTemplateBytes) {
+            if (warn)
+                warn("ISM URL pattern is implausibly long; "
+                     "ignoring the stream");
+            continue;
+        }
         long long stream_timescale = ion_str(stream->attr("TimeScale")).value_or(0);
         if (stream_timescale == 0) stream_timescale = timescale;
         // duration * stream_timescale can overflow long long on
@@ -1488,7 +1949,12 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
             std::string l = iso639_short2long(stream_language);
             stream_language = l.empty() ? "und" : l;
         }
-        for (const XmlNode* track : stream->find_children("QualityLevel")) {
+        // Hoisted out of the track loop: find_children rescanned
+        // (and reallocated) the stream's children per track, which
+        // is quadratic in tracks x fragments.
+        auto quality_levels = stream->find_children("QualityLevel");
+        auto c_els = stream->find_children("c");
+        for (const XmlNode* track : quality_levels) {
             std::optional<std::string> fourcc = track->attr("FourCC");
             if (!fourcc) {
                 static const std::map<std::string, std::string> kKnown = {
@@ -1519,8 +1985,58 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
             }());
             auto sampling_rate = ion_str(track->attr("SamplingRate"));
 
-            std::string track_url_pattern =
-                re_sub(R"(\{[Bb]itrate\})", std::to_string(*bitrate_v), *url_pattern);
+            // Charge the track slot and its retained strings
+            // (shared Url pattern, codec-private data, stream
+            // name/language, manifest URL in url+manifest_url)
+            // before copying the pattern for this track.  Past
+            // the budget the track is skipped entirely, however
+            // many QualityLevels the stream declares.
+            const std::string* codec_private =
+                attr_ptr(*track, "CodecPrivateData");
+            long long retained_estimate =
+                static_cast<long long>(url_pattern->size()) +
+                size_of(codec_private) + size_of(stream_name) +
+                static_cast<long long>(stream_language.size()) +
+                2 * static_cast<long long>(ism_url.size()) + 128;
+            if (!budget->take_format(warn, retained_estimate))
+                continue;
+
+            // {bitrate}/{Bitrate} substitution in one pass (the
+            // regex over the shared pattern per track was
+            // quadratic in pattern length x track count), with
+            // the expanded length checked before allocating.
+            std::string bitrate_str = std::to_string(*bitrate_v);
+            long long bitrate_tokens = 0;
+            for (const char* token : {"{bitrate}", "{Bitrate}"}) {
+                size_t pos = 0;
+                while ((pos = url_pattern->find(token, pos)) !=
+                       std::string::npos) {
+                    ++bitrate_tokens;
+                    pos += 9;
+                }
+            }
+            long long expanded_pattern =
+                static_cast<long long>(url_pattern->size()) +
+                bitrate_tokens *
+                    (static_cast<long long>(bitrate_str.size()) - 9);
+            if (expanded_pattern > (long long)kMaxTemplateBytes) {
+                if (warn)
+                    warn("ISM URL pattern expands too large; "
+                         "ignoring the track");
+                continue;
+            }
+            std::string track_url_pattern;
+            track_url_pattern.reserve(
+                static_cast<size_t>(expanded_pattern));
+            for (size_t pos = 0; pos < url_pattern->size();) {
+                if (url_pattern->compare(pos, 9, "{bitrate}") == 0 ||
+                    url_pattern->compare(pos, 9, "{Bitrate}") == 0) {
+                    track_url_pattern += bitrate_str;
+                    pos += 9;
+                } else {
+                    track_url_pattern += (*url_pattern)[pos++];
+                }
+            }
             track_url_pattern = join_url(ism_url, track_url_pattern);
             if (track_url_pattern.size() > kMaxTemplateBytes) {
                 if (warn)
@@ -1548,8 +2064,9 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
 
             std::vector<Value> fragments;
             long long frag_time = 0;
-            auto c_els = stream->find_children("c");
-            for (size_t fi = 0; fi < c_els.size(); ++fi) {
+            bool fragments_spent = false;
+            for (size_t fi = 0; fi < c_els.size() && !fragments_spent;
+                 ++fi) {
                 const XmlNode* frag_el = c_els[fi];
                 if (auto t = ion_str(frag_el->attr("t"))) frag_time = *t;
                 long long repeat = ion_str(frag_el->attr("r")).value_or(1);
@@ -1573,7 +2090,10 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
                     long long expanded =
                         (long long)track_url_pattern.size() +
                         start_token_count * ((long long)time_str.size() - 12);
-                    if (!budget.take(warn, expanded)) break;
+                    if (!budget->take_fragment(warn, expanded)) {
+                        fragments_spent = true;
+                        break;
+                    }
                     // Substitute both tokens in one pass (in-place
                     // replace per occurrence is quadratic in the
                     // pattern length).
@@ -1611,12 +2131,15 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
                     {"protocol", Value("ism")},
                     {"url", Value(ism_url)},
                     {"manifest_url", Value(ism_url)},
-                    {"fragments", Value(fragments)},
-                    {"_download_params", download_params},
+                    {"fragments", Value(std::move(fragments))},
+                    {"_download_params", std::move(download_params)},
                 });
                 Value* cur = subtitles.find(stream_language);
-                if (!cur) subtitles.set(stream_language, Value::array({sub}));
-                else cur->as_array().push_back(sub);
+                if (!cur)
+                    subtitles.set(stream_language,
+                                  Value::array({std::move(sub)}));
+                else
+                    cur->as_array().push_back(std::move(sub));
             } else {
                 std::optional<std::string> tbr_s =
                     tbr != 0 ? std::optional<std::string>(std::to_string(tbr)) : std::nullopt;
@@ -1642,11 +2165,11 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
                     {"vcodec", Value(stream_type == "audio" ? "none" : *fourcc)},
                     {"acodec", Value(stream_type == "video" ? "none" : *fourcc)},
                     {"protocol", Value("ism")},
-                    {"fragments", Value(fragments)},
+                    {"fragments", Value(std::move(fragments))},
                     {"has_drm", Value(ism_doc.find_child("Protection") != nullptr)},
                     {"language", Value(stream_language)},
                     {"audio_channels", ll_or_null(ion_str(track->attr("Channels")))},
-                    {"_download_params", download_params},
+                    {"_download_params", std::move(download_params)},
                 }));
             }
         }
@@ -1661,7 +2184,8 @@ std::pair<std::vector<Value>, Value> extract_ism_formats_and_subtitles(
     bool fatal = opts.fatal && !deps.ignore_no_formats_error;
     auto res = download_xml_doc(fetch, ism_url, video_id, fatal, false);
     if (!res) return {{}, Value::object({})};
-    return parse_ism_formats_and_subtitles(res->first, res->second, opts.ism_id, deps.warn);
+    return parse_ism_formats_and_subtitles(res->first, res->second, opts.ism_id, deps.warn,
+                                           budget_of(deps));
 }
 
 std::vector<Value> extract_ism_formats(const WebpageFetcher& fetch,
@@ -1701,6 +2225,7 @@ std::pair<std::vector<Value>, Value> extract_akamai_formats_and_subtitles(
         manifest_url = strip_qmarks(re_sub(
             R"((?:b=[\d,-]+|(?:__a__|attributes)=off|__b__=\d+)&?)", "", manifest_url));
     }
+    ManifestBudgetPtr budget = budget_of(deps);
     std::vector<Value> formats;
     Value subtitles = Value::object({});
     const std::string hdcore_sign = "hdcore=3.7.0";
@@ -1717,7 +2242,7 @@ std::pair<std::vector<Value>, Value> extract_akamai_formats_and_subtitles(
     auto f4m_formats = extract_f4m_formats(fetch, f4m_url, video_id, deps, sub);
     for (auto& entry : f4m_formats) {
         entry.set("extra_param_to_segment_url", Value(hdcore_sign));
-        formats.push_back(entry);
+        formats.push_back(std::move(entry));
     }
 
     std::string m3u8_url = re_sub(R"((https?://[^/]+)/z/)", R"(\1/i/)", manifest_url);
@@ -1730,13 +2255,16 @@ std::pair<std::vector<Value>, Value> extract_akamai_formats_and_subtitles(
     mo.entry_protocol = "m3u8_native";
     mo.m3u8_id = "hls";
     mo.fatal = false;
+    mo.budget = budget;
     auto [m3u8_formats, m3u8_subs] = extract_m3u8_formats_and_subtitles(
         fetch, m3u8_url, video_id, mo, std::nullopt, std::nullopt, {}, {}, deps.warn);
-    formats.insert(formats.end(), m3u8_formats.begin(), m3u8_formats.end());
-    merge_subs_into(subtitles, m3u8_subs);
+    size_t m3u8_count = m3u8_formats.size();
+    size_t m3u8_start = formats.size();
+    append_formats(formats, std::move(m3u8_formats));
+    merge_subs_into(subtitles, std::move(m3u8_subs));
 
     auto http_it = hosts.find("http");
-    if (http_it != hosts.end() && !m3u8_formats.empty() && !signed_url) {
+    if (http_it != hosts.end() && m3u8_count > 0 && !signed_url) {
         const std::string repl_re = R"(https?://[^/]+/i/([^,]+),([^/]+),([^/]+)\.csmil/.+)";
         PyRegex rx("^" + repl_re);
         RegexMatch m;
@@ -1752,14 +2280,24 @@ std::pair<std::vector<Value>, Value> extract_akamai_formats_and_subtitles(
                 start = comma + 1;
             }
             size_t qlen = qualities.size();
-            if (m3u8_formats.size() == qlen || m3u8_formats.size() == qlen + 1) {
+            if (m3u8_count == qlen || m3u8_count == qlen + 1) {
                 size_t i = 0;
-                for (const Value& f : m3u8_formats) {
+                for (size_t fi = 0; fi < m3u8_count; ++fi) {
+                    // By index: pushing http copies may reallocate.
+                    const Value& f = formats[m3u8_start + fi];
                     const Value* vc = f.find("vcodec");
                     if (vc && vc->is_string() && vc->as_string() == "none") continue;
                     if (i >= qualities.size()) break;
                     for (const char* protocol : {"http", "https"}) {
-                        Value http_f = f.deep_copy();
+                        // Each http/https copy retains the whole
+                        // format again; charge it before deep_copy.
+                        if (!budget->take_format(
+                                deps.warn,
+                                manifest_retained_estimate(
+                                    formats[m3u8_start + fi]) +
+                                    (long long)http_it->second.size()))
+                            continue;
+                        Value http_f = formats[m3u8_start + fi].deep_copy();
                         http_f.erase("manifest_url");
                         std::string http_url = re_sub(
                             repl_re,
@@ -1769,9 +2307,9 @@ std::pair<std::vector<Value>, Value> extract_akamai_formats_and_subtitles(
                         http_f.set("format_id",
                                    Value(replace_all(f.get_string("format_id"), "hls-",
                                                      std::string(protocol) + "-")));
-                        http_f.set("url", Value(http_url));
+                        http_f.set("url", Value(std::move(http_url)));
                         http_f.set("protocol", Value(protocol));
-                        formats.push_back(http_f);
+                        formats.push_back(std::move(http_f));
                     }
                     ++i;
                 }
@@ -1823,6 +2361,10 @@ std::vector<Value> extract_wowza_formats(
         if (!query.empty()) m += "?" + query;
         return m;
     };
+    // All four sub-manifests draw from the one budget in deps
+    // (m3u8 via its opts), so their formats accumulate against
+    // a single pool instead of four full allowances.
+    ManifestBudgetPtr budget = budget_of(deps);
     std::vector<Value> formats;
     ManifestOpts sub = sub_opts(ManifestOpts{});
     if (!has_skip("m3u8")) {
@@ -1831,27 +2373,30 @@ std::vector<Value> extract_wowza_formats(
         mo.entry_protocol = m3u8_entry_protocol;
         mo.m3u8_id = "hls";
         mo.fatal = false;
+        mo.budget = budget;
         auto f = extract_m3u8_formats(fetch, manifest_url("playlist.m3u8"), video_id, mo,
                                       std::nullopt, std::nullopt, {}, {}, deps.warn);
-        formats.insert(formats.end(), f.begin(), f.end());
+        append_formats(formats, std::move(f));
     }
     if (!has_skip("f4m")) {
         sub.f4m_id = "hds";
         auto f = extract_f4m_formats(fetch, manifest_url("manifest.f4m"), video_id, deps, sub);
-        formats.insert(formats.end(), f.begin(), f.end());
+        append_formats(formats, std::move(f));
     }
     if (!has_skip("dash")) {
         sub.mpd_id = "dash";
         auto f = extract_mpd_formats(fetch, manifest_url("manifest.mpd"), video_id, deps, sub);
-        formats.insert(formats.end(), f.begin(), f.end());
+        append_formats(formats, std::move(f));
     }
     if (re_search(R"((?:/smil:|\.smil))", url_base)) {
         if (!has_skip("smil")) {
             auto f = extract_smil_formats(fetch, manifest_url("jwplayer.smil"), video_id,
                                           deps, sub);
-            formats.insert(formats.end(), f.begin(), f.end());
+            append_formats(formats, std::move(f));
         }
-    } else if (!has_skip("rtmp")) {
+    } else if (!has_skip("rtmp") &&
+               budget->take_format(deps.warn,
+                                   (long long)url_base.size())) {
         formats.push_back(Value::object({
             {"url", Value("rtmp:" + url_base)},
             {"format_id", Value("rtmp")},
@@ -1962,6 +2507,7 @@ std::vector<Value> parse_html5_media_entries(
     const std::string& base_url, const std::string& webpage,
     const std::optional<std::string>& video_id, const ManifestDeps& deps,
     const ManifestOpts& opts) {
+    ManifestBudgetPtr budget = budget_of(deps);
     auto absolute_url = [&](const std::optional<std::string>& u) {
         if (!u) return std::optional<std::string>();
         return urljoin_opt(base_url, *u);
@@ -1981,10 +2527,11 @@ std::vector<Value> parse_html5_media_entries(
             mo.quality = opts.quality;
             mo.m3u8_id = opts.m3u8_id;
             mo.fatal = false;
+            mo.budget = budget;
             auto f = extract_m3u8_formats(deps.fetch, full_url, video_id, mo,
                                           std::nullopt, std::nullopt, opts.headers, {},
                                           deps.warn);
-            return std::make_pair(false, f);
+            return std::make_pair(false, std::move(f));
         }
         if (ext && *ext == "mpd") {
             ManifestOpts sub = sub_opts(opts);
@@ -1992,14 +2539,21 @@ std::vector<Value> parse_html5_media_entries(
             // extract_mpd_* API has no headers parameter); the fetcher
             // sees the manifest URL only.
             auto f = extract_mpd_formats(deps.fetch, full_url, video_id, deps, sub);
-            return std::make_pair(false, f);
+            return std::make_pair(false, std::move(f));
         }
+        // Plain URL format: charged before it is retained (the
+        // shared base_url is copied into it by the join above,
+        // and again as the Referer header below).
+        if (!budget->take_format(
+                deps.warn,
+                static_cast<long long>(full_url.size() + base_url.size())))
+            return std::make_pair(true, std::vector<Value>{});
         Value one = Value::object({
-            {"url", Value(full_url)},
+            {"url", Value(std::move(full_url))},
             {"vcodec", cur_media_type == "audio" ? Value("none") : Value()},
             {"ext", str_or_null(ext)},
         });
-        return std::make_pair(true, std::vector<Value>{one});
+        return std::make_pair(true, std::vector<Value>{std::move(one)});
     };
 
     std::vector<Value> entries;
@@ -2014,7 +2568,9 @@ std::vector<Value> parse_html5_media_entries(
             Value f = parse_content_type(obj_str(attrs, "type").value_or(""));
             auto [plain, formats] = media_formats(*src, mt.media_type, f);
             (void)plain;
-            for (auto& fm : formats) media_info.find("formats")->as_array().push_back(fm);
+            for (auto& fm : formats)
+                media_info.find("formats")->as_array().push_back(
+                    std::move(fm));
         }
         auto poster = obj_str(attrs, "poster");
         media_info.set("thumbnail", str_or_null(absolute_url(poster)));
@@ -2026,7 +2582,7 @@ std::vector<Value> parse_html5_media_entries(
                 if (!ssrc) continue;
                 Value f = parse_content_type(obj_str(s_attr, "type").value_or(""));
                 auto [is_plain, formats] = media_formats(*ssrc, mt.media_type, f);
-                if (is_plain) {
+                if (is_plain && !formats.empty()) {
                     std::vector<std::string> labels;
                     for (const char* lbl : {"label", "title"}) {
                         auto v = obj_str(s_attr, lbl);
@@ -2059,9 +2615,12 @@ std::vector<Value> parse_html5_media_entries(
                     if (const Value* vc = first.find("vcodec"))
                         f.set("vcodec", *vc);
                     if (const Value* e = first.find("ext")) f.set("ext", *e);
-                    media_info.find("formats")->as_array().push_back(f);
+                    media_info.find("formats")->as_array().push_back(
+                        std::move(f));
                 } else {
-                    for (auto& fm : formats) media_info.find("formats")->as_array().push_back(fm);
+                    for (auto& fm : formats)
+                        media_info.find("formats")->as_array().push_back(
+                            std::move(fm));
                 }
             }
             for (const auto& m : findall_regex(R"((<track[^>]+>))", mt.content)) {
@@ -2075,30 +2634,56 @@ std::vector<Value> parse_html5_media_entries(
                                        .value_or(obj_str(t_attr, "lang")
                                                      .value_or(obj_str(t_attr, "label")
                                                                    .value_or("")));
+                if (!budget->take_format(
+                        deps.warn,
+                        static_cast<long long>(tsrc->size() +
+                                               base_url.size() +
+                                               lang.size())))
+                    continue;
                 Value* subs = media_info.find("subtitles");
                 Value entry = Value::object({
                     {"url", Value(absolute_url(tsrc).value_or(*tsrc))},
                 });
                 Value* cur = subs->find(lang);
-                if (!cur) subs->set(lang, Value::array({entry}));
-                else cur->as_array().push_back(entry);
+                if (!cur) subs->set(lang, Value::array({std::move(entry)}));
+                else cur->as_array().push_back(std::move(entry));
             }
         }
-        for (Value& f : media_info.find("formats")->as_array()) {
-            Value* hh = f.find("http_headers");
-            if (!hh || !hh->is_object()) {
-                f.set("http_headers", Value::object({{"Referer", Value(base_url)}}));
-                hh = f.find("http_headers");
-            } else {
-                hh->set("Referer", Value(base_url));
+        {
+            // The Referer (shared base_url) and opts.headers are
+            // copied into every format; charge those retained
+            // copies and drop formats past the budget instead of
+            // retaining the copies uncharged.
+            long long header_bytes =
+                static_cast<long long>(base_url.size());
+            for (const auto& [k, v] : opts.headers)
+                header_bytes +=
+                    static_cast<long long>(k.size() + v.size());
+            auto& fmt_arr = media_info.find("formats")->as_array();
+            std::vector<Value> kept;
+            kept.reserve(fmt_arr.size());
+            for (Value& f : fmt_arr) {
+                if (!budget->take_retained(deps.warn, header_bytes))
+                    continue;
+                Value* hh = f.find("http_headers");
+                if (!hh || !hh->is_object()) {
+                    f.set("http_headers",
+                          Value::object({{"Referer", Value(base_url)}}));
+                    hh = f.find("http_headers");
+                } else {
+                    hh->set("Referer", Value(base_url));
+                }
+                for (const auto& [k, v] : opts.headers)
+                    hh->set(k, Value(v));
+                kept.push_back(std::move(f));
             }
-            for (const auto& [k, v] : opts.headers) hh->set(k, Value(v));
+            fmt_arr = std::move(kept);
         }
         const Value* fmts = media_info.find("formats");
         const Value* subs = media_info.find("subtitles");
         bool has_fmts = fmts && fmts->is_array() && !fmts->as_array().empty();
         bool has_subs = subs && subs->is_object() && !subs->as_object().empty();
-        if (has_fmts || has_subs) entries.push_back(media_info);
+        if (has_fmts || has_subs) entries.push_back(std::move(media_info));
     }
     return entries;
 }

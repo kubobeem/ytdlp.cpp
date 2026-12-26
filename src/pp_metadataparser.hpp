@@ -28,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <regex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -43,8 +44,38 @@ namespace ytdlp {
 
 // Compiled Python-style regex: linear-time engine (std::regex
 // fallback for backreferences) + ordered group names.
+// The std::regex fallback slot pool is exhausted by abandoned
+// (timed-out) workers. Raised inside the fallback runner and
+// converted by the bool/subn APIs below to a warned no-match /
+// partial result, so one poisoned pattern cannot take down an
+// unrelated extraction that happens to need the fallback.
+struct RegexFallbackUnavailable : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 class PyRegex {
 public:
+    // Allowance shared across the searches of one findall/subn/
+    // hidden-inputs loop: backtracking-VM steps, and a wall-clock
+    // deadline for the std::regex fallback (and for the loop
+    // itself). Without it each search got a fresh budget and a
+    // loop over many positions was unbounded in total even
+    // though every single search was bounded.
+    struct SearchBudget {
+        size_t steps = 0;
+        bool has_deadline = false;
+        std::chrono::steady_clock::time_point deadline{};
+    };
+    // One budget sized to the text being scanned as a whole.
+    // The step allowance is the same for every caller; the
+    // wall-clock deadline defaults to subn's, while findall-style
+    // scans over a whole page pass a longer one (their step
+    // allowance still bounds backtracking work, and the fallback
+    // pool still bounds abandoned workers).
+    static SearchBudget make_budget(
+        size_t text_size,
+        std::chrono::steady_clock::duration deadline =
+            std::chrono::seconds(4));
     // Throws std::invalid_argument on unsupported constructs.
     explicit PyRegex(const std::string& pattern);
     // Pattern-keyed cache: compiling std::regex dominates dispatch
@@ -71,6 +102,11 @@ public:
     // the remaining text each iteration.
     bool search_match_from(const std::string& text, size_t start,
                            RegexMatch& m) const;
+    // As above, deducting from a shared SearchBudget (make_budget)
+    // so a findall-style loop is bounded in total, not per match.
+    // Exhausting the budget reports no match.
+    bool search_match_from(const std::string& text, size_t start,
+                           RegexMatch& m, SearchBudget* budget) const;
     // re.fullmatch with full positional groups (whole text must match).
     bool match(const std::string& text, RegexMatch& m) const;
     // True when this pattern runs on the linear-time engine
@@ -82,18 +118,6 @@ public:
                                      const std::string& text) const;
 
 private:
-    // Allowance shared across the searches of one subn call:
-    // backtracking-VM steps, and a wall-clock deadline for the
-    // std::regex fallback. Without it each search got a fresh
-    // budget and a subn over many positions was unbounded in
-    // total even though every single search was bounded.
-    struct SearchBudget {
-        size_t steps = 0;
-        bool has_deadline = false;
-        std::chrono::steady_clock::time_point deadline{};
-    };
-    bool search_match_from(const std::string& text, size_t start,
-                           RegexMatch& m, SearchBudget* budget) const;
     std::pair<std::string, int> subn_inner(const std::string& replacement,
                                            const std::string& text) const;
     std::string pattern_;

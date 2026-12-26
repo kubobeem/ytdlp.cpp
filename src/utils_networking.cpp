@@ -1113,6 +1113,36 @@ bool should_strip_sensitive_headers(const std::string& old_url, const std::strin
     return false;
 }
 
+bool is_referer_header_name(const std::string& name) {
+    std::string n;
+    for (unsigned char c : name) n += (char)std::tolower(c);
+    return n == "referer" || n == "referrer";
+}
+
+std::optional<std::string> referer_origin_only(const std::string& referer) {
+    UrlAuthority a = parse_url_authority(referer);
+    if (!a.valid || (a.scheme != "http" && a.scheme != "https") ||
+        a.host.empty())
+        return std::nullopt;
+    std::string out = a.scheme + "://" + a.host;
+    long def = a.scheme == "https" ? 443 : 80;
+    if (a.port > 0 && a.port != def) out += ":" + std::to_string(a.port);
+    out += "/";
+    return out;
+}
+
+std::optional<std::string> referer_for_target(const std::string& referer,
+                                              const std::string& target_url) {
+    UrlAuthority r = parse_url_authority(referer);
+    UrlAuthority t = parse_url_authority(target_url);
+    if (!r.valid || (r.scheme != "http" && r.scheme != "https"))
+        return std::nullopt;
+    if (t.valid && r.scheme == t.scheme && r.host == t.host &&
+        r.port == t.port)
+        return referer;
+    return referer_origin_only(referer);
+}
+
 bool is_sensitive_http_header_name(const std::string& name) {
     std::string n;
     n.reserve(name.size());

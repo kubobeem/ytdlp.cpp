@@ -139,10 +139,19 @@ std::string random_temp_sibling(const std::string& path) {
                   counter.fetch_add(1, std::memory_order_relaxed));
     size_t slash = path.find_last_of("/\\");
     size_t dot = path.rfind('.');
-    if (dot != std::string::npos && dot > 0 &&
-        (slash == std::string::npos || dot > slash + 1))
-        return path.substr(0, dot) + buf + path.substr(dot);
-    return path + buf;
+    std::string stem = (dot != std::string::npos && dot > 0 &&
+                        (slash == std::string::npos || dot > slash + 1))
+                           ? path.substr(0, dot)
+                           : path;
+    std::string ext = stem.size() < path.size() ? path.substr(stem.size()) : "";
+    // Strip '%' from the temp stem: "img%03d.tmp-<rand>.jpg" is
+    // still an image2 pattern, so ffmpeg would write img001...
+    // siblings, leave the claimed temp empty, and the generated
+    // files would remain after the failure.
+    std::string clean;
+    for (char c : stem)
+        if (c != '%') clean += c;
+    return clean + buf + ext;
 }
 
 // A claimed temp output: created empty with O_EXCL under a random
@@ -516,8 +525,13 @@ bool run_ffmpeg(const std::vector<std::string>& args) {
 #endif
 }
 
+// max_output, when set, bounds the converted file inside
+// ffmpeg (-fs max+1) and is verified after: a conversion
+// must not expand past the caller's remaining budget on disk
+// and only be measured (and rejected) afterwards.
 bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
-                    const std::vector<std::string>& extra = {}) {
+                    const std::vector<std::string>& extra = {},
+                    std::optional<std::int64_t> max_output = std::nullopt) {
     // Refuse a planted output (symlink/FIFO/device/hardlink) and a
     // playlist/manifest disguised as the input: its demuxer would
     // follow embedded local-file references even with the file-only
@@ -548,12 +562,41 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
     std::string in_ext = ext_of(in_path);
     static const std::set<std::string> kImageExts = {
         "jpg", "jpeg", "png", "webp", "bmp"};
-    if (kImageExts.count(in_ext))
+    if (kImageExts.count(in_ext)) {
         args.insert(args.end(), {"-f", "image2", "-pattern_type", "none"});
+    } else if (in_ext != "gif" && in_ext != "avif") {
+        // A pattern-named non-image input ("frame%03d.mp4")
+        // would be probed as an image sequence; refuse it.
+        // GIF/AVIF demuxers do not expand sequences.
+        size_t slash = in_path.find_last_of("/\\");
+        std::string base = in_path.substr(
+            slash == std::string::npos ? 0 : slash + 1);
+        for (size_t k = 0; k < base.size(); ++k) {
+            if (base[k] != '%') continue;
+            size_t j = k + 1;
+            while (j < base.size() &&
+                   std::isdigit(static_cast<unsigned char>(base[j])))
+                ++j;
+            if (j < base.size() && base[j] == 'd') return false;
+        }
+    }
     args.insert(args.end(), {"-i", ffmpeg_local_path(in_path)});
     args.insert(args.end(), extra.begin(), extra.end());
+    // Image output: -update 1 writes exactly one file. Without
+    // it the image2 muxer treats the output as a sequence
+    // (pattern names spawn siblings; multi-frame inputs write
+    // frame after frame into the claimed temp).
+    static const std::set<std::string> kImageOutExts = {
+        "jpg", "jpeg", "png", "webp", "bmp", "avif", "tiff", "tif"};
+    if (kImageOutExts.count(ext_of(out_path)))
+        args.insert(args.end(), {"-update", "1"});
+    if (max_output && *max_output >= 0)
+        args.insert(args.end(),
+                    {"-fs", std::to_string(*max_output + 1)});
     args.push_back(ffmpeg_local_path(tmp.path));
     if (!run_ffmpeg(args) || !temp_output_intact(tmp)) return false;
+    if (max_output && file_size_or_zero(tmp.path) > *max_output)
+        return false;
     if (!replace_file_checked(tmp.path, out_path)) return false;
     tmp.dismiss();
     return true;
@@ -764,7 +807,11 @@ int write_subtitles(const Value& info, const std::string& media_path,
             } else {
                 std::string converted =
                     stem + "." + sanitize_token(lang) + "." + convert;
-                if (ffmpeg_convert(path, converted) &&
+                std::optional<std::int64_t> convert_cap;
+                if (budget.limit)
+                    convert_cap = std::max<std::int64_t>(
+                        0, file_size_or_zero(path) + budget.remaining());
+                if (ffmpeg_convert(path, converted, {}, convert_cap) &&
                     account_converted(budget, path, converted)) {
                     remove_quiet(path);
                     path = converted;
@@ -868,7 +915,12 @@ int write_thumbnails(const Value& info, const std::string& media_path,
         if (!convert.empty() && convert != "none" && convert != ext &&
             !(convert == "jpg" && ext == "jpeg")) {
             std::string converted = stem_of(path) + "." + convert;
-            if (converted != path && ffmpeg_convert(path, converted) &&
+            std::optional<std::int64_t> convert_cap;
+            if (budget.limit)
+                convert_cap = std::max<std::int64_t>(
+                    0, file_size_or_zero(path) + budget.remaining());
+            if (converted != path &&
+                ffmpeg_convert(path, converted, {}, convert_cap) &&
                 account_converted(budget, path, converted)) {
                 remove_quiet(path);
                 path = converted;
@@ -1044,6 +1096,27 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     // A playlist/manifest disguised as any input would make ffmpeg
     // follow embedded local-file references (the file-only
     // protocol whitelist does not stop absolute segment paths).
+    // A pattern-named media input would be read as an image
+    // sequence by the image2 demuxer (sibling frames included).
+    {
+        std::string base = media_path.substr(
+            media_path.find_last_of("/\\") == std::string::npos
+                ? 0
+                : media_path.find_last_of("/\\") + 1);
+        for (size_t k = 0; k < base.size(); ++k) {
+            if (base[k] != '%') continue;
+            size_t j = k + 1;
+            while (j < base.size() &&
+                   std::isdigit(static_cast<unsigned char>(base[j])))
+                ++j;
+            if (j < base.size() && base[j] == 'd') {
+                err << "ERROR: refusing image-sequence pattern media "
+                       "file: "
+                    << media_path << "\n";
+                return 1;
+            }
+        }
+    }
     bool playlist_input = looks_like_ffmpeg_playlist(media_path) ||
                           (want_thumb &&
                            (looks_like_ffmpeg_playlist(files.thumbnail) ||
@@ -1070,7 +1143,8 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
         if (ext != "jpg" && ext != "jpeg") {
             thumb_tmp = random_temp_sibling(stem_of(media_path) +
                                             ".embed-thumb.jpg");
-            if (ffmpeg_convert(thumb_path, thumb_tmp))
+            if (ffmpeg_convert(thumb_path, thumb_tmp, {},
+                               opts.max_filesize))
                 thumb_path = thumb_tmp;
             else
                 thumb_tmp.clear();

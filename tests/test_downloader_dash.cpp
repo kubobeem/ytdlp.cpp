@@ -275,5 +275,42 @@ int main() {
         CHECK_EQ(read_file(out), "AAAA");
     }
 
+
+    {
+        // max_filesize is one budget across requested_formats:
+        // two 4-byte formats fit a limit of 8 exactly, but not
+        // a limit of 6 (each ctx used to reset its own counter,
+        // so parallel formats could each spend the full limit).
+        for (long long limit : {8, 6}) {
+            std::string dir = tmpdir("budget" + std::to_string(limit));
+            FakeOpener opener;
+            opener.bodies["https://x/v.m4s"] = to_bytes("VVVV");
+            opener.bodies["https://x/a.m4s"] = to_bytes("AAAA");
+            DashSegmentsFD fd(
+                YdlHooks(),
+                Value::object({{"max_filesize", Value((double)limit)}}),
+                opener.as_opener());
+            Value fmt_v = fmt_with_frags({frag("https://x/v.m4s")});
+            fmt_v.set("filepath", Value(dir + "/video.mp4"));
+            Value fmt_a = fmt_with_frags({frag("https://x/a.m4s")});
+            fmt_a.set("filepath", Value(dir + "/audio.m4a"));
+            Value info = base_info();
+            info.set("requested_formats", Value::array({fmt_v, fmt_a}));
+            bool ok = false, threw = false;
+            try {
+                ok = fd.real_download(dir + "/out.mp4", info);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            if (limit == 8) {
+                CHECK(ok && !threw);
+                CHECK_EQ(read_file(dir + "/video.mp4"), "VVVV");
+                CHECK_EQ(read_file(dir + "/audio.m4a"), "AAAA");
+            } else {
+                CHECK(threw || !ok);
+            }
+        }
+    }
+
     return test_finish("downloader_dash");
 }

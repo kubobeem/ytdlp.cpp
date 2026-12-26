@@ -6,6 +6,7 @@
 #include "test_common.hpp"
 #include <algorithm>
 #include <chrono>
+#include <thread>
 
 #include <filesystem>
 #include <fstream>
@@ -760,7 +761,7 @@ int main() {
     {
         // ffmpeg -cookies with the fake's ffmpeg 6.1.1 (pre-9.1:
         // "secure" ignored, missing domain = every host): Secure
-        // cookies are withheld, host-only cookies get their
+        // cookies ride https-only whitelist, host-only get their
         // domain back, domain cookies keep it, a public-suffix
         // host-only cookie is withheld, unrepresentable values
         // drop. The >= 9.1 scoped form is covered below.
@@ -792,11 +793,17 @@ int main() {
         std::string cookies;
         for (size_t i = 0; i + 1 < args.size(); ++i)
             if (args[i] == "-cookies") cookies = args[i + 1];
-        // Secure withheld (old ffmpeg would send it over http);
-        // host-only domain restored (omitting it would send the
-        // cookie to every host).
-        CHECK(cookies.find("sec=") == std::string::npos);
-        CHECK(cookies.find("secure") == std::string::npos);
+        // Secure cookie on an https input: passed in unscoped
+        // form, but plain http is removed from the protocol
+        // whitelist so it cannot leak over http. Host-only
+        // domain restored (omitting it would send the cookie
+        // to every host).
+        CHECK(cookies.find("sec=s1;") != std::string::npos);
+        std::string whitelist;
+        for (size_t i = 0; i + 1 < args.size(); ++i)
+            if (args[i] == "-protocol_whitelist") whitelist = args[i + 1];
+        CHECK(whitelist.find("https") != std::string::npos);
+        CHECK(whitelist.find("http,") == std::string::npos);
         CHECK(cookies.find("hostonly=h1; path=/; domain=example.com;") !=
               std::string::npos);
         CHECK(cookies.find("dom=d1; path=/; domain=example.com;") !=
@@ -894,6 +901,73 @@ int main() {
               std::string::npos);
         CHECK(old.str.find("gone=") == std::string::npos);
         CHECK_EQ(old.dropped, 3);
+        CHECK_EQ(old.dropped_secure_unscoped, 1);
+        CHECK_EQ(old.dropped_host_only_unscoped, 1);
+        CHECK_EQ(old.dropped_expired, 1);
+    }
+    {
+        // Version gate: patch parsed, 8.1.4+ backport line,
+        // pre-releases and distro suffixes, runtime veto.
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.4"));
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.5"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.3"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.0.3"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1-rc1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1~rc1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1+git20260101"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1-0ubuntu1"));
+        CHECK(ffmpeg_supports_scoped_cookies("7:9.1.1-1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1", "62.3.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "60.16.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "61.7.100"));
+
+        auto mk = [](const char* name, const char* domain, bool specified,
+                     bool host_only, bool secure) {
+            Cookie c;
+            c.name = name; c.value = "v"; c.domain = domain;
+            c.domain_specified = specified; c.host_only = host_only;
+            c.secure = secure; c.path = "/";
+            return c;
+        };
+        // Complete PSL, not the old 71-entry partial list:
+        // host-only on com.kp / foo.sch.uk / ac.ch is withheld
+        // on old ffmpeg instead of domain= reaching siblings.
+        for (const char* d : {"com.kp", "foo.sch.uk", "ac.ch"}) {
+            auto built = build_ffmpeg_cookies(
+                {mk("h", d, false, true, false)}, false);
+            CHECK(built.str.empty());
+            CHECK_EQ(built.dropped_host_only_unscoped, 1);
+            auto scoped_built = build_ffmpeg_cookies(
+                {mk("h", d, false, true, false)}, true);
+            CHECK(scoped_built.str.find("domain=") == std::string::npos);
+        }
+        // IP domain: host-only in effect; old ffmpeg withholds
+        // it (domain=127 would reach x.127), scoped omits domain.
+        {
+            auto built = build_ffmpeg_cookies(
+                {mk("i", "127", false, false, false)}, false);
+            CHECK(built.str.empty());
+            auto scoped_built = build_ffmpeg_cookies(
+                {mk("i", "127.0.0.1", true, false, false)}, true);
+            CHECK(scoped_built.str.find("domain=") == std::string::npos);
+        }
+        // domain_specified=false + host_only=false is a domain
+        // cookie: it keeps its domain in both forms.
+        {
+            auto built = build_ffmpeg_cookies(
+                {mk("d", "example.com", false, false, false)}, true);
+            CHECK(built.str.find("domain=example.com") !=
+                  std::string::npos);
+        }
+        // Secure on old ffmpeg under an https-only input.
+        {
+            auto built = build_ffmpeg_cookies(
+                {mk("s", "example.com", true, false, true)}, false, true);
+            CHECK(built.str.find("s=v") != std::string::npos);
+            CHECK(built.included_secure_unscoped);
+            CHECK_EQ(built.dropped, 0);
+        }
     }
     {
         // write_cookies("") writes an empty jar, never the whole
@@ -970,6 +1044,42 @@ int main() {
                                 {"Referer", Value("https://example.com/")},
                                 {"Accept", Value("*/*")}}));
         CHECK(has_arg(curl.make_cmd("/tmp/out.mp4", safe), "--location"));
+        // Referer with a token query: external tools resend it
+        // cross-origin, so only the origin form goes out.
+        Value tok = base_info("https://cdn.example.net/v.mp4");
+        tok.set("http_headers",
+                Value::object({{"Referer",
+                                Value("https://example.com/watch?token=sekret")}}));
+        auto cc = curl.make_cmd("/tmp/out.mp4", tok);
+        CHECK(has_arg(cc, "Referer: https://example.com/"));
+        for (const std::string& a : cc)
+            CHECK(a.find("sekret") == std::string::npos);
+        auto fa = ff.ffmpeg_args("/tmp/out.mp4", tok, ffpp);
+        for (const std::string& a : fa)
+            CHECK(a.find("sekret") == std::string::npos);
+    }
+    {
+        // Secure cookie + old ffmpeg + https input: cookie is
+        // passed and plain http leaves the protocol whitelist.
+        FakeRunner fake;
+        auto jar = std::make_shared<YoutubeDLCookieJar>();
+        Cookie c;
+        c.name = "sec"; c.value = "s1"; c.domain = "example.com";
+        c.domain_specified = true; c.host_only = false;
+        c.secure = true; c.path = "/";
+        jar->set_cookie(c);
+        FFmpegFD fd(YdlHooks(), Value::object({}), nullptr,
+                    fake.as_runner(), jar);
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        auto args = fd.ffmpeg_args(
+            "/tmp/out.mp4", base_info("https://example.com/v.m3u8", "m3u8"),
+            ffpp);
+        bool has_cookie = false;
+        for (const std::string& a : args)
+            if (a.find("sec=s1") != std::string::npos) has_cookie = true;
+        CHECK(has_cookie);
+        CHECK(has_pair(args, "-protocol_whitelist", "https,tcp,tls,crypto"));
     }
     {
         // ffmpeg_args arity: dangling options are dropped whole and
@@ -1348,6 +1458,230 @@ int main() {
         }
     }
 #endif
+
+
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Watchdog kills the whole tree: a grandchild appending
+        // to the output file must not survive the direct child,
+        // keep writing, or hold the capture pipes open.
+        std::string dir = tmpdir("watchdog_tree");
+        std::string file = dir + "/out.bin";
+        ProcessOptions opts;
+        opts.watchdog = [&] {
+            std::error_code ec;
+            auto size = fs::file_size(file, ec);
+            return !ec && size > 1000;
+        };
+        auto t0 = std::chrono::steady_clock::now();
+        ProcessResult r = run_process(
+            {"sh", "-c",
+             "while :; do echo xxxxxxxxxxxxxxxxxxxx >> \"$0\"; done & wait",
+             file},
+            opts);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(r.watchdog_killed);
+        CHECK_EQ(r.term_signal, 9);
+        CHECK(secs < 5.0);
+        std::error_code ec;
+        auto size1 = fs::file_size(file, ec);
+        CHECK(!ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        auto size2 = fs::file_size(file, ec);
+        CHECK(!ec);
+        CHECK_EQ(size2, size1);  // grandchild is dead, not writing
+    }
+    {
+        // Child exits leaving a grandchild holding the capture
+        // pipe: the runner returns after the drain grace, it
+        // does not wait for the grandchild to close the pipe.
+        auto t0 = std::chrono::steady_clock::now();
+        ProcessResult r = run_process(
+            {"sh", "-c", "(sleep 3; echo late) & echo early"},
+            ProcessOptions{});
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK_EQ(r.returncode, 0);
+        CHECK(r.stdout_text.find("early") != std::string::npos);
+        CHECK(secs < 2.5);
+    }
+    {
+        // Output limit: exceeding captured stdout kills the
+        // tree and is reported; stderr has its own larger cap
+        // and is not truncated to the stdout limit.
+        ProcessOptions opts;
+        opts.max_output_bytes = 16;
+        opts.max_stderr_bytes = 4096;
+        opts.kill_on_output_limit = true;
+        auto t0 = std::chrono::steady_clock::now();
+        ProcessResult r = run_process(
+            {"sh", "-c",
+             "i=0; while [ $i -lt 50 ]; do echo eeeeeeeeee >&2; "
+             "i=$((i+1)); done; while :; do echo x; done"},
+            opts);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(r.output_limit_exceeded);
+        CHECK_EQ(r.term_signal, 9);
+        CHECK(r.stdout_text.size() <= 16u);
+        CHECK(r.stderr_text.size() > 16u);
+        CHECK(secs < 5.0);
+    }
+#endif
+    {
+        // Stdout payload over max_filesize is a failure, never
+        // a truncated success -- even when the tool exits 0
+        // after writing far past the limit.  The runner is
+        // armed to kill at the limit; file mode caps captured
+        // chatter instead.
+        Value info = base_info("https://example.com/v.mp4");
+        Value params = Value::object({{"max_filesize", Value(10)}});
+        bool kill_seen = false;
+        size_t cap_seen = 0;
+        size_t stderr_cap_seen = 0;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions& opts) {
+                kill_seen = opts.kill_on_output_limit;
+                cap_seen = opts.max_output_bytes;
+                stderr_cap_seen = opts.max_stderr_bytes;
+                ProcessResult r;
+                r.stdout_text = std::string(1u << 20, 'x');
+                r.returncode = 0;
+                return r;
+            };
+        WgetFD fd(YdlHooks(), params, nullptr, runner);
+        CHECK(!fd.real_download("-", info));
+        CHECK(kill_seen);
+        CHECK_EQ(cap_seen, 10u);
+        CHECK_EQ(stderr_cap_seen, 1u << 20);
+        // File mode: capture capped at 1 MiB, no stdout kill.
+        std::string dir = tmpdir("ext_capture_cap");
+        ProcessRunner file_runner =
+            [&](const std::vector<std::string>& argv,
+                const ProcessOptions& opts) {
+                kill_seen = opts.kill_on_output_limit;
+                cap_seen = opts.max_output_bytes;
+                stderr_cap_seen = opts.max_stderr_bytes;
+                for (size_t i = 0; i + 1 < argv.size(); ++i)
+                    if (argv[i] == "-O") write_file(argv[i + 1], "ok");
+                return ProcessResult{};
+            };
+        WgetFD fd2(YdlHooks(), Value::object({}), nullptr, file_runner);
+        CHECK(fd2.real_download(dir + "/w.mp4", info));
+        CHECK(!kill_seen);
+        CHECK_EQ(cap_seen, 1u << 20);
+        CHECK_EQ(stderr_cap_seen, 1u << 20);
+    }
+    {
+        // Fragment retry must not refill past the limit: the
+        // first over-limit run discards and stops, however
+        // many retries remain.  keep_fragments does not
+        // preserve over-limit fragments either.
+        std::string dir = tmpdir("ext_frag_retry_cap");
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("fragments",
+                 Value::array({
+                     Value::object({{"url", Value("https://example.com/f0")}}),
+                     Value::object({{"url", Value("https://example.com/f1")}}),
+                 }));
+        int calls = 0;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions&) {
+                ++calls;
+                write_file(dir + "/v.mp4.part-Frag0",
+                           std::string(11, 'x'));
+                ProcessResult r;
+                r.returncode = 1;
+                return r;
+            };
+        Value params = Value::object({
+            {"max_filesize", Value(10)},
+            {"fragment_retries", Value(10)},
+            {"keep_fragments", Value(true)},
+        });
+        WgetFD fd(YdlHooks(), params, nullptr, runner);
+        CHECK(!fd.real_download(dir + "/v.mp4", info));
+        CHECK_EQ(calls, 1);
+        CHECK(!fs::exists(dir + "/v.mp4"));
+        CHECK(!fs::exists(dir + "/v.mp4.part-Frag0"));
+    }
+    {
+        // nopart: a pre-existing final file over the limit is
+        // not the tool's output -- the watchdog must not kill
+        // the tool before it truncates the old file.
+        std::string dir = tmpdir("ext_nopart_baseline");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "fake-output");  // 11 bytes, limit 10
+        bool watchdog_fired = true;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>& argv,
+                const ProcessOptions& opts) {
+                if (opts.watchdog) watchdog_fired = opts.watchdog();
+                for (size_t i = 0; i + 1 < argv.size(); ++i)
+                    if (argv[i] == "-O") write_file(argv[i + 1], "small");
+                return ProcessResult{};
+            };
+        Value params = Value::object({
+            {"max_filesize", Value(10)},
+            {"nopart", Value(true)},
+        });
+        WgetFD fd(YdlHooks(), params, nullptr, runner);
+        CHECK(fd.real_download(
+            file, base_info("https://example.com/v.mp4")));
+        CHECK(!watchdog_fired);
+        CHECK_EQ(read_file(file), "small");
+    }
+
+
+    {
+        // Shared budget across formats: the fake tool writes 11
+        // bytes per download.  With one budget object and a
+        // 22-byte limit, two formats fit exactly and a third is
+        // refused before the tool runs; with a 16-byte limit the
+        // second format sees only the 5 remaining bytes.
+        std::string dir = tmpdir("ext_shared_budget");
+        Value info = base_info("https://example.com/v.mp4");
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({{"max_filesize", Value(22)}});
+        for (int i = 0; i < 2; ++i) {
+            FakeRunner fake;
+            CurlFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            fd.set_download_budget(budget);
+            CHECK(fd.real_download(
+                dir + "/f" + std::to_string(i) + ".mp4", info));
+        }
+        CHECK_EQ(budget->committed.load(), 22);
+        {
+            FakeRunner fake;
+            CurlFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            fd.set_download_budget(budget);
+            CHECK(!fd.real_download(dir + "/f2.mp4", info));
+            CHECK(!fs::exists(dir + "/f2.mp4"));
+        }
+        auto budget2 = std::make_shared<SharedDownloadBudget>();
+        Value params16 = Value::object({{"max_filesize", Value(16)}});
+        {
+            FakeRunner fake;
+            CurlFD fd(YdlHooks(), params16, nullptr, fake.as_runner());
+            fd.set_download_budget(budget2);
+            CHECK(fd.real_download(dir + "/g0.mp4", info));
+        }
+        CHECK_EQ(budget2->committed.load(), 11);
+        {
+            FakeRunner fake;
+            CurlFD fd(YdlHooks(), params16, nullptr, fake.as_runner());
+            fd.set_download_budget(budget2);
+            CHECK(!fd.real_download(dir + "/g1.mp4", info));
+            CHECK(!fs::exists(dir + "/g1.mp4"));
+            CHECK(!fs::exists(dir + "/g1.mp4.part"));
+        }
+    }
 
     return test_finish("downloader_external");
 }

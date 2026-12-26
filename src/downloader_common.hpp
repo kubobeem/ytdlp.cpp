@@ -33,6 +33,7 @@
 //    unlocked (LockingUnsupportedError.msg), like Python.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <map>
@@ -76,6 +77,24 @@ struct YdlHooks {
     std::function<std::string(const std::string&, const Value&)> evaluate_outtmpl;
 };
 
+// One max_filesize budget shared by several downloads (the
+// formats of one item, the requested_formats of a DASH merge,
+// an external downloader delegated per format).  `committed`
+// counts bytes already spent against the limit: resume bytes,
+// downloaded fragment bytes (net of bytes stripped before
+// append), generated header/metadata bytes, and finished
+// external/http outputs.  Without a shared object each format
+// got the full limit again -- N formats could each write
+// max_filesize bytes -- and each FragCtx reset its counter in
+// prepare, so parallel DASH formats raced with separate
+// budgets.  Hand the same shared_ptr to every downloader /
+// FragCtx of one item via set_download_budget(); the limit
+// itself still comes from params["max_filesize"].
+struct SharedDownloadBudget {
+    std::atomic<long long> committed{0};
+};
+using SharedDownloadBudgetPtr = std::shared_ptr<SharedDownloadBudget>;
+
 class FileDownloader {
 public:
     static constexpr long long kTestFileSize = 10241;
@@ -89,6 +108,16 @@ public:
 
     const Value& params() const { return params_; }
     const YdlHooks& hooks() const { return hooks_; }
+
+    // Share one max_filesize budget with other downloaders /
+    // formats of the same item (see SharedDownloadBudget).
+    // Null (the default) keeps the per-download budget.
+    void set_download_budget(SharedDownloadBudgetPtr budget) {
+        download_budget_ = std::move(budget);
+    }
+    const SharedDownloadBudgetPtr& download_budget() const {
+        return download_budget_;
+    }
 
     // ---- pure static helpers ----
     static std::string format_seconds(std::optional<double> seconds);
@@ -177,6 +206,7 @@ protected:
     YdlHooks hooks_;
     Value params_;
     std::vector<ProgressHook> progress_hooks_;
+    SharedDownloadBudgetPtr download_budget_;
 
 private:
     void finish_multiline_status() {}  // no-op: needs YoutubeDL printers

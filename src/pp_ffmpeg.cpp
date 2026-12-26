@@ -154,8 +154,14 @@ void write_text_file(const std::string& path, const std::string& content) {
 // -1 = other error. Used to claim a random temp output name
 // before ffmpeg -y truncates whatever sits there, so a
 // pre-planted symlink/FIFO/hardlink at a guessed name is never
-// written through.
-int create_exclusive_file(const std::string& path) {
+// written through. The claimed inode identity is taken from
+// the open fd (fstat before close), never from a later lstat
+// of the path: between close and lstat the name could be
+// swapped for an attacker's regular file, whose inode would
+// then be recorded as "ours" and pass every intact check.
+int create_exclusive_file(const std::string& path,
+                          ClaimedTempFile* claimed = nullptr) {
+    (void)claimed;  // identity is only captured on POSIX
 #ifndef _WIN32
     // 0666 so the claimed temp (and thus the renamed output)
     // carries the same umask-derived mode ffmpeg would create.
@@ -163,7 +169,21 @@ int create_exclusive_file(const std::string& path) {
                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                     0666);
     if (fd < 0) return errno == EEXIST ? 0 : -1;
-    return ::close(fd) == 0 ? 1 : -1;
+    struct stat st {};
+    bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_nlink == 1;
+    if (ok && claimed) {
+        claimed->dev = (unsigned long long)st.st_dev;
+        claimed->ino = (unsigned long long)st.st_ino;
+        claimed->have_id = true;
+    }
+    if (::close(fd) != 0) ok = false;
+    if (!ok) {
+        std::error_code ec;
+        fs::remove(path, ec);
+        return -1;
+    }
+    return 1;
 #else
     int fd = ::_open(path.c_str(),
                      _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
@@ -204,7 +224,16 @@ std::string random_temp_sibling(const std::string& path,
     fs::path p(path);
     std::string ext = p.extension().string();
     std::string stem = path.substr(0, path.size() - ext.size());
-    return stem + buf + ext;
+    // A '%' in the stem ("img%03d") would make the claimed temp
+    // itself an image2 pattern: ffmpeg writes img001... next to
+    // it, the claimed file stays empty, and the generated files
+    // are left behind. Strip '%' from the temp stem (the final
+    // destination keeps its name; only the temp is renamed).
+    std::string clean;
+    clean.reserve(stem.size());
+    for (char c : stem)
+        if (c != '%') clean += c;
+    return clean + buf + ext;
 }
 
 // RAII cleanup for temp files: removed on scope exit (exception or
@@ -241,24 +270,11 @@ ClaimedTempFile claim_temp_file_impl(const std::string& dest_like,
                                      const std::string& marker) {
     for (int attempt = 0; attempt < 100; ++attempt) {
         std::string cand = random_temp_sibling(dest_like, marker);
-        int created = create_exclusive_file(cand);
-        if (created == 0) continue;  // name taken: fresh random name
-        if (created < 0) return {};
         ClaimedTempFile tmp;
         tmp.path = cand;
-#ifndef _WIN32
-        struct stat st {};
-        if (::lstat(cand.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
-            st.st_nlink == 1) {
-            tmp.dev = (unsigned long long)st.st_dev;
-            tmp.ino = (unsigned long long)st.st_ino;
-            tmp.have_id = true;
-        } else {
-            std::error_code ec;
-            fs::remove(cand, ec);
-            return {};
-        }
-#endif
+        int created = create_exclusive_file(cand, &tmp);
+        if (created == 0) continue;  // name taken: fresh random name
+        if (created < 0) return {};
         return tmp;
     }
     return {};
@@ -524,7 +540,8 @@ XmlRoot xml_root_kind(const std::string& s, bool eof) {
     size_t i = 0;
     auto skip_ws = [&] {
         while (i < s.size() && (s[i] == ' ' || s[i] == '\t' ||
-                                s[i] == '\r' || s[i] == '\n'))
+                                s[i] == '\r' || s[i] == '\n' ||
+                                s[i] == '\v' || s[i] == '\f'))
             ++i;
     };
     skip_ws();
@@ -549,24 +566,43 @@ XmlRoot xml_root_kind(const std::string& s, bool eof) {
         if (starts_with_ci(s, i, "<!doctype")) {
             // Scan to the closing '>', respecting quoted strings
             // and an internal subset in [ ... ] (which may itself
-            // contain '>' and quotes).
+            // contain '>' and quotes). Comments and processing
+            // instructions inside the subset are skipped whole:
+            // a "]>" inside one (<!-- ]> -->) must not end the
+            // DOCTYPE early and hide the real root element.
             size_t j = i + 9;
             int depth = 0;
             char quote = 0;
             bool closed = false;
-            for (; j < s.size(); ++j) {
+            while (j < s.size()) {
                 char c = s[j];
                 if (quote) {
                     if (c == quote) quote = 0;
+                    ++j;
+                } else if (starts_with_ci(s, j, "<!--")) {
+                    size_t end = s.find("-->", j + 4);
+                    if (end == std::string::npos)
+                        return XmlRoot::kUndecided;
+                    j = end + 3;
+                } else if (starts_with_ci(s, j, "<?")) {
+                    size_t end = s.find("?>", j + 2);
+                    if (end == std::string::npos)
+                        return XmlRoot::kUndecided;
+                    j = end + 2;
                 } else if (c == '"' || c == '\'') {
                     quote = c;
+                    ++j;
                 } else if (c == '[') {
                     ++depth;
+                    ++j;
                 } else if (c == ']') {
                     if (depth > 0) --depth;
+                    ++j;
                 } else if (c == '>' && depth == 0) {
                     closed = true;
                     break;
+                } else {
+                    ++j;
                 }
             }
             if (!closed) return XmlRoot::kUndecided;
@@ -716,43 +752,71 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
             i = 3;  // UTF-8 BOM
         return raw.substr(i);
     };
-    std::string s = normalize(head);
-    size_t first = s.find_first_not_of(" \t\r\n");
-    std::string stripped = first == std::string::npos ? "" : s.substr(first);
-    bool result;
-    if (!stripped.empty() && stripped[0] == '<') {
-        // XML: keep reading until the root element is decided or
-        // the prolog cap is hit. An undecidable prolog (padding
-        // past the cap, or truncated) is refused: no legitimate
-        // media/subtitle file needs a megabyte of prolog.
+    // Decide from the first non-whitespace byte, however much
+    // BOM/whitespace padding precedes it: a playlist hidden
+    // behind more than one read chunk of spaces is still a
+    // playlist. Keep reading until the head decides the file
+    // or the cap is hit; padding past the cap (or a truncated
+    // prolog) is refused, since no legitimate media/subtitle
+    // file needs a megabyte of leading whitespace/prolog.
+    bool result = false;
+    while (true) {
+        std::string s = normalize(head);
+        // Skip whitespace and any UTF-8 BOMs interleaved with it.
+        size_t first = 0;
         while (true) {
-            XmlRoot kind = xml_root_kind(s, eof);
-            if (kind == XmlRoot::kPlaylist || kind == XmlRoot::kUndecided) {
-                if (kind == XmlRoot::kPlaylist || eof ||
-                    head.size() >= kPrologCap) {
-                    result = true;
-                    break;
-                }
-            } else {
-                result = false;
+            first = s.find_first_not_of(" \t\r\n\v\f", first);
+            if (first == std::string::npos ||
+                s.compare(first, 3, "\xef\xbb\xbf") != 0)
+                break;
+            first += 3;
+        }
+        std::string stripped =
+            first == std::string::npos ? "" : s.substr(first);
+        if (stripped.empty()) {
+            if (eof) { result = false; break; }
+            if (head.size() >= kPrologCap) { result = true; break; }
+        } else if (stripped[0] == '<') {
+            XmlRoot kind = xml_root_kind(stripped, eof);
+            if (kind == XmlRoot::kPlaylist) { result = true; break; }
+            if (kind != XmlRoot::kUndecided) { result = false; break; }
+            if (eof || head.size() >= kPrologCap) {
+                result = true;
                 break;
             }
-            read_more(65536);
-            s = normalize(head);
+        } else if (stripped.size() < 16 && !eof &&
+                   head.size() < kPrologCap) {
+            // First content byte sits at the chunk tail: a
+            // marker (or BOM) may be split across the boundary.
+        } else {
+            // HLS playlist / ffconcat spec: segment/file
+            // references are followed as local paths under
+            // -protocol_whitelist file. SDP (v=0) names network
+            // endpoints in m=/c= lines.
+            static const char* const kMarkers[] = {
+                "#EXTM3U", "#EXT-X-", "#EXTINF", "ffconcat version",
+            };
+            bool marker = false, partial = false;
+            for (const char* m : kMarkers) {
+                if (starts_with(stripped, m)) marker = true;
+                // Head ends inside a marker: undecided so far.
+                if (stripped.size() < std::char_traits<char>::length(m) &&
+                    starts_with(m, stripped))
+                    partial = true;
+            }
+            if (starts_with(stripped, "v=0") &&
+                (stripped.size() == 3
+                     ? eof
+                     : stripped[3] == '\n' || stripped[3] == '\r'))
+                marker = true;
+            if (stripped == "v" || stripped == "v=" ||
+                (stripped == "v=0" && !eof))
+                partial = true;
+            if (marker) { result = true; break; }
+            if (!partial || eof) { result = false; break; }
+            if (head.size() >= kPrologCap) { result = true; break; }
         }
-    } else {
-        // HLS playlist / ffconcat spec: segment/file references
-        // are followed as local paths under -protocol_whitelist
-        // file.
-        result = starts_with(stripped, "#EXTM3U") ||
-                 starts_with(stripped, "#EXT-X-") ||
-                 starts_with(stripped, "#EXTINF") ||
-                 starts_with(stripped, "ffconcat version") ||
-                 // SDP session description (network endpoints in
-                 // m=/c= lines).
-                 (starts_with(stripped, "v=0") &&
-                  (stripped.size() == 3 || stripped[3] == '\n' ||
-                   stripped[3] == '\r'));
+        read_more(std::min<size_t>(65536, kPrologCap - head.size()));
     }
 #ifndef _WIN32
     ::close(fd);
@@ -890,12 +954,37 @@ std::optional<std::string> imghdr_what_bytes(const std::vector<uint8_t>& data) {
 }
 
 std::optional<std::string> imghdr_what(const std::string& path) {
+    // Never block on a FIFO or read through a symlink/device:
+    // a planted thumbnail path must not hang fixup_webp.
+#ifndef _WIN32
+    int fd = ::open(path.c_str(),
+                    O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return std::nullopt;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return std::nullopt;
+    }
+    std::vector<uint8_t> head(32);
+    ssize_t n;
+    do {
+        n = ::read(fd, head.data(), head.size());
+    } while (n < 0 && errno == EINTR);
+    ::close(fd);
+    if (n <= 0) return std::nullopt;
+    head.resize((size_t)n);
+    return imghdr_what_bytes(head);
+#else
+    std::error_code ec;
+    auto status = fs::symlink_status(path, ec);
+    if (ec || !fs::is_regular_file(status)) return std::nullopt;
     std::ifstream f(path, std::ios::binary);
     if (!f) return std::nullopt;
     std::vector<uint8_t> head(32);
     f.read((char*)head.data(), (std::streamsize)head.size());
     head.resize((size_t)f.gcount());
     return imghdr_what_bytes(head);
+#endif
 }
 
 // ---- FFmpegPostProcessor ----
@@ -966,10 +1055,65 @@ std::optional<std::string> FFmpegPostProcessor::exe_version_output(
     if (path.empty()) return std::nullopt;
     std::vector<std::string> cmd = {path};
     cmd.insert(cmd.end(), args.begin(), args.end());
-    ProcessResult r = runner_(cmd, ProcessOptions{});
+    ProcessOptions probe_opts;
+    probe_opts.max_output_bytes = 1u << 20;
+    probe_opts.max_stderr_bytes = 1u << 20;
+    ProcessResult r = runner_(cmd, probe_opts);
     if (r.returncode == -1) return std::nullopt;
     return r.stdout_text + r.stderr_text;
 }
+
+namespace {
+// Cache identity for an executable path: the resolved file's
+// dev/ino/mtime/size when it can be stat'ed (a bare name is
+// resolved through PATH for the stat only). Keying the version
+// cache on the path string alone kept serving the old verdict
+// after the binary at that path was swapped for another build.
+std::string exe_cache_key(const std::string& path) {
+    if (path.empty()) return path;
+    std::vector<std::string> candidates;
+    if (path.find('/') != std::string::npos ||
+        path.find('\\') != std::string::npos) {
+        candidates.push_back(path);
+    } else {
+        const char* env = std::getenv("PATH");
+        if (env) {
+            for (const std::string& dir : split_char(env, ':'))
+                if (!dir.empty()) candidates.push_back(dir + "/" + path);
+        }
+        candidates.push_back(path);
+    }
+    for (const std::string& cand : candidates) {
+        std::error_code ec;
+        auto st = fs::status(cand, ec);
+        if (ec || !fs::is_regular_file(st)) continue;
+        auto mtime = fs::last_write_time(cand, ec);
+        long long mtime_ns = ec ? 0 : (long long)mtime.time_since_epoch().count();
+        auto size = fs::file_size(cand, ec);
+        return path + "|" + cand + "|" + std::to_string(mtime_ns) + "|" +
+               std::to_string(ec ? 0 : (unsigned long long)size);
+    }
+    return path + "|unresolved";
+}
+
+// "ffmpeg version <token> ..." / "ffprobe version <token> ...":
+// take the whole token. The generic detect_exe_version charset
+// stops at '~'/'+', truncating "9.1~rc1" to "9.1" and turning a
+// pre-release into a release verdict.
+std::optional<std::string> ffmpeg_banner_version(const std::string& out) {
+    for (const std::string& line : split_char(out, '\n')) {
+        std::string t = trim(line);
+        for (const char* prog : {"ffmpeg version ", "ffprobe version "}) {
+            if (!starts_with(t, prog)) continue;
+            std::string rest = trim(t.substr(std::string(prog).size()));
+            size_t sp = rest.find_first_of(" \t");
+            std::string token = rest.substr(0, sp);
+            if (!token.empty()) return token;
+        }
+    }
+    return std::nullopt;
+}
+}  // namespace
 
 std::pair<std::optional<std::string>, FfmpegFeatures>
 FFmpegPostProcessor::get_ffmpeg_version(const std::string& prog) {
@@ -977,16 +1121,20 @@ FFmpegPostProcessor::get_ffmpeg_version(const std::string& prog) {
     static std::map<std::string, FfmpegFeatures> features_cache;
     auto pit = paths_.find(prog);
     std::string path = pit == paths_.end() ? "" : pit->second;
-    auto vit = version_cache.find(path);
+    const std::string cache_key = exe_cache_key(path);
+    auto vit = version_cache.find(cache_key);
     if (vit != version_cache.end()) {
-        auto fit = features_cache.find(path);
+        auto fit = features_cache.find(cache_key);
         return {vit->second, fit == features_cache.end() ? FfmpegFeatures{} : fit->second};
     }
     auto out = exe_version_output(path, {"-bsfs"});
     std::optional<std::string> ver;
-    if (out) {
-        std::string v = detect_exe_version(*out);
-        if (!v.empty()) ver = v;
+    if (out) ver = ffmpeg_banner_version(*out);
+    if (!ver) {
+        // The -bsfs banner normally carries the version; ask
+        // directly when it does not (trimmed builds, wrappers).
+        auto vout = exe_version_output(path, {"-version"});
+        if (vout) ver = ffmpeg_banner_version(*vout);
     }
     if (ver) {
         static const std::vector<std::string> kFixups = {
@@ -1004,7 +1152,10 @@ FFmpegPostProcessor::get_ffmpeg_version(const std::string& prog) {
             }
         }
     }
-    version_cache[path] = ver;
+    // Only successful probes are cached: caching a failure (or
+    // the empty path) would keep reporting ffmpeg missing after
+    // it is installed/swapped in at the same path.
+    if (ver) version_cache[cache_key] = ver;
     FfmpegFeatures feats;
     if (prog == "ffmpeg" && out) {
         // libavformat runtime version: scan lines by hand (std::regex
@@ -1033,9 +1184,10 @@ FFmpegPostProcessor::get_ffmpeg_version(const std::string& prog) {
         }
         feats.fdk = out->find("--enable-libfdk-aac") != std::string::npos;
         feats.setts = has_setts;
+        feats.lavf_runtime = lavf_runtime;
         feats.needs_adtstoasc =
             is_outdated_version(lavf_runtime.value_or(""), "57.56.100", false);
-        features_cache[path] = feats;
+        if (ver) features_cache[cache_key] = feats;
     }
     return {ver, feats};
 }
@@ -1146,6 +1298,8 @@ std::optional<std::string> FFmpegPostProcessor::get_audio_codec(const std::strin
     opts.stdin_data = "";
     opts.capture_stdout = true;
     opts.capture_stderr = true;
+    opts.max_output_bytes = 1u << 20;
+    opts.max_stderr_bytes = 1u << 20;
     ProcessResult r;
     try {
         r = runner_(cmd, opts);
@@ -1215,6 +1369,8 @@ Value FFmpegPostProcessor::get_metadata_object(const std::string& path,
     po.stdin_data = "";
     po.capture_stdout = true;
     po.capture_stderr = true;
+    po.max_output_bytes = 16u << 20;
+    po.max_stderr_bytes = 1u << 20;
     ProcessResult r = runner_(cmd, po);
     return parse_json(r.stdout_text);
 }
@@ -1361,11 +1517,46 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
                     "' for media input: " + *path);
             }
         }
-        if (!trusted_spec && looks_like_ffmpeg_playlist(*path)) {
+        // A symlink/hardlink/non-regular input is refused too,
+        // not just a playlist: ffmpeg would follow it to a file
+        // that was never checked (callers checking separately
+        // left this entry point as the weak link).
+        if (!trusted_spec && *path != "-" &&
+            path->rfind("pipe:", 0) != 0 &&
+            (unsafe_existing_file(*path) ||
+             looks_like_ffmpeg_playlist(*path))) {
             throw FFmpegPostProcessorError(
                 "Refusing to process a playlist/manifest file as media "
                 "input: " +
                 *path);
+        }
+        // An image-sequence pattern in the input name
+        // ("frame%03d.jpg") makes the image2 demuxer read the
+        // whole sibling sequence as frames, even for a general
+        // media input with no explicit format. Thumbnail paths
+        // pass -pattern_type none; anything else is refused
+        // rather than silently reading sibling files.
+        if (!trusted_spec) {
+            bool pattern_none = false;
+            for (size_t k = 0; k + 1 < opts.size(); ++k)
+                if (opts[k] == "-pattern_type" && opts[k + 1] == "none")
+                    pattern_none = true;
+            std::string base = fs::path(*path).filename().string();
+            bool has_pattern = false;
+            for (size_t k = 0; k < base.size(); ++k) {
+                if (base[k] != '%') continue;
+                size_t j = k + 1;
+                while (j < base.size() &&
+                       std::isdigit((unsigned char)base[j]))
+                    ++j;
+                if (j < base.size() && base[j] == 'd') has_pattern = true;
+            }
+            if (has_pattern && !pattern_none) {
+                throw FFmpegPostProcessorError(
+                    "Refusing image-sequence pattern input without "
+                    "-pattern_type none: " +
+                    *path);
+            }
         }
     }
     // An explicit output format must be a single-file muxer:
@@ -1399,6 +1590,23 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
         }
     }
     check_version();
+    // max_filesize (number or "50M" string) bounds conversion
+    // output too: -fs limit+1 inside ffmpeg, a capture cap for
+    // pipe outputs, and a size check before any rename, so a
+    // conversion cannot expand past the limit unchecked.
+    std::optional<long long> max_filesize;
+    {
+        Value v = get_param("max_filesize", Value());
+        if (v.is_number()) {
+            double d = v.as_number();
+            if (std::isfinite(d) && d >= 0)
+                max_filesize = (long long)std::min(d, 9.0e18);
+        } else if (v.is_string()) {
+            if (auto parsed = parse_bytes(v.as_string());
+                parsed && *parsed >= 0)
+                max_filesize = parsed;
+        }
+    }
     std::optional<double> oldest_mtime;
     for (const auto& [path, opts] : input_path_opts) {
         (void)opts;
@@ -1424,6 +1632,16 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
         }
         std::vector<std::string> cfg = configuration_args(basename(), keys);
         out.insert(out.end(), cfg.begin(), cfg.end());
+        if (name == "o" && max_filesize) {
+            // After user/config args so they cannot widen it;
+            // limit+1 keeps an exactly-at-limit output
+            // distinguishable from a truncated one.
+            long long cap = *max_filesize < (long long)4e18
+                                ? *max_filesize + 1
+                                : *max_filesize;
+            out.push_back("-fs");
+            out.push_back(std::to_string(cap));
+        }
         if (name == "i") {
             // After user/metadata args so they cannot widen it:
             // postprocessor inputs are local files, and embedded
@@ -1478,7 +1696,29 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
     po.stdin_data = "";
     po.capture_stdout = true;
     po.capture_stderr = true;
+    po.max_stderr_bytes = 1u << 20;
+    bool pipe_output = false;
+    for (const auto& [path, opts] : output_path_opts) {
+        (void)opts;
+        if (path && (*path == "-" || path->rfind("pipe:", 0) == 0))
+            pipe_output = true;
+    }
+    if (pipe_output && max_filesize) {
+        // Stdout is the payload: cap at the limit and kill
+        // the tree past it.
+        po.max_output_bytes =
+            std::max<size_t>((size_t)*max_filesize, 1);
+        po.kill_on_output_limit = true;
+    } else if (!pipe_output) {
+        po.max_output_bytes = 1u << 20;  // log chatter only
+    }
     ProcessResult r = runner_(cmd, po);
+    if (r.output_limit_exceeded) {
+        throw FFmpegPostProcessorError(
+            "File is larger than max-filesize (" +
+            std::to_string(max_filesize.value_or(0)) +
+            " bytes). Aborting.");
+    }
     if (std::find(expected_retcodes.begin(), expected_retcodes.end(), r.returncode) ==
         expected_retcodes.end()) {
         write_debug(r.stderr_text);
@@ -1515,6 +1755,14 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
             auto mtime = fs::last_write_time(tmp, mec);
             if (!sec && size == 0 && !mec && mtime == claimed_mtime)
                 continue;
+            if (max_filesize && !sec &&
+                size > (std::uintmax_t)*max_filesize) {
+                throw FFmpegPostProcessorError(
+                    "File is larger than max-filesize (" +
+                    std::to_string((unsigned long long)size) +
+                    " bytes > " + std::to_string(*max_filesize) +
+                    " bytes). Aborting.");
+            }
             replace_file(tmp, dest);
             temp_guard.dismiss(tmp);
         }
@@ -1577,7 +1825,20 @@ void FFmpegPostProcessor::concat_files(
     // protocol URLs (see validate_concat_path).
     std::vector<std::string> cleaned;
     cleaned.reserve(in_files.size());
-    for (const auto& f : in_files) cleaned.push_back(validate_concat_path(f));
+    for (const auto& f : in_files) {
+        // Resolve relative entries against the CWD once, and
+        // use that absolute path for the content check, the
+        // symlink target and the -safe 0 spec alike. Checking
+        // the CWD-relative path but pointing the spec (which
+        // ffmpeg resolves relative to the spec's directory) at
+        // concat_dir/<entry> would open a different, unchecked
+        // file. Lexical only: canonicalizing would resolve a
+        // planted final-component symlink past the check below.
+        std::string p = validate_concat_path(f);
+        std::error_code ec;
+        fs::path abs = fs::absolute(fs::path(p), ec);
+        cleaned.push_back(ec ? p : abs.lexically_normal().string());
+    }
     validate_concat_opts(concat_opts);
     // Every entry's content is checked, not just its path: the
     // concat demuxer opens each entry with a fresh demuxer, so a
@@ -1618,12 +1879,10 @@ void FFmpegPostProcessor::concat_files(
     std::vector<std::string> entries;
     bool safe_mode = true;
     for (size_t i = 0; i < cleaned.size() && safe_mode; ++i) {
-        fs::path target = fs::path(cleaned[i]).is_absolute()
-                              ? fs::path(cleaned[i])
-                              : concat_dir / cleaned[i];
+        // cleaned[i] is already the absolute path that was
+        // checked above; point the symlink at exactly that.
+        fs::path abs_target = fs::path(cleaned[i]);
         std::error_code ec;
-        fs::path abs_target = fs::weakly_canonical(fs::absolute(target, ec), ec);
-        if (ec) abs_target = target;
         // Preserve a sanitized extension for format probing.
         std::string ext = fs::path(cleaned[i]).extension().string();
         std::string safe_ext;
@@ -2539,11 +2798,17 @@ void FFmpegThumbnailsConvertorPP::fixup_webp(Value& info, int idx) {
     if (i < 0 || i >= (int)thumbs->as_array().size()) return;
     Value& thumb = const_cast<Value&>(thumbs->as_array()[(size_t)i]);
     std::string thumbnail_filename = thumb.get_string("filepath");
+    // A planted symlink/FIFO/hardlink thumbnail must not be
+    // read or renamed over before the unsafe check runs.
+    if (thumbnail_filename.empty() ||
+        unsafe_existing_file(thumbnail_filename))
+        return;
     std::string thumb_ext = ext_of(thumbnail_filename);
     if (!thumb_ext.empty()) {
         if (lower_str(thumb_ext) != "webp" && imghdr_what(thumbnail_filename) == "webp") {
             to_screen("Correcting thumbnail \"" + thumbnail_filename + "\" extension to webp");
             std::string webp_filename = replace_extension(thumbnail_filename, "webp");
+            if (unsafe_existing_file(webp_filename)) return;
             replace_file(thumbnail_filename, webp_filename);
             thumb.set("filepath", Value(webp_filename));
             Value* ftm = info.find("__files_to_move");
@@ -2581,9 +2846,13 @@ std::string FFmpegThumbnailsConvertorPP::convert_thumbnail(const std::string& th
                                   thumbnail_filename);
     std::string out_filename = replace_extension(thumbnail_filename, target_ext);
     to_screen("Converting thumbnail \"" + thumbnail_filename + "\" to " + target_ext);
-    std::string source_ext = ext_of(thumbnail_filename);
+    std::string source_ext = lower_str(ext_of(thumbnail_filename));
     std::vector<std::string> in_opts;
-    if (lower_str(source_ext) != "gif") {
+    // GIF/AVIF use their own demuxers: forcing image2 on AVIF
+    // fails with an unknown codec, and neither expands an
+    // image sequence. Other still-image formats get image2
+    // with -pattern_type none (no sequence expansion).
+    if (source_ext != "gif" && source_ext != "avif") {
         in_opts = {"-f", "image2", "-pattern_type", "none"};
     }
     real_run_ffmpeg({{thumbnail_filename, in_opts}}, {{out_filename, options_for(target_ext)}});
@@ -2667,6 +2936,17 @@ std::vector<std::string> FFmpegConcatPP::concat_files_checked(
     const std::vector<std::string>& in_files, const std::string& out_file) {
     if (ydl_ && !ydl_->ensure_dir_exists(out_file)) return {};
     if (in_files.size() == 1) {
+        // The single-file move gets the same check as a concat
+        // entry: renaming a planted symlink/hardlink or a
+        // disguised playlist onto the output would hand the
+        // next stage an unchecked file.
+        if (unsafe_existing_file(in_files[0]) ||
+            looks_like_ffmpeg_playlist(in_files[0])) {
+            throw PostProcessingError(
+                "Refusing playlist/manifest or non-regular file as "
+                "concat input: " +
+                in_files[0]);
+        }
         std::error_code ec;
         auto rp1 = fs::canonical(in_files[0], ec);
         auto rp2 = fs::canonical(out_file, ec);

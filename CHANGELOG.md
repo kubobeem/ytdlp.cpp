@@ -13,13 +13,8 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   it was an unknown-option error. The value (yt-dlp `parse_bytes`
   semantics, e.g. `50k`, `44.6M`) reaches the library
   downloaders as `params["max_filesize"]`, and the CLI download
-  paths enforce it: exact-size refusal up front, cumulative
-  abort for HLS/fragment downloads and for the streaming `-x`
-  path. The plain HTTP CLI path checks the completed download
-  and discards it if over the limit, because its progress
-  callback cannot abort the transfer -- the bytes have already
-  crossed the network there. Merged formats are limited
-  per format file, not on their sum.
+  paths enforce it (see the transfer-bounds item below for how
+  each path is bounded).
 - Regex backtracking VM: backreference comparisons (and capture
   copies) are charged to the step budget. Uncharged,
   `^(a+)\1b` over a run of a's compared O(n^2) bytes inside
@@ -118,22 +113,64 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   substitution, window-edge `\b`/`\B` use the real preceding
   character, and multiple repeats (`a+++b`) are rejected at
   translation like Python.
-- `--max-filesize` now bounds transfers while they run, not
-  just after completion: plain HTTP (including chunked and
-  gzip), HLS segments, fragments, merged formats (serialised
-  under a limit so the parts share one budget), sidecars and
-  ffmpeg conversion outputs are cut off at the limit and the
-  partial file is discarded. External downloaders are killed
-  by a watchdog when their output passes the limit, over-limit
-  output is discarded whatever the exit code, and
-  `Accept-Encoding` is stripped under a limit for every tool.
-  The limit is per playlist item, as in yt-dlp, not summed
-  over the playlist. Sensitive-header classification is one
-  shared exact-match list (`Sec-Fetch-Token` and friends are
-  sensitive; the old prefix match let them through).
+- `--max-filesize` now bounds transfers while they run on the
+  audited paths, not just after completion: plain HTTP
+  (including chunked and gzip), HLS segments, fragments and
+  merged formats (serialised under a limit so the parts share
+  one budget) abort at the limit and discard the partial file.
+  Sidecar downloads and ffmpeg conversion outputs are bounded
+  where the code controls the transfer or can pass ffmpeg a
+  size cap; that is not a guarantee for every byte an external
+  tool writes on its own (segment files, temp files, or output
+  produced between watchdog polls). External downloaders are
+  killed by a polling watchdog once their measured output
+  passes the limit -- a fast writer can overshoot between
+  polls -- and over-limit output found afterwards is discarded
+  whatever the exit code. `Accept-Encoding` is stripped under
+  a limit for every tool. The limit is per playlist item, as
+  in yt-dlp, not summed over the playlist. Sensitive-header
+  classification is one shared exact-match list
+  (`Sec-Fetch-Token` and friends are sensitive; the old prefix
+  match let them through).
 - Note on the v0.1.3 notes below: the byte-budget and
   full-PSL items described there landed after the v0.1.3 tag
   and are part of Unreleased, not of the v0.1.3 binaries.
+- ffmpeg `-cookies` public-suffix judgement now uses the same
+  complete embedded PSL as the cookie jar (the ffmpeg side had
+  a 71-entry partial list, so host-only cookies for suffixes
+  like `com.kp` or `foo.sch.uk` were handed to old ffmpeg with
+  a `domain=` that reached every sibling). The scoped-cookie
+  version gate parses the patch level and accepts the verified
+  8.1.4+ point line as well as >= 9.1 releases; pre-releases
+  (`9.1-rc1`, `9.1~rc1`), git builds and a plainly older
+  libavformat runtime stay on the safe form. On old ffmpeg,
+  Secure cookies for an https input are passed only with plain
+  http removed from that input's protocol whitelist, and
+  dropped cookies are reported by reason. An m3u8 download
+  with no ffmpeg installed falls back to the native HLS
+  downloader (non-live) instead of failing.
+- IP-literal cookie domains are host-only: `domain=127` /
+  `.127.0.0.1` no longer suffix-match `x.127` / `x.127.0.0.1`
+  in the jar or in ffmpeg `-cookies`. A `Referer` resent
+  cross-origin (redirect, fragment, external tool) is reduced
+  to origin form so its path/query token does not leak; the
+  initial request keeps the extractor's value. Cookie path
+  `""` and `"/"` share one identity, and an unparseable
+  `Expires`/`Max-Age` is refused instead of silently becoming
+  a session cookie.
+- Image-sequence patterns: general media inputs named like
+  `frame%03d.jpg` are refused unless `-pattern_type none` is
+  in effect (thumbnail conversion keeps working), temp output
+  stems have `%` stripped so the claimed temp cannot itself
+  become an image2 pattern that spawns sibling files, image
+  conversion outputs use `-update 1`, and AVIF thumbnails no
+  longer get the image2 demuxer forced on them (GIF already
+  did not). Thumbnail type sniffing no longer blocks on a
+  FIFO or reads through a symlink.
+- `scripts/update_public_suffix_list.py` validates its input
+  (section structure, VERSION stamp, rule shape, rule counts)
+  and writes nothing on invalid input, instead of embedding
+  whatever it was fed.
 
 ### Known limits
 
@@ -163,6 +200,12 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   verified.
 
 ## v0.1.3 - 2026-12-26
+
+> This section describes the v0.1.3 tag as shipped. Several
+> bullets below note fixes that only landed in Unreleased, and
+> the Known-limits bullet is part of the section: excerpting
+> the Fixed bullets on their own overstates what the v0.1.3
+> binaries do.
 
 YouTube formats that used to be dropped are back, subtitles and
 thumbnails work, and Windows can finally run ffmpeg itself. The

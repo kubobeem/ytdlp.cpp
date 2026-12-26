@@ -303,5 +303,34 @@ int main() {
             CHECK_EQ(v.get_string("key0"), "v");
         }
     }
+
+    // Construction-time budget: a 1M-key object must be rejected
+    // by the slot charge before its entries/frames/hash are
+    // built (it used to peak at ~350 MiB RSS), in both the
+    // object and null-object forms.
+    for (int form = 0; form < 2; ++form) {
+        Value::Array parsed;
+        if (form == 0) {
+            Value::Object obj;
+            obj.reserve(1000000);
+            for (int i = 0; i < 1000000; ++i)
+                obj.emplace_back("key" + std::to_string(i), Value(1.0));
+            parsed.push_back(Value(std::move(obj)));
+        } else {
+            Value::Array null_obj;
+            null_obj.reserve(2000001);
+            null_obj.push_back(Value("null"));
+            for (int i = 0; i < 1000000; ++i) {
+                null_obj.push_back(Value("key" + std::to_string(i)));
+                null_obj.push_back(Value(1.0));
+            }
+            parsed.push_back(Value(std::move(null_obj)));
+        }
+        parsed.push_back(Value("v"));
+        auto [v, err] = devalue_parse_iter(Value(std::move(parsed)));
+        CHECK(!err.empty());
+        CHECK(v.is_null());
+    }
+
     return test_finish("devalue");
 }

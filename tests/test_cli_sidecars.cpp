@@ -561,6 +561,23 @@ int main() {
     }
 #endif
 
+    // Pattern-named media is refused for embedding (image2
+    // sequence expansion), before ffmpeg ever runs.
+    {
+        std::string pmedia = (dir / "img%03d.mp4").string();
+        { std::ofstream fp(pmedia); fp << "x"; }
+        std::string pthumb = (dir / "img%03d.jpg").string();
+        { std::ofstream fp(pthumb); fp << "x"; }
+        CliOptions popts;
+        popts.embed_thumbnail = true;
+        SidecarFiles pfiles;
+        pfiles.thumbnail = pthumb;
+        std::ostringstream out, err;
+        CHECK_EQ(embed_sidecars(pmedia, pfiles, popts, out, err), 1);
+        CHECK(err.str().find("image-sequence pattern") !=
+              std::string::npos);
+    }
+
     fs::remove_all(dir, ec);
     return test_finish("cli_sidecars");
 }

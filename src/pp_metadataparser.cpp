@@ -6,6 +6,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <mutex>
@@ -234,7 +235,12 @@ std::string translate_pattern(const std::string& pattern, std::vector<std::strin
     // ((a+)+)+ and accepts it, so the engines downstream cannot
     // be trusted to report the error. A quantifier may carry one
     // lazy ('?') or possessive ('+') suffix.
-    enum Prev { kPrevNone, kPrevAtom, kPrevQuant, kPrevSuffix };
+    // kPrevAssert: a bare assertion or global-flags group (\b, ^,
+    // $, (?i)) -- Python rejects a quantifier after it ("nothing
+    // to repeat": \b+, ^+, a(?i)+b), while the engines downstream
+    // accept \b+ and read a(?i)+b as a+b, so reject it here.
+    enum Prev { kPrevNone, kPrevAtom, kPrevQuant, kPrevSuffix,
+                kPrevAssert };
     Prev prev = kPrevNone;
     auto starts_with = [&](const std::string& prefix, size_t pos) {
         return pattern.compare(pos, prefix.size(), prefix) == 0;
@@ -242,10 +248,15 @@ std::string translate_pattern(const std::string& pattern, std::vector<std::strin
     while (i < pattern.size()) {
         char c = pattern[i];
         if (c == '\\' && i + 1 < pattern.size()) {
+            char esc = pattern[i + 1];
             out += c;
-            out += pattern[i + 1];
+            out += esc;
             i += 2;
-            if (!in_class) prev = kPrevAtom;
+            if (!in_class)
+                prev = (esc == 'b' || esc == 'B' || esc == 'A' ||
+                        esc == 'Z' || esc == 'z')
+                           ? kPrevAssert
+                           : kPrevAtom;
             continue;
         }
         if (c == '[') {
@@ -294,6 +305,8 @@ std::string translate_pattern(const std::string& pattern, std::vector<std::strin
                 if (valid) {
                     if (prev == kPrevQuant || prev == kPrevSuffix)
                         throw std::invalid_argument("multiple repeat");
+                    if (prev == kPrevNone || prev == kPrevAssert)
+                        throw std::invalid_argument("nothing to repeat");
                     out += pattern.substr(i, close - i + 1);
                     i = close + 1;
                     prev = kPrevQuant;
@@ -310,6 +323,8 @@ std::string translate_pattern(const std::string& pattern, std::vector<std::strin
             continue;
         }
         if (!in_class && (c == '*' || c == '+' || c == '?')) {
+            if (prev == kPrevNone || prev == kPrevAssert)
+                throw std::invalid_argument("nothing to repeat");
             if (prev == kPrevQuant && (c == '?' || c == '+')) {
                 prev = kPrevSuffix;  // lazy / possessive suffix
             } else if (prev == kPrevQuant || prev == kPrevSuffix) {
@@ -384,12 +399,20 @@ std::string translate_pattern(const std::string& pattern, std::vector<std::strin
             if (pattern[close] == ':') {
                 out += "(?:";
                 prev = kPrevNone;
+            } else {
+                // (?flags) is zero-width, not an atom: a quantifier
+                // after it (a(?i)+b) is an error, not a repeat of
+                // the preceding atom.
+                prev = kPrevAssert;
             }
             i = close + 1;
             continue;
         }
         if (!in_class && c == '(') ++group_count;  // plain capturing group
-        if (!in_class) prev = (c == '(' || c == '|') ? kPrevNone : kPrevAtom;
+        if (!in_class)
+            prev = (c == '(' || c == '|')
+                       ? kPrevNone
+                       : (c == '^' || c == '$') ? kPrevAssert : kPrevAtom;
         out += c;
         ++i;
     }
@@ -627,6 +650,19 @@ namespace {
 // answering wrongly.
 constexpr size_t kStdRegexMaxInput = size_t(256) << 10;
 
+// Warn once per process when the fallback pool is exhausted;
+// the bool APIs then report no match (and subn its partial
+// result) instead of propagating an error into an unrelated
+// extraction.
+void warn_fallback_unavailable() {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true))
+        std::fprintf(stderr,
+                     "WARNING: regex fallback unavailable (too many "
+                     "abandoned matches still running); reporting "
+                     "no match\n");
+}
+
 // Time budget for one std::regex fallback match. The window cap
 // alone does not bound time: a nested-quantifier pattern that
 // reaches the fallback backtracks exponentially on a few dozen
@@ -645,12 +681,12 @@ constexpr size_t kStdRegexMaxInput = size_t(256) << 10;
 // callers all abandoned a worker). Callers that find every slot
 // held by live workers wait out their own budget for one to
 // free. Callers that find every slot held by abandoned workers
-// get an explicit error instead of a silent no-match: abandoned
-// workers may burn CPU for a very long time, and quietly
-// answering "no match" for every later fallback pattern until
-// they finish would poison unrelated extractions. (Possessive
-// and atomic patterns no longer reach this path at all; they run
-// on the backtracking VM.)
+// raise RegexFallbackUnavailable, which the bool/subn APIs
+// convert to a warned no-match / partial result: propagating a
+// generic error instead took down whole extractions whose only
+// fault was needing the fallback after another pattern poisoned
+// the pool. (Possessive and atomic patterns no longer reach
+// this path at all; they run on the backtracking VM.)
 constexpr auto kStdRegexTimeBudget = std::chrono::milliseconds(1000);
 constexpr int kMaxFallbackWorkers = 4;
 
@@ -714,8 +750,8 @@ void fallback_worker_main(const std::shared_ptr<FallbackJob>& job,
 // timeout, on worker/thread-creation failure, or when no slot
 // freed up in time -- in the timeout case fn may still be
 // running and its results must not be read. Throws
-// std::runtime_error when every slot is held by an abandoned
-// worker (see above).
+// RegexFallbackUnavailable when every slot is held by an
+// abandoned worker (see above).
 bool run_fallback_timed(size_t input_size, std::function<void()> fn,
                         std::chrono::steady_clock::time_point deadline) {
     FallbackPool& pool = fallback_pool();
@@ -723,19 +759,19 @@ bool run_fallback_timed(size_t input_size, std::function<void()> fn,
         std::unique_lock<std::mutex> lock(pool.mu);
         while (pool.in_use >= kMaxFallbackWorkers) {
             if (pool.abandoned >= kMaxFallbackWorkers)
-                throw std::runtime_error(
+                throw RegexFallbackUnavailable(
                     "regex fallback unavailable: too many abandoned "
                     "matches still running");
             // Wait a little past the deadline: workers admitted
             // just before this caller abandon at about the same
             // moment it times out, and whether the pool is
-            // poisoned (explicit error) or merely busy (no
-            // match) should not depend on that race.
+            // poisoned or merely busy should not depend on
+            // that race.
             if (pool.cv.wait_until(lock, deadline +
                                              kStdRegexTimeBudget / 4) ==
                 std::cv_status::timeout) {
                 if (pool.abandoned >= kMaxFallbackWorkers)
-                    throw std::runtime_error(
+                    throw RegexFallbackUnavailable(
                         "regex fallback unavailable: too many "
                         "abandoned matches still running");
                 return false;
@@ -881,7 +917,9 @@ bool fallback_search_window(const std::string& text, size_t begin,
     auto flags = std::regex_constants::match_flag_type(0);
     if (context) flags |= std::regex_constants::match_prev_avail;
     if (anchored) flags |= std::regex_constants::match_continuous;
-    bool completed = run_fallback_timed(
+    bool completed;
+    try {
+        completed = run_fallback_timed(
         end - begin + context,
         [state, begin, context, flags] {
             std::smatch sm;
@@ -893,6 +931,10 @@ bool fallback_search_window(const std::string& text, size_t begin,
                 state->m = to_regex_match(sm, static_cast<long>(begin));
         },
         deadline);
+    } catch (const RegexFallbackUnavailable&) {
+        warn_fallback_unavailable();
+        return false;
+    }
     if (!completed) return false;
     matched = state->matched;
     if (matched) m = state->m;
@@ -905,9 +947,24 @@ bool PyRegex::search_match_from(const std::string& text, size_t start,
     return search_match_from(text, start, m, nullptr);
 }
 
+PyRegex::SearchBudget PyRegex::make_budget(
+    size_t text_size, std::chrono::steady_clock::duration deadline) {
+    SearchBudget budget;
+    budget.steps = LinearRegex::step_budget(text_size);
+    budget.has_deadline = true;
+    budget.deadline = std::chrono::steady_clock::now() + deadline;
+    return budget;
+}
+
 bool PyRegex::search_match_from(const std::string& text, size_t start,
                                 RegexMatch& m,
                                 SearchBudget* budget) const {
+    // The shared deadline bounds every engine's loop, including
+    // the linear one (whose per-search cost is linear but which
+    // a match-at-a-time loop can still multiply).
+    if (budget && budget->has_deadline &&
+        std::chrono::steady_clock::now() >= budget->deadline)
+        return false;
     if (linear_) return linear_->search(text, start, m);
     if (backtrack_)
         return backtrack_->search(text, start, m,
@@ -981,7 +1038,9 @@ bool PyRegex::match(const std::string& text, RegexMatch& m) const {
     auto state = std::make_shared<FallbackSearchState>();
     state->window = text;
     state->re = *re_;
-    bool completed = run_fallback_timed(
+    bool completed;
+    try {
+        completed = run_fallback_timed(
         text.size(),
         [state] {
             std::smatch sm;
@@ -990,6 +1049,10 @@ bool PyRegex::match(const std::string& text, RegexMatch& m) const {
             if (state->matched) state->m = to_regex_match(sm, 0);
         },
         std::chrono::steady_clock::now() + kStdRegexTimeBudget);
+    } catch (const RegexFallbackUnavailable&) {
+        warn_fallback_unavailable();
+        return false;
+    }
     if (!completed || !state->matched) return false;
     m = state->m;
     return true;
@@ -1083,11 +1146,7 @@ std::pair<std::string, int> PyRegex::subn_inner(const std::string& replacement,
     // Exhausting the allowance stops the substitution and
     // returns what was done so far, the same fail-closed shape
     // as a single search exhausting its budget.
-    SearchBudget budget;
-    budget.steps = LinearRegex::step_budget(text.size());
-    budget.has_deadline = true;
-    budget.deadline = std::chrono::steady_clock::now() +
-                      4 * kStdRegexTimeBudget;
+    SearchBudget budget = make_budget(text.size());
     // The deadline also bounds the linear engine, whose
     // per-search cost is linear but which a match-at-a-time
     // loop can still multiply (a live thread scanning to the

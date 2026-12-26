@@ -26,6 +26,32 @@ struct RetryDownload {
 };
 struct NextFragment {};
 struct SucceedDownload {};
+// Abort with a screen message and a false return (the
+// max-filesize shape download_inner uses), from inside
+// establish_connection where no bool can be returned.
+struct FailDownload {
+    std::string message;
+};
+
+// min/max_filesize params, number or "50M" string: a string
+// limit must not be silently ignored (that made the cap a
+// no-op for CLI-style params).  Negative/NaN/inf = no limit.
+std::optional<long long> filesize_limit_param(const Value& params,
+                                              const char* key) {
+    const Value* v = params.find(key);
+    if (!v || v->is_null()) return std::nullopt;
+    if (v->is_number()) {
+        double d = v->as_number();
+        if (!std::isfinite(d) || d < 0) return std::nullopt;
+        if (d > 9.0e18) d = 9.0e18;
+        return (long long)d;
+    }
+    if (v->is_string()) {
+        auto parsed = FileDownloader::parse_bytes(v->as_string());
+        if (parsed && *parsed >= 0) return parsed;
+    }
+    return std::nullopt;
+}
 
 // int_or_none on a header string (Python: int_or_none(str)).
 std::optional<long long> parse_ll_opt(const std::string& s) {
@@ -212,6 +238,19 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
                 auto cl_opt = parse_ll_opt(ctx.data->get_header("Content-Length"));
                 if (cl_opt && ctx.resume_len - 100 < *cl_opt &&
                     *cl_opt < ctx.resume_len + 100) {
+                    // Already-downloaded is still bounded by
+                    // max_filesize: an over-limit .part must not
+                    // be renamed into place as the final file.
+                    if (auto limit = filesize_limit_param(
+                            params_, "max_filesize");
+                        limit && ctx.resume_len > *limit) {
+                        throw FailDownload{
+                            "\r[download] File is larger than "
+                            "max-filesize (" +
+                            std::to_string(ctx.resume_len) +
+                            " bytes > " + std::to_string(*limit) +
+                            " bytes). Aborting."};
+                    }
                     hooks_.report_file_already_downloaded(ctx.filename);
                     try_rename(ctx.tmpfilename, ctx.filename);
                     // try_rename swallows failures (report only), so
@@ -264,21 +303,31 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
 
     if (data_len) *data_len += ctx.resume_len;
 
-    auto max_filesize = param_opt_number("max_filesize");
+    auto max_filesize = filesize_limit_param(params_, "max_filesize");
+    // Resuming an already over-limit .part can only produce an
+    // over-limit final file (the 416 already-downloaded path
+    // checks the same bound before renaming).
+    if (max_filesize && ctx.open_mode == "ab" &&
+        ctx.resume_len > *max_filesize) {
+        to_screen("\r[download] File is larger than max-filesize (" +
+                  std::to_string(ctx.resume_len) + " bytes > " +
+                  std::to_string(*max_filesize) + " bytes). Aborting.");
+        return false;
+    }
     if (data_len) {
         // data_len already includes resume_len (added above).
         long long total = *data_len;
-        auto min_filesize = param_opt_number("min_filesize");
-        if (min_filesize && total < (long long)*min_filesize) {
+        auto min_filesize = filesize_limit_param(params_, "min_filesize");
+        if (min_filesize && total < *min_filesize) {
             to_screen("\r[download] File is smaller than min-filesize (" +
                       std::to_string(total) + " bytes < " +
-                      std::to_string((long long)*min_filesize) + " bytes). Aborting.");
+                      std::to_string(*min_filesize) + " bytes). Aborting.");
             return false;
         }
-        if (max_filesize && total > (long long)*max_filesize) {
+        if (max_filesize && total > *max_filesize) {
             to_screen("\r[download] File is larger than max-filesize (" +
                       std::to_string(total) + " bytes > " +
-                      std::to_string((long long)*max_filesize) + " bytes). Aborting.");
+                      std::to_string(*max_filesize) + " bytes). Aborting.");
             return false;
         }
     }
@@ -319,10 +368,10 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
         // not only on a Content-Length header: chunked responses
         // have none, and a Content-Encoding body expands past its
         // declared length. The excess block is not written.
-        if (max_filesize && byte_counter > (long long)*max_filesize) {
+        if (max_filesize && byte_counter > *max_filesize) {
             to_screen("\r[download] File is larger than max-filesize (" +
                       std::to_string(byte_counter) + " bytes > " +
-                      std::to_string((long long)*max_filesize) +
+                      std::to_string(*max_filesize) +
                       " bytes). Aborting.");
             close_stream(ctx);
             return false;
@@ -411,6 +460,14 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
         retry(ContentTooShortError(byte_counter, *data_len).what());
     }
 
+    // Final bound check before the rename, same as the 416
+    // path: never create an over-limit final file.
+    if (max_filesize && byte_counter > *max_filesize) {
+        to_screen("\r[download] File is larger than max-filesize (" +
+                  std::to_string(byte_counter) + " bytes > " +
+                  std::to_string(*max_filesize) + " bytes). Aborting.");
+        return false;
+    }
     try_rename(ctx.tmpfilename, ctx.filename);
     if (ctx.tmpfilename != "-" && ctx.tmpfilename != ctx.filename) {
         // try_rename swallows failures (report only): a leftover
@@ -443,6 +500,50 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
 }
 
 bool HttpFD::real_download(const std::string& filename, const Value& info_dict) {
+    // Shared max_filesize budget: this download may use only
+    // what earlier formats of the item left, and what it
+    // produces is charged back.  The remaining budget is
+    // written into params for the duration so download_inner's
+    // own limit checks enforce it; params are restored after.
+    struct BudgetGuard {
+        HttpFD* fd;
+        std::string filename;
+        Value saved = Value();
+        bool active = false;
+        bool ok = false;
+        bool exhausted = false;
+        ~BudgetGuard() {
+            if (!active) return;
+            fd->params_ = saved;
+            if (!fd->download_budget_ || filename == "-") return;
+            std::string path = ok ? filename : fd->temp_name(filename);
+            struct stat st {};
+            if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+                fd->download_budget_->committed.fetch_add(
+                    (long long)st.st_size);
+        }
+    } budget_guard{this, filename};
+    if (download_budget_) {
+        std::optional<long long> limit;
+        if (auto n = param_opt_number("max_filesize")) {
+            if (std::isfinite(*n) && *n >= 0) limit = (long long)*n;
+        } else if (auto str = param_opt_string("max_filesize")) {
+            limit = parse_bytes(*str);
+        }
+        if (limit) {
+            long long committed = download_budget_->committed.load();
+            long long remaining = *limit - committed;
+            if (remaining <= 0) {
+                report_error("File is larger than max-filesize (" +
+                             std::to_string(committed) + " bytes >= " +
+                             std::to_string(*limit) + " bytes). Aborting.");
+                return false;
+            }
+            budget_guard.saved = params_;
+            params_.set("max_filesize", Value((double)remaining));
+            budget_guard.active = true;
+        }
+    }
     std::string url = info_dict.get_string("url");
     std::optional<std::vector<uint8_t>> request_data;
     if (const Value* rd = info_dict.find("request_data")) {
@@ -505,7 +606,9 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
         try {
             establish_connection(ctx, url, request_data, headers, extensions, is_test, chunk_size,
                                info_dict);
-            return download_inner(ctx, info_dict, is_test);
+            bool result = download_inner(ctx, info_dict, is_test);
+            budget_guard.ok = result;
+            return result;
         } catch (const RetryDownload& err) {
             rm.set_error(err.source_error);
             continue;
@@ -514,7 +617,12 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
             rm.decrement_attempt();
             continue;
         } catch (const SucceedDownload&) {
+            budget_guard.ok = true;
             return true;
+        } catch (const FailDownload& err) {
+            close_stream(ctx);
+            to_screen(err.message);
+            return false;
         } catch (...) {
             close_stream(ctx);
             throw;

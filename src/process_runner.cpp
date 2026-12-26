@@ -32,8 +32,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstring>
+#include <condition_variable>
 #include <cwchar>
 #include <cwctype>
 #include <mutex>
@@ -312,9 +314,17 @@ HANDLE inherit_std(DWORD which, bool write) {
 
 // CreateProcess with exactly `std_handles` inheritable. On
 // success pi holds the process/thread handles (caller closes).
+// When job_out is non-null the child is created suspended,
+// assigned to a fresh job object with KILL_ON_JOB_CLOSE, and
+// resumed, so terminating/closing the job kills the whole
+// tree (grandchildren included) instead of only the direct
+// child.  *job_out is the job handle (caller closes), or
+// nullptr when job setup failed and the child runs unjailed
+// (TerminateProcess fallback).
 bool create_child(const std::vector<std::string>& cmd,
                   const ProcessOptions& opts, HANDLE std_handles[3],
-                  PROCESS_INFORMATION& pi) {
+                  PROCESS_INFORMATION& pi, HANDLE* job_out = nullptr) {
+    if (job_out) *job_out = nullptr;
     std::wstring env_block, path_env;
     if (!build_env_block(opts, env_block, path_env)) return false;
     std::wstring exe = resolve_executable_w(cmd[0], path_env);
@@ -347,17 +357,45 @@ bool create_child(const std::vector<std::string>& cmd,
     }
     bool attr_ok = InitializeProcThreadAttributeList(si.lpAttributeList, 1,
                                                      0, &attr_size);
+    HANDLE job = nullptr;
+    if (job_out) {
+        job = CreateJobObjectW(nullptr, nullptr);
+        if (job) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(
+                    job, JobObjectExtendedLimitInformation, &limits,
+                    sizeof(limits))) {
+                CloseHandle(job);
+                job = nullptr;
+            }
+        }
+    }
+    DWORD flags = EXTENDED_STARTUPINFO_PRESENT |
+                  CREATE_UNICODE_ENVIRONMENT;
+    // Suspended until assigned to the job: a child that spawns
+    // a grandchild before assignment would leave it outside.
+    if (job) flags |= CREATE_SUSPENDED;
     bool ok = attr_ok &&
               UpdateProcThreadAttribute(
                   si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                   unique, n_unique * sizeof(HANDLE), nullptr, nullptr) &&
               CreateProcessW(exe.c_str(), cmdline.data(), nullptr, nullptr,
-                             TRUE, EXTENDED_STARTUPINFO_PRESENT |
-                                       CREATE_UNICODE_ENVIRONMENT,
-                             env_block.data(),
+                             TRUE, flags, env_block.data(),
                              cwd.empty() ? nullptr : cwd.c_str(),
                              &si.StartupInfo, &pi);
     if (attr_ok) DeleteProcThreadAttributeList(si.lpAttributeList);
+    if (ok && job) {
+        if (AssignProcessToJobObject(job, pi.hProcess)) {
+            *job_out = job;
+        } else {
+            CloseHandle(job);
+        }
+        ResumeThread(pi.hThread);
+    } else if (job) {
+        CloseHandle(job);
+    }
     return ok;
 }
 
@@ -417,29 +455,82 @@ ProcessResult run_process_windows(const std::vector<std::string>& cmd,
     }
 
     PROCESS_INFORMATION pi{};
-    if (!create_child(cmd, opts, std_handles, pi)) {
+    HANDLE job_handle = nullptr;
+    bool want_job = opts.watchdog || opts.kill_on_output_limit;
+    if (!create_child(cmd, opts, std_handles, pi,
+                      want_job ? &job_handle : nullptr)) {
         result.returncode = -1;
         return result;
     }
     HandleGuard process{pi.hProcess}, thread{pi.hThread};
+    HandleGuard job{job_handle};
     // Child holds its copies now; closing ours is what lets the
     // capture pipes reach EOF when the child exits.
     for (auto& g : owned) g.reset();
     in_read.reset();
 
-    auto drain = [&](HANDLE h, std::string& sink) {
-        char buf[8192];
+    // Capture state is shared with the I/O threads so a thread
+    // stuck in ReadFile on a pipe a grandchild holds open can
+    // be detached after the drain deadline without dangling
+    // references into this frame.
+    struct CaptureState {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::string out;
+        std::string err;
+        int pending = 0;
+        bool exceeded = false;
+    };
+    auto state = std::make_shared<CaptureState>();
+    auto tree_killed = std::make_shared<std::atomic<bool>>(false);
+    auto watchdog_killed = std::make_shared<std::atomic<bool>>(false);
+    HANDLE process_handle = process.h;
+    std::function<void()> kill_tree = [tree_killed, job_handle,
+                                       process_handle] {
+        if (tree_killed->exchange(true)) return;
+        // Terminate the job (whole tree); fall back to the
+        // direct child when there is no job.
+        if (!job_handle ||
+            !TerminateJobObject(job_handle, 1))
+            TerminateProcess(process_handle, 1);
+    };
+    const size_t stderr_cap = opts.max_stderr_bytes
+                                  ? opts.max_stderr_bytes
+                                  : opts.max_output_bytes;
+    auto io_done = [state] {
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            --state->pending;
+        }
+        state->cv.notify_all();
+    };
+    bool kill_on_limit = opts.kill_on_output_limit;
+    auto drain = [state, kill_on_limit, kill_tree, io_done](
+                     HANDLE h, bool is_stdout, size_t cap) {
+        char buf[65536];
         DWORD got = 0;
         while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) {
-            size_t take = got;
-            if (opts.max_output_bytes > 0) {
-                size_t room = sink.size() < opts.max_output_bytes
-                                  ? opts.max_output_bytes - sink.size()
-                                  : 0;
-                take = std::min(take, room);  // drain + discard excess
+            bool exceeded_now = false;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                std::string& sink = is_stdout ? state->out : state->err;
+                size_t take = got;
+                if (cap > 0) {
+                    size_t room =
+                        sink.size() < cap ? cap - sink.size() : 0;
+                    if (take > room) {
+                        take = room;  // drain + discard excess
+                        if (is_stdout) {
+                            state->exceeded = true;
+                            exceeded_now = true;
+                        }
+                    }
+                }
+                sink.append(buf, take);
             }
-            sink.append(buf, take);
+            if (exceeded_now && kill_on_limit) kill_tree();
         }
+        io_done();
     };
     std::thread out_thread, err_thread, in_thread, watchdog_thread;
     std::atomic<bool> watchdog_done{false};
@@ -453,48 +544,113 @@ ProcessResult run_process_windows(const std::vector<std::string>& cmd,
                     stop = false;
                 }
                 if (stop) {
-                    TerminateProcess(process.h, 1);
+                    watchdog_killed->store(true);
+                    kill_tree();
                     return;
                 }
-                Sleep(100);
+                Sleep(10);
             }
         });
     }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->pending = (out_read.h ? 1 : 0) + (err_read.h ? 1 : 0) +
+                         (in_write.h ? 1 : 0);
+    }
     if (out_read.h)
-        out_thread = std::thread(drain, out_read.h,
-                                 std::ref(result.stdout_text));
+        out_thread = std::thread(drain, out_read.h, true,
+                                 opts.max_output_bytes);
     if (err_read.h)
-        err_thread = std::thread(drain, err_read.h,
-                                 std::ref(result.stderr_text));
+        err_thread = std::thread(drain, err_read.h, false, stderr_cap);
+    auto stdin_done = std::make_shared<std::atomic<bool>>(false);
     if (in_write.h) {
-        in_thread = std::thread([&] {
-            const std::string& data = *opts.stdin_data;
+        HANDLE in_handle = in_write.h;
+        // Copy: a detached writer must not reference opts.
+        std::string stdin_data = *opts.stdin_data;
+        in_thread = std::thread(
+            [stdin_data, state, io_done, in_handle, stdin_done] {
+            const std::string& data = stdin_data;
             size_t off = 0;
             while (off < data.size()) {
                 DWORD wrote = 0;
                 DWORD chunk = static_cast<DWORD>(std::min<size_t>(
                     data.size() - off, 1u << 20));
-                if (!WriteFile(in_write.h, data.data() + off, chunk,
+                if (!WriteFile(in_handle, data.data() + off, chunk,
                                &wrote, nullptr) ||
                     wrote == 0)
                     break;  // broken pipe: child is gone
                 off += wrote;
             }
-            in_write.reset();
-        });
+            stdin_done->store(true);
+            io_done();
+            });
     }
-    if (out_thread.joinable()) out_thread.join();
-    if (err_thread.joinable()) err_thread.join();
-    if (in_thread.joinable()) in_thread.join();
-    WaitForSingleObject(process.h, INFINITE);
+    // Wait for the child, closing our stdin write end as soon
+    // as the writer finishes so the child sees EOF (curl
+    // --cookie - and friends read stdin to the end).
+    while (WaitForSingleObject(process.h, 10) == WAIT_TIMEOUT) {
+        if (stdin_done->load() && in_write.h) in_write.reset();
+    }
+    if (stdin_done->load() && in_write.h) in_write.reset();
+    // The direct child is gone; a grandchild may still hold
+    // the capture pipes.  Drain for a short grace period only
+    // (the watchdog keeps polling meanwhile, so a grandchild
+    // writing past the limit still gets the job terminated),
+    // then cancel the pending pipe I/O instead of joining
+    // forever.
+    auto wait_io = [&](std::chrono::milliseconds grace) {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        return state->cv.wait_for(lock, grace, [&] {
+            return state->pending == 0;
+        });
+    };
+    bool io_finished = wait_io(std::chrono::seconds(1));
+    if (!io_finished) {
+        for (HANDLE h : {out_read.h, err_read.h, in_write.h})
+            if (h) CancelIoEx(h, nullptr);
+        io_finished = wait_io(std::chrono::seconds(1));
+    }
     watchdog_done = true;
     if (watchdog_thread.joinable()) watchdog_thread.join();
+    if (io_finished) {
+        if (out_thread.joinable()) out_thread.join();
+        if (err_thread.joinable()) err_thread.join();
+        if (in_thread.joinable()) in_thread.join();
+    } else {
+        // Still stuck despite cancellation: detach and leak the
+        // pipe handles so the threads' ReadFile/WriteFile stay
+        // valid; the shared state keeps their sinks alive.
+        // Disarm kill_tree first: a detached drain thread must
+        // not touch the job/process handles after they close.
+        tree_killed->store(true);
+        if (out_thread.joinable()) out_thread.detach();
+        if (err_thread.joinable()) err_thread.detach();
+        if (in_thread.joinable()) in_thread.detach();
+        out_read.release();
+        err_read.release();
+        in_write.release();
+    }
+    if (job.h && !tree_killed->load()) {
+        // Normal exit: grandchildren that outlived the child
+        // are not ours to kill (POSIX parity) -- clear
+        // KILL_ON_JOB_CLOSE before closing the job handle.
+        // After a tree kill the job is already terminated.
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        SetInformationJobObject(job.h, JobObjectExtendedLimitInformation,
+                                &limits, sizeof(limits));
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        result.stdout_text = state->out;
+        result.stderr_text = state->err;
+        result.output_limit_exceeded = state->exceeded;
+    }
+    result.watchdog_killed = watchdog_killed->load();
     DWORD code = 0;
     result.returncode =
         GetExitCodeProcess(process.h, &code) ? static_cast<int>(code) : -1;
     return result;
 }
-
 }  // namespace
 #else  // POSIX / MSYS2
 namespace {
@@ -773,6 +929,16 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
         ::sigaction(SIGXFSZ, &dfl, nullptr);
 #endif
         ::sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
+        // Own session/process group when the parent may have to
+        // kill the tree (watchdog / output limit): kill(-pid)
+        // then reaches grandchildren too, instead of leaving
+        // them writing to the output file and holding the
+        // capture pipes.  Without a kill trigger the child
+        // stays in our group so terminal SIGINT reaches it.
+        // setsid is async-signal-safe; failure (already a group
+        // leader) just leaves the parent's kill(pid) fallback.
+        if (opts.watchdog || opts.kill_on_output_limit)
+            (void)::setsid();
 
         auto dup_to = [&](int src, int dst) {
             if (src == dst) {
@@ -842,57 +1008,117 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
     int out_fd = opts.capture_stdout ? out_pipe[0] : -1;
     int err_fd = (opts.capture_stderr && !opts.merge_stderr) ? err_pipe[0] : -1;
     int in_fd = opts.stdin_data ? in_pipe[1] : -1;
+    // Non-blocking capture ends: drain everything available each
+    // round instead of one 8 KiB read per poll, so a fast writer
+    // cannot keep the loop (and the watchdog check) behind.
+    for (int fd : {out_fd, err_fd}) {
+        if (fd < 0) continue;
+        int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    const size_t stderr_cap = opts.max_stderr_bytes
+                                  ? opts.max_stderr_bytes
+                                  : opts.max_output_bytes;
     bool child_done = false;
     bool reaped = false;
-    bool watchdog_killed = false;
+    bool tree_killed = false;
     int status = 0;
+    // After the direct child exits, a grandchild may still hold
+    // the capture pipes (and keep writing).  Drain only for a
+    // short grace period -- long enough to collect pipe-buffered
+    // output -- then close our ends and return.
+    std::optional<std::chrono::steady_clock::time_point> drain_deadline;
+    auto last_watchdog_check =
+        std::chrono::steady_clock::time_point{};
+    auto kill_tree = [&]() {
+        if (tree_killed) return;
+        tree_killed = true;
+        // Negative pid = the child's process group (setsid
+        // above).  ESRCH/EPERM (no group, or it already died)
+        // falls back to the direct child.
+        if (::kill(-pid, SIGKILL) != 0) ::kill(pid, SIGKILL);
+    };
     while (out_fd >= 0 || err_fd >= 0 || in_fd >= 0 || !child_done) {
+        int timeout_ms = opts.watchdog ? 10 : 100;
+        if (drain_deadline) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= *drain_deadline) break;
+            long long left = std::chrono::duration_cast<
+                                 std::chrono::milliseconds>(
+                                 *drain_deadline - now)
+                                 .count();
+            timeout_ms = static_cast<int>(
+                std::min<long long>(timeout_ms, std::max<long long>(left, 0)));
+        }
         struct pollfd pfds[3];
         int n = 0;
         if (out_fd >= 0) pfds[n++] = {out_fd, POLLIN, 0};
         if (err_fd >= 0) pfds[n++] = {err_fd, POLLIN, 0};
         if (in_fd >= 0) pfds[n++] = {in_fd, POLLOUT, 0};
-        int r = ::poll(pfds, n, 100);
+        int r = ::poll(pfds, n, timeout_ms);
         if (r < 0) {
             if (errno == EINTR) continue;
             break;
         }
         int idx = 0;
-        // Returns false when the fd hit EOF/error and was closed.
-        // EINTR is not EOF: keep the fd and retry next round.
-        auto drain = [&](int fd, std::string& sink) {
-            char buf[8192];
-            ssize_t k = ::read(fd, buf, sizeof(buf));
-            if (k > 0) {
-                size_t take = static_cast<size_t>(k);
-                if (opts.max_output_bytes > 0) {
-                    size_t room = sink.size() < opts.max_output_bytes
-                                      ? opts.max_output_bytes - sink.size()
-                                      : 0;
-                    take = std::min(take, room);  // drain + discard excess
+        // Drain until EAGAIN/EOF.  Returns false when the fd hit
+        // EOF/error and was closed.  is_stdout selects the cap
+        // and the output-limit kill; stderr excess is only
+        // discarded.
+        auto drain = [&](int fd, std::string& sink, size_t cap,
+                         bool is_stdout) {
+            char buf[65536];
+            while (true) {
+                ssize_t k = ::read(fd, buf, sizeof(buf));
+                if (k > 0) {
+                    size_t take = static_cast<size_t>(k);
+                    if (cap > 0) {
+                        size_t room =
+                            sink.size() < cap ? cap - sink.size() : 0;
+                        if (take > room) {
+                            take = room;  // drain + discard excess
+                            if (is_stdout) {
+                                result.output_limit_exceeded = true;
+                                if (opts.kill_on_output_limit)
+                                    kill_tree();
+                            }
+                        }
+                    }
+                    sink.append(buf, take);
+                    if (static_cast<size_t>(k) < sizeof(buf)) return true;
+                    continue;
                 }
-                sink.append(buf, take);
-                return true;
+                if (k < 0 && errno == EINTR) continue;
+                if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                    return true;
+                ::close(fd);
+                return false;
             }
-            if (k < 0 && errno == EINTR) return true;
-            ::close(fd);
-            return false;
         };
         if (out_fd >= 0) {
             if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
-                if (!drain(out_fd, result.stdout_text)) out_fd = -1;
+                if (!drain(out_fd, result.stdout_text,
+                           opts.max_output_bytes, true))
+                    out_fd = -1;
             }
             ++idx;
         }
         if (err_fd >= 0) {
             if (pfds[idx].revents & (POLLIN | POLLHUP | POLLERR)) {
-                if (!drain(err_fd, result.stderr_text)) err_fd = -1;
+                if (!drain(err_fd, result.stderr_text, stderr_cap,
+                           false))
+                    err_fd = -1;
             }
             ++idx;
         }
         if (in_fd >= 0) {
             short rev = pfds[idx].revents;
-            if (rev & (POLLOUT | POLLHUP | POLLERR)) {
+            if (child_done) {
+                // Nobody legitimate is left to feed; a grandchild
+                // holding the read end must not keep us here.
+                ::close(in_fd);
+                in_fd = -1;
+            } else if (rev & (POLLOUT | POLLHUP | POLLERR)) {
                 if (stdin_off < stdin_left.size()) {
                     ssize_t k = ::write(in_fd, stdin_left.data() + stdin_off,
                                         stdin_left.size() - stdin_off);
@@ -910,7 +1136,13 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
             }
             ++idx;
         }
-        if (!child_done && opts.watchdog && !watchdog_killed) {
+        // Keep polling through the drain grace period too: a
+        // direct child that exits leaving a grandchild writing
+        // past the limit must still get its group killed.
+        if (opts.watchdog && !result.watchdog_killed &&
+            std::chrono::steady_clock::now() - last_watchdog_check >=
+                std::chrono::milliseconds(10)) {
+            last_watchdog_check = std::chrono::steady_clock::now();
             bool stop = false;
             try {
                 stop = opts.watchdog();
@@ -918,8 +1150,8 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
                 stop = false;
             }
             if (stop) {
-                ::kill(pid, SIGKILL);
-                watchdog_killed = true;
+                result.watchdog_killed = true;
+                kill_tree();
             }
         }
         if (!child_done) {
@@ -933,6 +1165,9 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
             } else if (w < 0) {
                 child_done = true;  // ECHILD: nothing left to reap
             }
+            if (child_done && !drain_deadline)
+                drain_deadline = std::chrono::steady_clock::now() +
+                                 std::chrono::seconds(1);
         }
         if (r == 0 && child_done && out_fd < 0 && err_fd < 0 && in_fd < 0) break;
     }

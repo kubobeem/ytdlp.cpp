@@ -201,10 +201,45 @@ std::string effective_request_host(const std::string& req_host) {
 // dot_domain(domain) is "." + domain unless domain already starts
 // with a dot (or is empty, in which case CPython's `if domain and
 // ...` leaves it empty, and every host ends with "").
+bool is_ip_like_domain_impl(std::string_view domain) {
+    if (!domain.empty() && domain[0] == '.') domain.remove_prefix(1);
+    if (!domain.empty() && domain.back() == '.') domain.remove_suffix(1);
+    if (domain.empty()) return false;
+    if (domain.front() == '[' || domain.find(':') != std::string_view::npos)
+        return true;  // IPv6 literal (bracketed or bare)
+    // All-numeric labels: a full IPv4 address, a partial form
+    // ("127", "127.0"), or a numeric TLD lookalike. None of
+    // these may suffix-match: domain=127 must not reach x.127
+    // and domain=.127.0.0.1 must not reach x.127.0.0.1.
+    bool label_digit = false;
+    for (char c : domain) {
+        if (c == '.') {
+            if (!label_digit) return false;
+            label_digit = false;
+        } else if (c >= '0' && c <= '9') {
+            label_digit = true;
+        } else {
+            return false;
+        }
+    }
+    return label_digit;
+}
+
 bool host_matches_domain(std::string_view host, std::string_view domain) {
     // An empty domain matches nothing: a jar entry with no domain
     // must never be sent to every host.
     if (domain.empty()) return false;
+    // IP hosts/domains match exactly only (see above); the
+    // ".local" effective-host form of a numeric host must not
+    // match either, so compare against the bare domain.
+    if (is_ip_like_domain_impl(host) || is_ip_like_domain_impl(domain)) {
+        std::string_view bare = domain;
+        if (!bare.empty() && bare[0] == '.') bare.remove_prefix(1);
+        if (!bare.empty() && bare.back() == '.') bare.remove_suffix(1);
+        std::string_view h = host;
+        if (!h.empty() && h.back() == '.') h.remove_suffix(1);
+        return h == bare;
+    }
     if (domain[0] == '.') {
         // "." + host ends with domain  <=>  host ends with domain[1:]
         // and the char before that (or the implicit dot) is a dot.
@@ -10928,7 +10963,14 @@ const std::unordered_set<std::string_view>& public_suffix_rules() {
     return rules;
 }
 
+}  // namespace
+
+bool is_ip_like_domain(std::string_view domain) {
+    return is_ip_like_domain_impl(domain);
+}
+
 bool is_public_suffix_domain(std::string_view bare) {
+    if (!bare.empty() && bare[0] == '.') bare.remove_prefix(1);
     if (bare.empty()) return true;
     // Normalise: strip a trailing root dot, fold ASCII case, and
     // IDNA-encode a Unicode domain to the punycode form the list
@@ -10980,6 +11022,8 @@ bool is_public_suffix_domain(std::string_view bare) {
     return false;
 }
 
+namespace {
+
 bool is_loopback_host(std::string_view host) {
     return host == "localhost" || ends_with(host, ".localhost") ||
            host == "127.0.0.1" || host == "[::1]" || host == "::1";
@@ -10996,7 +11040,8 @@ bool return_ok_domain_v0(const std::string& domain, const std::string& erhn) {
     return host_matches_domain(erhn, domain);
 }
 
-bool path_return_ok(const std::string& path, const std::string& req_path) {
+bool path_return_ok(const std::string& path_in, const std::string& req_path) {
+    const std::string path = path_in.empty() ? "/" : path_in;
     if (req_path == path) return true;
     if (req_path.size() > path.size() &&
         req_path.compare(0, path.size(), path) == 0) {
@@ -11307,6 +11352,14 @@ void YoutubeDLCookieJar::set_cookie(Cookie&& c) {
         c.domain.erase(0, 1);
     const std::string bare = canonical_bare_domain(c.domain);
     if (bare.empty()) return;
+    // An IP-literal domain has no subdomains: force host-only
+    // whatever the producer claimed, so .127.0.0.1 / 127 can
+    // never be sent to x.127.0.0.1 / x.127.
+    if (is_ip_like_domain(bare)) c.host_only = true;
+    // Path identity: "" and "/" are the same cookie path
+    // (RFC 6265 default-path); storing both let two entries
+    // with one identity coexist and both be sent.
+    if (c.path.empty()) c.path = "/";
     // Never store a cookie that would be sent everywhere or to a
     // public suffix, whatever path produced it (file load,
     // browser import, info-dict cookies): empty domain, or a
@@ -11344,9 +11397,11 @@ bool YoutubeDLCookieJar::remove_cookie(const std::string& domain,
     // form (and vice versa).
     const std::string bare = canonical_bare_domain(domain);
     if (bare.empty()) return false;
+    const std::string want_path = path.empty() ? "/" : path;
     for (size_t i = 0; i < cookies_.size(); ++i) {
         if (bare_domain_str(cookies_[i].domain) == bare &&
-            cookies_[i].path == path && cookies_[i].name == name) {
+            (cookies_[i].path.empty() ? "/" : cookies_[i].path) == want_path &&
+            cookies_[i].name == name) {
             cookies_.erase(cookies_.begin() + static_cast<long>(i));
             index_dirty_ = true;  // indices after i shifted
             return true;
@@ -11686,9 +11741,11 @@ std::vector<Cookie> YoutubeDLCookieJar::get_cookies_for_url(
         if (!domain_return_ok(cookie.domain, u.host, erhn)) continue;
         // Host-only cookies must not leak to subdomains (RFC 6265),
         // unlike the liberal Netscape v0 domain check above.
-        if (cookie.host_only) {
+        if (cookie.host_only || is_ip_like_domain(cookie.domain) ||
+            is_ip_like_domain(u.host)) {
             std::string_view bare = cookie.domain;
             if (!bare.empty() && bare[0] == '.') bare.remove_prefix(1);
+            if (!bare.empty() && bare.back() == '.') bare.remove_suffix(1);
             if (u.host != bare) continue;
         }
         // Sending-side filter, in case a jar was populated before
@@ -11942,11 +11999,16 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
             c.path = val;
             c.path_specified = true;
         } else if (key == "expires" && !val.empty()) {
-            if (auto t = parse_cookie_date(val)) c.expires = *t;
+            // An unparseable Expires must not silently turn an
+            // intended expiry/deletion into a session cookie.
+            auto t = parse_cookie_date(val);
+            if (!t) return false;
+            c.expires = *t;
         } else if (key == "max-age" && !val.empty()) {
             char* end = nullptr;
             long v = std::strtol(val.c_str(), &end, 10);
-            if (end && *end == '\0') max_age = v;
+            if (!end || *end != '\0') return false;
+            max_age = v;
         } else if (key == "secure") {
             c.secure = true;
         } else if (key == "httponly") {

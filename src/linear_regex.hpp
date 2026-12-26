@@ -103,6 +103,15 @@ public:
     // what a non-backtracking path spends, so an exponential
     // pattern still stops after O(input) work.
     static constexpr size_t kBacktrackStepBudget = 8000000;
+    // Hard cap on backtracking-VM stack entries. The step budget
+    // grows with the input, so without this a plain repeat inside
+    // an atomic group (or any shape whose alternatives are all
+    // retained) held one stack entry per character: (?>a+)b over
+    // 9M a's measured 662 MiB RSS. Single-character-class repeats
+    // now compress their alternatives into one entry (see
+    // kRepeatChar), and anything still exceeding this cap fails
+    // closed with no match instead of growing without bound.
+    static constexpr size_t kBacktrackStackLimit = size_t(1) << 20;
     static size_t step_budget(size_t input_size) {
         size_t scaled = input_size > (size_t(1) << 26)
                             ? (size_t(1) << 30)
@@ -135,15 +144,21 @@ public:
     // linear_regex.cpp can build programs).
     struct Inst {
         enum Op { kChar, kSplit, kJmp, kSave, kAssert, kMatch, kBackref,
-                  kPossessiveChar, kAtomicBegin, kAtomicEnd } op;
+                  kPossessiveChar, kAtomicBegin, kAtomicEnd,
+                  kRepeatChar } op;
         std::bitset<256> cls;  // kChar: accepted bytes
         int x = -1;            // kSplit/kJmp: target; kSave: slot;
                                // kBackref: capture group (1-based)
         int y = -1;            // kSplit: lower-priority target;
                                // kSave/kBackref: next pc
         int assert_kind = 0;   // kAssert: 0=^ 1=$ 2=\b 3=\B
-        int min_rep = 0;       // kPossessiveChar: run length bounds
-        int max_rep = -1;      // kPossessiveChar: -1 = unbounded
+        int min_rep = 0;       // kPossessiveChar/kRepeatChar bounds
+        int max_rep = -1;      // kPossessiveChar/kRepeatChar: -1 = unbounded
+        bool greedy = true;    // kRepeatChar
+        // kPossessiveChar/kRepeatChar over a group wrapping one
+        // character class ((a)++, ((a))+, (?:(a))+): capture
+        // groups whose value is the last consumed character.
+        std::vector<int> cap_groups;
     };
     std::vector<Inst> prog_;
     size_t groups_ = 0;

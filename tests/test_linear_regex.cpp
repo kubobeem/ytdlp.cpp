@@ -321,6 +321,22 @@ int main() {
         CHECK_THROWS(PyRegex(R"(a+?+)"));
         CHECK_THROWS(PyRegex(R"(a{2}{3})"));
         CHECK_THROWS(PyRegex(R"(a**)"));
+        // Bare assertions and global-flags groups are not atoms:
+        // Python raises "nothing to repeat" for these, while the
+        // engines accepted \b+ and read a(?i)+b as a+b.
+        CHECK_THROWS(PyRegex(R"(\b+)"));
+        CHECK_THROWS(PyRegex(R"(\B*)"));
+        CHECK_THROWS(PyRegex(R"(^+)"));
+        CHECK_THROWS(PyRegex(R"($*)"));
+        CHECK_THROWS(PyRegex(R"(\A+)"));
+        CHECK_THROWS(PyRegex(R"(\b{2})"));
+        CHECK_THROWS(PyRegex(R"(a(?i)+b)"));
+        CHECK_THROWS(PyRegex(R"(a(?i)*b)"));
+        CHECK_THROWS(PyRegex(R"((?i)+)"));
+        // Parenthesised assertions and plain flags stay legal.
+        CHECK(PyRegex(R"((?:\b)+word)").search_match(" word", m));
+        CHECK(PyRegex(R"((?i)ab)").search_match("AB", m));
+        CHECK(PyRegex(R"(a(?i)b)").search_match("aB", m));
         CHECK(PyRegex(R"(a++b)").search_match("aab", m));
         CHECK(PyRegex(R"(a+?b)").search_match("aab", m));
         CHECK(PyRegex(R"(a{2,3}+b)").search_match("aaab", m));
@@ -423,6 +439,87 @@ int main() {
         CHECK(json.size() > kLong);
     }
 
+    // ---- Atomic / class repeats use O(1) VM stack ----
+    {
+        // (?>a+)b held one stack alternative per character until
+        // the atomic group exited (9M a's measured 662 MiB RSS);
+        // the compressed class repeat holds one entry total.
+        std::string run9m(9000000, 'a');
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(PyRegex(R"((?>a+)b)").search_match(run9m + "b", m));
+        CHECK_EQ(m.length(), 9000001L);
+        CHECK(PyRegex(R"((a)++b)").search_match(run9m + "b", m));
+        CHECK_EQ(m[1].str(), "a");
+        CHECK(PyRegex(R"((?>a+)b)").search_match("aaab", m));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        // Backtracking inside an atomic group still gives back
+        // until the group exits; only the exit cuts.
+        CHECK(PyRegex(R"((?>a+ab))").search_match("aaab", m));
+        CHECK_EQ(m[0].str(), "aaab");
+        CHECK(PyRegex(R"((?>a+?)b)").search_match("aab", m));
+        CHECK_EQ(m[0].str(), "ab");  // cut at length 1, retry at 1
+        CHECK_EQ(m.position(), 1L);
+        CHECK(!PyRegex(R"((?>a++a)b)").search_match("aaab", m));
+        // Group-wrapped class repeats: capture is the last
+        // character, at every backtracked length too.
+        CHECK(PyRegex(R"(((a))+b\2)").search_match("aaaba", m));
+        CHECK_EQ(m[2].str(), "a");
+        CHECK(PyRegex(R"(([ab])+c)").search_match("ababc", m));
+        CHECK_EQ(m[1].str(), "b");
+        CHECK(PyRegex(R"((a)+?b)").search_match("aab", m));
+        CHECK_EQ(m[0].str(), "aab");
+        CHECK_EQ(m[1].str(), "a");
+        CHECK(PyRegex(R"((a)*b)").search_match("b", m));
+        CHECK(!m[1].matched);
+        CHECK(PyRegex(R"((a){2,3}+b)").search_match("aaab", m));
+        CHECK(!PyRegex(R"(^(a){2,3}+b$)").search_match("aaaab", m));
+        CHECK(PyRegex(R"(a{2,3}?b\b)").search_match("aab", m));
+        // Shapes the compression does not cover still fail
+        // closed at the stack cap instead of growing with the
+        // input: one retained alternative per (?:ab) iteration.
+        std::string blocks;
+        for (int i = 0; i < 1200000; ++i) blocks += "ab";
+        t0 = std::chrono::steady_clock::now();
+        CHECK(!PyRegex(R"(^((?:ab)+)c\1$)")
+                   .search_match(blocks + "!", m));
+        secs = std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+        CHECK(secs < 5.0);
+        CHECK(PyRegex(R"(^((?:ab)+)c\1$)")
+                  .search_match("ababcabab", m));
+    }
+
+    // ---- findall / hidden_inputs share one budget ----
+    {
+        // Per-search budgets reset on every match: this shape
+        // found one 'a' per expensive search and took 51 s over
+        // ten 4000-a blocks. One shared allowance stops it.
+        std::string blocks;
+        for (int i = 0; i < 10; ++i)
+            blocks += std::string(4000, 'a') + "!";
+        auto t0 = std::chrono::steady_clock::now();
+        auto all = findall_regex(R"(((?:(a+)\1b)|a))", blocks);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK(!all.empty() && all.size() < 40000);
+        // A legitimate findall well inside the allowance is whole.
+        auto legit = findall_regex(R"((a)\1)", "aaaaaa");
+        CHECK_EQ(legit.size(), (size_t)3);
+        // hidden_inputs over many tags stays whole and fast.
+        std::string page;
+        for (int i = 0; i < 5000; ++i)
+            page += "<input type=\"hidden\" name=\"f" +
+                    std::to_string(i) + "\" value=\"v\">";
+        Value inputs = hidden_inputs(page);
+        CHECK_EQ(inputs.as_object().size(), (size_t)5000);
+    }
+
     // ---- Fallback slot pool: reservation cap + poisoning ----
     // Last: the abandoned workers below keep burning CPU for a
     // long time, which is exactly the state under test.
@@ -455,18 +552,25 @@ int main() {
                           .count();
         // Slots are reserved before spawning, so exactly the cap
         // (4) workers are admitted and abandoned; the other 12
-        // callers get an explicit error, not a 5th..16th worker.
-        CHECK_EQ(no_match.load(), 4);
-        CHECK_EQ(errors.load(), 12);
+        // callers get a warned no-match, not a 5th..16th worker
+        // and not an exception into their extraction.
+        CHECK_EQ(no_match.load(), 16);
+        CHECK_EQ(errors.load(), 0);
         CHECK(secs < 5.0);
         // A legitimate possessive pattern is unaffected: it runs
         // on the backtracking VM, not the poisoned fallback.
         CHECK(PyRegex(R"((a)++$)").search_match("aaa", m));
-        // A legitimate fallback pattern gets an explicit error
-        // rather than a silent no-match while abandoned workers
-        // hold every slot.
+        // A legitimate fallback pattern reports a warned
+        // no-match while abandoned workers hold every slot,
+        // instead of taking the whole extraction down with a
+        // generic runtime_error; subn likewise returns its
+        // partial result rather than throwing.
         PyRegex legit_fallback(R"(\Q(a)b)");
-        CHECK_THROWS(legit_fallback.search_match("Qab", m));
+        CHECK(!legit_fallback.search_match("Qab", m));
+        CHECK(!legit_fallback.match("Qab", m));
+        auto [partial, nsub] = legit_fallback.subn("X", "QabQab");
+        CHECK_EQ(nsub, 0);
+        CHECK_EQ(partial, "QabQab");
     }
 
     return test_finish("linear_regex");

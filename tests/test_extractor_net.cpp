@@ -287,5 +287,30 @@ int main() {
         CHECK_EQ(def.size(), 1u);
         CHECK_EQ(def[0], "d");
     }
+
+    // ---- m3u8 aggregate budget: variant count and the shared
+    // manifest-URL bytes retained per format are capped. ----
+    {
+        std::string master = "#EXTM3U\n";
+        for (int i = 0; i < 10000; ++i) {
+            master += "#EXT-X-STREAM-INF:BANDWIDTH=" +
+                      std::to_string(100000 + i) + "\nv" +
+                      std::to_string(i) + ".m3u8\n";
+        }
+        auto [fmts, subs] = parse_m3u8_formats_and_subtitles(
+            master, "https://example.com/master.m3u8",
+            M3u8Opts{std::string("mp4")});
+        CHECK_EQ(fmts.size(), (size_t)ManifestBudget::kMaxFormats);
+        // Long shared base: retained-byte budget binds before
+        // the count cap.
+        std::string long_url = "https://example.com/" +
+                               std::string(20000, 'a') +
+                               "/master.m3u8";
+        auto [fmts2, subs2] = parse_m3u8_formats_and_subtitles(
+            master, long_url, M3u8Opts{std::string("mp4")});
+        CHECK(!fmts2.empty());
+        CHECK(fmts2.size() < (size_t)ManifestBudget::kMaxFormats);
+    }
+
     return test_finish("extractor_net");
 }

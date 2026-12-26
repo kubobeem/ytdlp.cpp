@@ -129,6 +129,11 @@ struct FfmpegFeatures {
     bool fdk = false;
     bool setts = false;
     bool needs_adtstoasc = false;
+    // libavformat runtime version from the banner ("61.7.100"),
+    // when present: the loaded library, which may differ from
+    // the banner version when a different libavformat is swapped
+    // in. Used as a veto in ffmpeg_supports_scoped_cookies.
+    std::optional<std::string> lavf_runtime;
 };
 
 class FFmpegPostProcessor : public PostProcessor {

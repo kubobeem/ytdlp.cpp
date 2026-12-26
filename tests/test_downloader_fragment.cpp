@@ -752,5 +752,152 @@ int main() {
         ctx.fragment_filename_sanitized = dir + "/frag";
         CHECK_THROWS(fd.read_fragment(ctx));
     }
+
+    // 24. Shared download budget across formats: one budget
+    // object handed to the downloader caps the sum of two
+    // formats, not each format separately.
+    {
+        std::string dir = tmpdir();
+        auto ft = transport_with_frags(3);  // 8 bytes each
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(24)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        fd.set_download_budget(budget);
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2")};
+        FragCtx ctx_a;
+        ctx_a.filename = dir + "/a.bin";
+        ctx_a.total_frags = 2;
+        fd.prepare_and_start_frag_download(ctx_a, Value::object({}));
+        CHECK(fd.download_and_append_fragments(ctx_a, frags,
+                                               Value::object({})));
+        CHECK_EQ(budget->committed.load(), 16);
+        // Second format gets only the remaining 8 bytes: its
+        // second fragment must fail instead of spending a fresh
+        // full limit.
+        FragCtx ctx_b;
+        ctx_b.filename = dir + "/b.bin";
+        ctx_b.total_frags = 2;
+        fd.prepare_and_start_frag_download(ctx_b, Value::object({}));
+        CHECK_THROWS(fd.download_and_append_fragments(
+            ctx_b, frags, Value::object({})));
+        CHECK(!fs::exists(dir + "/b.bin"));
+    }
+    // 25. download_and_append_fragments_multiple unifies the
+    // per-ctx budgets: two ctxs prepared separately still share
+    // one max_filesize allowance.
+    for (long long limit : {24, 32}) {
+        std::string dir = tmpdir();
+        auto ft = transport_with_frags(3);
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value((double)limit)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2")};
+        FragCtx ctx_a, ctx_b;
+        ctx_a.filename = dir + "/a.bin";
+        ctx_a.total_frags = 2;
+        ctx_b.filename = dir + "/b.bin";
+        ctx_b.total_frags = 2;
+        fd.prepare_and_start_frag_download(ctx_a, Value::object({}));
+        fd.prepare_and_start_frag_download(ctx_b, Value::object({}));
+        auto run = [&] {
+            return fd.download_and_append_fragments_multiple(
+                {{&ctx_a, frags, Value::object({})},
+                 {&ctx_b, frags, Value::object({})}});
+        };
+        if (limit == 24) {
+            CHECK_THROWS(run());
+        } else {
+            CHECK(run());
+            CHECK_EQ(read_file(dir + "/a.bin"), "F1-data;F2-data;");
+            CHECK_EQ(read_file(dir + "/b.bin"), "F1-data;F2-data;");
+        }
+    }
+    // 26. append_direct charges the shared budget: a generated
+    // header reduces the next fragments' allowance, and an
+    // exact-fit header + fragment still succeeds.
+    {
+        std::string dir = tmpdir();
+        auto ft = transport_with_frags(3);
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(16)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        fd.set_download_budget(budget);
+        FragCtx ctx;
+        ctx.filename = dir + "/out.bin";
+        ctx.total_frags = 2;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        fd.append_direct(ctx, bytes_of("HEADER12"));  // 8 bytes
+        CHECK_EQ(budget->committed.load(), 8);
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2")};
+        CHECK_THROWS(fd.download_and_append_fragments(
+            ctx, frags, Value::object({})));
+        // Exact fit: header 8 + one fragment 8 == limit.
+        FragmentFD fd2(YdlHooks{},
+                       Value::object({{"max_filesize", Value(16)}}),
+                       [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx2;
+        ctx2.filename = dir + "/out2.bin";
+        ctx2.total_frags = 1;
+        fd2.prepare_and_start_frag_download(ctx2, Value::object({}));
+        fd2.append_direct(ctx2, bytes_of("HEADER12"));
+        CHECK(fd2.download_and_append_fragments(
+            ctx2, {frag(1, "http://example.com/frag1")},
+            Value::object({})));
+        CHECK_EQ(read_file(dir + "/out2.bin"), "HEADER12F1-data;");
+    }
+    // 27. Append rejection removes the temporary fragment file
+    // and deducts its budget charge.
+    {
+        std::string dir = tmpdir();
+        auto ft = transport_with_frags(1);
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(8)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        fd.set_download_budget(budget);
+        FragCtx ctx;
+        ctx.filename = dir + "/out.bin";
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::string frag_file = dir + "/out.bin.part-Frag1";
+        write_file(frag_file, "0123456789abcdef");
+        ctx.fragment_filename_sanitized = frag_file;
+        ctx.budget_inflight_bytes = 16;
+        budget->committed.store(16);
+        CHECK_THROWS(fd.append_fragment(
+            ctx, bytes_of("0123456789abcdef")));
+        CHECK(!fs::exists(frag_file));
+        CHECK_EQ(budget->committed.load(), 0);
+    }
+    // 28. Concurrent fragments at exactly the limit succeed
+    // (downloads are pre-charged; appends must not re-charge).
+    {
+        std::string dir = tmpdir();
+        auto ft = transport_with_frags(3);
+        FragmentFD fd(YdlHooks{},
+                      Value::object(
+                          {{"max_filesize", Value(24)},
+                           {"concurrent_fragment_downloads", Value(3)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        fd.set_download_budget(budget);
+        FragCtx ctx;
+        ctx.filename = dir + "/out.bin";
+        ctx.total_frags = 3;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2"),
+                                       frag(3, "http://example.com/frag3")};
+        CHECK(fd.download_and_append_fragments(ctx, frags,
+                                               Value::object({})));
+        CHECK_EQ(read_file(dir + "/out.bin"), "F1-data;F2-data;F3-data;");
+        CHECK_EQ(budget->committed.load(), 24);
+    }
+
     return test_finish("downloader_fragment");
 }

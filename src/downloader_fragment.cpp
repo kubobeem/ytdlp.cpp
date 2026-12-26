@@ -58,8 +58,17 @@ HTTPHeaderDict strip_sensitive_cross_origin(HTTPHeaderDict headers,
     if (!manifest_url.empty() && same_origin(manifest_url, target_url))
         return headers;
     HTTPHeaderDict out;
-    for (const auto& kv : headers.items())
-        if (!is_sensitive_http_header_name(kv.first)) out.set(kv.first, kv.second);
+    for (const auto& kv : headers.items()) {
+        if (is_sensitive_http_header_name(kv.first)) continue;
+        if (is_referer_header_name(kv.first)) {
+            // Path/query may carry a token: origin form only
+            // when crossing origins.
+            if (auto r = referer_for_target(kv.second, target_url))
+                out.set(kv.first, *r);
+            continue;
+        }
+        out.set(kv.first, kv.second);
+    }
     return out;
 }
 Value strip_sensitive_value(const Value& hh, const std::string& manifest_url,
@@ -312,8 +321,17 @@ void FragmentFD::prepare_frag_download(FragCtx& ctx) {
     ctx.tmpfilename = opened.filename;
     ctx.complete_frags_downloaded_bytes = resume_len;
     ctx.appended_bytes = resume_len;
-    ctx.budget_committed_bytes =
-        std::make_shared<std::atomic<long long>>(resume_len);
+    ctx.budget_inflight_bytes = 0;
+    ctx.budget_stripped_credit = 0;
+    // Adopt the caller's shared budget (ctx first, then the
+    // downloader's), or create a per-download one.  The resume
+    // length is charged into it; a shared budget is never reset
+    // to this ctx's resume length, or parallel formats would
+    // each get the full limit again.
+    if (!ctx.download_budget) ctx.download_budget = download_budget_;
+    if (!ctx.download_budget)
+        ctx.download_budget = std::make_shared<SharedDownloadBudget>();
+    ctx.download_budget->committed.fetch_add(resume_len);
 }
 
 double FragmentFD::start_frag_download(FragCtx& ctx, const Value& info_dict) {
@@ -474,6 +492,9 @@ void FragmentFD::prepare_external_frag_download(FragCtx& ctx) {
     to_screen("[" + fd_name() + "] Total fragments: " + total_frags_str);
     ctx.tmpfilename = temp_name(ctx.filename);
     ctx.fragment_index = 0;
+    if (!ctx.download_budget) ctx.download_budget = download_budget_;
+    if (!ctx.download_budget)
+        ctx.download_budget = std::make_shared<SharedDownloadBudget>();
 }
 
 bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
@@ -534,10 +555,17 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
     std::shared_ptr<std::string> max_exceeded_msg;
     std::optional<long long> max_filesize = max_filesize_from_params(params_);
     if (max_filesize) {
-        long long committed = ctx.budget_committed_bytes
-                                  ? ctx.budget_committed_bytes->load()
+        long long committed = ctx.download_budget
+                                  ? ctx.download_budget->committed.load()
                                   : ctx.appended_bytes;
-        long long remaining = *max_filesize - committed;
+        // The stripped-bytes credit (downloaded bytes that did
+        // not reach the output, e.g. F4M box headers) is added
+        // back to the cap: generated header bytes are charged
+        // to the budget when written, and without the credit a
+        // fragment whose stripped form fits the limit exactly
+        // would be rejected at download time for its box header.
+        long long remaining =
+            *max_filesize - committed + ctx.budget_stripped_credit;
         if (remaining <= 0)
             throw std::runtime_error(
                 "File is larger than max-filesize (" +
@@ -572,16 +600,28 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
         }
         return false;
     }
-    if (max_filesize && ctx.budget_committed_bytes) {
+    {
         long long frag_bytes = filesize_or_none(fragment_filename);
-        long long committed =
-            ctx.budget_committed_bytes->fetch_add(frag_bytes) + frag_bytes;
-        if (committed > *max_filesize) {
-            try_remove(fragment_filename);
-            throw std::runtime_error(
-                "File is larger than max-filesize (" +
-                std::to_string(committed) + " bytes > " +
-                std::to_string(*max_filesize) + " bytes). Aborting.");
+        ctx.budget_inflight_bytes = frag_bytes;
+        if (ctx.download_budget)
+            ctx.download_budget->committed.fetch_add(frag_bytes);
+        if (max_filesize && ctx.download_budget) {
+            long long committed =
+                ctx.download_budget->committed.load() -
+                ctx.budget_stripped_credit;
+            if (committed > *max_filesize) {
+                // Discard the fragment and deduct its charge:
+                // leaving either behind would let the temp file
+                // (or a phantom charge against other formats
+                // sharing the budget) outlive the rejection.
+                try_remove(fragment_filename);
+                ctx.download_budget->committed.fetch_sub(frag_bytes);
+                ctx.budget_inflight_bytes = 0;
+                throw std::runtime_error(
+                    "File is larger than max-filesize (" +
+                    std::to_string(committed) + " bytes > " +
+                    std::to_string(*max_filesize) + " bytes). Aborting.");
+            }
         }
     }
     if (auto ft = dl->last_filetime()) ctx.fragment_filetime = ft;
@@ -614,22 +654,62 @@ std::optional<std::vector<uint8_t>> FragmentFD::read_fragment(FragCtx& ctx) {
 
 void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_content) {
     if (!ctx.dest_stream) throw DownloadError("FragmentFD: append_fragment before prepare");
+    auto lock = lock_ctx_io(ctx);
     // max_filesize applies to the assembled file: fragments that
-    // are each under the limit must not add up past it.
+    // are each under the limit must not add up past it.  The
+    // shared budget is consulted too, so other formats' bytes
+    // count even when this ctx's own appended total fits.
     if (auto max_filesize = max_filesize_from_params(params_);
         max_filesize &&
-        ctx.appended_bytes + (long long)frag_content.size() > *max_filesize) {
+        (ctx.appended_bytes + (long long)frag_content.size() >
+             *max_filesize ||
+         // Only when this ctx's fragment is the in-flight one:
+         // in the concurrent path every fragment is already
+         // charged to the budget before appends begin, and
+         // adding the appended size again would double-count.
+         (ctx.download_budget && ctx.budget_inflight_bytes > 0 &&
+          ctx.download_budget->committed.load() -
+                  ctx.budget_inflight_bytes +
+                  (long long)frag_content.size() >
+              *max_filesize))) {
+        long long total = ctx.appended_bytes +
+                          (long long)frag_content.size();
+        // Clean up before throwing: this rejection used to sit
+        // before the try/finally below, leaving the downloaded
+        // temp fragment on disk and its charge in the budget.
+        if (do_ytdl_file(ctx)) write_ytdl_file(ctx);
+        if (!param_bool("keep_fragments", false)) {
+            try_remove(ctx.fragment_filename_sanitized);
+            if (ctx.download_budget)
+                ctx.download_budget->committed.fetch_sub(
+                    ctx.budget_inflight_bytes);
+            ctx.budget_inflight_bytes = 0;
+        }
+        ctx.fragment_filename_sanitized.clear();
         throw DownloadError("File is larger than max-filesize (" +
-                            std::to_string(ctx.appended_bytes +
-                                           (long long)frag_content.size()) +
-                            " bytes > " +
+                            std::to_string(total) + " bytes > " +
                             std::to_string(*max_filesize) +
                             " bytes). Aborting.");
     }
-    auto lock = lock_ctx_io(ctx);
     try {
         ctx.dest_stream->write(frag_content);
         ctx.appended_bytes += (long long)frag_content.size();
+        // Settle the budget: the downloaded bytes were charged
+        // in full; refund (or charge) the difference between
+        // downloaded and appended, and remember it as credit
+        // for the next fragment's download cap.
+        // budget_inflight_bytes < 0 marks the concurrent path,
+        // where worker copies already charged every download to
+        // the shared budget before appends begin: settling here
+        // would charge the appended bytes a second time.
+        if (ctx.budget_inflight_bytes >= 0) {
+            long long delta = ctx.budget_inflight_bytes -
+                              (long long)frag_content.size();
+            if (ctx.download_budget && delta != 0)
+                ctx.download_budget->committed.fetch_sub(delta);
+            ctx.budget_stripped_credit += delta;
+            ctx.budget_inflight_bytes = 0;
+        }
     } catch (...) {
         // The finally block below still runs (Python try/finally).
         if (do_ytdl_file(ctx)) write_ytdl_file(ctx);
@@ -649,10 +729,15 @@ void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_
 void FragmentFD::append_direct(FragCtx& ctx, const std::vector<uint8_t>& data) {
     if (!ctx.dest_stream) throw DownloadError("FragmentFD: append_direct before prepare");
     if (data.empty()) return;
-    // Same assembled-file accounting as append_fragment.
+    // Same assembled-file accounting as append_fragment,
+    // including bytes other formats charged to the shared budget.
     if (auto max_filesize = max_filesize_from_params(params_);
         max_filesize &&
-        ctx.appended_bytes + (long long)data.size() > *max_filesize) {
+        (ctx.appended_bytes + (long long)data.size() > *max_filesize ||
+         (ctx.download_budget &&
+          ctx.download_budget->committed.load() +
+                  (long long)data.size() >
+              *max_filesize))) {
         throw DownloadError("File is larger than max-filesize (" +
                             std::to_string(ctx.appended_bytes +
                                            (long long)data.size()) +
@@ -663,14 +748,15 @@ void FragmentFD::append_direct(FragCtx& ctx, const std::vector<uint8_t>& data) {
     auto lock = lock_ctx_io(ctx);
     ctx.dest_stream->write(data);
     ctx.appended_bytes += (long long)data.size();
-    // Deliberately not charged to budget_committed_bytes: that
-    // counter tracks downloaded fragment bytes for
-    // download_fragment's allocation, and downloaded bytes are
-    // not output bytes (an F4M fragment downloads its box header
-    // too). Charging generated header bytes there made the
-    // allocation reject downloads whose assembled output fits
-    // exactly. The assembled total is enforced here and in
-    // append_fragment via appended_bytes.
+    // Charged to the shared budget as well: the next fragment's
+    // download cap must already account for these header bytes,
+    // or the assembled file only discovers the overage at the
+    // final check after downloading past it.  Exact-fit F4M
+    // downloads still work because append_fragment refunds the
+    // stripped box-header bytes as credit (see there).
+    if (ctx.download_budget)
+        ctx.download_budget->committed.fetch_add(
+            (long long)data.size());
 }
 
 FragmentFD::Decrypter FragmentFD::decrypter(const Value& info_dict) {
@@ -829,6 +915,14 @@ bool FragmentFD::append_one_fragment(FragCtx& ctx,
                                           : *frag_content;
         append_fragment(ctx, packed);
     } else if (!is_fatal_fn(frag_index - 1)) {
+        // Skipped after download (empty/decrypted-to-nothing):
+        // deduct its budget charge; the temp file itself is
+        // removed by the caller's guard.
+        if (ctx.download_budget && ctx.budget_inflight_bytes) {
+            ctx.download_budget->committed.fetch_sub(
+                ctx.budget_inflight_bytes);
+            ctx.budget_inflight_bytes = 0;
+        }
         report_skip_fragment(frag_index, "fragment not found");
     } else {
         auto lock = lock_ctx_io(ctx);
@@ -917,6 +1011,7 @@ bool FragmentFD::download_and_append_fragments(FragCtx& ctx, std::vector<Fragmen
         for (const auto& fn : filenames) {
             if (fn) guard.add(*fn);
         }
+        ctx.budget_inflight_bytes = -1;  // downloads pre-charged
         for (size_t i = 0; i < fragments.size(); ++i) {
             if (errors[i]) std::rethrow_exception(errors[i]);  // guard cleans up
             ctx.fragment_filename_sanitized = filenames[i].value_or("");
@@ -973,6 +1068,36 @@ bool FragmentFD::download_and_append_fragments_multiple(
                 throw DownloadError("FragmentFD: same FragCtx twice in multiple download");
             seen.push_back(ctx);
         }
+    }
+    {
+        // One budget for every ctx in the batch: ctxs prepared
+        // separately each carry their own counter (resume bytes
+        // already charged), and running them in parallel with
+        // separate counters lets each spend the full limit.
+        // Merge distinct counters into one shared budget.
+        std::vector<SharedDownloadBudgetPtr> distinct;
+        for (const auto& [ctx, fragments, info_dict] : args) {
+            (void)fragments;
+            (void)info_dict;
+            if (ctx->download_budget &&
+                std::find(distinct.begin(), distinct.end(),
+                          ctx->download_budget) == distinct.end())
+                distinct.push_back(ctx->download_budget);
+        }
+        SharedDownloadBudgetPtr unified = download_budget_;
+        if (!unified && distinct.size() == 1) unified = distinct[0];
+        if (!unified)
+            unified = std::make_shared<SharedDownloadBudget>();
+        for (const auto& b : distinct) {
+            if (b != unified)
+                unified->committed.fetch_add(b->committed.load());
+        }
+        for (auto& [ctx, fragments, info_dict] : args) {
+            (void)fragments;
+            (void)info_dict;
+            ctx->download_budget = unified;
+        }
+        if (!download_budget_) download_budget_ = unified;
     }
     if (max_progress == 1) {
         auto& [ctx, fragments, info_dict] = args[0];

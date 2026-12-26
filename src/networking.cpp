@@ -974,7 +974,13 @@ Request urllib_redirect_request(const Request& req, int code,
         bool drop = cross_origin && is_sensitive_http_header_name(k);
         for (const auto& r : remove_headers)
             if (HTTPHeaderDict::title_case(k) == r) drop = true;
-        if (!drop) new_headers.set(k, v);
+        if (drop) continue;
+        if (cross_origin && is_referer_header_name(k)) {
+            if (auto r = referer_for_target(v, resolved))
+                new_headers.set(k, *r);
+            continue;
+        }
+        new_headers.set(k, v);
     }
     // Extensions (cookiejar/timeout/impersonate/...) and proxies carry
     // over the redirect; dropping them silently changed behaviour.

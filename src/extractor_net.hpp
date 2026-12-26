@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "infodict.hpp"
+#include "manifest_budget.hpp"
 
 namespace ytdlp {
 
@@ -198,6 +199,12 @@ struct M3u8Opts {
     // parse_m3u8_formats_and_subtitles only when split_discontinuity is
     // false, and extract_m3u8_formats_and_subtitles passes the fetcher in.
     bool hls_split_discontinuity = false;
+    // Shared manifest construction budget (formats/tracks count
+    // and retained bytes).  Null creates a local budget for this
+    // playlist alone; manifest parsers that reach m3u8 as a
+    // sub-manifest pass their own budget so the formats it adds
+    // draw from the same pool as the parent manifest's.
+    ManifestBudgetPtr budget;
 };
 
 // Python: _parse_m3u8_formats_and_subtitles (pure part, no fetching).

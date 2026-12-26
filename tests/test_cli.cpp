@@ -839,6 +839,58 @@ int main() {
         CHECK_EQ(read_file((dir / "hls.ts").string()), "SEG1SEG2");
     }
     {
+        // --max-filesize on DASH fragments: each fragment
+        // fetch is capped at the remaining budget during the
+        // transfer (cap+1 probe), not buffered at the generic
+        // in-memory cap and judged afterwards.
+        fs::path dir = tmp / "maxfs-frag";
+        fs::create_directories(dir);
+        CliDeps deps = fixture_deps();
+        deps.fetch = [](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            if (req.url == "https://example.com/manifest.mpd")
+                return FetchResult{
+                    "<?xml version=\"1.0\"?>\n"
+                    "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+                    "mediaPresentationDuration=\"PT12S\" type=\"static\">"
+                    "<Period duration=\"PT12S\">"
+                    "<AdaptationSet mimeType=\"video/mp4\" "
+                    "contentType=\"video\">"
+                    "<SegmentTemplate timescale=\"1\" duration=\"6\" "
+                    "media=\"seg-$Number$.m4s\" "
+                    "initialization=\"init-$Bandwidth$.m4s\"/>"
+                    "<Representation id=\"v720\" bandwidth=\"2500000\" "
+                    "width=\"1280\" height=\"720\" "
+                    "codecs=\"avc1.64001f\"/>"
+                    "</AdaptationSet></Period></MPD>",
+                    req.url};
+            return std::nullopt;
+        };
+        std::vector<std::int64_t> caps;
+        deps.get_bytes_capped =
+            [&caps](const std::string&,
+                    const std::map<std::string, std::string>&,
+                    std::int64_t cap) -> std::optional<std::string> {
+            caps.push_back(cap);
+            if (cap < 4) return std::nullopt;  // body is 4 bytes
+            return std::string("FRAG");
+        };
+        std::string tmpl = (dir / "frag.%(ext)s").string();
+        std::ostringstream out, err;
+        int rc = run_cli({"--max-filesize", "5", "-f", "best", "-o",
+                          tmpl, "https://example.com/manifest.mpd"},
+                         deps, out, err);
+        CHECK_EQ(rc, 1);
+        // Remaining budget 5, then 1 (after the 4-byte init
+        // fragment), each probed at cap+1.
+        CHECK(caps.size() >= 2u);
+        if (caps.size() >= 2u) {
+            CHECK_EQ(caps[0], 6);
+            CHECK_EQ(caps[1], 2);
+        }
+        CHECK(fs::is_empty(dir));
+    }
+    {
 #if !defined(_WIN32) && !defined(__CYGWIN__)
         // Pre-planted symlink at the HLS output path (inside the
         // output directory): the download goes to a temp sibling

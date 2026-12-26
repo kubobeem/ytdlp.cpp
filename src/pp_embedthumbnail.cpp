@@ -203,7 +203,7 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
         // not make the image2 demuxer read the whole sequence.
         real_run_ffmpeg({{filename, {}},
                          {thumbnail_filename,
-                          thumbnail_ext == "gif"
+                          (thumbnail_ext == "gif" || thumbnail_ext == "avif")
                               ? std::vector<std::string>{}
                               : std::vector<std::string>{"-f", "image2",
                                                          "-pattern_type", "none"}}},
@@ -281,7 +281,7 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
                 to_screen("ffmpeg: Adding thumbnail to \"" + filename + "\"");
                 real_run_ffmpeg({{filename, {}},
                                  {thumbnail_filename,
-                                  thumbnail_ext == "gif"
+                                  (thumbnail_ext == "gif" || thumbnail_ext == "avif")
                                       ? std::vector<std::string>{}
                                       : std::vector<std::string>{"-f", "image2",
                                                          "-pattern_type", "none"}}},

@@ -27,7 +27,6 @@ std::string human_duration(double sec);
 bool path_lexists(const std::string& path);
 bool path_is_symlink(const std::string& path);
 std::optional<std::string> resolve_path_symlinks(const std::string& path);
-std::string make_temp_sibling(const std::string& final_path);
 bool rename_replace(const std::string& tmp, const std::string& final_path);
 // A claimed temp sibling plus the identity of the inode created
 // for it, so a tool's output can be verified to still be that
@@ -39,6 +38,10 @@ struct ClaimedTemp {
     unsigned long long ino = 0;
     bool have_id = false;
 };
+// When claimed is given, the inode identity is captured from
+// the creating fd, not from a later lstat of the path.
+std::string make_temp_sibling(const std::string& final_path,
+                              ClaimedTemp* claimed = nullptr);
 ClaimedTemp claim_temp_sibling(const std::string& final_path);
 bool claimed_temp_intact(const ClaimedTemp& tmp);
 std::FILE* open_output_nofollow(const std::string& path);

@@ -147,14 +147,30 @@ std::optional<std::string> select_proxy(
 // Authorization / Cookie / X-Api-Key / X-Radiko-AuthToken のような
 // 資格情報はもちろん、未知のカスタムヘッダ (CDN認証に使われがち)
 // も越境・リダイレクト追随・argv露出の対象から外す.
-// Referer は CDN の hotlink 判定に必須なことが多く、extractor が
-// その CDN 向けに明示した値なので通す. 一方 Origin /
+// Referer は CDN の hotlink 判定に必須なことが多く通すが、
+// path/query の token を越境先へ漏らさないよう、異オリジンでは
+// referer_for_target / referer_origin_only で origin 形に落とす.
+// 一方 Origin /
 // X-Forwarded-* / X-Real-IP / Via は送信元を名乗るヘッダで、
 // 越境先へそのまま渡す理由がないため敏感扱いにする.
 // Sec-Fetch-* / Sec-Ch-Ua* も前方一致では通さない:
 // Sec-Fetch-Token のような資格情報っぽい名前が素通りするため、
 // ブラウザが実際に付ける名前だけを完全一致で列挙する.
 bool is_sensitive_http_header_name(const std::string& name);
+
+// Referer is "safe" for hotlink checks, but its path/query may
+// carry a token: resending it verbatim cross-origin leaks that
+// token to the other origin. When the Referer's origin differs
+// from the target URL's origin, reduce it to origin form
+// ("https://host[:port]/"); same-origin it passes unchanged.
+// An unparseable or non-http(s) Referer is dropped (nullopt).
+std::optional<std::string> referer_for_target(const std::string& referer,
+                                              const std::string& target_url);
+// Origin-only form regardless of target (for tools that resend
+// -headers on every redirect/segment request, where even a
+// same-origin Referer would cross origins on a redirect).
+std::optional<std::string> referer_origin_only(const std::string& referer);
+bool is_referer_header_name(const std::string& name);
 
 // Cross-origin redirect check (legacy UrllibRH only).
 bool should_strip_sensitive_headers(const std::string& old_url, const std::string& new_url);

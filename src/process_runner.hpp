@@ -36,6 +36,15 @@ struct ProcessResult {
                          // 128+signal when killed by a signal
     int term_signal = 0;  // signal number when killed by one, else 0
                           // (disambiguates exit(137) from SIGKILL)
+    // Captured stdout grew past max_output_bytes (the excess was
+    // drained and discarded, or the child was killed when
+    // kill_on_output_limit was set).  Callers that treat stdout
+    // as the payload must fail on this instead of reporting a
+    // truncated success.
+    bool output_limit_exceeded = false;
+    // The watchdog predicate fired and the process tree was
+    // killed (POSIX process group / Windows job object).
+    bool watchdog_killed = false;
 };
 
 struct ProcessOptions {
@@ -46,16 +55,36 @@ struct ProcessOptions {
                                   // stdin instead of /dev/null
     std::string cwd;              // empty: inherit the working directory
     std::map<std::string, std::string> env_extra;  // added to the environment
-    // Cap each captured stream at this many bytes (0 = unlimited).
+    // Cap captured stdout at this many bytes (0 = unlimited).
     // Excess output is drained and discarded so the child never
-    // blocks on a full pipe; the kept prefix is the beginning.
+    // blocks on a full pipe; the kept prefix is the beginning,
+    // and ProcessResult::output_limit_exceeded reports that
+    // anything was discarded.
     size_t max_output_bytes = 0;
+    // Cap captured stderr likewise (0 = same as max_output_bytes).
+    // Set separately when stdout is the payload (bounded by a
+    // file-size limit) but stderr is only diagnostics: log
+    // chatter must neither be truncated to the payload limit
+    // nor trip the payload kill below.
+    size_t max_stderr_bytes = 0;
+    // Kill the whole process tree as soon as captured stdout
+    // exceeds max_output_bytes, instead of draining an
+    // unbounded stream to completion.  For payload-to-stdout
+    // downloads under a size limit.
+    bool kill_on_output_limit = false;
     // Redirect the child's stderr into its stdout pipe (shell 2>&1);
     // stderr_text stays empty. Requires capture_stdout.
     bool merge_stderr = false;
-    // Polled while the child runs (about every 100 ms); when it
-    // returns true the child is killed (SIGKILL / TerminateProcess)
-    // and the result reports that death.  Used to stop an external
+    // Polled while the child runs (about every 10 ms); when it
+    // returns true the child's whole process tree is killed
+    // (POSIX: the child is put in its own session and the group
+    // is SIGKILLed; Windows: the child runs in a job object
+    // with KILL_ON_JOB_CLOSE and the job is terminated), so a
+    // grandchild cannot keep writing -- or hold the capture
+    // pipes open -- after the direct child dies.  After the
+    // child exits, captured pipes are drained for a short
+    // grace period only, never until a grandchild closes them.
+    // Used to stop an external
     // downloader the moment its output file grows past
     // --max-filesize instead of letting it fill the disk and
     // measuring afterwards.  Must be cheap and thread-safe: on

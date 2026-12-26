@@ -885,5 +885,226 @@ int main() {
             CHECK(warnings >= 1);
         }
     }
+
+    // ---- Aggregate manifest budget (shared BaseURL/template/
+    // track-count amplification).  A ~1 MiB XML used to retain
+    // ~1 GiB by copying a shared BaseURL into every format;
+    // formats/tracks now draw from one count+bytes budget,
+    // long shared strings are capped or charged before copying,
+    // and prepared templates are cached per AdaptationSet.
+    {
+        auto mpd_with_reps = [](const std::string& period_inner,
+                                const std::string& adapt_inner,
+                                int reps) {
+            std::string xml =
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+                "mediaPresentationDuration=\"PT60S\" type=\"static\">"
+                "<Period duration=\"PT60S\">" + period_inner +
+                "<AdaptationSet mimeType=\"video/mp4\" "
+                "contentType=\"video\">" + adapt_inner +
+                "<SegmentTemplate timescale=\"1\" duration=\"6\" "
+                "media=\"seg-$Number$.m4s\" "
+                "initialization=\"init.m4s\"/>";
+            for (int i = 0; i < reps; ++i)
+                xml += "<Representation id=\"v" + std::to_string(i) +
+                       "\" bandwidth=\"" +
+                       std::to_string(1000000 + i * 1000) +
+                       "\" codecs=\"avc1.64001f\"/>";
+            xml += "</AdaptationSet></Period></MPD>";
+            return xml;
+        };
+        // Period-shared 1 MiB BaseURL x 1000 Representations.
+        {
+            int warnings = 0;
+            std::string base = "<BaseURL>https://cdn.example.com/" +
+                               std::string(1 << 20, 'a') + "/</BaseURL>";
+            ManifestDeps deps;
+            deps.warn = [&](const std::string&) { ++warnings; };
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                must_parse(mpd_with_reps(base, "", 1000)), std::nullopt,
+                "", "https://example.com/m.mpd", deps);
+            CHECK(fmts.empty());
+            CHECK(warnings >= 1 && warnings <= 3);
+        }
+        // AdaptationSet BaseURL 100 KB x 10000 Representations.
+        {
+            int warnings = 0;
+            std::string base = "<BaseURL>https://cdn.example.com/" +
+                               std::string(100000, 'a') + "/</BaseURL>";
+            ManifestDeps deps;
+            deps.warn = [&](const std::string&) { ++warnings; };
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                must_parse(mpd_with_reps("", base, 10000)), std::nullopt,
+                "", "https://example.com/m.mpd", deps);
+            CHECK(fmts.empty());
+            CHECK(warnings >= 1 && warnings <= 3);
+        }
+        // Shared ~100 KB media template x 1000 Representations:
+        // fragment generation truncates at the shared fragment
+        // budget and later Representations reuse the cached
+        // prepared template instead of re-preparing it.
+        {
+            std::string media = std::string(100000, 'm') +
+                                "-$Number$.m4s";
+            std::string xml =
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+                "mediaPresentationDuration=\"PT60S\" type=\"static\">"
+                "<Period duration=\"PT60S\">"
+                "<AdaptationSet mimeType=\"video/mp4\" "
+                "contentType=\"video\">"
+                "<SegmentTemplate timescale=\"1\" duration=\"6\" media=\"" +
+                media + "\" initialization=\"init.m4s\"/>";
+            for (int i = 0; i < 1000; ++i)
+                xml += "<Representation id=\"v" + std::to_string(i) +
+                       "\" bandwidth=\"" +
+                       std::to_string(1000000 + i * 1000) +
+                       "\" codecs=\"avc1.64001f\"/>";
+            xml += "</AdaptationSet></Period></MPD>";
+            ManifestDeps deps;
+            auto t0 = std::chrono::steady_clock::now();
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                must_parse(xml), std::nullopt, "",
+                "https://example.com/m.mpd", deps);
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(secs < 5.0);
+            CHECK_EQ(fmts.size(), 1000u);
+            size_t total_frags = 0;
+            for (const auto& f : fmts) {
+                const Value* frags = f.find("fragments");
+                if (frags) total_frags += frags->as_array().size();
+            }
+            // 64 MiB fragment budget / ~100 KB per media
+            // fragment is ~640 media fragments (plus inits);
+            // later formats retain no fragments at all.
+            CHECK(total_frags > 500u && total_frags < 1000u);
+        }
+        // Format count cap: 10000 small Representations truncate
+        // at the shared format budget.
+        {
+            ManifestDeps deps;
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                must_parse(mpd_with_reps("", "", 10000)), std::nullopt,
+                "", "https://example.com/m.mpd", deps);
+            CHECK_EQ(fmts.size(), (size_t)ManifestBudget::kMaxFormats);
+        }
+        // One budget shared across two parses (library caller
+        // pre-seeds the same object): the second parse gets only
+        // what the first left.
+        {
+            auto budget = std::make_shared<ManifestBudget>();
+            ManifestDeps deps1;
+            deps1.budget = budget;
+            auto [fmts1, subs1] = parse_mpd_formats_and_subtitles(
+                must_parse(mpd_with_reps("", "", 3000)), std::nullopt,
+                "", "https://example.com/m.mpd", deps1);
+            CHECK_EQ(fmts1.size(), 3000u);
+            ManifestDeps deps2;
+            deps2.budget = budget;
+            auto [fmts2, subs2] = parse_mpd_formats_and_subtitles(
+                must_parse(mpd_with_reps("", "", 3000)), std::nullopt,
+                "", "https://example.com/m.mpd", deps2);
+            CHECK_EQ(fmts2.size(),
+                     (size_t)ManifestBudget::kMaxFormats - 3000u);
+        }
+        // Period merge with a long (but under-cap) shared BaseURL
+        // still merges into one format with both periods'
+        // fragments.
+        {
+            std::string base = "https://cdn.example.com/" +
+                               std::string(20000, 'a') + "/";
+            std::string period =
+                "<Period duration=\"PT60S\"><BaseURL>" + base +
+                "</BaseURL>"
+                "<AdaptationSet mimeType=\"video/mp4\" "
+                "contentType=\"video\">"
+                "<SegmentTemplate timescale=\"1\" duration=\"60\" "
+                "media=\"seg-$Number$.m4s\" "
+                "initialization=\"init.m4s\"/>"
+                "<Representation id=\"v1\" bandwidth=\"1000000\" "
+                "codecs=\"avc1.64001f\"/>"
+                "</AdaptationSet></Period>";
+            std::string xml =
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+                "mediaPresentationDuration=\"PT120S\" type=\"static\">" +
+                period + period + "</MPD>";
+            ManifestDeps deps;
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                must_parse(xml), std::nullopt, "",
+                "https://example.com/m.mpd", deps);
+            CHECK_EQ(fmts.size(), 1u);
+            if (fmts.size() == 1u) {
+                const Value* frags = fmts[0].find("fragments");
+                CHECK(frags && frags->as_array().size() >= 3u);
+            }
+        }
+        // ISM Url pattern 100 KB x 10000 QualityLevels: each
+        // track is charged for retaining the shared pattern, so
+        // only a few hundred formats survive the retained
+        // budget (was 10000).
+        {
+            int warnings = 0;
+            std::string url = "QualityLevels({bitrate})/Fragments(video=" +
+                              std::string(100000, 'x') + "{start_time})";
+            std::string xml =
+                "<SmoothStreamingMedia Duration=\"200000000\" "
+                "TimeScale=\"10000000\">"
+                "<StreamIndex Type=\"video\" Url=\"" + url + "\">";
+            for (int i = 0; i < 10000; ++i)
+                xml += "<QualityLevel Bitrate=\"" +
+                       std::to_string(100000 + i) +
+                       "\" FourCC=\"H264\"/>";
+            xml += "<c t=\"0\" d=\"20000000\" r=\"1\"/>"
+                   "</StreamIndex></SmoothStreamingMedia>";
+            auto [fmts, subs] = parse_ism_formats_and_subtitles(
+                must_parse(xml), "https://example.com/m.ism/Manifest",
+                std::nullopt,
+                [&](const std::string&) { ++warnings; });
+            CHECK(!fmts.empty());
+            CHECK(fmts.size() <= 700u);
+            CHECK(warnings >= 1);
+        }
+        // ISM normal pattern x 10000 QualityLevels truncates at
+        // the format count budget.
+        {
+            std::string xml =
+                "<SmoothStreamingMedia Duration=\"200000000\" "
+                "TimeScale=\"10000000\">"
+                "<StreamIndex Type=\"video\" "
+                "Url=\"QualityLevels({bitrate})/Fragments("
+                "video={start_time})\">";
+            for (int i = 0; i < 10000; ++i)
+                xml += "<QualityLevel Bitrate=\"" +
+                       std::to_string(100000 + i) +
+                       "\" FourCC=\"H264\"/>";
+            xml += "<c t=\"0\" d=\"20000000\" r=\"1\"/>"
+                   "</StreamIndex></SmoothStreamingMedia>";
+            auto [fmts, subs] = parse_ism_formats_and_subtitles(
+                must_parse(xml), "https://example.com/m.ism/Manifest",
+                std::nullopt, [](const std::string&) {});
+            CHECK_EQ(fmts.size(), (size_t)ManifestBudget::kMaxFormats);
+        }
+        // F4M shared 100 KB baseURL x 100 media: manifest ignored.
+        {
+            int warnings = 0;
+            std::string xml =
+                "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">"
+                "<baseURL>https://cdn.example.com/" +
+                std::string(100000, 'a') + "/</baseURL>";
+            for (int i = 0; i < 100; ++i)
+                xml += "<media bitrate=\"800\" url=\"v" +
+                       std::to_string(i) + ".mp4\"/>";
+            xml += "</manifest>";
+            ManifestDeps deps = deps_for({});
+            deps.warn = [&](const std::string&) { ++warnings; };
+            auto fmts = parse_f4m_formats(
+                must_parse(xml), "https://example.com/m.f4m",
+                std::nullopt, deps);
+            CHECK(fmts.empty());
+            CHECK(warnings >= 1);
+        }
+    }
+
     return test_finish("test_extractor_manifests");
 }

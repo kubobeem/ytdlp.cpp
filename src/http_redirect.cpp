@@ -201,7 +201,10 @@ bool file_readable(const std::string& path) {
 // caller, and O_NOFOLLOW closes the check-to-open TOCTOU window
 // where a pre-planted/swapped symlink would redirect the download
 // (truncating the target). An existing regular file is truncated
-// (force-overwrites semantics); a symlink fails with ELOOP.
+// (force-overwrites semantics); a symlink fails with ELOOP. The
+// open is non-blocking and without O_TRUNC until fstat proves a
+// single-link regular file, so a planted FIFO cannot block it
+// and a planted hardlink cannot truncate its victim.
 // read_write=true is the "r+b" form (no create/truncate) used to
 // patch chunks into the already-created file. Windows fallback:
 // _wfopen follows reparse points, so that window remains there.
@@ -212,10 +215,22 @@ std::FILE* open_output_file(const std::string& path, bool read_write) {
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
 #endif
-    int flags = (read_write ? O_RDWR : (O_WRONLY | O_CREAT | O_TRUNC)) |
-                O_NOFOLLOW | O_CLOEXEC;
+    int flags = (read_write ? O_RDWR : (O_WRONLY | O_CREAT)) |
+                O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC;
     int fd = ::open(path.c_str(), flags, 0666);
     if (fd < 0) return nullptr;
+    struct stat st {};
+    bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_nlink == 1 &&
+              (read_write || ::ftruncate(fd, 0) == 0);
+    if (ok) {
+        int fl = ::fcntl(fd, F_GETFL);
+        ok = fl >= 0 && ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) == 0;
+    }
+    if (!ok) {
+        ::close(fd);
+        return nullptr;
+    }
     std::FILE* fp = ::fdopen(fd, read_write ? "r+b" : "wb");
     if (!fp) ::close(fd);
     return fp;
@@ -618,10 +633,21 @@ std::optional<RawResponse> raw_fetch_redirects(
         }
         if (url_origin(next_url) != url_origin(cur.url)) {
             for (auto it = base.begin(); it != base.end();) {
-                if (is_sensitive_http_header_name(it->first))
+                if (is_sensitive_http_header_name(it->first)) {
                     it = base.erase(it);
-                else
+                } else if (is_referer_header_name(it->first)) {
+                    // Referer path/query may carry a token for
+                    // the old origin: origin form only.
+                    auto r = referer_for_target(it->second, next_url);
+                    if (r) {
+                        it->second = *r;
+                        ++it;
+                    } else {
+                        it = base.erase(it);
+                    }
+                } else {
                     ++it;
+                }
             }
         }
         auto next = prepare_hop(next_url, data, std::move(base),

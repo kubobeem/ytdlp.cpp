@@ -22,12 +22,14 @@
 //    (X-Api-Key, X-Radiko-AuthToken, unknown custom headers, ...)
 //    disables redirect following and is dropped for ffmpeg.
 //    ffmpeg -cookies preserves Secure ("; secure") and host-only
-//    (domain attribute omitted) scope, but only on ffmpeg >= 9.1:
-//    older releases ignore the secure attribute and treat a
-//    missing domain as unscoped, so for them (and unknown
-//    versions) Secure cookies are withheld and host-only cookies
-//    get their domain back (or are withheld when that domain is
-//    a public suffix). See build_ffmpeg_cookies below.
+//    (domain attribute omitted) scope, but only on verified
+//    releases (>= 9.1, 8.1.4+): older releases ignore the secure
+//    attribute and treat a missing domain as unscoped, so for
+//    them (and unknown versions) Secure cookies are withheld
+//    (or passed only under an https-only protocol whitelist)
+//    and host-only cookies get their domain back (or are
+//    withheld when that domain is a public suffix / IP).
+//    See build_ffmpeg_cookies below.
 //  - max_filesize (params, number or "50M" string) bounds the
 //    external tool while it runs: a watchdog kills it once the
 //    .part/fragment output grows past the limit, over-limit
@@ -36,12 +38,17 @@
 //    httpie, caller Accept-Encoding stripped for every tool)
 //    and ffmpeg gets -fs limit+1, so a compressed body cannot
 //    expand past the limit unchecked.
+//    Captured stdout/stderr are always capped (1 MiB of tool
+//    chatter in file mode; in stdout mode stdout is capped at
+//    max_filesize and exceeding it kills the tool and fails
+//    the download, never a truncated success).
 //    Pre-planted symlink/FIFO/device/hard-link entries at the
 //    .part, control (.aria2/.st) and fragment names are refused
 //    or removed before the tool writes through them.
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -111,6 +118,21 @@ public:
 
     bool real_download(const std::string& filename, const Value& info_dict) override;
 
+    // Shared max_filesize budget (set_download_budget): begin
+    // rewrites params["max_filesize"] to the remaining budget
+    // for one download, so native tool caps, the watchdog and
+    // the post checks all enforce the remainder instead of the
+    // full limit per format; end charges the bytes produced
+    // and restores params.  begin returns false (active=false)
+    // when the budget is already spent; when no budget/limit is
+    // set it is a no-op with active=false.  Nested calls (real_
+    // download -> call_downloader) apply it once.
+    bool begin_shared_budget(Value& saved_params, bool& active);
+    void end_shared_budget(const Value& saved_params,
+                           const std::string& filename,
+                           const std::string& tmpfilename,
+                           const Value& info_dict, bool ok);
+
     // Either override this or implement make_cmd (Python: _call_downloader).
     // Returns the process return code (0 = success).
     virtual int call_downloader(const std::string& tmpfilename, const Value& info_dict);
@@ -173,6 +195,12 @@ protected:
     void arm_size_watchdog(const std::string& tmpfilename,
                            const Value& info_dict);
     void apply_size_limits(ProcessOptions& opts) const;
+    // Captured stdout (the payload in "-" mode) exceeded
+    // max_filesize: the runner killed the tool or reported the
+    // excess, or a runner returned more than the limit with a
+    // success code.  Either way the download failed, however
+    // the tool exited.
+    bool stdout_over_limit(const ProcessResult& r) const;
     // True when the output on disk is already over the limit.
     bool output_over_limit(const std::string& tmpfilename,
                            const Value& info_dict) const;
@@ -191,6 +219,14 @@ protected:
     mutable bool argv_credential_warned_ = false;
     std::function<bool()> size_watchdog_;
     bool stdout_size_cap_ = false;
+    bool budget_applied_ = false;
+    // nopart: the tool writes the final name directly, so a
+    // pre-existing final file larger than the limit is not the
+    // tool's output yet.  The watchdog ignores that exact
+    // untouched size (the tool truncates it before writing);
+    // any other size over the limit kills/discards as usual.
+    bool watchdog_nopart_baseline_ = false;
+    std::uintmax_t watchdog_initial_bytes_ = 0;
 };
 
 class CurlFD : public ExternalFD {
@@ -290,33 +326,53 @@ public:
                                          FFmpegPostProcessor& ffpp) const;
 };
 
-// ffmpeg -cookies scoping. Releases before 9.1 ignore the
-// "secure" attribute and treat a cookie without a domain
-// attribute as unscoped (sent to every host); 9.1 honours both
-// (secure cookies stay off plain http, a missing domain binds
-// to the initial host). The exact release that introduced this
-// is unknown (absent in 8.0, present in 9.1), so only >= 9.1
-// counts as scoped and anything unparseable (git builds,
-// missing version) is treated as unscoped.
+// ffmpeg -cookies scoping. Older releases ignore the "secure"
+// attribute and treat a cookie without a domain attribute as
+// unscoped (sent to every host); the fix is verified in 9.1 and
+// backported to the 8.1.4 point release, so scoped form is used
+// for >= 9.1 releases and the 8.1.x line from 8.1.4 on (patch
+// parsed, not just major.minor). Pre-releases (9.1-rc1, 9.1~rc1,
+// 9.1rc1), git/snapshot builds and anything unparseable are
+// treated as unscoped. lavf_runtime (the libavformat runtime
+// version from the banner, when known) vetoes a scoped verdict
+// when it is plainly from an older line than the banner claims
+// (a swapped-in old libavformat must not inherit the banner's
+// verdict); it never promotes an unscoped verdict on its own.
 bool ffmpeg_supports_scoped_cookies(
-    const std::optional<std::string>& version);
+    const std::optional<std::string>& version,
+    const std::optional<std::string>& lavf_runtime = std::nullopt);
 
 struct FfmpegCookieString {
     std::string str;  // CRLF-joined Set-Cookie lines, may be empty
-    int dropped = 0;  // cookies withheld (unrepresentable/unsafe)
+    int dropped = 0;  // cookies withheld, all reasons
+    int dropped_unrepresentable = 0;
+    int dropped_expired = 0;
+    int dropped_secure_unscoped = 0;   // Secure on old ffmpeg
+    int dropped_host_only_unscoped = 0;  // suffix/IP host-only, old ffmpeg
+    // A Secure cookie was included in the unscoped form because
+    // the caller restricts the input to https only (protocol
+    // whitelist without http): the caller must apply that
+    // restriction or the cookie could ride a plain-http redirect.
+    bool included_secure_unscoped = false;
 };
 // Build the -cookies argument without widening any cookie's
-// scope. scoped=true is the >= 9.1 form (Secure attribute,
+// scope. scoped=true is the verified form (Secure attribute,
 // host-only by omitting domain); scoped=false is the safe form
 // for older/unknown ffmpeg: Secure cookies are withheld (they
-// would be sent over plain http), host-only cookies get their
-// domain back (widening only to that domain's subdomains, as
-// before host-only support) unless the domain is a public
-// suffix, in which case they are withheld too. Expired cookies
-// are withheld; a future expiry is passed as an Expires
-// attribute. Exposed for tests.
+// would be sent over plain http) unless https_only_input is set
+// (the caller then whitelists https only for this input, so no
+// plain-http request can carry them), host-only cookies get
+// their domain back (widening only to that domain's
+// subdomains, as before host-only support) unless the domain
+// is a public suffix or an IP literal, in which case they are
+// withheld too (domain= would reach every sibling / x.127).
+// Public-suffix judgement is the jar's complete embedded PSL
+// (is_public_suffix_domain), shared, not a partial list.
+// Expired cookies are withheld; a future expiry is passed as
+// an Expires attribute. Exposed for tests.
 FfmpegCookieString build_ffmpeg_cookies(
-    const std::vector<Cookie>& cookies, bool scoped);
+    const std::vector<Cookie>& cookies, bool scoped,
+    bool https_only_input = false);
 
 // _BY_NAME / list_external_downloaders / get_external_downloader.
 std::vector<std::string> list_external_downloaders();

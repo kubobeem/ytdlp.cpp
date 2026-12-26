@@ -74,6 +74,8 @@ struct FakeRunner {
     int ffmpeg_i_rc = 0;
     bool fail_conversion = false;  // conversion runs write partial output, rc=1
     std::string last_concat_spec;  // spec file content seen by a concat run
+    // Symlink targets the spec entries pointed at during the run.
+    std::vector<std::string> last_concat_targets;
 
     ProcessResult operator()(const std::vector<std::string>& argv, const ProcessOptions&) {
         calls.push_back(argv);
@@ -139,7 +141,31 @@ struct FakeRunner {
         if (has_pair(argv, "-f", "concat")) {
             for (const auto& a : argv) {
                 std::string p = a.rfind("file:", 0) == 0 ? a.substr(5) : a;
-                if (p.find(".concat") != std::string::npos) last_concat_spec = read_file(p);
+                if (p.find(".concat") != std::string::npos) {
+                    last_concat_spec = read_file(p);
+                    last_concat_targets.clear();
+                    std::error_code ec;
+                    for (size_t pos = 0; pos < last_concat_spec.size();) {
+                        size_t eol = last_concat_spec.find('\n', pos);
+                        std::string line = last_concat_spec.substr(
+                            pos, eol == std::string::npos
+                                     ? std::string::npos
+                                     : eol - pos);
+                        pos = eol == std::string::npos
+                                  ? last_concat_spec.size()
+                                  : eol + 1;
+                        if (line.rfind("file '", 0) != 0 ||
+                            line.back() != '\'')
+                            continue;
+                        std::string name =
+                            line.substr(6, line.size() - 7);
+                        fs::path entry = fs::path(p).parent_path() / name;
+                        fs::path target = fs::read_symlink(entry, ec);
+                        last_concat_targets.push_back(
+                            ec ? name : target.string());
+                        ec.clear();
+                    }
+                }
             }
         }
         r.returncode = 0;
@@ -273,6 +299,25 @@ int main() {
         CHECK(pp.available());
         CHECK_EQ(pp.version().value_or(""), "4.3");
         CHECK(!pp.features().setts);
+    }
+    {
+        // Banner token is not truncated at '~'/'+': a 9.1~rc1
+        // pre-release must not read as the 9.1 release, and the
+        // libavformat runtime version is exposed.
+        std::string dir = tmpdir("rcffmpeg");
+        std::string bindir = dir + "/rcbin";
+        fs::create_directories(bindir);
+        write_file(bindir + "/ffmpeg", "x");
+        write_file(bindir + "/ffprobe", "x");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.ffmpeg_bsfs =
+            "ffmpeg version 9.1~rc1 Copyright\n"
+            "  libavformat    62.  3.100 /  60. 16.100\n"
+            "Bitstream filters:\n setts\n";
+        FFmpegPostProcessor pp(&ydl, fake.as_runner(), bindir + "/ffmpeg");
+        CHECK_EQ(pp.version().value_or(""), "9.1~rc1");
+        CHECK_EQ(pp.features().lavf_runtime.value_or(""), "60.16.100");
     }
     {
         // Missing ffmpeg: location does not exist -> available() false.
@@ -751,6 +796,58 @@ int main() {
         }
         CHECK(bsf);
     }
+    {
+        // AVIF thumbnail: no forced image2 demuxer (unknown
+        // codec), like GIF. PNG still gets pattern_type none.
+        std::string dir = tmpdir("thumb_avif");
+        std::string thumb = dir + "/t.avif";
+        write_file(thumb, "avifdata");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegThumbnailsConvertorPP pp(&ydl, "jpg", fake.as_runner());
+        pp.convert_thumbnail(thumb, "jpg");
+        for (const auto& c : fake.calls) {
+            CHECK(!has_pair(c, "-f", "image2"));
+        }
+    }
+    {
+        // General media input with an image-sequence pattern
+        // name is refused (sibling frames must not be read).
+        std::string dir = tmpdir("pattern_media");
+        std::string in = dir + "/frame%03d.jpg";
+        write_file(in, "jpegdata");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        CHECK_THROWS(pp.run_ffmpeg(in, dir + "/out.mp4", {"-c", "copy"}));
+    }
+    {
+        // Claimed temp stem has '%' stripped: the temp itself
+        // must not be an image2 pattern.
+        std::string dir = tmpdir("pattern_temp");
+        ClaimedTempFile tmp = claim_temp_file(dir + "/img%03d.jpg", "tmp");
+        CHECK(!tmp.path.empty());
+        CHECK(tmp.path.find('%') == std::string::npos);
+        std::error_code ec;
+        fs::remove(tmp.path, ec);
+    }
+#if !defined(_WIN32)
+    {
+        // imghdr_what on a FIFO returns instead of blocking,
+        // and does not read through a symlink.
+        std::string dir = tmpdir("imghdr_fifo");
+        std::string fifo = dir + "/t.jpg";
+        CHECK(::mkfifo(fifo.c_str(), 0600) == 0);
+        CHECK(!imghdr_what(fifo));
+        std::string real = dir + "/real.jpg";
+        write_file(real, std::string("RIFF\x00\x00\x00\x00WEBP", 12));
+        std::string link = dir + "/link.jpg";
+        std::error_code ec;
+        fs::create_symlink(real, link, ec);
+        if (!ec) CHECK(!imghdr_what(link));
+        CHECK_EQ(imghdr_what(real).value_or(""), "webp");
+    }
+#endif
 
     // ---- Concat ----
     {
@@ -1182,6 +1279,106 @@ int main() {
         CHECK(!fs::exists(dir + "/spec-out.mp4"));
     }
 
+    // ---- security: playlist detection evasions ----
+    {
+        std::string dir = tmpdir("playlist_evasion");
+        std::string pad(9000, ' ');
+        auto check = [&](const std::string& name,
+                         const std::string& content, bool want) {
+            std::string p = dir + "/" + name;
+            write_file(p, content);
+            CHECK_EQ(looks_like_ffmpeg_playlist(p), want);
+        };
+        // Leading whitespace/BOM past the first read chunk must
+        // not hide the playlist behind it.
+        check("ws_mpd.mp4", pad + "<MPD></MPD>", true);
+        check("bom_ws_mpd.mp4", "\xef\xbb\xbf" + pad + "<MPD></MPD>",
+              true);
+        check("ws_bom_mpd.mp4", pad + "\xef\xbb\xbf<MPD></MPD>", true);
+        check("ws_m3u.mp4", pad + "#EXTM3U\nseg.ts\n", true);
+        check("ws_concat.mp4", pad + "ffconcat version 1.0\n", true);
+        check("ws_sdp.mp4", pad + "v=0\nm=video 5004 RTP/AVP 96\n",
+              true);
+        // Padding past the cap is undecidable and refused, even
+        // with nothing after it; a short all-whitespace file and
+        // padded ordinary content are not playlists.
+        check("huge_ws_mpd.mp4",
+              std::string(1100000, ' ') + "<MPD></MPD>", true);
+        check("huge_ws_only.mp4", std::string(1100000, ' '), true);
+        check("ws_only.mp4", pad, false);
+        check("ws_text.mp4", pad + "plain subtitle text\n", false);
+        check("ws_ttml.ttml", pad + "<tt><body/></tt>", false);
+        // A "]>" inside a DOCTYPE internal-subset comment or PI
+        // must not end the DOCTYPE early and hide the root.
+        check("doctype_comment.mp4",
+              "<!DOCTYPE MPD [ <!-- ]> --> ]><MPD></MPD>", true);
+        check("doctype_pi.mp4",
+              "<!DOCTYPE MPD [ <?pi ]> ?> ]><MPD></MPD>", true);
+        check("doctype_comment_ttml.ttml",
+              "<!DOCTYPE tt [ <!-- ]> --> ]><tt><body/></tt>", false);
+        check("doctype_pi_ttml.ttml",
+              "<!DOCTYPE tt [ <?pi \"]>\" ?> ]><tt><body/></tt>", false);
+
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+
+        // Relative concat entries: the file checked (CWD-relative)
+        // must be the file the spec symlink points at, not
+        // <spec dir>/<entry>. The nested copy is an MPD that must
+        // never be opened; the checked copy is benign.
+        std::string base = tmpdir("concat_relative");
+        fs::create_directories(base + "/downloads/downloads");
+        write_file(base + "/downloads/a.m4a", "benign-media");
+        write_file(base + "/downloads/downloads/a.m4a",
+                   "<MPD><Period/></MPD>");
+        std::error_code ec;
+        fs::path old_cwd = fs::current_path(ec);
+        CHECK(!ec);
+        fs::current_path(base, ec);
+        CHECK(!ec);
+        pp.concat_files({"downloads/a.m4a", "downloads/a.m4a"},
+                        "downloads/joined.m4a");
+        CHECK(fs::exists(base + "/downloads/joined.m4a"));
+        CHECK_EQ(fake.last_concat_targets.size(), 2u);
+        for (const auto& t : fake.last_concat_targets)
+            CHECK_EQ(t, base + "/downloads/a.m4a");
+        // And when the CWD-relative entry itself is the MPD, the
+        // concat is refused even though the nested copy is benign.
+        write_file(base + "/downloads/a.m4a", "<MPD><Period/></MPD>");
+        write_file(base + "/downloads/downloads/a.m4a", "benign-media");
+        CHECK_THROWS(pp.concat_files(
+            {"downloads/a.m4a", "downloads/a.m4a"},
+            "downloads/joined2.m4a"));
+        CHECK(!fs::exists(base + "/downloads/joined2.m4a"));
+        fs::current_path(old_cwd, ec);
+        CHECK(!ec);
+
+        // real_run refuses a symlink input even when its target
+        // is ordinary media, and the single-file concat move
+        // refuses playlist/symlink inputs instead of renaming
+        // them onto the output unchecked.
+        std::string normal = dir + "/normal.mp4";
+        write_file(normal, "fake-mp4-data");
+        fs::create_symlink(normal, dir + "/link.mp4", ec);
+        CHECK(!ec);
+        size_t calls_before = fake.calls.size();
+        CHECK_THROWS(pp.run_ffmpeg(dir + "/link.mp4",
+                                   dir + "/link-out.mp4",
+                                   {"-c", "copy"}));
+        CHECK_EQ(fake.calls.size(), calls_before);
+        FFmpegConcatPP concat_pp(&ydl, false, fake.as_runner());
+        std::string evil = dir + "/evil.mp4";
+        write_file(evil, pad + "<MPD></MPD>");
+        CHECK_THROWS(concat_pp.concat_files_checked(
+            {evil}, dir + "/single-out.mp4"));
+        CHECK(!fs::exists(dir + "/single-out.mp4"));
+        CHECK_THROWS(concat_pp.concat_files_checked(
+            {dir + "/link.mp4"}, dir + "/single-out2.mp4"));
+        CHECK(!fs::exists(dir + "/single-out2.mp4"));
+        CHECK(fs::is_symlink(dir + "/link.mp4"));
+    }
+
     // ---- security: write_text_file hardlink/FIFO/symlink ----
     {
         // chapter_opts writes through write_text_file to a
@@ -1218,6 +1415,35 @@ int main() {
         CHECK_THROWS(
             FFmpegMetadataPP::chapter_opts(chapters, dir + "/fifo.meta"));
 #endif
+    }
+
+
+    {
+        // max_filesize bounds library conversion: -fs limit+1
+        // is passed and an over-limit output (fake writes 11
+        // bytes, limit 10) is rejected, not renamed into place.
+        std::string dir = tmpdir("pp_max_filesize");
+        std::string in = dir + "/in.mp4";
+        write_file(in, "input");
+        PpYdl ydl = make_ydl();
+        ydl.params = Value::object({{"max_filesize", Value(10)}});
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        CHECK_THROWS(pp.run_ffmpeg(in, dir + "/out.mp4", {"-c", "copy"}));
+        CHECK(!fs::exists(dir + "/out.mp4"));
+        bool saw_fs = false;
+        for (const auto& call : fake.calls)
+            for (size_t i = 0; i + 1 < call.size(); ++i)
+                if (call[i] == "-fs" && call[i + 1] == "11") saw_fs = true;
+        CHECK(saw_fs);
+        // A limit covering the output converts as before, and
+        // a string limit is honoured too.
+        PpYdl ydl2 = make_ydl();
+        ydl2.params = Value::object({{"max_filesize", Value("11")}});
+        FakeRunner fake2;
+        FFmpegPostProcessor pp2(&ydl2, fake2.as_runner());
+        pp2.run_ffmpeg(in, dir + "/ok.mp4", {"-c", "copy"});
+        CHECK_EQ(read_file(dir + "/ok.mp4"), "fake-output");
     }
 
     return test_finish("pp_ffmpeg");

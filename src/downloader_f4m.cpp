@@ -698,6 +698,32 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
     bool live = boot_info.live;
     std::optional<std::vector<uint8_t>> metadata;
     if (const XmlElement* metadata_node = media->find(kF4mNs1, "metadata")) {
+        // Price the metadata before decoding it: the tag can be
+        // up to 16 MiB, and decoding (plus the tag copy) used to
+        // happen before max_filesize was ever consulted, so a
+        // tiny limit still paid the full allocation.  The
+        // decoded size is estimated from the non-whitespace
+        // base64 length without copying the text.
+        size_t b64_len = 0;
+        size_t padding = 0;
+        for (char c : metadata_node->text) {
+            if (std::isspace((unsigned char)c)) continue;
+            ++b64_len;
+            padding = c == '=' ? padding + 1 : 0;
+        }
+        size_t decoded_estimate =
+            (b64_len / 4) * 3 + (b64_len % 4 ? 3 : 0);
+        if (decoded_estimate > padding) decoded_estimate -= padding;
+        if (decoded_estimate > 0xFFFFFF)
+            throw DownloadError("F4M: metadata tag too large");
+        if (auto max_filesize = max_filesize_from_params(params_);
+            !live && max_filesize &&
+            decoded_estimate + 15 + flv_header_bytes().size() >
+                (size_t)*max_filesize)
+            throw DownloadError(
+                "File is larger than max-filesize (metadata tag of " +
+                std::to_string(decoded_estimate) + " bytes > " +
+                std::to_string(*max_filesize) + " bytes). Aborting.");
         metadata = base64_decode_bytes(strip_ws_local(metadata_node->text));
     }
 
@@ -716,7 +742,26 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
 
     if (ctx.complete_frags_downloaded_bytes == 0 && ctx.dest_stream) {
         append_direct(ctx, flv_header_bytes());
-        if (!live) append_direct(ctx, metadata_tag_bytes(metadata));
+        if (!live && metadata) {
+            // Write the tag in pieces through append_direct
+            // (each piece charged to the budget as written)
+            // instead of building a second 16 MiB copy of the
+            // metadata as one tag buffer.
+            if (metadata->size() > 0xFFFFFF)
+                throw DownloadError("F4M: metadata tag too large");
+            uint32_t len = (uint32_t)metadata->size();
+            std::vector<uint8_t> tag_header;
+            tag_header.push_back(0x12);  // SCRIPT_TAG
+            tag_header.push_back((uint8_t)(len >> 16));
+            tag_header.push_back((uint8_t)(len >> 8));
+            tag_header.push_back((uint8_t)len);
+            for (int i = 0; i < 7; ++i) tag_header.push_back(0);
+            append_direct(ctx, tag_header);
+            append_direct(ctx, *metadata);
+            std::vector<uint8_t> trailer;
+            append_u32(trailer, 11 + len);
+            append_direct(ctx, trailer);
+        }
     }
 
     ParsedUrl base_url_parsed = url_parse(base_url);

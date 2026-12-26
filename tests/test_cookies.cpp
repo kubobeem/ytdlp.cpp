@@ -1182,6 +1182,57 @@ static void test_public_suffix_list() {
     }
 }
 
+static void test_ip_domain_and_edges() {
+    const int64_t now = 1700000000LL;
+    // Shared PSL judgement (also used by ffmpeg -cookies).
+    CHECK(is_public_suffix_domain("com.kp"));
+    CHECK(is_public_suffix_domain(".foo.sch.uk"));  // wildcard
+    CHECK(is_public_suffix_domain("ac.ch"));        // legacy
+    CHECK(is_public_suffix_domain("github.io"));
+    CHECK(!is_public_suffix_domain("example.com.kp"));
+    CHECK(!is_public_suffix_domain("city.kawasaki.jp"));  // exception
+    CHECK(is_ip_like_domain("127.0.0.1"));
+    CHECK(is_ip_like_domain(".127"));
+    CHECK(!is_ip_like_domain("example.com"));
+    // IP domains are host-only: no suffix leak to x.127(.0.0.1).
+    {
+        YoutubeDLCookieJar j;
+        Cookie c;
+        c.name = "A"; c.value = "1"; c.path = "/"; c.expires = 1893456000LL;
+        c.domain = ".127.0.0.1"; c.host_only = false;
+        j.set_cookie(c);
+        c.name = "B"; c.domain = "127";
+        j.set_cookie(c);
+        CHECK(j.get_cookie_header("https://127.0.0.1/", now));
+        CHECK(!j.get_cookie_header("https://x.127.0.0.1/", now));
+        CHECK(!j.get_cookie_header("https://x.127/", now));
+    }
+    // Path "" and "/" are one identity.
+    {
+        YoutubeDLCookieJar j;
+        Cookie c;
+        c.name = "A"; c.value = "1"; c.domain = "example.com";
+        c.host_only = true; c.expires = 1893456000LL; c.path = "";
+        j.set_cookie(c);
+        c.value = "2"; c.path = "/";
+        j.set_cookie(c);
+        CHECK_EQ(j.size(), (size_t)1);
+        CHECK_EQ(j.get_cookie_header("https://example.com/", now),
+                 std::optional<std::string>("A=2"));
+        CHECK(j.remove_cookie("example.com", "", "A"));
+        CHECK(j.empty());
+    }
+    // Unparseable Expires/Max-Age: refused, not a session cookie.
+    {
+        YoutubeDLCookieJar j;
+        CHECK(!add_set_cookie_header(j, "https://example.com/",
+                                     "A=1; Path=/; Expires=garbage", now));
+        CHECK(!add_set_cookie_header(j, "https://example.com/",
+                                     "A=1; Path=/; Max-Age=abc", now));
+        CHECK(j.empty());
+    }
+}
+
 int main() {
     test_pbkdf2_and_derive();
     test_desktop_environment();
@@ -1190,6 +1241,7 @@ int main() {
     test_jar();
     test_cookie_url_and_set_cookie_security();
     test_public_suffix_list();
+    test_ip_domain_and_edges();
     test_lenient();
     test_sqlite_extraction();
     // --- hardening: injection, caps, atomic save ---

@@ -10,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -267,6 +268,16 @@ private:
     bool index_dirty_ = false;
     std::optional<std::string> filename_;
 };
+// True when `domain` (bare or leading-dot, any case) is a public
+// suffix under the embedded complete PSL (ICANN + private,
+// wildcard/exception/legacy rules included), or a single label.
+// Shared by the jar and by callers that must not widen a cookie
+// to a suffix (ffmpeg -cookies); there is no second, partial list.
+bool is_public_suffix_domain(std::string_view domain);
+// True for an IP-literal / all-numeric-label domain ("127.0.0.1",
+// "127", "[::1]"): such a cookie is host-only by definition, a
+// suffix match would leak it to x.127.0.0.1 / x.127.
+bool is_ip_like_domain(std::string_view domain);
 class CookieLoadError : public std::runtime_error {
 public:
     explicit CookieLoadError(const std::string& m) : std::runtime_error(m) {}

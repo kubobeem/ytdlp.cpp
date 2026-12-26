@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <set>
+#include <string_view>
 
 #include "devalue.hpp"
 #include "downloader_hls.hpp"
@@ -76,9 +77,17 @@ std::string json_dumps(const Value& v) {
 std::vector<std::vector<std::string>> findall_regex(const std::string& pattern, const std::string& text) {
     std::vector<std::vector<std::string>> out;
     PyRegex rx(pattern);
+    // One budget for the whole scan: per-search budgets reset on
+    // every match, so a pattern expensive at every position was
+    // unbounded in total (measured 51 s for ((?:(a+)\1b)|a) over
+    // ten 4000-a blocks). Exhausting it returns the matches so
+    // far, like subn.
+    PyRegex::SearchBudget budget = PyRegex::make_budget(
+        text.size(), std::chrono::seconds(20));
     size_t pos = 0;
     RegexMatch m;
-    while (pos <= text.size() && rx.search_match_from(text, pos, m)) {
+    while (pos <= text.size() &&
+           rx.search_match_from(text, pos, m, &budget)) {
         std::vector<std::string> groups;
         for (size_t i = 0; i < m.size(); ++i) groups.push_back(m[i].str());
         out.push_back(std::move(groups));
@@ -824,18 +833,26 @@ Value extract_jwplayer_data(const std::string& webpage,
 
 namespace {
 
-std::vector<std::string> split_lines(const std::string& s) {
-    std::vector<std::string> lines;
+// Views into the playlist text: copying every line doubled the
+// retained size of a large playlist for the whole parse.
+std::vector<std::string_view> split_lines(const std::string& s) {
+    std::vector<std::string_view> lines;
     size_t pos = 0;
     while (pos <= s.size()) {
         size_t nl = s.find('\n', pos);
-        std::string line = s.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::string_view line(
+            s.data() + pos,
+            (nl == std::string::npos ? s.size() : nl) - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
         lines.push_back(line);
         if (nl == std::string::npos) break;
         pos = nl + 1;
     }
     return lines;
+}
+bool starts_with_view(std::string_view s, const char* p) {
+    size_t n = std::char_traits<char>::length(p);
+    return s.size() >= n && s.compare(0, n, p) == 0;
 }
 
 Value opt_str(const std::optional<std::string>& s) {
@@ -859,9 +876,9 @@ std::optional<double> parse_m3u8_vod_duration(
     (void)warn;
     if (m3u8_doc.find("#EXT-X-ENDLIST") == std::string::npos) return std::nullopt;
     double total = 0;
-    for (const auto& line : split_lines(m3u8_doc)) {
-        if (!starts_with(line, "#EXTINF:")) continue;
-        std::string rest = line.substr(8);
+    for (std::string_view line : split_lines(m3u8_doc)) {
+        if (!starts_with_view(line, "#EXTINF:")) continue;
+        std::string rest(line.substr(8));
         size_t comma = rest.find(',');
         std::string num = comma == std::string::npos ? rest : rest.substr(0, comma);
         try {
@@ -880,7 +897,15 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
     const M3u8Opts& opts,
     const std::function<std::vector<std::optional<long long>>(const std::string&)>& split_indices,
     WarnFn2 warn) {
-    (void)warn;
+    // Formats/tracks are charged before they are built: the
+    // base/manifest URL is shared by every format, so each one
+    // retains another copy of it (a long signed base URL with
+    // thousands of STREAM-INF/MEDIA entries amplified the
+    // playlist into gigabytes of format dicts, and the
+    // discontinuity-index expansion copies the whole media
+    // playlist URL -- a data URI of the document itself -- once
+    // per index).
+    ManifestBudgetPtr budget = manifest_budget_or_new(opts.budget);
     std::vector<Value> formats;
     Value subtitles = Value::object({});
     bool has_drm = HlsFD::has_drm(m3u8_doc);
@@ -901,9 +926,14 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         }
         if (doc) {
             long long count = 1;
-            for (const auto& line : split_lines(*doc)) {
-                if (starts_with(line, "#EXT-X-DISCONTINUITY")) ++count;
+            for (std::string_view line : split_lines(*doc)) {
+                if (starts_with_view(line, "#EXT-X-DISCONTINUITY")) ++count;
             }
+            // Each index becomes a format charged to the budget;
+            // materialising more indices than format slots remain
+            // is pure amplification.
+            long long cap = budget->formats_left + 1;
+            if (count > cap) count = cap;
             for (long long i = 0; i < count; ++i) out.push_back(i);
             return out;
         }
@@ -922,6 +952,8 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             url = encode_data_uri(bytes, "application/x-mpegurl");
         }
         for (auto idx : playlist_indices(std::nullopt, m3u8_doc)) {
+            if (!budget->take_format(warn, (long long)url.size()))
+                continue;
             Value f = Value::object({
                 {"format_id", Value(join_id({opts.m3u8_id, idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt}))},
                 {"format_index", opt_ll(idx)},
@@ -932,7 +964,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 {"quality", opt_num(opts.quality)},
                 {"has_drm", Value(has_drm)},
             });
-            formats.push_back(f);
+            formats.push_back(std::move(f));
         }
         return {formats, subtitles};
     }
@@ -940,12 +972,12 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
     std::map<std::string, std::vector<std::map<std::string, std::string>>> groups;
     std::map<std::string, std::string> last_stream_inf;
 
-    auto extract_media = [&](const std::string& line) {
+    auto extract_media = [&](std::string_view line) {
         // Python passes the whole line to parse_m3u8_attributes, whose
         // key pattern ([A-Z0-9-]+) skips the '#EXT-X-MEDIA:' prefix; the
         // C++ port's pattern would swallow it into the first key, so the
         // prefix is stripped here.
-        auto media = parse_m3u8_attributes(line.substr(std::string("#EXT-X-MEDIA:").size()));
+        auto media = parse_m3u8_attributes(std::string(line.substr(13)));
         auto get = [&](const char* k) -> std::optional<std::string> {
             auto it = media.find(k);
             return it == media.end() ? std::nullopt : std::optional<std::string>(it->second);
@@ -954,10 +986,17 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         auto group_id = get("GROUP-ID");
         auto name = get("NAME");
         if (!media_type || !group_id || !name) return;
-        groups[*group_id].push_back(media);
+        // Only the first entry of a group is ever read back
+        // (stream name / audio URI); retaining every MEDIA line's
+        // attribute map kept a second copy of the playlist.
+        if (groups.find(*group_id) == groups.end())
+            groups[*group_id].push_back(media);
         if (*media_type == "SUBTITLES") {
             auto uri = get("URI");
             if (!uri) return;
+            if (!budget->take_format(
+                    warn, (long long)(uri->size() + base.size() + 64)))
+                return;
             std::string url = format_url(*uri);
             auto ext = determine_ext(url);
             std::string ext_s = ext.value_or("");
@@ -967,24 +1006,28 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 sub.set("protocol", Value("m3u8_native"));
             }
             std::string lang = get("LANGUAGE").value_or("und");
-            const Value* existing = subtitles.find(lang);
-            if (existing) {
-                Value arr = *existing;
-                arr.as_array().push_back(sub);
-                subtitles.set(lang, arr);
+            Value* existing = subtitles.find(lang);
+            if (existing && existing->is_array()) {
+                existing->as_array().push_back(std::move(sub));
             } else {
-                subtitles.set(lang, Value::array({sub}));
+                subtitles.set(lang, Value::array({std::move(sub)}));
             }
         }
         if (*media_type != "VIDEO" && *media_type != "AUDIO") return;
         auto media_url = get("URI");
         if (!media_url) return;
+        // The format is charged in the index loop below, before
+        // the format dict copies manifest_url.
         std::string manifest_url = format_url(*media_url);
         bool is_audio = *media_type == "AUDIO";
         auto def = get("DEFAULT");
         auto auto_sel = get("AUTOSELECT");
         bool is_alternate = (def && *def == "NO") || (auto_sel && *auto_sel == "NO");
         for (auto idx : playlist_indices(manifest_url, std::nullopt)) {
+            if (!budget->take_format(
+                    warn, (long long)(manifest_url.size() + base.size() +
+                                      name->size() + group_id->size())))
+                continue;
             Value f = Value::object({
                 {"format_id", Value(join_id({opts.m3u8_id, group_id, name,
                                              idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt}))},
@@ -1002,7 +1045,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 {"source_preference", (is_audio && is_alternate) ? Value(-2.0) : Value()},
                 {"_audio_group_id", (is_audio && !is_alternate) ? Value(*group_id) : Value()},
             });
-            formats.push_back(f);
+            formats.push_back(std::move(f));
         }
     };
 
@@ -1020,21 +1063,20 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
     };
 
     auto lines = split_lines(m3u8_doc);
-    for (const auto& line : lines) {
-        if (starts_with(line, "#EXT-X-MEDIA:")) extract_media(line);
+    for (std::string_view line : lines) {
+        if (starts_with_view(line, "#EXT-X-MEDIA:")) extract_media(line);
     }
-    for (const auto& line : lines) {
-        if (starts_with(line, "#EXT-X-STREAM-INF:")) {
-            last_stream_inf = parse_m3u8_attributes(line.substr(std::string("#EXT-X-STREAM-INF:").size()));
+    for (std::string_view line : lines) {
+        if (starts_with_view(line, "#EXT-X-STREAM-INF:")) {
+            last_stream_inf = parse_m3u8_attributes(std::string(line.substr(18)));
         } else if (!line.empty() && line[0] == '#' ) {
             continue;
-        } else if (line.find_first_not_of(" \t\r") == std::string::npos) {
+        } else if (line.find_first_not_of(" \t\r") == std::string_view::npos) {
             continue;
         } else {
-            std::string stream_line = line;
-            size_t s = stream_line.find_first_not_of(" \t\r");
-            size_t e = stream_line.find_last_not_of(" \t\r");
-            stream_line = stream_line.substr(s, e - s + 1);
+            size_t s = line.find_first_not_of(" \t\r");
+            size_t e = line.find_last_not_of(" \t\r");
+            std::string stream_line(line.substr(s, e - s + 1));
             auto get_inf = [&](const char* k) -> std::optional<std::string> {
                 auto it = last_stream_inf.find(k);
                 return it == last_stream_inf.end() ? std::nullopt : std::optional<std::string>(it->second);
@@ -1044,6 +1086,10 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             auto tbr_v = float_or_none(bw ? Value(*bw) : Value(), 1000);
             std::string manifest_url = format_url(stream_line);
             for (auto idx : playlist_indices(manifest_url, std::nullopt)) {
+                if (!budget->take_format(
+                        warn, (long long)(manifest_url.size() +
+                                          base.size() + 256)))
+                    continue;
                 std::vector<std::optional<std::string>> fid_parts = {
                     opts.m3u8_id, std::nullopt,
                     idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt};
@@ -1121,18 +1167,21 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 if (!f.find("ext") || f.find("ext")->is_null()) {
                     f.set("ext", Value(vcodec_s == "none" ? "m4a" : "mp4"));
                 }
-                formats.push_back(f);
                 auto progressive_uri = get_inf("PROGRESSIVE-URI");
-                if (progressive_uri) {
-                    Value http_f = f.deep_copy();
+                formats.push_back(std::move(f));
+                if (progressive_uri &&
+                    budget->take_format(
+                        warn, manifest_retained_estimate(formats.back()) +
+                                  (long long)progressive_uri->size())) {
+                    Value http_f = formats.back().deep_copy();
                     http_f.erase("manifest_url");
-                    std::string fid = f.get_string("format_id");
+                    std::string fid = formats.back().get_string("format_id");
                     size_t hls_pos = fid.find("hls-");
                     if (hls_pos != std::string::npos) fid.replace(hls_pos, 4, "http-");
                     http_f.set("format_id", Value(fid));
                     http_f.set("protocol", Value("http"));
                     http_f.set("url", Value(*progressive_uri));
-                    formats.push_back(http_f);
+                    formats.push_back(std::move(http_f));
                 }
             }
             last_stream_inf.clear();
@@ -1221,7 +1270,7 @@ std::pair<std::vector<Value>, Value> extract_m3u8_formats_and_subtitles(
             if (!doc) return out;
             long long count = 1;
             for (const auto& line : split_lines(*doc)) {
-                if (starts_with(line, "#EXT-X-DISCONTINUITY")) ++count;
+                if (starts_with_view(line, "#EXT-X-DISCONTINUITY")) ++count;
             }
             for (long long i = 0; i < count; ++i) out.push_back(i);
             return out;

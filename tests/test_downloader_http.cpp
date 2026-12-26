@@ -422,5 +422,73 @@ int main() {
         CHECK(!ret3.first);
         CHECK(!fs::exists(dir + "/c.bin"));
     }
+
+    // 20. 416 already-downloaded is bounded by max_filesize
+    // (number and string forms): an over-limit .part is not
+    // renamed into place as the final file.
+    for (Value limit : {Value(100), Value("100")}) {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        write_file(fn + ".part", std::string(10000, 'x'));
+        auto ft = std::make_shared<FakeTransport>();
+        ft->body = std::string(10000, 'x');
+        HookCapture hc;
+        HttpFD fd(hc.hooks,
+                  Value::object({{"max_filesize", limit}}),
+                  [ft](const Request& r) { return (*ft)(r); });
+        auto ret = fd.download(
+            fn, Value::object({{"url", Value("http://example.com/f.bin")}}));
+        CHECK(!ret.first);
+        CHECK(!fs::exists(fn));
+        CHECK_EQ(read_file(fn + ".part").size(), 10000u);
+    }
+    // 21. String min/max limits are honoured, not ignored.
+    {
+        std::string dir = tmpdir();
+        auto ft = std::make_shared<FakeTransport>();
+        HookCapture hc;
+        HttpFD fd(hc.hooks,
+                  Value::object({{"max_filesize", Value("5")}}),
+                  [ft](const Request& r) { return (*ft)(r); });
+        CHECK(!fd.download(dir + "/a.bin",
+                           Value::object({{"url", Value("http://example.com/f.bin")}}))
+                   .first);
+        CHECK(!fs::exists(dir + "/a.bin"));
+        HttpFD fd2(hc.hooks,
+                   Value::object({{"min_filesize", Value("100")}}),
+                   [ft](const Request& r) { return (*ft)(r); });
+        CHECK(!fd2.download(dir + "/b.bin",
+                            Value::object({{"url", Value("http://example.com/f.bin")}}))
+                   .first);
+        HttpFD fd3(hc.hooks,
+                   Value::object({{"max_filesize", Value("11")}}),
+                   [ft](const Request& r) { return (*ft)(r); });
+        CHECK(fd3.download(dir + "/c.bin",
+                           Value::object({{"url", Value("http://example.com/f.bin")}}))
+                  .first);
+        CHECK_EQ(read_file(dir + "/c.bin"), "hello world");
+    }
+
+    // Shared budget across formats: body is 11 bytes, limit 22,
+    // so two downloads fit exactly and a third is refused.
+    {
+        std::string dir = tmpdir();
+        auto ft = std::make_shared<FakeTransport>();
+        HookCapture hc;
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        for (int i = 0; i < 3; ++i) {
+            HttpFD fd(hc.hooks,
+                      Value::object({{"max_filesize", Value(22)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+            fd.set_download_budget(budget);
+            auto ret = fd.download(
+                dir + "/f" + std::to_string(i) + ".bin",
+                Value::object(
+                    {{"url", Value("http://example.com/f.bin")}}));
+            CHECK(ret.first == (i < 2));
+        }
+        CHECK_EQ(budget->committed.load(), 22);
+    }
+
     return test_finish("downloader_http");
 }

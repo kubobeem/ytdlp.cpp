@@ -227,10 +227,14 @@ std::optional<std::string> resolve_path_symlinks(const std::string& path) {
 // Create an empty, unpredictably named temp file next to
 // final_path (same directory, same extension so ffmpeg still
 // picks the right muxer). Returns its path, or "" on failure.
-std::string make_temp_sibling(const std::string& final_path) {
+std::string make_temp_sibling(const std::string& final_path,
+                              ClaimedTemp* claimed) {
+    (void)claimed;  // identity is only captured on POSIX
     namespace fs = std::filesystem;
     fs::path p(final_path);
     std::string stem = p.stem().string();
+    // '%' would make the temp an image2 pattern ("img%03d...").
+    stem.erase(std::remove(stem.begin(), stem.end(), '%'), stem.end());
     if (stem.empty()) stem = "video";
     std::string ext = p.extension().string();
     std::random_device rd;
@@ -251,7 +255,23 @@ std::string make_temp_sibling(const std::string& final_path) {
                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                         0666);
         if (fd >= 0) {
-            ::close(fd);
+            // Identity from the creating fd: an lstat after
+            // close could record a swapped-in file's inode.
+            struct stat st {};
+            bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                      st.st_nlink == 1;
+            if (ok && claimed) {
+                claimed->path = cand_str;
+                claimed->dev = static_cast<unsigned long long>(st.st_dev);
+                claimed->ino = static_cast<unsigned long long>(st.st_ino);
+                claimed->have_id = true;
+            }
+            if (::close(fd) != 0) ok = false;
+            if (!ok) {
+                std::error_code rec;
+                fs::remove(cand, rec);
+                return "";
+            }
             return cand_str;
         }
         if (errno != EEXIST) return "";
@@ -277,17 +297,8 @@ std::string make_temp_sibling(const std::string& final_path) {
 
 ClaimedTemp claim_temp_sibling(const std::string& final_path) {
     ClaimedTemp tmp;
-    tmp.path = make_temp_sibling(final_path);
-    if (tmp.path.empty()) return tmp;
-#if defined(__unix__) || defined(__APPLE__)
-    struct stat st {};
-    if (::lstat(tmp.path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
-        st.st_nlink == 1) {
-        tmp.dev = static_cast<unsigned long long>(st.st_dev);
-        tmp.ino = static_cast<unsigned long long>(st.st_ino);
-        tmp.have_id = true;
-    }
-#endif
+    tmp.path = make_temp_sibling(final_path, &tmp);
+    if (tmp.path.empty()) return ClaimedTemp{};
     return tmp;
 }
 
@@ -341,13 +352,30 @@ bool rename_replace(const std::string& tmp, const std::string& final_path) {
 
 // Open for writing without following a final-component symlink.
 // The file may already exist as a regular file (our own temp);
-// a symlink there fails instead of truncating its target.
+// a symlink there fails instead of truncating its target. The
+// open is non-blocking and without O_TRUNC until fstat proves
+// a single-link regular file: a planted FIFO must not block
+// the open, and a planted hardlink must not truncate the
+// victim it points at.
 std::FILE* open_output_nofollow(const std::string& path) {
 #if defined(__unix__) || defined(__APPLE__)
     int fd = ::open(path.c_str(),
-                    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                    O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW |
+                        O_CLOEXEC,
                     0666);
     if (fd < 0) return nullptr;
+    struct stat st {};
+    bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_nlink == 1 && ::ftruncate(fd, 0) == 0;
+    if (ok) {
+        int flags = ::fcntl(fd, F_GETFL);
+        ok = flags >= 0 &&
+             ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0;
+    }
+    if (!ok) {
+        ::close(fd);
+        return nullptr;
+    }
     std::FILE* fp = ::fdopen(fd, "wb");
     if (!fp) ::close(fd);
     return fp;

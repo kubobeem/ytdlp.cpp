@@ -128,6 +128,14 @@ bool DashSegmentsFD::real_download(const std::string& filename, const Value& inf
         extra_query_ptr = &extra_query;
     }
 
+    // One max_filesize budget for every requested format:
+    // each ctx used to reset its own counter in prepare, so
+    // parallel formats could each spend the full limit.  The
+    // downloader's shared budget (library caller) wins; else
+    // one is created for this merge and handed to every ctx
+    // and to any external delegate.
+    SharedDownloadBudgetPtr budget = download_budget_;
+    if (!budget) budget = std::make_shared<SharedDownloadBudget>();
     std::vector<std::tuple<FragCtx*, std::vector<Fragment>, Value>> args;
     std::vector<FragCtx> ctxs;
     bool delegated_ok = true;
@@ -156,6 +164,7 @@ bool DashSegmentsFD::real_download(const std::string& filename, const Value& inf
         // stack-use-after-scope).
         ctxs.emplace_back();
         FragCtx& ctx = ctxs.back();
+        ctx.download_budget = budget;
         std::string filepath = fmt.get_string("filepath");
         ctx.filename = filepath.empty() ? filename : filepath;
         if (fmt.get_bool("is_from_start", false)) ctx.live = LiveMode::FromStart;
@@ -194,6 +203,7 @@ bool DashSegmentsFD::real_download(const std::string& filename, const Value& inf
             }
             info_copy.set("fragments", Value(arr));
             auto fd = make_downloader(real_name, hooks_, params_, urlopen_, runner_, cookiejar_);
+            if (fd) fd->set_download_budget(budget);
             if (!fd || !fd->real_download(ctx.filename, info_copy)) delegated_ok = false;
             continue;
         }

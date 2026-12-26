@@ -102,6 +102,23 @@ int main() {
         CHECK_EQ(get_suitable_downloader_name(v, no_params, "", false, fake.as_runner()), "ffmpeg");
     }
     {
+        // No ffmpeg at the configured location: non-live m3u8
+        // falls back to the native downloader instead of
+        // selecting a missing ffmpeg.
+        Value p = Value::object(
+            {{"ffmpeg_location", Value("/nonexistent-dir-xyz/ffmpeg")}});
+        CHECK_EQ(get_suitable_downloader_name(
+                     info_proto("https://x/v.m3u8", "m3u8"), p, "", false,
+                     fake.as_runner()),
+                 "hls");
+        Value p2 = Value::object(
+            {{"ffmpeg_location", Value("/nonexistent-dir-xyz/ffmpeg")},
+             {"hls_prefer_native", Value(false)}});
+        CHECK_EQ(get_suitable_downloader_name(info("https://x/v.m3u8"), p2,
+                                              "", false, fake.as_runner()),
+                 "hls");
+    }
+    {
         Value p = Value::object({{"hls_prefer_native", Value(false)}});
         CHECK_EQ(get_suitable_downloader_name(info("https://x/v.m3u8"), p, "", false,
                                               fake.as_runner()),

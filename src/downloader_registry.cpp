@@ -64,13 +64,16 @@ std::optional<std::string> resolve_external_downloader(const Value& params,
 // runner (mirrors ExternalFD.can_download(info, path), with
 // CurlFD.available / FFmpegFD.can_download special cases).
 bool external_can_download(const std::string& name, const Value& info,
-                           const std::string& exe, const ProcessRunner& runner) {
+                           const std::string& exe, const ProcessRunner& runner,
+                           const Value& params = Value::object({})) {
     if (name == "curl") {
         CurlFD fd(YdlHooks(), Value::object({}), nullptr, runner);
         return !fd.available_with_runner(runner).empty() && fd.supports(info);
     }
     if (name == "ffmpeg") {
-        FFmpegFD fd(YdlHooks(), Value::object({}), nullptr, runner);
+        // params carry ffmpeg_location: probing with empty
+        // params reported ffmpeg missing for a configured path.
+        FFmpegFD fd(YdlHooks(), params, nullptr, runner);
         return fd.can_download(info);
     }
     std::unique_ptr<ExternalFD> fd;
@@ -88,7 +91,7 @@ std::string get_suitable_one(Value& info, const std::string& protocol, const Val
     const Value* ss = info.find("section_start");
     const Value* se = info.find("section_end");
     if (((ss && ss->truthy()) || (se && se->truthy()))) {
-        FFmpegFD probe(YdlHooks(), Value::object({}), nullptr, runner);
+        FFmpegFD probe(YdlHooks(), params, nullptr, runner);
         if (probe.can_download(info)) return "ffmpeg";
     }
 
@@ -101,7 +104,7 @@ std::string get_suitable_one(Value& info, const std::string& protocol, const Val
         const Value* imp = info.find("impersonate");
         if ((!imp || imp->is_null())) {
             auto ed = get_external_downloader_name(*external_downloader);
-            if (ed && external_can_download(*ed, info, *external_downloader, runner)) return *ed;
+            if (ed && external_can_download(*ed, info, *external_downloader, runner, params)) return *ed;
         }
     }
 
@@ -115,6 +118,16 @@ std::string get_suitable_one(Value& info, const std::string& protocol, const Val
     if (protocol == "m3u8" || protocol == "m3u8_native") {
         if (info.get_bool("is_live", false)) return "ffmpeg";
         if (lower_copy(external_downloader.value_or("")) == "native") return "hls";
+        // Defaulting to ffmpeg with no ffmpeg installed used to
+        // fail the download outright; the native HLS downloader
+        // handles the non-live case, so fall back to it. An
+        // explicitly requested external ffmpeg is honoured
+        // above (external_can_download) and never reaches here.
+        auto ffmpeg_or_native = [&]() {
+            FFmpegFD probe(YdlHooks(), params, nullptr, runner);
+            return probe.available() ? std::string("ffmpeg")
+                                     : std::string("hls");
+        };
         if (protocol == "m3u8_native") {
             // Recurse with protocol='m3u8_frag_urls' and default=None:
             // non-empty only when the external/section/to_stdout
@@ -126,7 +139,9 @@ std::string get_suitable_one(Value& info, const std::string& protocol, const Val
         }
         const Value* hpn = params.find("hls_prefer_native");
         if (hpn && hpn->is_bool() && hpn->as_bool()) return "hls";
-        if (hpn && hpn->is_bool() && !hpn->as_bool()) return "ffmpeg";
+        if (hpn && hpn->is_bool() && !hpn->as_bool())
+            return ffmpeg_or_native();
+        if (protocol == "m3u8") return ffmpeg_or_native();
     }
 
     auto it = protocol_map().find(protocol);

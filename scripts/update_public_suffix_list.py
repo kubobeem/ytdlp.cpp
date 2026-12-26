@@ -22,24 +22,95 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 TARGET = ROOT / "src" / "cookies_jar.cpp"
 
 
+# A rule is an optional "!" (exception) or "*." (wildcard)
+# prefix plus dot-separated labels of letters/digits/hyphens
+# (Unicode labels are punycode-encoded later). Anything else --
+# whitespace, quotes, parentheses, semicolons, the raw-string
+# terminator )PSL", HTML markup -- is not a PSL rule and must
+# never reach the generated C++ blob.
+RULE_RE = re.compile(
+    r"^(!|\*\.)?[^\W_](?:[^\W_-]|-(?=[^\W_]))*"
+    r"(?:\.[^\W_](?:[^\W_-]|-(?=[^\W_]))*)*$",
+    re.UNICODE)
+# After punycode conversion every rule is plain ASCII.
+ALABEL_RE = re.compile(
+    r"^(!|\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$")
+VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_UTC$")
+
+
 def parse_rules(text):
-    """Return (version, icann_rules, private_rules) in file order."""
-    version = "unknown"
+    """Return (version, icann_rules, private_rules) in file order.
+
+    Raises ValueError on anything that is not a well-formed PSL
+    file: exactly one ICANN and one PRIVATE section, in order,
+    each properly closed, a VERSION stamp of the expected
+    shape, and rule lines matching RULE_RE. Callers must not
+    write anything when this raises.
+    """
+    version = None
     section = None
+    seen = []
     icann, private = [], []
-    for line in text.splitlines():
-        line = line.strip()
+    markers = {
+        "// ===BEGIN ICANN DOMAINS===": ("icann", icann),
+        "// ===BEGIN PRIVATE DOMAINS===": ("private", private),
+    }
+    ends = {
+        "// ===END ICANN DOMAINS===": "icann",
+        "// ===END PRIVATE DOMAINS===": "private",
+    }
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
         if line.startswith("// VERSION:"):
+            if version is not None:
+                raise ValueError("duplicate VERSION line")
             version = line.split(":", 1)[1].strip()
-        elif "===BEGIN ICANN DOMAINS===" in line:
-            section = icann
-        elif "===BEGIN PRIVATE DOMAINS===" in line:
-            section = private
-        elif "===END" in line:
+        elif line in markers:
+            name, section = markers[line]
+            if name in seen:
+                raise ValueError("duplicate %s section" % name)
+            seen.append(name)
+        elif line in ends:
+            if section is None or ends[line] != seen[-1]:
+                raise ValueError("section end out of order: %s" % line)
             section = None
         elif section is not None and line and not line.startswith("//"):
+            if len(line) > 253 or not RULE_RE.match(line):
+                raise ValueError("invalid PSL rule line: %r" % line[:80])
             section.append(line)
+    if version is None or not VERSION_RE.match(version):
+        raise ValueError("missing or malformed VERSION stamp")
+    if seen != ["icann", "private"] or section is not None:
+        raise ValueError("ICANN/PRIVATE sections missing or unclosed")
     return version, icann, private
+
+
+def validate_rules(icann, private, rules):
+    """Sanity-check counts and shape before anything is written.
+
+    An empty file, an HTML error page, or a truncated download
+    must fail here instead of overwriting the embedded list
+    with a handful of rules. Thresholds are well below the
+    current list (6953 ICANN + 3684 private, 326 wildcards,
+    8 exceptions) so legitimate updates pass.
+    """
+    if len(icann) < 5000:
+        raise ValueError("too few ICANN rules: %d" % len(icann))
+    if len(private) < 1000:
+        raise ValueError("too few private rules: %d" % len(private))
+    wildcards = sum(r.startswith("*.") for r in rules)
+    exceptions = sum(r.startswith("!") for r in rules)
+    if wildcards < 100:
+        raise ValueError("too few wildcard rules: %d" % wildcards)
+    if exceptions < 1:
+        raise ValueError("no exception rules")
+    for rule in rules:
+        if not ALABEL_RE.match(rule):
+            raise ValueError("invalid rule after punycode: %r" % rule[:80])
+    for known in ("co.uk", "github.io", "*.sch.uk"):
+        if known not in rules:
+            raise ValueError("expected rule missing: %s" % known)
 
 
 def to_alabel(rule):
@@ -83,8 +154,14 @@ def main():
         with urllib.request.urlopen(URL, timeout=30) as resp:
             raw = resp.read()
     digest = hashlib.sha256(raw).hexdigest()
-    version, icann, private = parse_rules(raw.decode("utf-8"))
-    rules = [to_alabel(r) for r in icann + private]
+    # Validate everything before touching TARGET: on any error
+    # the embedded list stays exactly as it was.
+    try:
+        version, icann, private = parse_rules(raw.decode("utf-8"))
+        rules = [to_alabel(r) for r in icann + private]
+        validate_rules(icann, private, rules)
+    except (ValueError, UnicodeError) as e:
+        sys.exit("invalid public suffix list input: %s" % e)
     if len(set(rules)) != len(rules):
         sys.exit("duplicate rules after punycode conversion")
     wildcards = sum(r.startswith("*.") for r in rules)

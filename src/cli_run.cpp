@@ -129,7 +129,20 @@ std::optional<std::string> fetch_bytes_capped(
         if (over) *over = true;
         return std::nullopt;
     }
-    if (deps.get_bytes_capped) return deps.get_bytes_capped(url, headers, cap);
+    if (deps.get_bytes_capped) {
+        // Probe one byte past the cap so a body that exceeds
+        // it by a little is reported as over-limit rather
+        // than a generic fetch failure; the transfer is still
+        // bounded at cap+1, never the generic in-memory cap.
+        auto data = deps.get_bytes_capped(
+            url, headers,
+            cap < (std::int64_t)4e18 ? cap + 1 : cap);
+        if (data && static_cast<std::int64_t>(data->size()) > cap) {
+            if (over) *over = true;
+            return std::nullopt;
+        }
+        return data;
+    }
     auto data = deps.get_bytes(url, headers);
     if (data && static_cast<std::int64_t>(data->size()) > cap) {
         if (over) *over = true;
@@ -428,7 +441,20 @@ std::optional<std::int64_t> download_format_to(
             const Value& frag = fragments->as_array()[i];
             std::string furl = fstr(frag, "url");
             if (furl.empty()) furl = resolve_url(url, fstr(frag, "path"));
-            auto data = deps.get_bytes(furl, headers);
+            // Cap the transfer itself at the remaining
+            // max-filesize budget (not the generic in-memory
+            // cap, which would happily buffer 256 MiB against
+            // a 1 KiB limit and only then be judged).
+            bool over = false;
+            auto data = fetch_bytes_capped(
+                deps, furl, headers,
+                max_filesize ? *max_filesize - total
+                             : (std::int64_t)(256LL << 20),
+                &over);
+            if (over && max_filesize) {
+                dl_error = max_filesize_error(*max_filesize);
+                break;
+            }
             if (!data) {
                 dl_error = "failed to download fragment " +
                            std::to_string(i + 1) + "/" + std::to_string(n);
@@ -576,6 +602,21 @@ bool ffmpeg_output_within(const std::string& out_path,
     return !ec && size <= (std::uintmax_t)*limit;
 }
 
+// An image-sequence pattern in an input name ("frame%03d.jpg")
+// makes ffmpeg's image2 demuxer read the sibling sequence.
+bool has_image_sequence_pattern(const std::string& path) {
+    std::string base = std::filesystem::path(path).filename().string();
+    for (size_t k = 0; k < base.size(); ++k) {
+        if (base[k] != '%') continue;
+        size_t j = k + 1;
+        while (j < base.size() &&
+               std::isdigit(static_cast<unsigned char>(base[j])))
+            ++j;
+        if (j < base.size() && base[j] == 'd') return true;
+    }
+    return false;
+}
+
 // Mux video+audio files with ffmpeg (-c copy, re-encode audio as a
 // fallback). False when ffmpeg is missing or muxing fails.
 bool mux_with_ffmpeg(const std::string& video_path,
@@ -590,7 +631,9 @@ bool mux_with_ffmpeg(const std::string& video_path,
     if (looks_like_ffmpeg_playlist(video_path) ||
         looks_like_ffmpeg_playlist(audio_path) ||
         unsafe_existing_file(video_path) ||
-        unsafe_existing_file(audio_path))
+        unsafe_existing_file(audio_path) ||
+        has_image_sequence_pattern(video_path) ||
+        has_image_sequence_pattern(audio_path))
         return false;
     // The output extension selects the muxer: .m3u8/.mpd would
     // spawn segment files at predictable names.
@@ -664,7 +707,8 @@ std::string convert_audio_with_ffmpeg(
     const std::optional<std::int64_t>& limit = std::nullopt) {
     if (!valid_audio_format(format) || format == "best") return "";
     if (looks_like_ffmpeg_playlist(in_path) ||
-        unsafe_existing_file(in_path))
+        unsafe_existing_file(in_path) ||
+        has_image_sequence_pattern(in_path))
         return "";
     std::string out_path = audio_out_path(in_path, format);
     if (out_path == in_path) return out_path;

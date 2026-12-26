@@ -441,5 +441,33 @@ int main() {
         }
     }
 
+
+    {
+        // A metadata tag far over max_filesize is rejected from
+        // its base64 size before decoding it, and no fragment is
+        // requested.
+        std::string dir = tmpdir("bigmeta");
+        std::string xml =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">\n"
+            "  <baseURL>https://x/base/</baseURL>\n"
+            "  <media bitrate=\"1000\" url=\"video/\">\n"
+            "    <metadata>" +
+            base64_encode_bytes(
+                std::vector<uint8_t>(1 << 20, 'M')) +
+            "</metadata>\n"
+            "  </media>\n"
+            "  <bootstrapInfo>" + abst_b64 + "</bootstrapInfo>\n"
+            "</manifest>\n";
+        FakeOpener opener;
+        opener.bodies["https://x/v.f4m"] = to_bytes(xml);
+        Value params =
+            Value::object({{"max_filesize", Value(1024)}});
+        F4mFD fd(YdlHooks(), params, opener.as_opener());
+        CHECK_THROWS(fd.real_download(dir + "/out.flv",
+                                      base_info("https://x/v.f4m")));
+        CHECK_EQ(opener.requested.size(), 1u);  // manifest only
+    }
+
     return test_finish("downloader_f4m");
 }

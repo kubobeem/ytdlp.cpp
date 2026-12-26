@@ -596,6 +596,14 @@ bool HlsFD::real_download(const std::string& filename, const Value& info_dict) {
         }
         std::string msg = message.value_or("Unsupported features have been detected");
         FFmpegFD fd(hooks_, params_, urlopen_, runner_, cookiejar_);
+        fd.set_download_budget(download_budget_);
+        if (!fd.available()) {
+            report_error(msg +
+                         " and ffmpeg could not be found to delegate "
+                         "to (not on PATH and no --ffmpeg-location); "
+                         "install ffmpeg or select another format");
+            return false;
+        }
         report_warning(msg + "; extraction will be delegated to " + fd.get_basename());
         return fd.real_download(filename, info_dict);
     }
@@ -637,6 +645,7 @@ bool HlsFD::real_download(const std::string& filename, const Value& info_dict) {
         info_copy.set("fragments", fragments_to_value(fragments));
         auto fd = make_downloader(real_name, hooks_, params_, urlopen_, runner_, cookiejar_);
         if (!fd) return false;
+        fd->set_download_budget(download_budget_);
         return fd->real_download(filename, info_copy);
     }
 

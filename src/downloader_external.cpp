@@ -10,6 +10,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #ifndef _WIN32
 #include <fcntl.h>
@@ -77,6 +78,21 @@ std::string header_arg_str(const std::string& name, const std::string& v,
     check_header_value(v);
     return name + sep + v;
 }
+// External tools resend custom headers on every redirect and
+// segment request, cross-origin included, with no scoping. A
+// Referer therefore goes out in origin form only (its
+// path/query may carry a token for the page origin); an
+// unparseable Referer is dropped. nullopt = drop the header.
+std::optional<std::string> header_arg_external(
+    const std::string& name, const Value& value,
+    const std::string& sep = ": ") {
+    if (is_referer_header_name(name)) {
+        auto origin = referer_origin_only(header_value_str(value));
+        if (!origin) return std::nullopt;
+        return header_arg_str(name, *origin, sep);
+    }
+    return header_arg(name, value, sep);
+}
 // Build ffmpeg's CRLF-joined -cookies string (Set-Cookie syntax)
 // without widening any cookie's scope.  ffmpeg matches the
 // domain attribute by suffix, so on ffmpeg >= 9.1 (scoped):
@@ -94,12 +110,14 @@ std::string header_arg_str(const std::string& name, const std::string& v,
 // unscoped (sent to every host), so the scoped form would widen
 // host-only cookies from subdomains to all hosts and leak
 // Secure cookies over http.  For those versions (and unknown
-// ones) Secure cookies are withheld entirely and host-only
+// ones) Secure cookies are withheld unless the input is
+// restricted to https by protocol whitelist, and host-only
 // cookies get their domain back -- widening only to that
 // domain's subdomains, as before host-only support -- unless
-// the domain is a public suffix, where domain= would reach all
-// siblings and the cookie is withheld instead.  Either way the
-// result never reaches further than the pre-host-only form.
+// the domain is a public suffix or an IP literal, where
+// domain= would reach all siblings (or x.127) and the cookie
+// is withheld instead.  Suffix judgement is the jar's complete
+// embedded PSL, shared via is_public_suffix_domain.
 // Cookies whose name/value/path/domain contain ';', control
 // characters or whitespace cannot be represented safely and
 // are dropped instead of being mangled into extra attributes,
@@ -143,28 +161,6 @@ bool cookie_domain_ok(const std::string& d) {
     }
     return !label_start;
 }
-bool is_public_suffix_like(const std::string& bare) {
-    if (bare.find('.') == std::string::npos) return true;  // single label
-    static const char* const kSuffixes[] = {
-        "ac.uk", "amazonaws.com", "appspot.com", "azurewebsites.net",
-        "blogspot.com", "cloudfront.net", "co.id", "co.il", "co.in",
-        "co.jp", "co.ke", "co.kr", "co.nz", "co.th", "co.uk", "co.za",
-        "com.ar", "com.au", "com.bd", "com.bo", "com.br", "com.cn",
-        "com.co", "com.cu", "com.do", "com.ec", "com.eg", "com.gh",
-        "com.gt", "com.hk", "com.jm", "com.kh", "com.lk", "com.mm",
-        "com.mx", "com.my", "com.ng", "com.ni", "com.np", "com.pa",
-        "com.pe", "com.ph", "com.pk", "com.pl", "com.pr", "com.py",
-        "com.ru", "com.sa", "com.sg", "com.sv", "com.tr", "com.tt",
-        "com.tw", "com.ua", "com.uy", "com.ve", "com.vn",
-        "firebaseapp.com", "github.io", "gitlab.io", "herokuapp.com",
-        "net.au", "netlify.app", "org.au", "org.uk", "pages.dev",
-        "s3.amazonaws.com", "vercel.app", "web.app", "wordpress.com",
-        "workers.dev",
-    };
-    for (const char* suffix : kSuffixes)
-        if (bare == suffix) return true;
-    return false;
-}
 // Epoch seconds -> RFC 1123 date ("Wed, 21 Oct 2015 07:28:00
 // GMT") for the Expires attribute. Hand-rolled: strftime's
 // weekday/month names are locale-dependent. nullopt for
@@ -202,7 +198,8 @@ std::optional<std::string> format_cookie_expires(
 }
 
 FfmpegCookieString build_ffmpeg_cookies_impl(
-    const std::vector<Cookie>& cookies, bool scoped) {
+    const std::vector<Cookie>& cookies, bool scoped,
+    bool https_only_input) {
     FfmpegCookieString out;
     const int64_t now = (int64_t)std::time(nullptr);
     for (const Cookie& c : cookies) {
@@ -216,28 +213,40 @@ FfmpegCookieString build_ffmpeg_cookies_impl(
             !cookie_path_ok(path) ||
             (!domain.empty() && !cookie_domain_ok(domain))) {
             ++out.dropped;
+            ++out.dropped_unrepresentable;
             continue;
         }
         // Expired cookies are never handed over (expires==0 is
         // the session-cookie convention, not expiry at epoch).
         if (c.expires && *c.expires != 0 && *c.expires <= now) {
             ++out.dropped;
+            ++out.dropped_expired;
             continue;
         }
-        bool host_only = c.host_only || !c.domain_specified || domain.empty() ||
-                         is_public_suffix_like(domain);
+        // Scope is host_only plus the bare domain (cookies.hpp):
+        // domain_specified=false with host_only=false is a domain
+        // cookie and must keep its domain, not narrow to
+        // host-only. A public-suffix or IP domain is host-only
+        // in effect whatever the producer claimed, judged by
+        // the jar's complete PSL.
+        const bool suffix_or_ip = domain.empty() ||
+                                  is_public_suffix_domain(domain) ||
+                                  is_ip_like_domain(domain);
+        bool host_only = c.host_only || suffix_or_ip;
         if (!scoped) {
             // Old/unknown ffmpeg: "secure" is ignored and a
             // missing domain means every host (see above).
-            if (c.secure) {
+            if (c.secure && !https_only_input) {
                 ++out.dropped;
+                ++out.dropped_secure_unscoped;
                 continue;
             }
-            if (host_only &&
-                (domain.empty() || is_public_suffix_like(domain))) {
+            if (host_only && suffix_or_ip) {
                 ++out.dropped;
+                ++out.dropped_host_only_unscoped;
                 continue;
             }
+            if (c.secure) out.included_secure_unscoped = true;
         }
         out.str += c.name + "=" + value + "; path=" + path;
         if (!host_only || !scoped) out.str += "; domain=" + domain;
@@ -436,15 +445,24 @@ Fragment fragment_from_value(const Value& v, long long frag_index) {
 }  // namespace
 
 bool ffmpeg_supports_scoped_cookies(
-    const std::optional<std::string>& version) {
-    // Only a plain release version >= 9.1 counts (see the header
-    // comment): "9.1", "9.1.1", "n9.1", "10.0" are scoped;
-    // "8.0"/"9.0", pre-releases ("9.1rc1"), git builds
-    // ("N-118000-g...") and anything unparseable are not, so
-    // their cookies take the safe form.
+    const std::optional<std::string>& version,
+    const std::optional<std::string>& lavf_runtime) {
+    // Release versions only: "9.1", "9.1.1", "n9.1", "10.0",
+    // "9.2-0ubuntu1", "7:9.1.1-1" (epoch) and the backported
+    // point line "8.1.4"/"8.1.5" are scoped; "8.0"/"8.1.3"/
+    // "9.0"/"9.0.3" (no verified backport), pre-releases
+    // ("9.1rc1", "9.1-rc1", "9.1~rc1", "9.1+git..."), git
+    // builds ("N-118000-g...") and anything unparseable are
+    // not, so their cookies take the safe form.
     if (!version) return false;
-    const std::string& v = *version;
+    std::string v = *version;
     size_t i = 0;
+    // Debian epoch prefix ("7:9.1.1-1").
+    {
+        size_t j = 0;
+        while (j < v.size() && std::isdigit((unsigned char)v[j])) ++j;
+        if (j > 0 && j < v.size() && v[j] == ':') i = j + 1;
+    }
     if (i + 1 < v.size() && v[i] == 'n' &&
         std::isdigit((unsigned char)v[i + 1]))
         ++i;
@@ -458,20 +476,63 @@ bool ffmpeg_supports_scoped_cookies(
         }
         return true;
     };
-    long long major = 0, minor = 0;
+    long long major = 0, minor = 0, patch = 0;
     if (!parse_number(major)) return false;
     if (i >= v.size() || v[i] != '.') return false;
     ++i;
     if (!parse_number(minor)) return false;
-    // A letter suffix on the minor ("9.1rc1") is a pre-release
-    // of that version, not the release itself.
-    if (i < v.size() && std::isalpha((unsigned char)v[i])) return false;
-    return major > 9 || (major == 9 && minor >= 1);
+    if (i < v.size() && v[i] == '.') {
+        ++i;
+        if (!parse_number(patch)) return false;
+    }
+    // Suffix: a distro revision ("-0ubuntu1", "-1", "+deb12u1",
+    // "~deb12u1") keeps the release verdict; anything naming a
+    // pre-release or snapshot (rc/alpha/beta/pre/dev/git, a
+    // bare letter suffix like "9.1rc1", "-g<hex>") does not.
+    if (i < v.size()) {
+        std::string suffix;
+        for (size_t k = i; k < v.size(); ++k)
+            suffix += (char)std::tolower((unsigned char)v[k]);
+        static const char* const kPreRelease[] = {
+            "rc", "alpha", "beta", "pre", "dev", "git", "snapshot",
+            "nightly", "test",
+        };
+        for (const char* word : kPreRelease)
+            if (suffix.find(word) != std::string::npos) return false;
+        if (suffix.find("-g") != std::string::npos) return false;
+        // A letter directly on the version ("9.1a") is a
+        // pre-release spelling, not a distro revision.
+        if (std::isalpha((unsigned char)v[i])) return false;
+        if (v[i] != '-' && v[i] != '+' && v[i] != '~' && v[i] != '_')
+            return false;
+    }
+    bool scoped = major > 9 || (major == 9 && minor >= 1) ||
+                  (major == 8 && minor == 1 && patch >= 4);
+    if (!scoped) return false;
+    // Runtime veto: a libavformat plainly older than the banner
+    // line (major <= 61 is the <= 7.x line; the 8.1.4 backport
+    // ships a 62.x libavformat) means the loaded library is not
+    // the one the banner describes. Unknown/unparseable runtime
+    // does not veto.
+    if (lavf_runtime && !lavf_runtime->empty()) {
+        long long rt_major = 0;
+        size_t k = 0;
+        bool any = false;
+        while (k < lavf_runtime->size() &&
+               std::isdigit((unsigned char)(*lavf_runtime)[k])) {
+            rt_major = rt_major * 10 + ((*lavf_runtime)[k] - '0');
+            ++k;
+            any = true;
+        }
+        if (any && rt_major <= 61) return false;
+    }
+    return true;
 }
 
 FfmpegCookieString build_ffmpeg_cookies(
-    const std::vector<Cookie>& cookies, bool scoped) {
-    return build_ffmpeg_cookies_impl(cookies, scoped);
+    const std::vector<Cookie>& cookies, bool scoped,
+    bool https_only_input) {
+    return build_ffmpeg_cookies_impl(cookies, scoped, https_only_input);
 }
 
 ExternalFD::ExternalFD(YdlHooks hooks, Value params, UrlOpener urlopen, ProcessRunner runner,
@@ -501,7 +562,10 @@ std::vector<std::string> ExternalFD::supported_protocols() const {
 bool ExternalFD::available_for(const std::string& exe, const std::string& opt,
                                const ProcessRunner& runner) {
     if (!runner) return false;
-    ProcessResult r = runner({exe, opt}, ProcessOptions{});
+    ProcessOptions opts;
+    opts.max_output_bytes = 64 * 1024;
+    opts.max_stderr_bytes = 64 * 1024;
+    ProcessResult r = runner({exe, opt}, opts);
     return r.returncode != -1;
 }
 
@@ -542,34 +606,78 @@ void ExternalFD::arm_size_watchdog(const std::string& tmpfilename,
                                    const Value& info_dict) {
     size_watchdog_ = nullptr;
     stdout_size_cap_ = false;
+    watchdog_nopart_baseline_ = false;
+    watchdog_initial_bytes_ = 0;
     auto limit = max_filesize_from_params(params_);
     if (!limit) return;
     if (tmpfilename == "-") {
         stdout_size_cap_ = true;  // cap captured stdout instead
         return;
     }
+    // nopart writes the final name: remember a pre-existing
+    // file's size so the watchdog does not kill the tool for
+    // the old file it is about to truncate (and discard does
+    // not delete that untouched file).  Growth past it, or any
+    // other over-limit size, still kills.
+    bool nopart = param_bool("nopart", false);
+    std::uintmax_t initial = output_bytes_on_disk(tmpfilename, info_dict);
+    watchdog_nopart_baseline_ = nopart;
+    watchdog_initial_bytes_ = initial;
     // Capture by value: the watchdog may run on the runner's
     // own thread while this download is in flight.
-    size_watchdog_ = [tmpfilename, info_dict, limit] {
-        return output_bytes_on_disk(tmpfilename, info_dict) >
-               (std::uintmax_t)*limit;
+    size_watchdog_ = [tmpfilename, info_dict, limit, nopart, initial] {
+        std::uintmax_t total = output_bytes_on_disk(tmpfilename, info_dict);
+        if (total <= (std::uintmax_t)*limit) return false;
+        return !(nopart && total == initial);
     };
 }
 
 void ExternalFD::apply_size_limits(ProcessOptions& opts) const {
     if (size_watchdog_) opts.watchdog = size_watchdog_;
+    // Captured tool chatter is always capped: a tool (or a
+    // grandchild holding the pipes) must not be able to grow
+    // the capture buffers without bound in file mode either.
+    const size_t kCaptureCap = 1u << 20;
+    opts.max_output_bytes = kCaptureCap;
+    opts.max_stderr_bytes = kCaptureCap;
     if (stdout_size_cap_) {
-        if (auto limit = max_filesize_from_params(params_))
-            opts.max_output_bytes = (size_t)(*limit + 1);
+        if (auto limit = max_filesize_from_params(params_)) {
+            // Stdout is the payload: cap it at the limit itself
+            // and kill the tree the moment it is exceeded,
+            // instead of draining/discarding to a truncated
+            // "success".  Stderr keeps the chatter cap above.
+            // At least 1: a 0 cap means "unlimited" to the
+            // runner, and a 0 limit must still bound (and
+            // fail) any payload byte via stdout_over_limit.
+            opts.max_output_bytes =
+                (std::uintmax_t)*limit >
+                        std::numeric_limits<size_t>::max()
+                    ? std::numeric_limits<size_t>::max()
+                    : std::max<size_t>((size_t)*limit, 1);
+            opts.kill_on_output_limit = true;
+        }
     }
+}
+
+bool ExternalFD::stdout_over_limit(const ProcessResult& r) const {
+    if (!stdout_size_cap_) return false;
+    auto limit = max_filesize_from_params(params_);
+    if (!limit) return false;
+    return r.output_limit_exceeded ||
+           (std::uintmax_t)r.stdout_text.size() > (std::uintmax_t)*limit;
 }
 
 bool ExternalFD::output_over_limit(const std::string& tmpfilename,
                                    const Value& info_dict) const {
     auto limit = max_filesize_from_params(params_);
-    return limit && tmpfilename != "-" &&
-           output_bytes_on_disk(tmpfilename, info_dict) >
-               (std::uintmax_t)*limit;
+    if (!limit || tmpfilename == "-") return false;
+    std::uintmax_t total = output_bytes_on_disk(tmpfilename, info_dict);
+    if (total <= (std::uintmax_t)*limit) return false;
+    // Untouched pre-existing final file under nopart (see
+    // arm_size_watchdog): not the tool's output, do not
+    // discard it.
+    return !(watchdog_nopart_baseline_ &&
+             total == watchdog_initial_bytes_);
 }
 
 bool ExternalFD::discard_over_limit(const std::string& tmpfilename,
@@ -590,9 +698,77 @@ bool ExternalFD::discard_over_limit(const std::string& tmpfilename,
     return true;
 }
 
+bool ExternalFD::begin_shared_budget(Value& saved_params, bool& active) {
+    active = false;
+    if (budget_applied_ || !download_budget_) return true;
+    auto limit = max_filesize_from_params(params_);
+    if (!limit) return true;
+    long long committed = download_budget_->committed.load();
+    long long remaining = *limit - committed;
+    if (remaining <= 0) {
+        report_error("File is larger than max-filesize (" +
+                     std::to_string(committed) + " bytes >= " +
+                     std::to_string(*limit) + " bytes). Aborting.");
+        return false;
+    }
+    saved_params = params_;
+    params_.set("max_filesize", Value((double)remaining));
+    budget_applied_ = true;
+    active = true;
+    return true;
+}
+
+void ExternalFD::end_shared_budget(const Value& saved_params,
+                                   const std::string& filename,
+                                   const std::string& tmpfilename,
+                                   const Value& info_dict, bool ok) {
+    if (!budget_applied_) return;
+    budget_applied_ = false;
+    params_ = saved_params;
+    if (!download_budget_ || filename == "-") return;
+    // Charge what this download put on disk: the finished file
+    // on success, the .part/fragment bytes left behind on
+    // failure (they occupy the budget for the next format).
+    std::uintmax_t bytes = output_bytes_on_disk(tmpfilename, info_dict);
+    if (ok) bytes = std::max(bytes, file_size_or_zero(filename));
+    if (bytes)
+        download_budget_->committed.fetch_add(
+            bytes > (std::uintmax_t)4e18 ? (long long)4e18
+                                         : (long long)bytes);
+}
+
+namespace {
+// RAII for begin/end_shared_budget across the many return
+// paths (and exceptions) of the download entry points.
+struct ExternalBudgetGuard {
+    ExternalFD* fd;
+    std::string filename;
+    std::string tmpfilename;
+    Value info;
+    Value saved;
+    bool active = false;
+    bool ok = false;
+    bool exhausted = false;
+    ExternalBudgetGuard(ExternalFD* fd_, std::string filename_,
+                        std::string tmpfilename_, const Value& info_)
+        : fd(fd_), filename(std::move(filename_)),
+          tmpfilename(std::move(tmpfilename_)), info(info_) {
+        exhausted = !fd->begin_shared_budget(saved, active);
+    }
+    ~ExternalBudgetGuard() {
+        if (active)
+            fd->end_shared_budget(saved, filename, tmpfilename, info,
+                                  ok);
+    }
+};
+}  // namespace
+
 bool ExternalFD::real_download(const std::string& filename, const Value& info_dict) {
     report_destination(filename);
     std::string tmpfilename = temp_name(filename);
+    ExternalBudgetGuard budget_guard(this, filename, tmpfilename,
+                                     info_dict);
+    if (budget_guard.exhausted) return false;
     // The external tool writes tmpfilename directly (curl -o,
     // ffmpeg -y, ...): a pre-planted symlink/FIFO/device/hard
     // link at that predictable .part name would truncate its
@@ -704,6 +880,7 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
             status.set("total_bytes", Value((double)fsize));
         }
         hook_progress(status, info_dict);
+        budget_guard.ok = true;
         return true;
     }
     hooks_.to_stderr("\n");
@@ -716,6 +893,9 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
 }
 
 int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& info_dict) {
+    ExternalBudgetGuard budget_guard(this, tmpfilename, tmpfilename,
+                                     info_dict);
+    if (budget_guard.exhausted) return -1;
     require_http_url(info_dict.get_string("url"));
     if (const Value* frags = info_dict.find("fragments");
         frags && frags->is_array()) {
@@ -762,6 +942,13 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
     if (!fragments || !fragments->is_array()) {
         ProcessResult r = call_process(cmd, info_dict);
         if (r.returncode && !r.stderr_text.empty()) hooks_.to_stderr(r.stderr_text);
+        if (stdout_over_limit(r)) {
+            auto limit = max_filesize_from_params(params_);
+            report_error("File is larger than max-filesize (" +
+                         std::to_string(limit ? *limit : 0) +
+                         " bytes). Aborting.");
+            return -1;
+        }
         if (discard_over_limit(tmpfilename, info_dict)) return -1;
         if (!r.returncode && tmpfilename != "-") {
             if (path_is_dangerous(tmpfilename)) {
@@ -785,6 +972,7 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
                 }
             }
         }
+        budget_guard.ok = r.returncode == 0;
         return r.returncode;
     }
 
@@ -798,6 +986,17 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
     bool had_error = false;
     while (retry_manager.next()) {
         ProcessResult r = call_process(cmd, info_dict);
+        if (stdout_over_limit(r)) {
+            auto limit = max_filesize_from_params(params_);
+            report_error("File is larger than max-filesize (" +
+                         std::to_string(limit ? *limit : 0) +
+                         " bytes). Aborting.");
+            return -1;
+        }
+        // Over the limit (watchdog kill included): discard and
+        // stop.  Retrying would just refill the disk to the
+        // limit again on every attempt.
+        if (discard_over_limit(tmpfilename, info_dict)) return -1;
         if (!r.returncode) break;
         if (!r.stderr_text.empty()) hooks_.to_stderr(r.stderr_text);
         retry_manager.set_error("external downloader exited with code " +
@@ -832,10 +1031,11 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         // file that a later run would rename into place.
         if (dest_opened.file) dest_opened.file->close();
         if (tmpfilename != "-") try_remove(tmpfilename);
-        if (!param_bool("keep_fragments", false)) {
-            for (size_t i = 0; i < frag_list.size(); ++i)
-                try_remove(tmpfilename + "-Frag" + std::to_string(i));
-        }
+        // keep_fragments does not preserve over-limit output:
+        // leaving the fragments behind is exactly the disk
+        // fill the limit exists to prevent.
+        for (size_t i = 0; i < frag_list.size(); ++i)
+            try_remove(tmpfilename + "-Frag" + std::to_string(i));
     };
     for (size_t frag_index = 0; frag_index < frag_list.size(); ++frag_index) {
         std::string fragment_filename = tmpfilename + "-Frag" + std::to_string(frag_index);
@@ -898,6 +1098,7 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
     }
     dest_opened.file->close();
     try_remove(tmpfilename + ".frag.urls");
+    budget_guard.ok = true;
     return 0;
 }
 
@@ -1069,7 +1270,10 @@ bool CurlFD::available() const {
 
 std::string CurlFD::available_with_runner(const ProcessRunner& runner) const {
     std::string path = "curl";
-    ProcessResult r = runner({path, "-V"}, ProcessOptions{});
+    ProcessOptions probe_opts;
+    probe_opts.max_output_bytes = 64 * 1024;
+    probe_opts.max_stderr_bytes = 64 * 1024;
+    ProcessResult r = runner({path, "-V"}, probe_opts);
     if (r.returncode == -1) return "";
     // `curl 7.81.0 (x86_64-...) ...` -- version is the 2nd word.
     std::string out = r.stdout_text + r.stderr_text;
@@ -1120,7 +1324,8 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
             if (strip_accept_encoding(params_, kv.first)) continue;
-            cmd += {"--header", header_arg(kv.first, kv.second)};
+            if (auto a = header_arg_external(kv.first, kv.second))
+                cmd += {"--header", *a};
         }
     }
 
@@ -1181,7 +1386,8 @@ std::vector<std::string> AxelFD::make_cmd(const std::string& tmpfilename,
         for (const auto& kv : headers->as_object()) {
             if (strip_accept_encoding(params_, kv.first)) continue;
             argv_credentials |= sensitive_header_name(kv.first);
-            cmd += {"-H", header_arg(kv.first, kv.second)};
+            if (auto a = header_arg_external(kv.first, kv.second))
+                cmd += {"-H", *a};
         }
     }
     std::optional<std::string> ch = cookie_header(info_dict.get_string("url"));
@@ -1222,7 +1428,8 @@ std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
             if (strip_accept_encoding(params_, kv.first)) continue;
-            cmd += {"--header", header_arg(kv.first, kv.second)};
+            if (auto a = header_arg_external(kv.first, kv.second))
+                cmd += {"--header", *a};
         }
     }
     auto limit = option("--limit-rate", "ratelimit");
@@ -1273,7 +1480,8 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
             if (strip_accept_encoding(params_, kv.first)) continue;
-            cmd += {"--header", header_arg(kv.first, kv.second)};
+            if (auto a = header_arg_external(kv.first, kv.second))
+                cmd += {"--header", *a};
         }
     }
     auto limit = option("--max-overall-download-limit", "ratelimit");
@@ -1320,11 +1528,12 @@ std::vector<std::string> HttpieFD::make_cmd(const std::string& tmpfilename,
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
             if (strip_accept_encoding(params_, kv.first)) continue;
-            std::string arg = header_arg(kv.first, kv.second, ":");
+            auto arg = header_arg_external(kv.first, kv.second, ":");
+            if (!arg) continue;
             if (sensitive_header_name(kv.first)) {
                 sensitive.emplace_back(kv.first, header_value_str(kv.second));
             } else {
-                items.push_back(arg);
+                items.push_back(*arg);
             }
         }
     }
@@ -1664,23 +1873,45 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         if (!is_http && !is_rtmp && !is_file && !is_pipe)
             throw DownloadError(
                 "Unsupported URL scheme for ffmpeg downloader");
+        bool https_only_input = false;
         if (is_http) {
             std::vector<Cookie> cookies = cookies_for_url(url);
             if (!cookies.empty()) {
                 // Reuse the post-processor's cached version
                 // probe (already run for executable() above):
-                // only ffmpeg >= 9.1 honours the secure /
-                // host-only form, older or unknown versions get
-                // the safe form (Secure withheld, host-only
-                // domain restored or withheld).
+                // verified releases (>= 9.1, 8.1.4+) honour the
+                // secure / host-only form; older or unknown
+                // versions get the safe form. On an https input
+                // Secure cookies may still go to old ffmpeg
+                // when this input's protocol whitelist drops
+                // plain http, so no http request can carry them.
+                bool scoped = ffmpeg_supports_scoped_cookies(
+                    ffpp.version(), ffpp.features().lavf_runtime);
+                bool https_url = authority.scheme == "https";
                 FfmpegCookieString built = build_ffmpeg_cookies(
-                    cookies,
-                    ffmpeg_supports_scoped_cookies(ffpp.version()));
+                    cookies, scoped, !scoped && https_url);
+                https_only_input = built.included_secure_unscoped;
                 if (built.dropped > 0) {
+                    std::string why;
+                    auto add_why = [&](int n, const std::string& reason) {
+                        if (!n) return;
+                        if (!why.empty()) why += ", ";
+                        why += std::to_string(n) + " " + reason;
+                    };
+                    add_why(built.dropped_secure_unscoped,
+                            "Secure (ffmpeg " +
+                                ffpp.version().value_or("unknown") +
+                                " does not honour the secure attribute "
+                                "and the input is not https-only)");
+                    add_why(built.dropped_host_only_unscoped,
+                            "host-only on a public-suffix/IP domain "
+                            "(old ffmpeg cannot scope them)");
+                    add_why(built.dropped_unrepresentable,
+                            "unrepresentable in -cookies");
+                    add_why(built.dropped_expired, "expired");
                     report_warning(
                         "Dropping " + std::to_string(built.dropped) +
-                        " cookie(s) for ffmpeg downloader (cannot be "
-                        "represented safely in -cookies)");
+                        " cookie(s) for ffmpeg downloader: " + why);
                 }
                 if (!built.str.empty()) {
                     argv_credentials = true;
@@ -1705,7 +1936,8 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
                         "downloader (it would be resent cross-origin)");
                     continue;
                 }
-                headers_str += header_arg(kv.first, kv.second) + "\r\n";
+                if (auto a = header_arg_external(kv.first, kv.second))
+                    headers_str += *a + "\r\n";
             }
             if (!headers_str.empty()) args += {"-headers", headers_str};
         }
@@ -1772,6 +2004,11 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             whitelist = "file,crypto,data,http,https,tcp,tls";
         } else if (url.rfind("rtmp", 0) == 0) {
             whitelist = "rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,tcp,tls";
+        } else if (https_only_input) {
+            // Secure cookies ride in the unscoped form: plain
+            // http is removed so a redirect/segment request
+            // cannot carry them over http.
+            whitelist = "https,tcp,tls,crypto";
         } else {
             // http/https (and anything else, which then fails
             // closed instead of reaching a local-file protocol).
@@ -1905,10 +2142,17 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
 }
 
 int FFmpegFD::call_downloader(const std::string& tmpfilename, const Value& info_dict) {
+    ExternalBudgetGuard budget_guard(this, tmpfilename, tmpfilename,
+                                     info_dict);
+    if (budget_guard.exhausted) return -1;
     PpYdl ydl = make_pp_ydl(hooks_, params_);
     FFmpegPostProcessor ffpp(&ydl, runner_);
     if (!ffpp.available()) {
-        report_error("m3u8 download detected but ffmpeg could not be found. Please install");
+        report_error(
+            "ffmpeg downloader selected but ffmpeg could not be "
+            "found (not on PATH and no --ffmpeg-location); install "
+            "ffmpeg or use the native downloader "
+            "(--hls-prefer-native for HLS)");
         return -1;
     }
     ffpp.check_version();
@@ -1940,6 +2184,15 @@ int FFmpegFD::call_downloader(const std::string& tmpfilename, const Value& info_
         opts.stdin_data = "";
     }
     ProcessResult r = runner_(args, opts);
+    if (stdout_over_limit(r)) {
+        auto limit = max_filesize_from_params(params_);
+        report_error("File is larger than max-filesize (" +
+                     std::to_string(limit ? *limit : 0) +
+                     " bytes). Aborting.");
+        return -1;
+    }
+    if (discard_over_limit(tmpfilename, info_dict)) return -1;
+    budget_guard.ok = r.returncode == 0;
     return r.returncode;
 }
 

@@ -1080,8 +1080,11 @@ Value hidden_inputs(const std::string& html) {
     Value::Object out;
     RegexMatch m;
     PyRegex re(R"((?i)(<input[^>]+>))");
+    // Shared budget for the whole scan, as in findall_regex.
+    PyRegex::SearchBudget budget = PyRegex::make_budget(
+        cleaned.size(), std::chrono::seconds(20));
     size_t off = 0;
-    while (re.search_match_from(cleaned, off, m)) {
+    while (re.search_match_from(cleaned, off, m, &budget)) {
         std::string tag = m[1].str();
         off = static_cast<size_t>(m.position()) + m.length();
         Value attrs = extract_attributes(tag);
