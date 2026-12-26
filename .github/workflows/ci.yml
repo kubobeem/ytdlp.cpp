@@ -253,9 +253,10 @@ jobs:
           BAT
           MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-exedir.bat > win-smoke-exedir.log 2>&1; rc=$?; cat win-smoke-exedir.log; if [ $rc -ne 0 ]; then echo "::error::exedir-rc=$rc"; tail -n 30 win-smoke-exedir.log | while IFS= read -r line; do echo "::error::exedir: ${line//%/%25}"; done; fi; [ $rc -eq 0 ]
           rm win-smoke/ffmpeg.exe
-          cat > win-smoke-full.bat <<'BAT'
+          MINGW_BIN_WIN=$(cygpath -w /mingw64/bin)
+          cat > win-smoke-full.bat <<BAT
           @echo off
-          set PATH=C:\msys64\mingw64\bin;C:\Windows\System32;C:\Windows
+          set PATH=$MINGW_BIN_WIN;C:\Windows\System32;C:\Windows
           win-smoke\windows_ffmpeg_smoke.exe full "win-smoke\work dir"
           set RC=%ERRORLEVEL%
           echo full-rc=%RC%
