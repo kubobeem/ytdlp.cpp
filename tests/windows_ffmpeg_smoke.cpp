@@ -45,6 +45,7 @@ namespace {
 int failures = 0;
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    std::fflush(stdout);
     if (!ok) ++failures;
 }
 
