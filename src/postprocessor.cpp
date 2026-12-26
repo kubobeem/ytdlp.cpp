@@ -3,6 +3,7 @@
 #include "postprocessor.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -114,6 +115,18 @@ void PostProcessor::write_debug(const std::string& text) {
 
 void PostProcessor::deprecation_warning(const std::string& msg) {
     if (ydl_) ydl_->deprecation_warning(msg);
+}
+
+std::optional<double> file_mtime_unix(const std::string& path) {
+    std::error_code ec;
+    auto ft = std::filesystem::last_write_time(path, ec);
+    if (ec) return std::nullopt;
+    // Convert via the offset between the two clocks' "now" (the
+    // C++17 stand-in for C++20 clock_cast).
+    auto sys_tp = std::chrono::system_clock::now() +
+                  std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                      ft - std::filesystem::file_time_type::clock::now());
+    return std::chrono::duration<double>(sys_tp.time_since_epoch()).count();
 }
 
 void PostProcessor::try_utime(const std::string& path, double atime, double mtime,

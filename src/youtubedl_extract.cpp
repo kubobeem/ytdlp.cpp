@@ -287,13 +287,25 @@ std::string short2full_country(const std::string& code) {
 
 void YoutubeDL::add_info_extractor(std::shared_ptr<InfoExtractor> ie) {
     if (!ie) return;
-    ies_map_[ie->ie_key()] = ie;
+    ies_map_[ie->ie_key()] = ies_list_.size();
     ies_list_.push_back(std::move(ie));
+    host_index_dirty_ = true;
+}
+
+std::vector<size_t> YoutubeDL::extractor_candidates(const std::string& url) const {
+    if (host_index_dirty_) {
+        std::vector<std::optional<std::string>> patterns;
+        patterns.reserve(ies_list_.size());
+        for (const auto& ie : ies_list_) patterns.push_back(ie->valid_url_pattern());
+        host_index_.build_patterns(patterns);
+        host_index_dirty_ = false;
+    }
+    return host_index_.candidates(url, ies_list_.size());
 }
 
 std::shared_ptr<InfoExtractor> YoutubeDL::get_info_extractor(const std::string& ie_key) const {
     auto it = ies_map_.find(ie_key);
-    return it == ies_map_.end() ? nullptr : it->second;
+    return it == ies_map_.end() ? nullptr : ies_list_[it->second];
 }
 
 void YoutubeDL::add_post_processor(std::shared_ptr<PostProcessor> pp, const std::string& when) {
@@ -939,19 +951,23 @@ std::optional<Value> YoutubeDL::extract_info(
     std::string key = ie_key.value_or("");
     if (key.empty() && force_generic_extractor) key = "Generic";
 
-    std::vector<std::shared_ptr<InfoExtractor>> ies;
+    // Candidate indices into ies_list_ (host-indexed when no key is
+    // given). The list itself is never copied: it holds ~1,769
+    // shared_ptrs and extract_info runs per URL / playlist entry.
+    std::vector<size_t> candidate_idx;
     if (!key.empty()) {
-        auto ie = get_info_extractor(key);
-        if (ie) ies.push_back(ie);
+        auto it = ies_map_.find(key);
+        if (it != ies_map_.end()) candidate_idx.push_back(it->second);
     } else {
-        ies = ies_list_;
+        candidate_idx = extractor_candidates(url);
     }
 
     // Python uses for...else here: the "No suitable extractor" error is
     // only reported when the loop did NOT break (archive hit breaks out
     // and returns None silently).
     bool archived = false;
-    for (const auto& ie : ies) {
+    for (size_t idx : candidate_idx) {
+        const auto& ie = ies_list_[idx];
         if (!ie->suitable(url)) continue;
         if (!ie->working()) {
             report_warning("The program functionality for this site has been marked as broken, "
@@ -1494,23 +1510,41 @@ std::optional<std::string> YoutubeDL::check_filter_body(const Value& info_dict,
                                                         bool incomplete) {
     if (info_dict.contains("title")) {
         std::string title = get_str(info_dict, "title").value_or("");
-        if (auto mt = get_str(params, "matchtitle")) {
-            try {
-                if (!std::regex_search(title, std::regex(*mt, std::regex::icase))) {
-                    return "\"" + title + "\" title did not match pattern \"" + *mt + "\"";
+        // Compile each pattern once and cache it on the instance:
+        // check_filter_body runs per entry, and std::regex
+        // compilation dwarfs the actual search on short titles.
+        auto compiled = [](const std::string& pat, std::optional<std::regex>& cache,
+                           std::string& cached_pat, bool& valid,
+                           bool& seen) -> const std::regex* {
+            if (!seen || cached_pat != pat) {
+                seen = true;
+                cached_pat = pat;
+                try {
+                    cache = std::regex(pat, std::regex::icase);
+                    valid = true;
+                } catch (const std::regex_error&) {
+                    cache.reset();
+                    valid = false;
                 }
-            } catch (const std::regex_error&) {
-                // Invalid regex: Python would raise re.error at call time;
-                // treat as no match (same message shape).
+            }
+            return valid ? &*cache : nullptr;
+        };
+        if (auto mt = get_str(params, "matchtitle")) {
+            const std::regex* re =
+                compiled(*mt, matchtitle_re_, matchtitle_pat_, matchtitle_valid_,
+                         matchtitle_seen_);
+            // Invalid regex: Python would raise re.error at call time;
+            // treat as no match (same message shape).
+            if (!re || !std::regex_search(title, *re)) {
                 return "\"" + title + "\" title did not match pattern \"" + *mt + "\"";
             }
         }
         if (auto rt = get_str(params, "rejecttitle")) {
-            try {
-                if (std::regex_search(title, std::regex(*rt, std::regex::icase))) {
-                    return "\"" + title + "\" title matched reject pattern \"" + *rt + "\"";
-                }
-            } catch (const std::regex_error&) {
+            const std::regex* re =
+                compiled(*rt, rejecttitle_re_, rejecttitle_pat_, rejecttitle_valid_,
+                         rejecttitle_seen_);
+            if (re && std::regex_search(title, *re)) {
+                return "\"" + title + "\" title matched reject pattern \"" + *rt + "\"";
             }
         }
     }
@@ -4111,7 +4145,8 @@ std::optional<std::string> YoutubeDL::make_archive_id(const Value& info_dict) {
     if (extractor.empty()) {
         auto url = get_str(info_dict, "url");
         if (!url) return std::nullopt;
-        for (const auto& ie : ies_list_) {
+        for (size_t idx : extractor_candidates(*url)) {
+            const auto& ie = ies_list_[idx];
             if (ie->suitable(*url)) {
                 extractor = ie->ie_key();
                 break;

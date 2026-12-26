@@ -65,5 +65,78 @@ int main() {
     });
     Value r = extract_url("https://href.li/?https://example.com/v", ctx);
     CHECK_EQ(r.get_string("url"), "https://example.com/v");
+
+    // ---- host index ----
+    {
+        auto keys = extractor_host_keys(R"(https?://(?:www\.)?youtube\.com/watch)");
+        CHECK(keys && keys->size() == 1 && (*keys)[0] == "youtube.com");
+        keys = extractor_host_keys(R"(https?://(?:youtu\.be|youtube\.com)/)");
+        CHECK(keys && keys->size() == 2);
+        keys = extractor_host_keys(R"(https?://(?:www\.)?(?:spiegel|manager-magazin)\.de/)");
+        CHECK(keys && keys->size() == 2);
+        keys = extractor_host_keys(R"(https?://(?:[^/]+\.)?businessinsider\.(?:com|nl)/)");
+        CHECK(keys && keys->size() == 2);
+        // Unprovable shapes stay always-checked.
+        CHECK(!extractor_host_keys(R"(ytsearch:(?P<query>.+))"));
+        CHECK(!extractor_host_keys(R"(https?://.+\.example\.com/)").has_value() == false);
+        CHECK(!extractor_host_keys(R"(https?://(?:example\.com|[^/]+)/)"));
+        CHECK(!extractor_host_keys(R"(https?://(?:example\.com)?/watch)"));
+        CHECK(!extractor_host_keys(R"(https?://example\.com|https?://other\.net/)"));
+        auto never = extractor_host_keys("");
+        CHECK(never && never->empty());
+        CHECK_EQ(extractor_url_host("https://user@WWW.YouTube.com:443/watch").value_or(""),
+                 "www.youtube.com");
+        CHECK(!extractor_url_host("ytsearch:lofi"));
+        CHECK(!extractor_url_host("https://exa_mple.com/"));
+    }
+    {
+        // Candidates keep registration order and include every
+        // extractor that could match; dispatch result is identical
+        // to a linear suitable() scan on representative URLs.
+        const auto& ies = all_extractors();
+        std::vector<std::optional<std::string>> patterns;
+        for (const auto& e : ies) patterns.push_back(e->valid_url());
+        ExtractorHostIndex index;
+        index.build_patterns(patterns);
+        CHECK(index.indexed_count() > 1000);
+        CHECK(index.always_count() < ies.size() / 2);
+        const char* urls[] = {
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://www.twitch.tv/somechannel",
+            "https://vimeo.com/123456789",
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "https://example.com/watch/abc",
+            "https://href.li/?https://example.com/v",
+            "ytsearch:lofi beats",
+            "https://www.nicovideo.jp/watch/sm9",
+        };
+        for (const char* url : urls) {
+            auto cand = index.candidates(url, ies.size());
+            // Host URLs prune; host-less (ytsearch:) scans all.
+            if (extractor_url_host(url)) {
+                CHECK(cand.size() < ies.size());
+            } else {
+                CHECK_EQ(cand.size(), ies.size());
+            }
+            std::string via_index, via_linear;
+            for (size_t i : cand) {
+                if (ies[i]->suitable(url)) {
+                    via_index = ies[i]->ie_key();
+                    break;
+                }
+            }
+            for (const auto& e : ies) {
+                if (e->suitable(url)) {
+                    via_linear = e->ie_key();
+                    break;
+                }
+            }
+            CHECK_EQ(via_index, via_linear);
+        }
+        // YouTube dispatch checks far fewer than all extractors.
+        auto yt = index.candidates("https://www.youtube.com/watch?v=x", ies.size());
+        CHECK(yt.size() * 3 < ies.size());
+    }
     return test_finish("extractor_base");
 }

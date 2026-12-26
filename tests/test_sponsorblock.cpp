@@ -177,5 +177,59 @@ int main() {
         CHECK(chs && chs->as_array().empty());
     }
 
+    {
+        // Zero-length / negative / inverted segments: no division
+        // by zero, no crash, sane filtering; the duration warning
+        // fires only for actual duration mismatches.
+        PpYdl ydl;
+        std::vector<std::string> warns;
+        ydl.report_warning = [&](const std::string& m) { warns.push_back(m); };
+        SponsorBlockPP pp(&ydl);
+        auto ch = pp.sponsor_chapters_from_segments(
+            {seg(50, 50, "chapter", "point", "chapter", 97),   // len 0, diff 3
+             seg(-5, 10, "sponsor", "", "skip", 100),          // negative start clamps
+             seg(30, 20, "sponsor", "", "skip", 100),          // inverted: dropped
+             seg(-20, -10, "sponsor", "", "skip", 100),        // before video: dropped
+             seg(0, 0, "sponsor", "", "skip", 100)},           // whole video: dropped
+            100);
+        // Point chapter rejected on duration ratio, sponsor kept.
+        CHECK_EQ(ch.size(), 1u);
+        CHECK_EQ(ch[0].get_number("start_time"), 0);
+        CHECK_EQ(warns.size(), 1u);  // only the duration mismatch
+        warns.clear();
+        auto ch2 = pp.sponsor_chapters_from_segments(
+            {seg(0, 0, "sponsor", "", "skip", 100), seg(30, 20, "sponsor", "", "skip", 100)},
+            100);
+        CHECK(ch2.empty());
+        CHECK(warns.empty());  // no duration mismatch -> no warning
+        // Unknown duration: segments are kept, not dropped.
+        auto ch3 = pp.sponsor_chapters_from_segments(
+            {seg(10, 20, "sponsor", "", "skip", 100)}, std::nullopt);
+        CHECK_EQ(ch3.size(), 1u);
+    }
+    {
+        // Malformed API entries (wrong types) are skipped, not
+        // turned into (0, 0) segments via as_number() on a string.
+        std::string seen;
+        std::string body = R"([{"videoID": "abc", "segments": [
+            {"category": "sponsor", "actionType": "skip", "segment": ["10", "20"], "videoDuration": 120},
+            {"category": "intro", "actionType": "skip", "segment": [5, 15], "videoDuration": "120"},
+            "not-an-object",
+            {"category": "outro", "actionType": "skip", "segment": [100, 110], "videoDuration": 120}
+        ]}])";
+        PpYdl ydl = make_ydl_with_api(body, &seen);
+        SponsorBlockPP pp(&ydl);
+        Value info = Value::object({
+            {"id", Value("abc")},
+            {"extractor_key", Value("Youtube")},
+            {"duration", Value(120)},
+        });
+        auto [files, out] = pp.run_wrapped(std::move(info));
+        const Value* chs = out.find("sponsorblock_chapters");
+        CHECK(chs && chs->as_array().size() == 2);
+        CHECK_EQ(chs->as_array()[0].get_string("category"), "intro");
+        CHECK_EQ(chs->as_array()[1].get_string("category"), "outro");
+    }
+
     return test_finish("sponsorblock");
 }

@@ -2,22 +2,18 @@
 // the deliberate differences from Python.
 #include "jsruntime.hpp"
 
-#include <cerrno>
-#include <cstring>
-#include <fcntl.h>
+#include <filesystem>
 #include <regex>
-#include <stdexcept>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <system_error>
+
+#include "process_runner.hpp"
 
 namespace ytdlp {
 namespace {
 
 bool is_dir(const std::string& path) {
-    struct stat st {};
-    return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    std::error_code ec;
+    return std::filesystem::is_directory(path, ec);
 }
 
 }  // namespace
@@ -61,10 +57,16 @@ std::string detect_exe_version(const std::string& output, const std::string& ver
     // Python default when version_re is None/empty:
     // r'version\s+([-0-9._a-zA-Z]+)'.
     std::string pat = version_re.empty() ? R"(version\s+([-0-9._a-zA-Z]+))" : version_re;
-    std::regex re(pat);
-    std::smatch m;
-    if (std::regex_search(output, m, re) && m.size() > 1) {
-        return m[1].str();
+    try {
+        std::regex re(pat);
+        std::smatch m;
+        if (std::regex_search(output, m, re) && m.size() > 1 && m[1].matched) {
+            return m[1].str();
+        }
+    } catch (const std::regex_error&) {
+        // A malformed caller-supplied pattern is "unrecognized",
+        // not a crash (std::regex_error escaping a version probe
+        // would take down the whole extraction).
     }
     return unrecognized;
 }
@@ -73,68 +75,22 @@ std::string detect_exe_version(const std::string& output, const std::string& ver
 
 std::optional<std::string> run_exe_version_output(
     const std::string& exe, const std::vector<std::string>& args, bool ignore_return_code) {
-    int out_pipe[2];
-    int err_pipe[2];
-    if (::pipe(out_pipe) != 0) return std::nullopt;
-    if (::pipe(err_pipe) != 0) {
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        return std::nullopt;
-    }
-    // err_pipe is CLOEXEC: the child writes errno into it only when
-    // execvp() fails; a clean exec closes it, so the parent reads EOF.
-    ::fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
-    pid_t pid = ::fork();
-    if (pid < 0) {
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        ::close(err_pipe[0]);
-        ::close(err_pipe[1]);
-        return std::nullopt;
-    }
-    if (pid == 0) {
-        ::close(out_pipe[0]);
-        ::close(err_pipe[0]);
-        int devnull = ::open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            ::dup2(devnull, STDIN_FILENO);
-            ::close(devnull);
-        }
-        ::dup2(out_pipe[1], STDOUT_FILENO);
-        ::dup2(out_pipe[1], STDERR_FILENO);
-        ::close(out_pipe[1]);
-        std::vector<char*> argv;
-        argv.push_back(const_cast<char*>(exe.c_str()));
-        for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-        argv.push_back(nullptr);
-        ::execvp(exe.c_str(), argv.data());
-        int e = errno;
-        ssize_t written = ::write(err_pipe[1], &e, sizeof(e));
-        (void)written;
-        ::_exit(127);
-    }
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
-    std::string output;
-    char buf[4096];
-    ssize_t n;
-    while ((n = ::read(out_pipe[0], buf, sizeof(buf))) > 0) {
-        output.append(buf, static_cast<size_t>(n));
-    }
-    ::close(out_pipe[0]);
-    int child_errno = 0;
-    ssize_t er = ::read(err_pipe[0], &child_errno, sizeof(child_errno));
-    ::close(err_pipe[0]);
-    int status = 0;
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-    }
-    if (er == static_cast<ssize_t>(sizeof(child_errno))) {
-        return std::nullopt;  // OSError: executable not found / not runnable
-    }
-    if (!ignore_return_code) {
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return std::nullopt;
-    }
-    return output;
+    // Shared runner: EINTR-safe pipes, exec-error reporting, fd
+    // hygiene. stderr merges into stdout like Python's
+    // stderr=STDOUT; output is capped (a version banner is a few
+    // hundred bytes -- a runaway exe must not fill memory, and the
+    // runner drains/discards past the cap so it cannot deadlock).
+    std::vector<std::string> cmd;
+    cmd.reserve(args.size() + 1);
+    cmd.push_back(exe);
+    cmd.insert(cmd.end(), args.begin(), args.end());
+    ProcessOptions opts;
+    opts.merge_stderr = true;
+    opts.max_output_bytes = 64 * 1024;
+    ProcessResult res = run_process(cmd, opts);
+    if (res.returncode == -1) return std::nullopt;  // not found / not runnable
+    if (!ignore_return_code && res.returncode != 0) return std::nullopt;
+    return res.stdout_text;
 }
 
 // ---------- JsRuntime ----------
@@ -153,7 +109,9 @@ std::string JsRuntime::runtime_path(const std::string& basename) const {
     }
     if (is_dir(*path_)) {
         std::string dir = *path_;
-        if (!dir.empty() && dir.back() != '/') dir += '/';
+        // Accept both separators: a Windows-style configured path
+        // (C:\\tools\\deno) must not gain a doubled separator.
+        if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir += '/';
         return dir + basename;
     }
     return *path_;

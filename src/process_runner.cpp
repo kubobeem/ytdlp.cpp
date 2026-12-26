@@ -17,6 +17,7 @@
 //    the exec-error pipe is reassembled.
 #include "process_runner.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <csignal>
@@ -189,7 +190,7 @@ ProcessResult run_process(const std::vector<std::string>& cmd, const ProcessOpti
         close_fd(exec_pipe[0]); close_fd(exec_pipe[1]);
     };
     if ((opts.capture_stdout && !make_pipe(out_pipe)) ||
-        (opts.capture_stderr && !make_pipe(err_pipe)) ||
+        (opts.capture_stderr && !opts.merge_stderr && !make_pipe(err_pipe)) ||
         (opts.stdin_data && !make_pipe(in_pipe)) || !make_pipe(exec_pipe)) {
         close_all_pipes();
         result.returncode = -1;
@@ -257,8 +258,11 @@ ProcessResult run_process(const std::vector<std::string>& cmd, const ProcessOpti
         };
         if (opts.capture_stdout && !dup_to(out_pipe[1], STDOUT_FILENO))
             child_fail(exec_fd, errno);
-        if (opts.capture_stderr && !dup_to(err_pipe[1], STDERR_FILENO))
+        if (opts.merge_stderr && opts.capture_stdout) {
+            if (!dup_to(out_pipe[1], STDERR_FILENO)) child_fail(exec_fd, errno);
+        } else if (opts.capture_stderr && !dup_to(err_pipe[1], STDERR_FILENO)) {
             child_fail(exec_fd, errno);
+        }
         if (opts.stdin_data) {
             if (!dup_to(in_pipe[0], STDIN_FILENO)) child_fail(exec_fd, errno);
         } else if (!opts.inherit_stdin) {
@@ -309,7 +313,7 @@ ProcessResult run_process(const std::vector<std::string>& cmd, const ProcessOpti
     const std::string stdin_left = opts.stdin_data.value_or("");
     size_t stdin_off = 0;
     int out_fd = opts.capture_stdout ? out_pipe[0] : -1;
-    int err_fd = opts.capture_stderr ? err_pipe[0] : -1;
+    int err_fd = (opts.capture_stderr && !opts.merge_stderr) ? err_pipe[0] : -1;
     int in_fd = opts.stdin_data ? in_pipe[1] : -1;
     bool child_done = false;
     bool reaped = false;
@@ -332,7 +336,14 @@ ProcessResult run_process(const std::vector<std::string>& cmd, const ProcessOpti
             char buf[8192];
             ssize_t k = ::read(fd, buf, sizeof(buf));
             if (k > 0) {
-                sink.append(buf, static_cast<size_t>(k));
+                size_t take = static_cast<size_t>(k);
+                if (opts.max_output_bytes > 0) {
+                    size_t room = sink.size() < opts.max_output_bytes
+                                      ? opts.max_output_bytes - sink.size()
+                                      : 0;
+                    take = std::min(take, room);  // drain + discard excess
+                }
+                sink.append(buf, take);
                 return true;
             }
             if (k < 0 && errno == EINTR) return true;

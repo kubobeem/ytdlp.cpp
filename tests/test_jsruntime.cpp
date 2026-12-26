@@ -243,9 +243,27 @@ int main() {
         CHECK(run_exe_version_output(dir + "/failer", {}, true).has_value());
         CHECK(!run_exe_version_output(dir + "/nope", {}, false).has_value());
 
+        // Output cap: a runaway exe cannot fill memory (and the
+        // runner drains past the cap, so this cannot deadlock).
+        CHECK(write_script(dir + "/loud",
+                           "#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' 'x'\n"));
+        auto loud = run_exe_version_output(dir + "/loud", {}, false);
+        CHECK(loud.has_value());
+        CHECK_EQ(loud->size(), 64u * 1024u);
+        // stderr is merged into stdout (Python stderr=STDOUT).
+        CHECK(write_script(dir + "/errver",
+                           "#!/bin/sh\necho v1.2.3 >&2\n"));
+        auto errver = run_exe_version_output(dir + "/errver", {}, false);
+        CHECK(errver.has_value());
+        CHECK_EQ(*errver, "v1.2.3\n");
+
         int rc = ::system(("rm -rf " + dir).c_str());
         (void)rc;
     }
+
+    // Malformed version regex: unrecognized, not an exception.
+    CHECK_EQ(detect_exe_version("deno 2.3.0", "([", "unknown"), "unknown");
+    CHECK_EQ(detect_exe_version("deno 2.3.0", R"(deno (\S+))", "unknown"), "2.3.0");
 
     return test_finish("test_jsruntime");
 }

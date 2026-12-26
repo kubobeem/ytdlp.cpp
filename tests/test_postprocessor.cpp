@@ -199,6 +199,55 @@ int main() {
         fs::remove_all(dir);
     }
 
+    {
+        // overwrites=true: destination replaced, source gone.
+        std::string dir = tmpdir("move3");
+        std::string tmpd = dir + "/tmp";
+        std::string find = dir + "/final";
+        fs::create_directories(tmpd);
+        fs::create_directories(find);
+        write_file(tmpd + "/a.mp4", "new-data");
+        write_file(find + "/a.mp4", "old");
+        PpYdl ydl;
+        MoveFilesAfterDownloadPP pp(&ydl, false);
+        Value info = Value::object({
+            {"filepath", Value(tmpd + "/a.mp4")},
+            {"__finaldir", Value(find)},
+            {"__files_to_move",
+             Value::object({{tmpd + "/a.mp4", Value(find + "/a.mp4")}})},
+        });
+        pp.run_wrapped(std::move(info));
+        std::ifstream in(find + "/a.mp4");
+        std::string content((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+        CHECK_EQ(content, "new-data");
+        CHECK(!fs::exists(tmpd + "/a.mp4"));
+        // No staging/backup litter left behind.
+        size_t entries = 0;
+        for (const auto& e : fs::directory_iterator(find)) {
+            (void)e;
+            ++entries;
+        }
+        CHECK_EQ(entries, 1u);
+        fs::remove_all(dir);
+    }
+    {
+        // Failed move keeps BOTH files: destination is a directory,
+        // so the move must throw without deleting anything (the old
+        // code removed the destination before attempting the move).
+        std::string dir = tmpdir("move4");
+        write_file(dir + "/a.mp4", "new-data");
+        fs::create_directories(dir + "/dest.mp4");
+        write_file(dir + "/dest.mp4/keep.txt", "keep");
+        CHECK_THROWS(move_file(dir + "/a.mp4", dir + "/dest.mp4"));
+        CHECK(fs::exists(dir + "/a.mp4"));
+        CHECK(fs::exists(dir + "/dest.mp4/keep.txt"));
+        // Destination parent is a regular file: also intact source.
+        CHECK_THROWS(move_file(dir + "/a.mp4", dir + "/a.mp4/sub.mp4"));
+        CHECK(fs::exists(dir + "/a.mp4"));
+        fs::remove_all(dir);
+    }
+
     // ---- XAttrMetadataPP ----
     {
         std::string dir = tmpdir("xattr");

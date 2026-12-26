@@ -36,6 +36,13 @@ struct ProcessOptions {
                                   // stdin instead of /dev/null
     std::string cwd;              // empty: inherit the working directory
     std::map<std::string, std::string> env_extra;  // added to the environment
+    // Cap each captured stream at this many bytes (0 = unlimited).
+    // Excess output is drained and discarded so the child never
+    // blocks on a full pipe; the kept prefix is the beginning.
+    size_t max_output_bytes = 0;
+    // Redirect the child's stderr into its stdout pipe (shell 2>&1);
+    // stderr_text stays empty. Requires capture_stdout.
+    bool merge_stderr = false;
 };
 
 using ProcessRunner = std::function<ProcessResult(const std::vector<std::string>& cmd,

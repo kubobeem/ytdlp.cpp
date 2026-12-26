@@ -7,7 +7,9 @@
 #include <algorithm>
 
 #include <filesystem>
+#include <cmath>
 #include <fstream>
+#include <utime.h>
 
 #include "pp_embedthumbnail.hpp"
 
@@ -301,6 +303,62 @@ int main() {
         CHECK(converted);
         CHECK(!fs::exists(dir + "/cover.png"));
         CHECK(!fs::exists(dir + "/cover.webp"));
+    }
+
+    {
+        // Uppercase ext is normalized; mtime is preserved as Unix
+        // epoch (file_clock epoch is not the Unix epoch).
+        std::string dir = tmpdir("mp3_upper");
+        std::string file = dir + "/song.MP3", thumb = dir + "/cover.JPG";
+        write_file(file, "audio");
+        write_file(thumb, "jpgdata");
+        struct utimbuf times {};
+        times.actime = 1600000000;
+        times.modtime = 1600000000;
+        CHECK(::utime(file.c_str(), &times) == 0);
+        PpYdl ydl;
+        FakeRunner fake;
+        EmbedThumbnailPP pp(&ydl, false, fake.as_runner());
+        auto [del, out] = pp.run_wrapped(info_with_thumb(file, "MP3", thumb));
+        bool id3 = false;
+        for (const auto& c : fake.calls) {
+            if (has_pair(c, "-id3v2_version", "3")) id3 = true;
+        }
+        CHECK(id3);
+        auto mt = file_mtime_unix(file);
+        CHECK(mt.has_value());
+        CHECK(std::fabs(*mt - 1600000000.0) < 2.0);
+        CHECK(!fs::exists(dir + "/song.temp.MP3"));
+        fs::remove_all(dir);
+    }
+    {
+        // ffmpeg fails after creating the temp file: temp is
+        // removed, original untouched.
+        std::string dir = tmpdir("mp3_fail");
+        std::string file = dir + "/song.mp3", thumb = dir + "/cover.jpg";
+        write_file(file, "audio");
+        write_file(thumb, "jpgdata");
+        PpYdl ydl;
+        ProcessRunner failing = [](const std::vector<std::string>& argv,
+                                   const ProcessOptions&) {
+            ProcessResult r;
+            if (has_arg(argv, "-version")) {
+                r.stdout_text = "ffmpeg version 6.1.1\n";
+                return r;
+            }
+            if (has_arg(argv, "-bsfs")) return r;
+            std::string last = argv.back();
+            if (last.rfind("file:", 0) == 0) last = last.substr(5);
+            write_file(last, "partial");
+            r.returncode = 1;
+            r.stderr_text = "boom";
+            return r;
+        };
+        EmbedThumbnailPP pp(&ydl, false, failing);
+        CHECK_THROWS(pp.run_wrapped(info_with_thumb(file, "mp3", thumb)));
+        CHECK(fs::exists(file));
+        CHECK(!fs::exists(dir + "/song.temp.mp3"));
+        fs::remove_all(dir);
     }
 
     return test_finish("embedthumbnail");

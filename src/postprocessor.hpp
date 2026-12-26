@@ -76,6 +76,12 @@ struct PpYdl {
 // builds ('status' / 'info_dict' / 'postprocessor' plus extras).
 using ProgressHook = std::function<void(const Value&)>;
 
+// File mtime as Unix epoch seconds (nullopt when unreadable).
+// std::filesystem::file_time_type's clock epoch is unspecified and
+// is NOT the Unix epoch on libstdc++ (it is offset by ~148 years),
+// so time_since_epoch() on it must never feed utime() directly.
+std::optional<double> file_mtime_unix(const std::string& path);
+
 class PostProcessor {
 public:
     explicit PostProcessor(PpYdl* ydl, std::string pp_name);

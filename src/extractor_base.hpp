@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "extractor_common.hpp"
+#include "extractor_index.hpp"
 #include "extractor_manifests.hpp"
 #include "extractor_net.hpp"
 #include "infodict.hpp"
@@ -141,7 +142,7 @@ public:
 
 // All ported site extractors (group registration lives in the
 // extractors_group*.cpp files).
-std::vector<std::shared_ptr<InfoExtractor>> all_extractors();
+const std::vector<std::shared_ptr<InfoExtractor>>& all_extractors();
 // First extractor whose _VALID_URL matches, or nullptr.
 InfoExtractor* find_extractor(const std::string& url);
 // Python: YoutubeDL.extract_info for a single URL at the extractor level:

@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,7 @@
 
 #include "cookies.hpp"
 #include "downloader_common.hpp"
+#include "extractor_index.hpp"
 #include "infodict.hpp"
 #include "postprocessor.hpp"
 #include "utils_errors.hpp"
@@ -74,6 +76,12 @@ public:
     virtual std::string ie_name() const { return ie_key(); }
     virtual bool suitable(const std::string& url) const = 0;
     virtual bool working() const { return true; }
+    // _VALID_URL pattern when suitable() is exactly that regex
+    // match; enables host-index dispatch. nullopt (default) means
+    // "always check suitable()".
+    virtual std::optional<std::string> valid_url_pattern() const {
+        return std::nullopt;
+    }
     virtual std::optional<std::string> get_temp_id(const std::string& url) const {
         (void)url;
         return std::nullopt;
@@ -253,6 +261,10 @@ public:
     // exist).  Kept so API users can call it like Python's __init__ does.
     void add_default_info_extractors() {}
     const std::vector<std::shared_ptr<InfoExtractor>>& info_extractors() const { return ies_list_; }
+    // Registration-order indices of extractors that could match
+    // `url` (host index; see extractor_index.hpp). Dispatch checks
+    // suitable() on these only, in order.
+    std::vector<size_t> extractor_candidates(const std::string& url) const;
     void add_post_processor(std::shared_ptr<PostProcessor> pp, const std::string& when = "post_process");
     const std::vector<std::shared_ptr<PostProcessor>>& post_processors(const std::string& when) const;
     // PpYdl wired to this instance (for postprocessors / merger probes).
@@ -406,7 +418,19 @@ protected:
     void load_archive();
 
     std::vector<std::shared_ptr<InfoExtractor>> ies_list_;
-    std::map<std::string, std::shared_ptr<InfoExtractor>> ies_map_;
+    std::unordered_map<std::string, size_t> ies_map_;  // ie_key -> ies_list_ index
+    mutable ExtractorHostIndex host_index_;
+    mutable bool host_index_dirty_ = true;
+    // matchtitle/rejecttitle compiled once per pattern instead of
+    // on every entry (check_filter_body runs per playlist item).
+    mutable std::optional<std::regex> matchtitle_re_;
+    mutable std::string matchtitle_pat_;
+    mutable bool matchtitle_valid_ = false;
+    mutable bool matchtitle_seen_ = false;
+    mutable std::optional<std::regex> rejecttitle_re_;
+    mutable std::string rejecttitle_pat_;
+    mutable bool rejecttitle_valid_ = false;
+    mutable bool rejecttitle_seen_ = false;
     std::map<std::string, std::vector<std::shared_ptr<PostProcessor>>> pps_;
     int playlist_level_ = 0;
     std::set<std::string> playlist_urls_;

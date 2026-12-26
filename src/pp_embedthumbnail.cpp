@@ -9,6 +9,7 @@
 #include <regex>
 
 #include "postprocessor.hpp"
+#include "pp_movefiles.hpp"
 #include "utils_misc.hpp"
 #include "utils_str.hpp"
 
@@ -42,20 +43,15 @@ std::string file_ext(const std::string& filename) {
 }
 
 void replace_file(const std::string& from, const std::string& to) {
-    std::error_code ec;
-    fs::rename(from, to, ec);
-    if (ec) {
-        fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
-        if (!ec) fs::remove(from, ec);
-    }
-    if (ec) throw std::system_error(ec, "os.replace " + from + " -> " + to);
+    // move_file stages cross-device copies next to the destination
+    // and only then renames over it; a plain copy_file with
+    // overwrite_existing would truncate `to` before failing.
+    move_file(from, to);
 }
 
-double file_mtime(const std::string& path) {
+void remove_quietly(const std::string& path) {
     std::error_code ec;
-    auto t = fs::last_write_time(path, ec);
-    if (ec) return 0;
-    return (double)std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
+    fs::remove(path, ec);
 }
 
 }  // namespace
@@ -90,6 +86,10 @@ bool EmbedThumbnailPP::run_atomicparsley(const std::string& atomicparsley,
 std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info) {
     if (!restrict_to(ydl_, info, true, true, false, true)) return {{}, info};
     std::string filename = info.get_string("filepath");
+    if (filename.empty()) {
+        report_warning("Skipping embedding the thumbnail because there is no filepath.");
+        return {{}, info};
+    }
     std::string temp_filename = prepend_extension(filename, "temp", std::nullopt);
 
     const Value* thumbs = info.find("thumbnails");
@@ -113,8 +113,10 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
             return {{}, info};
         }
     }
-    const Value& thumb_dict = thumbs->as_array()[thumbs->as_array().size() + idx];
-    std::string thumbnail_filename = thumb_dict.get_string("filepath");
+    // idx is negative (from the end); keep the index arithmetic in
+    // size_t and bounds-check it instead of relying on wraparound.
+    size_t thumb_pos = thumbs->as_array().size() - static_cast<size_t>(-idx);
+    std::string thumbnail_filename = thumbs->as_array()[thumb_pos].get_string("filepath");
     if (!file_exists(thumbnail_filename)) {
         report_warning("Skipping embedding the thumbnail because the file is missing.");
         return {{}, info};
@@ -124,20 +126,42 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
     FFmpegThumbnailsConvertorPP convertor(ydl_, "png", runner_);
     convertor.fixup_webp(info, idx);
     const Value* thumbs2 = info.find("thumbnails");
-    thumbnail_filename = thumbs2->as_array()[thumbs2->as_array().size() + idx].get_string("filepath");
+    if (!thumbs2 || !thumbs2->is_array() ||
+        static_cast<size_t>(-idx) > thumbs2->as_array().size()) {
+        report_warning("Skipping embedding the thumbnail because the file is missing.");
+        return {{}, info};
+    }
+    thumbnail_filename =
+        thumbs2->as_array()[thumbs2->as_array().size() - static_cast<size_t>(-idx)]
+            .get_string("filepath");
+    if (thumbnail_filename.empty() || !file_exists(thumbnail_filename)) {
+        report_warning("Skipping embedding the thumbnail because the file is missing.");
+        return {{}, info};
+    }
     std::string original_thumbnail = thumbnail_filename;
 
     // Convert unsupported thumbnail formats (PNG preferred; JPEG is lossy).
     std::string thumbnail_ext = lower_str(file_ext(thumbnail_filename));
-    std::string ext = info.get_string("ext");
+    std::string ext = lower_str(info.get_string("ext"));
+    if (!ext.empty() && ext.front() == '.') ext.erase(ext.begin());
+    if (ext.empty()) ext = lower_str(file_ext(filename));
     if (ext != "mkv" && ext != "mka" && thumbnail_ext != "jpg" && thumbnail_ext != "jpeg" &&
         thumbnail_ext != "png") {
         thumbnail_filename = convertor.convert_thumbnail(thumbnail_filename, "png");
         thumbnail_ext = "png";
     }
 
-    double mtime = file_mtime(filename);
+    std::optional<double> mtime = file_mtime_unix(filename);
     bool success = true;
+    // A failed embed must not leave the .temp file behind (it looks
+    // like a finished download to later stages / the user).
+    struct TempCleanup {
+        std::string path;
+        bool keep = false;
+        ~TempCleanup() {
+            if (!keep && !path.empty()) remove_quietly(path);
+        }
+    } temp_cleanup{temp_filename == filename ? std::string() : temp_filename};
 
     if (ext == "mp3") {
         std::vector<std::string> options = {"-c", "copy", "-map", "0:0", "-map", "1:0",
@@ -232,8 +256,9 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
 
     if (success && temp_filename != filename) {
         replace_file(temp_filename, filename);
+        temp_cleanup.keep = true;  // renamed away; nothing to clean
     }
-    try_utime(filename, mtime, mtime);
+    if (mtime) try_utime(filename, *mtime, *mtime);
     bool converted = original_thumbnail != thumbnail_filename;
     std::vector<std::string> to_delete;
     if (converted || !already_have_thumbnail_) to_delete.push_back(thumbnail_filename);

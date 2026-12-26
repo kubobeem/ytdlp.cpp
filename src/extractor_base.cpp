@@ -1,5 +1,6 @@
 #include "extractor_base.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <mutex>
 #include <unordered_map>
@@ -414,7 +415,7 @@ void register_final115_extractors(std::vector<std::shared_ptr<InfoExtractor>>& o
 void register_final117_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out);
 void register_group44_extractors(std::vector<std::shared_ptr<InfoExtractor>>& out);  // Generic, last
 
-std::vector<std::shared_ptr<InfoExtractor>> all_extractors() {
+const std::vector<std::shared_ptr<InfoExtractor>>& all_extractors() {
     static std::vector<std::shared_ptr<InfoExtractor>> kExtractors = [] {
         std::vector<std::shared_ptr<InfoExtractor>> out;
         register_group1_extractors(out);
@@ -554,9 +555,522 @@ std::vector<std::shared_ptr<InfoExtractor>> all_extractors() {
     return kExtractors;
 }
 
+// ---------- extractor host index ----------
+//
+// Dispatch (extract_info / find_extractor) used to run suitable()
+// over every registered extractor (~1,769) for every URL. Most
+// _VALID_URL patterns pin a literal host (youtube\.com, ...), so an
+// extractor can only match URLs whose host ends with one of a small
+// set of literal domains. extractor_host_keys() extracts that set
+// conservatively: anything it cannot prove (optional/alternative
+// branches without a domain, negated lookarounds, top-level
+// alternation, no literal domain, ...) returns nullopt and the
+// extractor stays in the always-checked list. Candidates are merged
+// back in registration order, so first-match semantics are unchanged;
+// the index only skips extractors that provably cannot match.
+
+namespace {
+
+bool is_label_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-';
+}
+bool is_alnum_ascii(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+}
+std::string lower_ascii(std::string s) {
+    for (char& c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// Parse one DNS label at pos: [A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?
+// Returns the end offset, or npos.
+size_t parse_label(const std::string& s, size_t pos, std::string* out) {
+    if (pos >= s.size() || !is_alnum_ascii(s[pos])) return std::string::npos;
+    size_t i = pos;
+    while (i < s.size() && is_label_char(s[i])) ++i;
+    while (i > pos && s[i - 1] == '-') --i;  // label may not end in '-'
+    if (out) *out = s.substr(pos, i - pos);
+    return i;
+}
+
+// Parse "(\.label)+" starting at pos (pos points at the backslash).
+// Appends ".label.label" to *suffix. Returns end offset or npos when
+// there is not at least one escaped-dot label.
+size_t parse_dot_labels(const std::string& s, size_t pos, std::string* suffix) {
+    size_t i = pos;
+    std::string acc;
+    while (i + 1 < s.size() && s[i] == '\\' && s[i + 1] == '.') {
+        std::string label;
+        size_t end = parse_label(s, i + 2, &label);
+        if (end == std::string::npos) break;
+        acc += '.';
+        acc += label;
+        i = end;
+    }
+    if (acc.empty()) return std::string::npos;
+    if (suffix) *suffix = acc;
+    return i;
+}
+
+// Parse a "(?:a|b|...)" / "(?P<name>a|b|...)" group whose
+// alternatives are plain labels. Returns end offset (past ')') and
+// the alternatives, or npos.
+size_t parse_label_alternation(const std::string& s, size_t pos,
+                               std::vector<std::string>* alts) {
+    size_t i = pos;
+    if (s.compare(i, 3, "(?:") == 0) {
+        i += 3;
+    } else if (s.compare(i, 4, "(?P<") == 0) {
+        size_t gt = s.find('>', i + 4);
+        if (gt == std::string::npos) return std::string::npos;
+        i = gt + 1;
+    } else {
+        return std::string::npos;
+    }
+    std::vector<std::string> out;
+    while (true) {
+        std::string label;
+        size_t end = parse_label(s, i, &label);
+        if (end == std::string::npos) return std::string::npos;
+        out.push_back(label);
+        i = end;
+        if (i < s.size() && s[i] == '|') {
+            ++i;
+            continue;
+        }
+        break;
+    }
+    if (i >= s.size() || s[i] != ')') return std::string::npos;
+    if (alts) *alts = out;
+    return i + 1;
+}
+
+// Parse a "(?:com|co\.uk|...)" TLD alternation (single alternative
+// allowed): each branch is label(\.label)*. Returns end offset and
+// the branch strings with real dots, or npos.
+size_t parse_tld_alternation(const std::string& s, size_t pos,
+                             std::vector<std::string>* alts) {
+    if (s.compare(pos, 3, "(?:") != 0) return std::string::npos;
+    size_t i = pos + 3;
+    std::vector<std::string> out;
+    while (true) {
+        std::string label;
+        size_t end = parse_label(s, i, &label);
+        if (end == std::string::npos) return std::string::npos;
+        std::string branch = label;
+        i = end;
+        std::string suffix;
+        size_t send = parse_dot_labels(s, i, &suffix);
+        if (send != std::string::npos) {
+            branch += suffix;
+            i = send;
+        }
+        out.push_back(branch);
+        if (i < s.size() && s[i] == '|') {
+            ++i;
+            continue;
+        }
+        break;
+    }
+    if (i >= s.size() || s[i] != ')') return std::string::npos;
+    if (alts) *alts = out;
+    return i + 1;
+}
+
+struct GroupSpan {
+    size_t start, end;  // [start, end) including parens
+    char quant;         // 0, '?', '*', '+' ('{0,..}' counts as '?')
+};
+
+std::vector<GroupSpan> group_spans(const std::string& s) {
+    std::vector<GroupSpan> spans;
+    std::vector<size_t> stack;
+    bool in_class = false;
+    for (size_t i = 0; i < s.size();) {
+        char c = s[i];
+        if (c == '\\') {
+            i += 2;
+            continue;
+        }
+        if (in_class) {
+            if (c == ']') in_class = false;
+            ++i;
+            continue;
+        }
+        if (c == '[') in_class = true;
+        if (c == '(') stack.push_back(i);
+        if (c == ')' && !stack.empty()) {
+            size_t start = stack.back();
+            stack.pop_back();
+            char q = 0;
+            if (i + 1 < s.size()) {
+                char n = s[i + 1];
+                if (n == '?' || n == '*' || n == '+') {
+                    q = n;
+                } else if (n == '{') {
+                    // {0,...} is optional, {n,...} with n>0 is not.
+                    q = (i + 2 < s.size() && s[i + 2] == '0') ? '?' : '+';
+                }
+            }
+            spans.push_back({start, i + 1, q});
+        }
+        ++i;
+    }
+    return spans;
+}
+
+bool has_top_level_pipe(const std::string& s) {
+    int depth = 0;
+    bool in_class = false;
+    for (size_t i = 0; i < s.size();) {
+        char c = s[i];
+        if (c == '\\') {
+            i += 2;
+            continue;
+        }
+        if (in_class) {
+            if (c == ']') in_class = false;
+        } else if (c == '[') {
+            in_class = true;
+        } else if (c == '(') {
+            ++depth;
+        } else if (c == ')') {
+            --depth;
+        } else if (c == '|' && depth == 0) {
+            return true;
+        }
+        ++i;
+    }
+    return false;
+}
+
+// The pattern text between "://" and the first '/' outside any
+// group/class (the host part). nullopt when there is no "://".
+std::optional<std::string> pattern_host_part(const std::string& pat) {
+    size_t idx = pat.find("://");
+    if (idx == std::string::npos) return std::nullopt;
+    size_t begin = idx + 3;
+    int depth = 0;
+    bool in_class = false;
+    for (size_t i = begin; i < pat.size();) {
+        char c = pat[i];
+        if (c == '\\') {
+            i += 2;
+            continue;
+        }
+        if (in_class) {
+            if (c == ']') in_class = false;
+        } else if (c == '[') {
+            in_class = true;
+        } else if (c == '(') {
+            ++depth;
+        } else if (c == ')') {
+            if (depth == 0) return pat.substr(begin, i - begin);
+            --depth;
+        } else if (c == '/' && depth == 0) {
+            return pat.substr(begin, i - begin);
+        }
+        ++i;
+    }
+    return pat.substr(begin);
+}
+
+}  // namespace
+
+std::optional<std::vector<std::string>> extractor_host_keys(const std::string& pat) {
+    if (pat.empty()) return std::vector<std::string>{};  // never matches
+    if (has_top_level_pipe(pat)) return std::nullopt;
+    auto host = pattern_host_part(pat);
+    if (!host) return std::nullopt;
+    const std::string& h = *host;
+    // Giant host alternations (PeerTube lists hundreds of
+    // instances; its host part is tens of KB) stay always-checked:
+    // parsing them is quadratic in the alternation checks below
+    // and bought nothing -- two extractors.
+    if (h.size() > 4096) return std::nullopt;
+    if (h.find("(?!") != std::string::npos ||
+        h.find("(?<!") != std::string::npos) {
+        return std::nullopt;
+    }
+
+    struct Span {
+        size_t start, end;
+    };
+    std::vector<Span> spans;
+    std::vector<std::string> keys;
+    auto in_span = [&](size_t pos) {
+        // Spans are recorded in scan order and never overlap.
+        auto it = std::upper_bound(
+            spans.begin(), spans.end(), pos,
+            [](size_t value, const Span& sp) { return value < sp.start; });
+        if (it == spans.begin()) return false;
+        --it;
+        return pos >= it->start && pos < it->end;
+    };
+
+    // Scan for literal-domain constructs:
+    //   (?:a|b)\.tld / (?:a|b)\.(?:tld|tld2)   label alternation
+    //   label\.(?:tld|tld2)                    TLD alternation
+    //   label(\.label)+                        plain domain
+    for (size_t i = 0; i < h.size();) {
+        char c = h[i];
+        if (c == '\\') {
+            i += 2;
+            continue;
+        }
+        if (c == '[') {  // skip character class
+            ++i;
+            while (i < h.size() && h[i] != ']') {
+                if (h[i] == '\\') ++i;
+                ++i;
+            }
+            ++i;
+            continue;
+        }
+        if (c == '(') {
+            std::vector<std::string> alts;
+            size_t end = parse_label_alternation(h, i, &alts);
+            if (end != std::string::npos && alts.size() >= 2 && end + 1 < h.size() &&
+                h[end] == '\\' && h[end + 1] == '.') {
+                // (?:a|b)\.(?:x|y) or (?:a|b)\.label(\.label)*
+                std::vector<std::string> tlds;
+                size_t tend = parse_tld_alternation(h, end + 2, &tlds);
+                if (tend != std::string::npos) {
+                    for (const auto& a : alts)
+                        for (const auto& t : tlds)
+                            keys.push_back(lower_ascii(a + "." + t));
+                    spans.push_back({i, tend});
+                    i = tend;
+                    continue;
+                }
+                std::string suffix;
+                size_t send = parse_dot_labels(h, end, &suffix);
+                if (send != std::string::npos) {
+                    for (const auto& a : alts)
+                        keys.push_back(lower_ascii(a + suffix));
+                    spans.push_back({i, send});
+                    i = send;
+                    continue;
+                }
+            }
+            ++i;
+            continue;
+        }
+        if (is_alnum_ascii(c) &&
+            (i == 0 || !(is_label_char(h[i - 1]) || h[i - 1] == '_'))) {
+            std::string label;
+            size_t end = parse_label(h, i, &label);
+            if (end != std::string::npos && end + 1 < h.size() && h[end] == '\\' &&
+                h[end + 1] == '.') {
+                std::vector<std::string> tlds;
+                size_t tend = parse_tld_alternation(h, end + 2, &tlds);
+                if (tend != std::string::npos) {
+                    for (const auto& t : tlds)
+                        keys.push_back(lower_ascii(label + "." + t));
+                    spans.push_back({i, tend});
+                    i = tend;
+                    continue;
+                }
+                std::string suffix;
+                size_t send = parse_dot_labels(h, end, &suffix);
+                if (send != std::string::npos) {
+                    keys.push_back(lower_ascii(label + suffix));
+                    spans.push_back({i, send});
+                    i = send;
+                    continue;
+                }
+            }
+            i = end == std::string::npos ? i + 1 : end;
+            continue;
+        }
+        ++i;
+    }
+    if (keys.empty()) return std::nullopt;
+
+    std::vector<GroupSpan> groups = group_spans(h);
+    for (const auto& sp : spans) {
+        // The domain must start at a label boundary: start of the
+        // host part, a group/alternation edge, an escaped dot
+        // (subdomain suffix), or right after an optional prefix
+        // group like (?:www\.)?. Anything else (e.g. [^/]*example)
+        // could glue extra characters onto the first label.
+        bool before_ok = sp.start == 0;
+        if (!before_ok) {
+            char b = h[sp.start - 1];
+            before_ok = b == '(' || b == '|' || b == ')' || b == ':' || b == '>' ||
+                        (sp.start >= 2 && h[sp.start - 2] == '\\' && b == '.') ||
+                        ((b == '?' || b == '*' || b == '+') && sp.start >= 2 &&
+                         h[sp.start - 2] == ')');
+        }
+        if (!before_ok) return std::nullopt;
+        // And it must end at a host boundary: end, '/', ')', '|',
+        // '$', or a group that continues with port/path/query --
+        // not with more host characters.
+        if (sp.end < h.size()) {
+            char a = h[sp.end];
+            bool after_ok = a == '/' || a == ')' || a == '|' || a == '$';
+            if (!after_ok && h.compare(sp.end, 3, "(?:") == 0 &&
+                sp.end + 3 < h.size()) {
+                char inner = h[sp.end + 3];
+                after_ok = inner == ':' || inner == '/' || inner == '$' ||
+                           inner == '?' || inner == '#';
+            }
+            if (!after_ok) return std::nullopt;
+        }
+        // Not inside a quantified group: (?:example\.com)?/... can
+        // match other hosts entirely, and (?:example\.com)+ can
+        // match example.comexample.com, whose host does not end
+        // with the literal domain as a label suffix.
+        for (const auto& g : groups) {
+            bool contains = (g.start < sp.start && sp.end <= g.end) ||
+                            (g.start == sp.start && g.end == sp.end);
+            if (contains && g.quant != 0) return std::nullopt;
+        }
+    }
+    // Every required alternation branch must contain a domain span;
+    // a branch without one could match an arbitrary host. Branches
+    // inside an optional group are prefixes ((?:www\.|m\.)?) and
+    // are fine because a domain outside the group is required.
+    for (size_t i = 0; i < h.size(); ++i) {
+        if (h[i] != '|' || in_span(i)) continue;
+        const GroupSpan* smallest = nullptr;
+        bool ancestor_optional = false;
+        for (const auto& g : groups) {
+            if (g.start < i && i < g.end) {
+                if (g.quant == '?' || g.quant == '*') ancestor_optional = true;
+                if (!smallest || (g.end - g.start) < (smallest->end - smallest->start))
+                    smallest = &g;
+            }
+        }
+        if (!smallest) return std::nullopt;
+        if (ancestor_optional) continue;
+        // Split the group's content on its top-level pipes.
+        size_t branch_start = smallest->start;
+        int depth = 0;
+        bool in_class = false;
+        std::vector<std::pair<size_t, size_t>> branches;
+        for (size_t j = smallest->start; j < smallest->end;) {
+            char c = h[j];
+            if (c == '\\') {
+                j += 2;
+                continue;
+            }
+            if (in_class) {
+                if (c == ']') in_class = false;
+            } else if (c == '[') {
+                in_class = true;
+            } else if (c == '(') {
+                ++depth;
+            } else if (c == ')') {
+                --depth;
+            } else if (c == '|' && depth == 1) {
+                branches.push_back({branch_start, j});
+                branch_start = j + 1;
+            }
+            ++j;
+        }
+        branches.push_back({branch_start, smallest->end});
+        for (const auto& br : branches) {
+            bool has_span = false;
+            for (const auto& sp : spans)
+                if (sp.start >= br.first && sp.end <= br.second) has_span = true;
+            if (!has_span) return std::nullopt;
+        }
+    }
+
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    return keys;
+}
+
+std::optional<std::string> extractor_url_host(const std::string& url) {
+    size_t idx = url.find("://");
+    if (idx == std::string::npos) return std::nullopt;
+    size_t begin = idx + 3;
+    size_t end = url.find_first_of("/?#", begin);
+    std::string authority = url.substr(
+        begin, end == std::string::npos ? std::string::npos : end - begin);
+    size_t at = authority.rfind('@');
+    if (at != std::string::npos) authority = authority.substr(at + 1);
+    std::string host;
+    if (!authority.empty() && authority.front() == '[') {
+        size_t close = authority.find(']');
+        if (close == std::string::npos) return std::nullopt;
+        host = authority.substr(1, close - 1);
+    } else {
+        size_t colon = authority.find(':');
+        host = authority.substr(0, colon);
+    }
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (host.empty()) return std::nullopt;
+    for (char c : host) {
+        // Anything exotic (percent-encoding, underscores, spaces)
+        // falls back to a full scan rather than risking a miss.
+        if (!is_label_char(c) && c != '.' && c != ':') return std::nullopt;
+    }
+    return lower_ascii(host);
+}
+
+void ExtractorHostIndex::build_patterns(
+    const std::vector<std::optional<std::string>>& patterns) {
+    by_host_.clear();
+    always_.clear();
+    indexed_ = 0;
+    for (size_t i = 0; i < patterns.size(); ++i) {
+        if (!patterns[i]) {
+            always_.push_back(i);
+            continue;
+        }
+        auto keys = extractor_host_keys(*patterns[i]);
+        if (!keys) {
+            always_.push_back(i);
+        } else if (!keys->empty()) {
+            ++indexed_;
+            for (const auto& k : *keys) by_host_[k].push_back(i);
+        }
+        // Empty keys: pattern never matches; skip entirely.
+    }
+    built_ = true;
+}
+
+std::vector<size_t> ExtractorHostIndex::candidates(const std::string& url,
+                                                   size_t total) const {
+    auto host = extractor_url_host(url);
+    if (!built_ || !host) {
+        std::vector<size_t> all(total);
+        for (size_t i = 0; i < total; ++i) all[i] = i;
+        return all;
+    }
+    std::vector<size_t> out = always_;
+    // Every suffix of the host: www.youtube.com, youtube.com, com.
+    for (size_t pos = 0;;) {
+        auto it = by_host_.find(host->substr(pos));
+        if (it != by_host_.end())
+            out.insert(out.end(), it->second.begin(), it->second.end());
+        size_t dot = host->find('.', pos);
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 InfoExtractor* find_extractor(const std::string& url) {
-    for (const auto& ie : all_extractors()) {
-        if (ie->suitable(url)) return ie.get();
+    const auto& ies = all_extractors();
+    static const ExtractorHostIndex index = [&] {
+        std::vector<std::optional<std::string>> patterns;
+        patterns.reserve(ies.size());
+        for (const auto& ie : ies) patterns.push_back(ie->valid_url());
+        ExtractorHostIndex idx;
+        idx.build_patterns(patterns);
+        return idx;
+    }();
+    for (size_t i : index.candidates(url, ies.size())) {
+        if (ies[i]->suitable(url)) return ies[i].get();
     }
     return nullptr;
 }

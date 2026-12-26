@@ -2,6 +2,7 @@
 #include "pp_sponsorblock.hpp"
 
 #include <cmath>
+#include <limits>
 
 namespace ytdlp {
 
@@ -93,19 +94,30 @@ std::vector<SponsorBlockPP::Segment> SponsorBlockPP::get_sponsor_segments(
         if (!d.is_object()) continue;
         if (d.get_string("videoID") != video_id) continue;
         const Value* segs = d.find("segments");
-        if (!segs || !segs->is_array()) return out;
+        if (!segs || !segs->is_array()) continue;
         for (const auto& s : segs->as_array()) {
-            Segment seg;
+            if (!s.is_object()) continue;
             const Value* segment = s.find("segment");
-            if (segment && segment->is_array() && segment->as_array().size() >= 2) {
-                seg.start = segment->as_array()[0].as_number();
-                seg.end = segment->as_array()[1].as_number();
+            // as_number() on a non-number Value silently yields 0, so
+            // check the types (and finiteness) before trusting them:
+            // a malformed API reply must not become a (0, 0) segment.
+            if (!segment || !segment->is_array() || segment->as_array().size() < 2 ||
+                !segment->as_array()[0].is_number() || !segment->as_array()[1].is_number() ||
+                !std::isfinite(segment->as_array()[0].as_number()) ||
+                !std::isfinite(segment->as_array()[1].as_number())) {
+                continue;
             }
+            Segment seg;
+            seg.start = segment->as_array()[0].as_number();
+            seg.end = segment->as_array()[1].as_number();
             seg.category = s.get_string("category");
             seg.description = s.get_string("description");
             seg.action_type = s.get_string("actionType");
             const Value* vd = s.find("videoDuration");
-            if (vd && vd->is_number()) seg.video_duration = vd->as_number();
+            if (vd && vd->is_number() && std::isfinite(vd->as_number()) &&
+                vd->as_number() > 0) {
+                seg.video_duration = vd->as_number();
+            }
             out.push_back(seg);
         }
         return out;
@@ -115,22 +127,41 @@ std::vector<SponsorBlockPP::Segment> SponsorBlockPP::get_sponsor_segments(
 
 std::vector<Value> SponsorBlockPP::sponsor_chapters_from_segments(
     const std::vector<Segment>& segments, std::optional<double> duration) {
+    // A non-positive / non-finite duration cannot be used for the
+    // mismatch filter; treat it as unknown rather than rejecting
+    // every segment against it.
+    if (duration && (!std::isfinite(*duration) || *duration <= 0)) duration.reset();
     std::vector<Segment> matched;
+    size_t duration_rejected = 0;
     for (Segment s : segments) {
         // duration_filter (mutates the segment's start/end in place).
+        if (!std::isfinite(s.start) || !std::isfinite(s.end)) continue;
         if (s.start == 0 && s.end == 0) continue;  // entire video
-        if (s.start <= 1) s.start = 0;
+        if (s.end < 0) continue;                   // entirely before the video
+        if (s.start <= 1) s.start = 0;             // also clamps negative starts
         if (in_table(poi_categories(), s.category)) s.end += 1;
         if (duration && *duration - s.end <= 1) s.end = *duration;
+        if (s.end < s.start) continue;  // inverted segment
         double diff = 0;
-        if (s.video_duration) {
-            if (!duration) continue;  // Python would raise TypeError here
+        if (s.video_duration && duration && std::isfinite(*s.video_duration) &&
+            *s.video_duration > 0) {
             diff = std::fabs(*duration - *s.video_duration);
         }
-        if (!(diff < 1 || (diff < 5 && diff / (s.end - s.start) < 0.05))) continue;
+        // Zero-length segments (end == start) must not divide by
+        // zero: their ratio is unbounded unless the durations match.
+        double len = s.end - s.start;
+        double ratio = len > 0 ? diff / len
+                               : (diff == 0 ? 0 : std::numeric_limits<double>::infinity());
+        if (!(diff < 1 || (diff < 5 && ratio < 0.05))) {
+            ++duration_rejected;
+            continue;
+        }
         matched.push_back(s);
     }
-    if (matched.size() != segments.size()) {
+    // Only duration mismatches earn the warning; segments dropped as
+    // whole-video / malformed / inverted are not evidence of an old
+    // version of the video.
+    if (duration_rejected > 0) {
         report_warning("Some SponsorBlock segments are from a video of different duration, "
                        "maybe from an old version of this video");
     }
