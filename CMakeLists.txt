@@ -210,6 +210,10 @@ add_library(ytdlp_cpp
   src/cli_run.cpp
   src/cli_sidecars.cpp
   src/http_fetcher.cpp
+  src/http_redirect.cpp
+  src/http_curl_backend.cpp
+  src/http_chunk_plan.cpp
+  src/http_hedge.cpp
 )
 target_include_directories(ytdlp_cpp PUBLIC src)
 # Only cli_parse.cpp embeds the version; keep the definition off the

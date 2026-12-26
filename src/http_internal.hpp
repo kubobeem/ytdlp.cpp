@@ -1,0 +1,153 @@
+// Internal types/helpers shared by the http_*.cpp translation units.
+// Not part of the public API (see http_fetcher.hpp).
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "http_fetcher.hpp"
+
+namespace ytdlp {
+namespace http_detail {
+
+// Origin (scheme, host, effective port) of an http(s) URL, from the
+// authority parser shared with the cookie jar. Credentials
+// (Authorization, Proxy-Authorization, a caller-supplied Cookie) may
+// only survive a redirect within the same origin: an https->http
+// downgrade on the same host would put them on the wire in
+// cleartext, and a port change on the same host reaches a different
+// service that never asked for them. Browsers and curl both strip
+// them in those cases, not just cross-host. An explicit default port
+// (https://h:443) equals the implicit one.
+struct UrlOrigin {
+    std::string scheme;
+    std::string host;
+    long port = -1;
+    bool operator==(const UrlOrigin& o) const {
+        return scheme == o.scheme && host == o.host && port == o.port;
+    }
+    bool operator!=(const UrlOrigin& o) const { return !(*this == o); }
+};
+
+// ---- cookie jar (YoutubeDLCookieJar: domain/path/expiry/secure) ----
+struct SessionJar {
+    std::shared_ptr<YoutubeDLCookieJar> jar;
+    std::mutex mu;
+    explicit SessionJar(std::shared_ptr<YoutubeDLCookieJar> j)
+        : jar(j ? std::move(j) : std::make_shared<YoutubeDLCookieJar>()) {}
+    void store_from_header(const std::string& request_url,
+                           const std::string& set_cookie) {
+        std::lock_guard<std::mutex> lock(mu);
+        add_set_cookie_header(*jar, request_url, set_cookie);
+    }
+    std::string header_for(const std::string& url) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto h = jar->get_cookie_header(url);
+        return h ? *h : "";
+    }
+};
+
+struct PreparedRequest {
+    std::string url;
+    std::optional<std::string> data;
+    std::map<std::string, std::string> headers;       // as sent (UA+Cookie incl.)
+    std::map<std::string, std::string> base_headers;  // without Cookie (redirects)
+    std::string explicit_cookie;  // caller-supplied Cookie header, if any
+    // Origin the explicit cookie was supplied for; it is only sent
+    // to that origin, never across a redirect to another one.
+    UrlOrigin explicit_cookie_origin;
+};
+
+// Build the sent headers for one hop: base headers + UA/Accept-Language
+// defaults + Cookie (explicit caller cookie wins per-name; jar cookies
+// for this URL fill in the rest). nullopt when the URL is not a valid
+// http/https URL or any header name/value is invalid (CR/LF/NUL in a
+// value would smuggle a second header; extractor-supplied headers
+// are untrusted input here).
+
+struct RawResponse {
+    long status = 0;
+    std::string body;
+    std::string final_url;
+    std::vector<std::string> set_cookies;
+    std::string location;       // Location header (redirects)
+    std::string content_range;  // "bytes start-end/total" when present
+    bool body_overflow = false;  // body exceeded the caller's cap
+                                 // and was dropped (hedge racers)
+};
+
+UrlOrigin url_origin(const std::string& url);
+
+// Defined in http_redirect.cpp.
+std::string lower(std::string s);
+std::string trim(const std::string& s);
+bool http_debug();
+bool http2_disabled_env();
+std::string mask_url_for_log(const std::string& url);
+std::wstring utf8_to_wide(const std::string& s);
+std::string wide_to_utf8(const std::wstring& w);
+bool is_ascii(const std::string& s);
+std::string windows_short_ascii_path(const std::string& utf8);
+bool file_readable(const std::string& path);
+std::FILE* open_output_file(const std::string& path, bool read_write);
+void remove_partial_output(const std::string& path);
+std::string executable_dir_impl();
+const std::string& ca_bundle_path();
+std::string make_temp_file(const char* name);
+int file_seek64(std::FILE* fp, std::int64_t off, int whence);
+std::int64_t file_tell64(std::FILE* fp);
+bool starts_with_ci(const std::string& s, const std::string& prefix);
+std::optional<PreparedRequest> prepare(const FetchRequest& req,
+                                       const HttpOptions& opts,
+                                       SessionJar* jar);
+extern thread_local bool tls_chunk_download;
+struct ChunkDownloadGuard {
+    bool prev;
+    explicit ChunkDownloadGuard(bool on) : prev(tls_chunk_download) {
+        tls_chunk_download = on;
+    }
+    ~ChunkDownloadGuard() { tls_chunk_download = prev; }
+};
+std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
+                                     const HttpOptions& opts,
+                                     std::FILE* file_out,
+                                     const std::string& file_path,
+                                     const DownloadProgress& progress,
+                                     SessionJar* jar = nullptr,
+                                     std::atomic<bool>* abort_flag = nullptr,
+                                     std::int64_t body_cap = -1);
+
+// Defined in http_curl_backend.cpp (POSIX only).
+struct CurlApi;
+const CurlApi* load_curl();
+std::optional<RawResponse> curl_fetch(const CurlApi& api,
+                                      const PreparedRequest& p,
+                                      const HttpOptions& opts,
+                                      std::FILE* file_out,
+                                      const DownloadProgress& progress,
+                                      std::atomic<bool>* abort_flag = nullptr,
+                                      std::int64_t body_cap = -1);
+std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
+                                          const HttpOptions& opts,
+                                          const std::string& body_path,
+                                          bool show_progress,
+                                          std::FILE* file_out = nullptr,
+                                          bool chunk_download = false,
+                                          std::int64_t body_cap = -1);
+
+}  // namespace http_detail
+
+struct HttpSession::Impl {
+    HttpOptions opts;
+    std::shared_ptr<http_detail::SessionJar> jar;
+};
+
+}  // namespace ytdlp
