@@ -607,8 +607,10 @@ int main() {
                 std::nullopt, "", "https://example.com/m.mpd", deps);
             CHECK_EQ(fmts.size(), 1u);
             const Value* frags = fmts[0].find("fragments");
-            // 1M generated fragments + the initialization fragment.
-            CHECK(frags && frags->as_array().size() == 1000001u);
+            // Short URLs are charged the 256-byte floor each, so the
+            // 64 MiB byte budget binds at 262144 fragments, plus the
+            // initialization fragment.
+            CHECK(frags && frags->as_array().size() == 262145u);
             CHECK_EQ(warnings, 1);
         }
         // r=-1: upstream range(-1) == no repeats, exactly one segment.
@@ -652,7 +654,7 @@ int main() {
             auto [fmts, subs] = parse_mpd_formats_and_subtitles(
                 doc, std::nullopt, "", "https://example.com/m.mpd", deps);
             const Value* frags = fmts[0].find("fragments");
-            CHECK(frags && frags->as_array().size() == 1000001u);
+            CHECK(frags && frags->as_array().size() == 262145u);
             CHECK_EQ(warnings, 1);
         }
         // ISM repeat amplification + zero timescale (was SIGFPE).
@@ -670,8 +672,68 @@ int main() {
                 [&](const std::string&) { ++warnings; });
             CHECK_EQ(fmts.size(), 1u);
             const Value* frags = fmts[0].find("fragments");
-            CHECK(frags && frags->as_array().size() == 1000000u);
+            CHECK(frags && frags->as_array().size() == 262144u);
             CHECK_EQ(warnings, 1);
+        }
+        // Short template, long expansion: $Number%32d$ x16 prepares
+        // to a 192-char template expanding to a 512-char URL per
+        // fragment. Charged by expanded length, the 64 MiB budget
+        // binds at 131072 fragments (+ init), not 1M.
+        {
+            ManifestDeps deps;
+            int warnings = 0;
+            deps.warn = [&](const std::string&) { ++warnings; };
+            std::string media;
+            for (int i = 0; i < 16; ++i) media += "$Number%32d$";
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                mpd_with_timeline("t=\"0\" d=\"6\" r=\"100000000\"", media),
+                std::nullopt, "", "https://example.com/m.mpd", deps);
+            CHECK_EQ(fmts.size(), 1u);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 131073u);
+            if (frags && frags->as_array().size() == 131073u)
+                CHECK_EQ(frags->as_array()[1].get_string("path").size(), 512u);
+            CHECK_EQ(warnings, 1);
+        }
+        // ISM long expanded URL: charged by expanded length too.
+        // d=0 keeps frag_time (and thus URL length) constant, so the
+        // fragment count is exactly floor(64 MiB / charge).
+        {
+            int warnings = 0;
+            std::string url = "QualityLevels({bitrate})/" +
+                              std::string(300, 'x') + "{start_time}";
+            XmlNode doc = must_parse(
+                "<SmoothStreamingMedia Duration=\"0\" TimeScale=\"10000000\">"
+                "<StreamIndex Type=\"video\" Url=\"" + url + "\">"
+                "<QualityLevel Bitrate=\"1500000\" FourCC=\"H264\"/>"
+                "<c t=\"0\" d=\"0\" r=\"100000000\"/>"
+                "</StreamIndex></SmoothStreamingMedia>");
+            auto [fmts, subs] = parse_ism_formats_and_subtitles(
+                doc, "https://example.com/m.ism/Manifest", "mss",
+                [&](const std::string&) { ++warnings; });
+            CHECK_EQ(fmts.size(), 1u);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && !frags->as_array().empty());
+            if (frags && !frags->as_array().empty()) {
+                size_t url_len = frags->as_array()[0].get_string("url").size();
+                size_t charge = url_len > 256 ? url_len : 256;
+                CHECK(url_len > 256u);
+                CHECK_EQ(frags->as_array().size(), (64u << 20) / charge);
+            }
+            CHECK_EQ(warnings, 1);
+        }
+        // Normal scale: 10000 short fragments pass untouched.
+        {
+            ManifestDeps deps;
+            int warnings = 0;
+            deps.warn = [&](const std::string&) { ++warnings; };
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                mpd_with_timeline("t=\"0\" d=\"6\" r=\"9999\"", "seg-$Time$.m4s"),
+                std::nullopt, "", "https://example.com/m.mpd", deps);
+            CHECK_EQ(fmts.size(), 1u);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 10001u);
+            CHECK_EQ(warnings, 0);
         }
     }
     return test_finish("test_extractor_manifests");

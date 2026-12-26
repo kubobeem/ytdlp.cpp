@@ -25,6 +25,7 @@
 
 #include "http_fetcher.hpp"
 #include "process_runner.hpp"
+#include "utils_networking.hpp"
 #include "test_common.hpp"
 
 using namespace ytdlp;
@@ -136,6 +137,58 @@ int main() {
                                   "https://a.example/"});
         CHECK(r2.options && r2.options->extract_audio &&
               r2.options->audio_format == "wav");
+    }
+    {
+        // --max-filesize: yt-dlp parse_bytes semantics (1024-based
+        // suffixes), wired into CliOptions; garbage is an error,
+        // never a silently ignored limit.
+        auto r = parse_cli_args({"--max-filesize", "50k",
+                                 "https://a.example/"});
+        CHECK(r.options && r.options->max_filesize &&
+              *r.options->max_filesize == 50 * 1024);
+        auto r2 = parse_cli_args({"--max-filesize=44.6M",
+                                  "https://a.example/"});
+        CHECK(r2.options && r2.options->max_filesize &&
+              *r2.options->max_filesize == 46766490);
+        auto r3 = parse_cli_args({"--max-filesize", "12345",
+                                  "https://a.example/"});
+        CHECK(r3.options && r3.options->max_filesize &&
+              *r3.options->max_filesize == 12345);
+        CHECK(!parse_cli_args({"--max-filesize", "lots",
+                               "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"--max-filesize", "-5",
+                               "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"--max-filesize"}).options);
+        auto r4 = parse_cli_args({"https://a.example/"});
+        CHECK(r4.options && !r4.options->max_filesize);
+    }
+    {
+        // parse_url_authority fail-closed on over-long labels:
+        // an IDN label whose punycode form exceeds 63 bytes used
+        // to throw out of idna_encode into cookie/origin checks.
+        bool threw = false;
+        UrlAuthority a;
+        try {
+            a = parse_url_authority(
+                "https://" + std::string(100, 'a') +
+                "\xE3\x81\x82.example/");  // 100 a's + one IDN char
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(!threw);
+        CHECK(!a.valid);
+        // ASCII label over 63 bytes, and host over 253 bytes.
+        CHECK(!parse_url_authority("https://" + std::string(64, 'a') +
+                                   ".example/")
+                   .valid);
+        CHECK(parse_url_authority("https://" + std::string(63, 'a') +
+                                  ".example/")
+                  .valid);
+        // A normal IDN host still normalizes to punycode.
+        UrlAuthority idn = parse_url_authority(
+            "https://\xE4\xBE\x8B\xE3\x81\x88.example/");
+        CHECK(idn.valid);
+        CHECK(idn.host.rfind("xn--", 0) == 0);
     }
     CHECK(!parse_cli_args({"--nope", "https://a.example/"}).options);
     CHECK(!parse_cli_args({"-Z", "https://a.example/"}).options);
@@ -743,6 +796,47 @@ int main() {
                 CHECK_EQ(read_file(e.path().string()), "SEG1SEG2");
             }
         CHECK(found);
+    }
+    {
+        // --max-filesize enforcement: the fixture download is 11
+        // bytes; a 10-byte limit fails and leaves no output file,
+        // an 11-byte limit succeeds.
+        fs::path dir = tmp / "maxfs";
+        fs::create_directories(dir);
+        std::string tmpl = (dir / "%(id)s.%(ext)s").string();
+        std::ostringstream out, err;
+        int rc = run_cli({"--max-filesize", "10", "-o", tmpl,
+                          "https://example.com/video.mp4"},
+                         fixture_deps(), out, err);
+        CHECK_EQ(rc, 1);
+        CHECK(err.str().find("max-filesize") != std::string::npos);
+        CHECK(fs::is_empty(dir));
+        std::ostringstream out2, err2;
+        rc = run_cli({"--max-filesize", "11", "-o", tmpl,
+                      "https://example.com/video.mp4"},
+                     fixture_deps(), out2, err2);
+        CHECK_EQ(rc, 0);
+        CHECK(!fs::is_empty(dir));
+    }
+    {
+        // --max-filesize on HLS: cumulative segment bytes (4 + 4);
+        // a 7-byte limit aborts, 8 succeeds.
+        fs::path dir = tmp / "maxfs-hls";
+        fs::create_directories(dir);
+        std::string tmpl = (dir / "hls.%(ext)s").string();
+        std::ostringstream out, err;
+        int rc = run_cli({"--max-filesize", "7", "-o", tmpl,
+                          "https://example.com/stream.m3u8"},
+                         fixture_deps(), out, err);
+        CHECK_EQ(rc, 1);
+        CHECK(err.str().find("max-filesize") != std::string::npos);
+        CHECK(fs::is_empty(dir));
+        std::ostringstream out2, err2;
+        rc = run_cli({"--max-filesize", "8", "-o", tmpl,
+                      "https://example.com/stream.m3u8"},
+                     fixture_deps(), out2, err2);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(read_file((dir / "hls.ts").string()), "SEG1SEG2");
     }
     {
 #if !defined(_WIN32) && !defined(__CYGWIN__)

@@ -218,6 +218,75 @@ int main() {
         CHECK_THROWS(PyRegex(std::string((size_t(1) << 20) + 1, 'a')));
     }
 
+    // ---- Backreference comparison cost is charged to the budget ----
+    {
+        // ^(a+)\1b over a run of a's: O(n) VM steps but O(n^2)
+        // compared bytes if the comparison is uncharged
+        // (measured 31 ms at 10k, 1245 ms at 80k before charging).
+        PyRegex backref_run(R"(^(a+)\1b)");
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(!backref_run.search_match(std::string(80000, 'a'), m));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 2.0);
+        // A legitimate long backreference match still works.
+        std::string legit = std::string(100, 'a') + std::string(100, 'a') + "b";
+        CHECK(backref_run.search_match(legit, m));
+        CHECK_EQ(m[1].str().size(), 100u);
+    }
+
+    // ---- Possessive quantifiers over a single class ----
+    {
+        // a++ is possessive in Python; handing it to std::regex
+        // made ECMAScript read it as nested (a+)+ and backtrack
+        // exponentially. It now runs on the backtracking VM as a
+        // maximal-run instruction with no backtracking into it.
+        PyRegex possessive(R"(a++a)");
+        CHECK(!possessive.linear());
+        CHECK(!possessive.search_match("aa", m));  // no give-back
+        PyRegex possessive_ok(R"(a++)");
+        CHECK(possessive_ok.search_match("aaa", m));
+        CHECK_EQ(m[0].str(), "aaa");
+        PyRegex possessive_counted(R"(a{2,3}+a)");
+        CHECK(possessive_counted.search_match("aaaa", m));
+        CHECK(!possessive_counted.search_match("aaa", m));
+        PyRegex possessive_nested(R"((a++)+$)");
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(!possessive_nested.search_match(
+            std::string(30, 'a') + "!", m));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 2.0);
+    }
+
+    // ---- std::regex fallback: time budget + window-edge matches ----
+    {
+        // Possessive group: neither engine accepts it, so this is
+        // the std::regex fallback, where (a+)++$ backtracks
+        // exponentially (17.7 s at 26 a's unbudgeted). The time
+        // budget must cut it off and report no match.
+        PyRegex fallback_evil(R"((a+)++$)");
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(!fallback_evil.search_match(std::string(26, 'a') + "!", m));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        // Window-edge false match: the 'a' sits at the end of the
+        // 256 KiB fallback window, where $ would falsely match;
+        // the real text continues with 'b'. Verification with a
+        // shifted window must reject it.
+        PyRegex fallback_dollar(R"((a)++$)");
+        std::string edge = std::string((256u << 10) - 1, 'x') + "ab";
+        CHECK(!fallback_dollar.search_match(edge, m));
+        // The same shape at the real end of text matches.
+        std::string real_end = std::string((256u << 10) - 1, 'x') + "a";
+        CHECK(fallback_dollar.search_match(real_end, m));
+        CHECK_EQ(m.position(), static_cast<long>((256u << 10) - 1));
+    }
+
     // ---- utils_str helpers on long server-controlled input ----
     {
         std::string attrs = "BANDWIDTH=123,CODECS=\"avc1.640028,mp4a.40.2\",URI=\"" +

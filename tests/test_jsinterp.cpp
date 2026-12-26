@@ -450,5 +450,44 @@ int main() {
         CHECK(obj.is_object());
     }
 
+    // Whitespace-heavy code must stay linear: extraction rescans
+    // the body at every nesting level, and failed nested-function
+    // candidates used to rescan the same whitespace run looking
+    // for ')' / '{' (464 KiB of whitespace took ~18 s).
+    {
+        std::string code = "function f(){return ";
+        for (int i = 0; i < 90; ++i) code += "function(){return ";
+        code += std::string(400000, ' ') + "42";
+        for (int i = 0; i < 90; ++i) code += "}()";
+        code += "}";
+        JSInterpreter jsi(code);
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(jsi.extract_function("f") != nullptr);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+    }
+    {
+        std::string code = "function f(){return ";
+        for (int i = 0; i < 20000; ++i) code += "function(";
+        code += std::string(300000, ' ') + ")x}";
+        JSInterpreter jsi(code);
+        auto t0 = std::chrono::steady_clock::now();
+        // The candidate soup is not a valid function; extraction
+        // must fail fast with an exception, not rescan quadratically.
+        bool threw = false;
+        try {
+            (void)jsi.extract_function("f");
+        } catch (const JSInterpreter::Exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+    }
+
     return test_finish("jsinterp");
 }

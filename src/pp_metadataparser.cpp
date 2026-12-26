@@ -2,12 +2,16 @@
 #include "pp_metadataparser.hpp"
 #include <algorithm>
 
+#include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <regex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -391,9 +395,9 @@ size_t current_stack_size() {
     pthread_attr_t attr;
     if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
     size_t size = 0;
-    pthread_attr_getstacksize(&attr, &size);
+    int rc = pthread_attr_getstacksize(&attr, &size);
     pthread_attr_destroy(&attr);
-    return size;
+    return rc == 0 ? size : 0;
 #elif defined(__APPLE__)
     return pthread_get_stacksize_np(pthread_self());
 #else
@@ -430,7 +434,15 @@ void run_with_regex_stack(size_t input_size, const std::function<void()>& fn) {
 #if defined(__unix__) || defined(__APPLE__)
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) == 0) {
-        pthread_attr_setstacksize(&attr, needed);
+        // If the requested stack size is refused, do not create
+        // the thread at all: running on a smaller stack is the
+        // segfault this function exists to prevent. ran stays
+        // false and the caller throws.
+        if (pthread_attr_setstacksize(&attr, needed) != 0) {
+            pthread_attr_destroy(&attr);
+            throw std::runtime_error(
+                "cannot create a thread with enough stack for regex matching");
+        }
         pthread_t thread;
         struct Trampoline {
             static void* run(void* p) {
@@ -572,12 +584,128 @@ bool PyRegex::search_match(const std::string& text, RegexMatch& m) const {
 
 namespace {
 // Window cap for the std::regex fallback (patterns neither engine
-// accepts): its matcher recurses per consumed character and
-// backtracks without a step budget, so it only ever sees this
-// much text at once. Search truncates the window (a match that
-// starts past it, or extends past it, is missed); fullmatch and
-// subn reject longer input instead of answering wrongly.
+// accepts: possessive groups, unknown escapes, ...): its matcher
+// recurses per consumed character and backtracks without a step
+// budget, so it only ever sees this much text at once. Search
+// truncates the window (a match that starts past it, or extends
+// past it, is missed); fullmatch and subn reject longer input
+// instead of answering wrongly.
 constexpr size_t kStdRegexMaxInput = size_t(256) << 10;
+
+// Time budget for one std::regex fallback match. The window cap
+// alone does not bound time: a possessive-group pattern such as
+// (a+)++$ is read by ECMAScript std::regex as nested quantifiers
+// and backtracks exponentially on a few dozen characters
+// (measured 1.12 s at 22 a's, 17.7 s at 26). std::regex has no
+// step limit or cancellation, so the match runs on a worker
+// thread and is abandoned after the budget, reporting no match
+// (the same fail-closed answer the backtracking VM gives when
+// its step budget runs out). The job owns copies of the window
+// text and the compiled regex, so an abandoned worker never
+// touches caller memory. Abandoned workers keep burning CPU
+// until they finish, so at most a few may accumulate; beyond
+// that, fallback matches fail closed immediately instead of
+// spawning more.
+constexpr auto kStdRegexTimeBudget = std::chrono::milliseconds(1000);
+constexpr int kMaxAbandonedFallbacks = 4;
+std::atomic<int> abandoned_fallbacks{0};
+
+struct FallbackJob {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool abandoned = false;
+    std::exception_ptr error;
+    std::function<void()> fn;
+    size_t input_size = 0;
+};
+
+// Run fn() (which must own everything it touches) on a worker
+// thread with a regex-sized stack. True when it completed within
+// the budget (exceptions rethrown); false on timeout / too many
+// abandoned workers, in which case fn may still be running and
+// its results must not be read.
+bool run_fallback_timed(size_t input_size, std::function<void()> fn) {
+    if (abandoned_fallbacks.load() >= kMaxAbandonedFallbacks)
+        return false;
+    auto job = std::make_shared<FallbackJob>();
+    job->fn = std::move(fn);
+    job->input_size = input_size;
+    std::thread worker;
+    try {
+        worker = std::thread([job] {
+            try {
+                run_with_regex_stack(job->input_size, job->fn);
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(job->mu);
+                job->error = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lock(job->mu);
+                job->done = true;
+                if (job->abandoned) --abandoned_fallbacks;
+            }
+            job->cv.notify_all();
+        });
+    } catch (...) {
+        // No worker thread available: run inline on a sized stack
+        // rather than failing every fallback match. (The time
+        // budget cannot be enforced inline; this is the same
+        // position as before the budget existed, reached only
+        // when thread creation itself fails.)
+        run_with_regex_stack(input_size, job->fn);
+        return true;
+    }
+    std::unique_lock<std::mutex> lock(job->mu);
+    if (job->cv.wait_for(lock, kStdRegexTimeBudget,
+                         [&] { return job->done; })) {
+        std::exception_ptr error = job->error;
+        lock.unlock();
+        worker.join();
+        if (error) std::rethrow_exception(error);
+        return true;
+    }
+    job->abandoned = true;
+    ++abandoned_fallbacks;
+    lock.unlock();
+    worker.detach();
+    return false;
+}
+
+struct FallbackSearchState {
+    std::string window;
+    std::regex re;
+    bool matched = false;
+    RegexMatch m;
+};
+
+// One timed std::regex search over text[begin:end). With
+// anchored=true the match must start at begin (match_continuous),
+// used to re-verify a window-edge candidate with shifted context.
+// False when the time budget ran out (state must not be read).
+bool fallback_search_window(const std::string& text, size_t begin,
+                            size_t end, bool anchored,
+                            const std::regex& re, RegexMatch& m,
+                            bool& matched) {
+    auto state = std::make_shared<FallbackSearchState>();
+    state->window = text.substr(begin, end - begin);
+    state->re = re;
+    auto flags = std::regex_constants::match_flag_type(0);
+    if (begin > 0) flags |= std::regex_constants::match_prev_avail;
+    if (anchored) flags |= std::regex_constants::match_continuous;
+    bool completed = run_fallback_timed(end - begin, [state, begin, flags] {
+        std::smatch sm;
+        state->matched = std::regex_search(state->window.cbegin(),
+                                           state->window.cend(), sm,
+                                           state->re, flags);
+        if (state->matched)
+            state->m = to_regex_match(sm, static_cast<long>(begin));
+    });
+    if (!completed) return false;
+    matched = state->matched;
+    if (matched) m = state->m;
+    return true;
+}
 }  // namespace
 
 bool PyRegex::search_match_from(const std::string& text, size_t start,
@@ -585,32 +713,74 @@ bool PyRegex::search_match_from(const std::string& text, size_t start,
     if (linear_) return linear_->search(text, start, m);
     if (backtrack_) return backtrack_->search(text, start, m);
     if (start > text.size()) return false;
-    size_t end = std::min(text.size(), start + kStdRegexMaxInput);
-    std::smatch sm;
-    bool matched = false;
-    auto flags = start > 0 ? std::regex_constants::match_prev_avail
-                           : std::regex_constants::match_flag_type(0);
-    run_with_regex_stack(end - start, [&] {
-        matched = std::regex_search(text.begin() + static_cast<long>(start),
-                                    text.begin() + static_cast<long>(end),
-                                    sm, *re_, flags);
-    });
-    if (!matched) return false;
-    m = to_regex_match(sm, static_cast<long>(start));
-    return true;
+    // A match that ends exactly at the window edge while more
+    // text follows may be a false match: $ and \b see the window
+    // end as the text end, and a greedy tail was cut short.
+    // (Counting such matches in a findall loop produced ~262k
+    // phantom matches on a long run.) Re-verify the candidate
+    // anchored at its start with the window shifted to it, which
+    // exposes the real following text; accept only a verified
+    // match that no longer touches the edge. A candidate that
+    // cannot be verified (starts at the window start, or still
+    // touches the shifted edge) is rejected -- a missed match,
+    // never a false one -- and a candidate the verification
+    // refutes resumes the search just past its start.
+    const auto deadline = std::chrono::steady_clock::now() +
+                          2 * kStdRegexTimeBudget;
+    size_t cursor = start;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        if (attempt > 0 && std::chrono::steady_clock::now() > deadline)
+            return false;
+        size_t end = std::min(text.size(), cursor + kStdRegexMaxInput);
+        RegexMatch cand;
+        bool matched = false;
+        if (!fallback_search_window(text, cursor, end, false, *re_, cand,
+                                    matched))
+            return false;  // time budget exhausted: no match
+        if (!matched) return false;
+        size_t pos = static_cast<size_t>(cand.position());
+        size_t match_end = pos + static_cast<size_t>(cand.length());
+        if (end == text.size() || match_end < end) {
+            m = cand;
+            return true;
+        }
+        if (pos == cursor) return false;  // cannot shift to verify
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        size_t vend = std::min(text.size(), pos + kStdRegexMaxInput);
+        RegexMatch verified;
+        bool vmatched = false;
+        if (!fallback_search_window(text, pos, vend, true, *re_, verified,
+                                    vmatched))
+            return false;
+        if (vmatched) {
+            size_t vend_match = pos +
+                                static_cast<size_t>(verified.length());
+            if (vend == text.size() || vend_match < vend) {
+                m = verified;
+                return true;
+            }
+            return false;  // still touches the edge: unverifiable
+        }
+        cursor = pos + 1;  // window-edge false match; keep looking
+        if (cursor > text.size()) return false;
+    }
+    return false;
 }
 
 bool PyRegex::match(const std::string& text, RegexMatch& m) const {
     if (linear_) return linear_->fullmatch(text, 0, m);
     if (backtrack_) return backtrack_->fullmatch(text, 0, m);
     if (text.size() > kStdRegexMaxInput) return false;
-    std::smatch sm;
-    bool matched = false;
-    run_with_regex_stack(text.size(), [&] {
-        matched = std::regex_match(text, sm, *re_);
+    auto state = std::make_shared<FallbackSearchState>();
+    state->window = text;
+    state->re = *re_;
+    bool completed = run_fallback_timed(text.size(), [state] {
+        std::smatch sm;
+        state->matched = std::regex_match(state->window, sm, state->re);
+        if (state->matched) state->m = to_regex_match(sm, 0);
     });
-    if (!matched) return false;
-    m = to_regex_match(sm, 0);
+    if (!completed || !state->matched) return false;
+    m = state->m;
     return true;
 }
 

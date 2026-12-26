@@ -10,6 +10,9 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/stat.h>
+#endif
 
 #include "test_common.hpp"
 
@@ -309,6 +312,202 @@ int main() {
         CHECK_EQ(cfiles.subtitles[0].ext, "srt");
         CHECK(read_file(cfiles.subtitles[0].path)
                   .find("00:00:00,000") != std::string::npos);
+
+        // Conversion output pre-planted as hardlink/FIFO: refused,
+        // victim untouched, original subtitle kept (no hang).
+        std::string victim = (dir / "victim.txt").string();
+        { std::ofstream fp(victim); fp << "keep-me"; }
+        for (const char* stem : {"conv2", "conv3"}) {
+            std::string planted =
+                (dir / (std::string(stem) + ".en.srt")).string();
+            if (std::string(stem) == "conv2")
+                fs::create_hard_link(victim, planted, ec);
+            else
+                CHECK_EQ(::mkfifo(planted.c_str(), 0600), 0);
+            CliOptions popts;
+            popts.write_subs = true;
+            popts.convert_subs = "srt";
+            popts.force_overwrites = true;
+            SidecarFiles pfiles;
+            std::ostringstream pout, perr;
+            CHECK_EQ(write_sidecars(info,
+                                    (dir / (std::string(stem) + ".mp4"))
+                                        .string(),
+                                    popts, fixture_deps(), pout, perr,
+                                    &pfiles),
+                     0);
+            CHECK_EQ(pfiles.subtitles.size(), 1u);
+            CHECK_EQ(pfiles.subtitles[0].ext, "vtt");  // kept original
+            CHECK_EQ(read_file(victim), "keep-me");
+        }
+
+        // Pre-planted files at the old predictable embed temp
+        // names must not affect a normal embed (random temps).
+        std::string real2 = (dir / "real2.mp4").string();
+        cmd = "ffmpeg -y -loglevel error -f lavfi -i "
+              "testsrc=duration=1:size=128x72:rate=10 -f lavfi -i "
+              "sine=duration=1 -c:v libx264 -pix_fmt yuv420p -c:a aac '" +
+              real2 + "'";
+        CHECK_EQ(std::system(cmd.c_str()), 0);
+        fs::create_hard_link(victim, (dir / "real2.embed-tmp.mp4").string(),
+                             ec);
+        CHECK_EQ(::mkfifo((dir / "real2.embed-thumb.jpg").c_str(), 0600),
+                 0);
+        std::ostringstream out2, err2;
+        CHECK_EQ(embed_sidecars(real2, files, opts, out2, err2), 0);
+        CHECK_EQ(read_file(victim), "keep-me");
+        for (const auto& e : fs::directory_iterator(dir))
+            CHECK(e.path().filename().string().find(".tmp-") ==
+                  std::string::npos);
+    }
+#endif
+
+#if defined(__unix__) || defined(__APPLE__)
+    // ---- security: hardlink/FIFO/playlist outputs and inputs ----
+    {
+        std::string victim = (dir / "sec-victim.txt").string();
+        { std::ofstream fp(victim); fp << "keep-me"; }
+        std::string sub_path = (dir / "sec.en.vtt").string();
+        { std::ofstream fp(sub_path); fp << "WEBVTT\n\n00:00.000 --> "
+                                            "00:01.000\nhello\n"; }
+        CliOptions eopts;
+        eopts.embed_subs = true;
+        SidecarFiles efiles;
+        efiles.subtitles.push_back({"en", "vtt", sub_path});
+        std::ostringstream out, err;
+
+        // Embed target is a hardlink / FIFO: refused, untouched.
+        std::string hard_media = (dir / "hard.mp4").string();
+        fs::create_hard_link(victim, hard_media, ec);
+        CHECK(!ec);
+        CHECK_EQ(embed_sidecars(hard_media, efiles, eopts, out, err), 1);
+        CHECK_EQ(read_file(victim), "keep-me");
+        std::string fifo_media = (dir / "fifo.mp4").string();
+        CHECK_EQ(::mkfifo(fifo_media.c_str(), 0600), 0);
+        CHECK_EQ(embed_sidecars(fifo_media, efiles, eopts, out, err), 1);
+
+        // Playlist disguised as media / subtitle: refused.
+        std::string evil_media = (dir / "evil.mp4").string();
+        { std::ofstream fp(evil_media);
+          fp << "#EXTM3U\n#EXTINF:1.0,\n" << victim << "\n"; }
+        CHECK_EQ(embed_sidecars(evil_media, efiles, eopts, out, err), 1);
+        CHECK(read_file(evil_media).rfind("#EXTM3U", 0) == 0);
+        std::string plain_media = (dir / "plain.mp4").string();
+        { std::ofstream fp(plain_media); fp << "fake-media"; }
+        SidecarFiles evil_files;
+        evil_files.subtitles.push_back({"en", "vtt", evil_media});
+        CHECK_EQ(embed_sidecars(plain_media, evil_files, eopts, out, err),
+                 1);
+        CHECK_EQ(read_file(plain_media), "fake-media");
+
+        // Subtitle "data" write onto planted hardlink/FIFO.
+        Value dinfo = Value::object({{"id", Value("v")}});
+        Value dsubs = Value::object({});
+        dsubs.set("en",
+                  Value::array({Value::object(
+                      {{"ext", Value("vtt")},
+                       {"data", Value("WEBVTT\n\n00:00.000 --> "
+                                      "00:01.000\nhi\n")}})}));
+        dinfo.set("subtitles", dsubs);
+        CliOptions wopts;
+        wopts.write_subs = true;
+        wopts.force_overwrites = true;
+        fs::create_hard_link(victim, (dir / "data.en.vtt").string(), ec);
+        CHECK(!ec);
+        SidecarFiles dfiles;
+        CHECK_EQ(write_sidecars(dinfo, (dir / "data.mp4").string(), wopts,
+                                fixture_deps(), out, err, &dfiles),
+                 1);
+        CHECK_EQ(read_file(victim), "keep-me");
+        CHECK_EQ(::mkfifo((dir / "data2.en.vtt").c_str(), 0600), 0);
+        CHECK_EQ(write_sidecars(dinfo, (dir / "data2.mp4").string(), wopts,
+                                fixture_deps(), out, err, &dfiles),
+                 1);
+
+        // Thumbnail download target pre-planted as a hardlink.
+        CliOptions topts;
+        topts.write_thumbnail = true;
+        topts.force_overwrites = true;
+        fs::create_hard_link(victim, (dir / "thumb.webp").string(), ec);
+        CHECK(!ec);
+        SidecarFiles tfiles;
+        CHECK_EQ(write_sidecars(info, (dir / "thumb.mp4").string(), topts,
+                                fixture_deps(), out, err, &tfiles),
+                 1);
+        CHECK_EQ(read_file(victim), "keep-me");
+        CHECK(tfiles.thumbnail.empty());
+    }
+
+    // ---- security: -protocol_whitelist file on every -i ----
+    {
+        // Fake ffmpeg first in PATH records its argv and creates
+        // the output file (last argument).
+        fs::path fakebin = dir / "fakebin";
+        fs::create_directories(fakebin);
+        std::string log = (dir / "ffmpeg-args.log").string();
+        {
+            std::ofstream fp(fakebin / "ffmpeg");
+            fp << "#!/bin/sh\necho \"$@\" >> \"" << log
+               << "\"\nfor a in \"$@\"; do last=\"$a\"; done\n"
+                  "printf converted > \"$last\"\n";
+        }
+        fs::permissions(fakebin / "ffmpeg", fs::perms::owner_all,
+                        fs::perm_options::add);
+        const char* old_path = std::getenv("PATH");
+        std::string saved_path = old_path ? old_path : "";
+        setenv("PATH", (fakebin.string() + ":" + saved_path).c_str(), 1);
+        auto count_whitelist = [&]() {
+            std::string text = read_file(log);
+            size_t n = 0, pos = 0;
+            while ((pos = text.find("-protocol_whitelist file -i", pos)) !=
+                   std::string::npos) {
+                ++n;
+                pos += 10;
+            }
+            return n;
+        };
+
+        // Subtitle conversion: one input, whitelisted.
+        CliOptions copts;
+        copts.write_subs = true;
+        copts.convert_subs = "srt";
+        copts.force_overwrites = true;
+        SidecarFiles cfiles;
+        std::ostringstream out, err;
+        CHECK_EQ(write_sidecars(info, (dir / "fakeconv.mp4").string(),
+                                copts, fixture_deps(), out, err, &cfiles),
+                 0);
+        CHECK_EQ(cfiles.subtitles.size(), 1u);
+        CHECK_EQ(cfiles.subtitles[0].ext, "srt");
+        CHECK_EQ(read_file(cfiles.subtitles[0].path), "converted");
+        CHECK_EQ(count_whitelist(), 1u);
+
+        // Embed media+subtitle+thumbnail: three inputs, each
+        // whitelisted; a hardlink planted at the old predictable
+        // temp name is ignored and untouched.
+        fs::remove(log, ec);
+        std::string victim = (dir / "fake-victim.txt").string();
+        { std::ofstream fp(victim); fp << "keep-me"; }
+        fs::create_hard_link(
+            victim, (dir / "fakeembed.embed-tmp.mp4").string(), ec);
+        CHECK(!ec);
+        std::string media2 = (dir / "fakeembed.mp4").string();
+        { std::ofstream fp(media2); fp << "original"; }
+        std::string thumb2 = (dir / "fakeembed.jpg").string();
+        { std::ofstream fp(thumb2); fp << "jpg"; }
+        CliOptions eopts;
+        eopts.embed_subs = true;
+        eopts.embed_thumbnail = true;
+        SidecarFiles efiles;
+        efiles.subtitles.push_back(
+            {"en", "vtt", (dir / "sec.en.vtt").string()});
+        efiles.thumbnail = thumb2;
+        CHECK_EQ(embed_sidecars(media2, efiles, eopts, out, err), 0);
+        CHECK_EQ(read_file(media2), "converted");
+        CHECK_EQ(read_file(victim), "keep-me");
+        CHECK_EQ(count_whitelist(), 3u);
+
+        setenv("PATH", saved_path.c_str(), 1);
     }
 #endif
 

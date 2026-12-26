@@ -2,6 +2,7 @@
 // ytdlp-cpp CLI implementation. See cli.hpp.
 #include "cli.hpp"
 #include "cli_internal.hpp"
+#include "pp_ffmpeg.hpp"  // looks_like_ffmpeg_playlist
 
 #include <algorithm>
 #include <array>
@@ -108,12 +109,20 @@ std::optional<std::array<unsigned char, 16>> parse_iv_hex(std::string hex) {
     return iv;
 }
 
+std::string max_filesize_error(std::int64_t limit) {
+    return "File is larger than max-filesize (" +
+           std::to_string(limit) + " bytes). Aborting.";
+}
+
 // Download an HLS VOD playlist (following one master level) to path.
+// max_filesize, when set, is enforced on the cumulative bytes
+// written (init segment + segments, after decryption).
 std::optional<std::int64_t> download_hls(
     const std::string& url,
     const std::map<std::string, std::string>& headers,
     const std::string& path, const CliDeps& deps, std::ostream& err,
-    std::string* error) {
+    std::string* error,
+    const std::optional<std::int64_t>& max_filesize = std::nullopt) {
     auto fail = [&](const std::string& msg) -> std::optional<std::int64_t> {
         if (error) *error = msg;
         return std::nullopt;
@@ -161,7 +170,11 @@ std::optional<std::int64_t> download_hls(
     };
     if (pl.init_url) {
         auto init = deps.get_bytes(*pl.init_url, headers);
-        if (!init || !write(*init))
+        if (!init) return fail("failed to download HLS init segment");
+        if (max_filesize &&
+            total + static_cast<std::int64_t>(init->size()) > *max_filesize)
+            return fail(max_filesize_error(*max_filesize));
+        if (!write(*init))
             return fail("failed to download HLS init segment");
     }
     for (size_t i = 0; i < pl.segments.size(); ++i) {
@@ -188,6 +201,9 @@ std::optional<std::int64_t> download_hls(
             if (!plain) return fail("HLS segment decryption failed");
             seg = plain;
         }
+        if (max_filesize &&
+            total + static_cast<std::int64_t>(seg->size()) > *max_filesize)
+            return fail(max_filesize_error(*max_filesize));
         if (!write(*seg)) return fail("failed writing to " + path);
         err << "\r[download] HLS segment " << (i + 1) << "/"
             << pl.segments.size() << " (" << human_bytes(static_cast<double>(total))
@@ -329,9 +345,21 @@ std::optional<std::string> normalize_url(const std::string& in,
 }
 
 // Download one format to an exact path. Returns bytes or nullopt+error.
+// max_filesize (--max-filesize) enforcement on the CLI paths:
+// an exact filesize over the limit is refused up front; HLS and
+// fragment downloads abort on the cumulative bytes written; the
+// streaming -x path aborts in its sink (download_and_convert_audio).
+// The plain HTTP path goes through CliDeps::download_file, whose
+// progress callback cannot abort the transfer and whose HTTP
+// session takes no size cap, so there the limit is checked on
+// the completed download (the temp file is then discarded by the
+// caller) -- the bytes have already crossed the network. The
+// library downloader params carry the same limit (wired in
+// run_cli_inner), where HttpFD enforces it during the transfer.
 std::optional<std::int64_t> download_format_to(
     const Value& info, const Value& fmt, const std::string& path,
-    const CliDeps& deps, std::ostream& err, std::string* error) {
+    const CliDeps& deps, std::ostream& err, std::string* error,
+    const std::optional<std::int64_t>& max_filesize = std::nullopt) {
     std::string protocol = format_protocol(fmt);
     bool is_hls = protocol == "m3u8" || protocol == "m3u8_native";
     auto headers = merge_headers(info, fmt);
@@ -339,8 +367,14 @@ std::optional<std::int64_t> download_format_to(
     std::string dl_error;
     std::optional<std::int64_t> bytes;
     const Value* fragments = fmt.find("fragments");
+    double exact_size = fnum(fmt, "filesize");
+    if (max_filesize && exact_size > static_cast<double>(*max_filesize)) {
+        if (error) *error = max_filesize_error(*max_filesize);
+        return std::nullopt;
+    }
     if (is_hls) {
-        bytes = download_hls(url, headers, path, deps, err, &dl_error);
+        bytes = download_hls(url, headers, path, deps, err, &dl_error,
+                             max_filesize);
     } else if (fragments && fragments->is_array() &&
                !fragments->as_array().empty()) {
         std::unique_ptr<std::FILE, decltype(&std::fclose)> fp(
@@ -356,6 +390,12 @@ std::optional<std::int64_t> download_format_to(
             if (!data) {
                 dl_error = "failed to download fragment " +
                            std::to_string(i + 1) + "/" + std::to_string(n);
+                break;
+            }
+            if (max_filesize &&
+                total + static_cast<std::int64_t>(data->size()) >
+                    *max_filesize) {
+                dl_error = max_filesize_error(*max_filesize);
                 break;
             }
             if (!data->empty() &&
@@ -402,6 +442,10 @@ std::optional<std::int64_t> download_format_to(
                     : deps.download_file(url, headers, path, progress);
         err << "\n";
         if (!bytes) dl_error = "download failed: " + url;
+        else if (max_filesize && *bytes > *max_filesize) {
+            dl_error = max_filesize_error(*max_filesize);
+            bytes = std::nullopt;
+        }
     } else {
         dl_error = "protocol '" + protocol +
                    "' is not supported for download yet (format " +
@@ -472,6 +516,9 @@ bool mux_with_ffmpeg(const std::string& video_path,
     // Inputs are local files only: -protocol_whitelist file stops
     // a crafted container/playlist from making ffmpeg fetch
     // http:/concat:/etc. references embedded in metadata.
+    if (looks_like_ffmpeg_playlist(video_path) ||
+        looks_like_ffmpeg_playlist(audio_path))
+        return false;
     std::string tmp_path = make_temp_sibling(out_path);
     if (tmp_path.empty()) return false;
     for (int attempt = 0; attempt < 2; ++attempt) {
@@ -528,6 +575,7 @@ std::string audio_out_path(const std::string& in_path,
 std::string convert_audio_with_ffmpeg(const std::string& in_path,
                                       const std::string& format) {
     if (!valid_audio_format(format) || format == "best") return "";
+    if (looks_like_ffmpeg_playlist(in_path)) return "";
     std::string out_path = audio_out_path(in_path, format);
     if (out_path == in_path) return out_path;
     // Temp sibling + rename: a symlink pre-planted at the derived
@@ -557,11 +605,11 @@ std::string convert_audio_with_ffmpeg(const std::string& in_path,
 // any failure (caller falls back to download-then-convert; that
 // also covers containers ffmpeg cannot probe from a pipe, e.g.
 // mp4 with the moov atom at the end).
-std::string download_and_convert_audio(const Value& info, const Value& fmt,
-                                       const std::string& path,
-                                       const std::string& format,
-                                       const CliDeps& deps,
-                                       std::ostream& err) {
+std::string download_and_convert_audio(
+    const Value& info, const Value& fmt, const std::string& path,
+    const std::string& format, const CliDeps& deps, std::ostream& err,
+    const std::optional<std::int64_t>& max_filesize = std::nullopt,
+    bool* max_filesize_exceeded = nullptr) {
     std::string protocol = format_protocol(fmt);
     const Value* fragments = fmt.find("fragments");
     if (!deps.download_stream || !valid_audio_format(format) ||
@@ -590,7 +638,16 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
         std::filesystem::remove(tmp_path, ec);
         return "";
     }
+    std::int64_t streamed = 0;
     auto sink = [&](const char* data, size_t size) {
+        streamed += static_cast<std::int64_t>(size);
+        if (max_filesize && streamed > *max_filesize) {
+            // Abort the transfer mid-stream; the caller must not
+            // fall back to download-then-convert and fetch the
+            // whole file anyway.
+            if (max_filesize_exceeded) *max_filesize_exceeded = true;
+            return false;
+        }
         return child->write_stdin(data, size);
     };
     std::int64_t last_shown = -1;
@@ -827,9 +884,18 @@ int process_video(const Value& info_in, const std::string& extractor,
             if (!want.empty() && want != "best" &&
                 want != lower(fstr(fmt, "ext"))) {
                 // Convert while downloading; fall through to the
-                // plain path on any failure.
+                // plain path on any failure (except max-filesize,
+                // where falling through would download the whole
+                // oversized file).
+                bool max_exceeded = false;
                 std::string converted = download_and_convert_audio(
-                    info, selected[0], path, want, deps, err);
+                    info, selected[0], path, want, deps, err,
+                    opts.max_filesize, &max_exceeded);
+                if (max_exceeded) {
+                    err << "ERROR: "
+                        << max_filesize_error(*opts.max_filesize) << "\n";
+                    return 1;
+                }
                 if (!converted.empty()) {
                     out << "[ExtractAudio] " << converted << "\n";
                     return finish(converted);
@@ -847,7 +913,7 @@ int process_video(const Value& info_in, const std::string& extractor,
         }
         std::string dl_error;
         auto bytes = download_format_to(info, selected[0], tmp_path, deps,
-                                        err, &dl_error);
+                                        err, &dl_error, opts.max_filesize);
         if (!bytes) {
             std::filesystem::remove(tmp_path, ec);
             err << "ERROR: " << dl_error << "\n";
@@ -907,11 +973,11 @@ int process_video(const Value& info_in, const std::string& extractor,
         std::ostringstream err_v, err_a;
         std::thread tv([&] {
             vbytes = download_format_to(info, selected[0], video_part, deps,
-                                        err_v, &dl_error);
+                                        err_v, &dl_error, opts.max_filesize);
         });
         std::thread ta([&] {
             abytes = download_format_to(info, selected[1], audio_part, deps,
-                                        err_a, &dl_error2);
+                                        err_a, &dl_error2, opts.max_filesize);
         });
         tv.join();
         ta.join();
@@ -1208,20 +1274,29 @@ int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
             }
             return nullptr;
         };
-        // Smaller stacks still beat the default; only give up
-        // when no worker thread can be created at all.
-        for (size_t stack_size :
-             {size_t(512) << 20, size_t(128) << 20, size_t(32) << 20}) {
+        // One attempt at the full 512 MiB. No halved-stack retry:
+        // a worker that starts on 128/32 MiB still segfaults on
+        // the page sizes the 512 MiB stack exists for, just later
+        // and less predictably -- failing loudly here (with the
+        // YTDLP_CPP_NO_BIG_STACK opt-out named) beats running an
+        // execution whose stack does not meet the requirement.
+        // pthread_attr_setstacksize's return is checked for the
+        // same reason: an ignored refusal would silently create
+        // the thread on the default stack.
+        {
             pthread_attr_t attr;
-            if (pthread_attr_init(&attr) != 0) continue;
-            pthread_attr_setstacksize(&attr, stack_size);
-            pthread_t thread;
-            bool created =
-                pthread_create(&thread, &attr, entry, &job) == 0;
-            pthread_attr_destroy(&attr);
-            if (created) {
-                pthread_join(thread, nullptr);
-                return job.rc;
+            if (pthread_attr_init(&attr) == 0) {
+                bool sized = pthread_attr_setstacksize(
+                                 &attr, size_t(512) << 20) == 0;
+                pthread_t thread;
+                bool created =
+                    sized &&
+                    pthread_create(&thread, &attr, entry, &job) == 0;
+                pthread_attr_destroy(&attr);
+                if (created) {
+                    pthread_join(thread, nullptr);
+                    return job.rc;
+                }
             }
         }
         err << "ERROR: cannot create a worker thread with a large "
@@ -1237,9 +1312,10 @@ int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
     // pages commit on touch. YTDLP_CPP_NO_BIG_STACK opts out.
     if (!cli_in_worker && !std::getenv("YTDLP_CPP_NO_BIG_STACK")) {
         CliJob job{&args, &deps, &out, &err, 1};
-        for (size_t stack_size :
-             {size_t(512) << 20, size_t(128) << 20, size_t(32) << 20}) {
-            HANDLE thread = CreateThread(nullptr, stack_size,
+        // One attempt at the full 512 MiB, no halved-stack retry
+        // (see the POSIX branch above).
+        {
+            HANDLE thread = CreateThread(nullptr, size_t(512) << 20,
                                          cli_thread_entry, &job,
                                          STACK_SIZE_PARAM_IS_A_RESERVATION,
                                          nullptr);
@@ -1291,8 +1367,16 @@ int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
             continue;
         }
         try {
+            // Downloader/extractor params: --max-filesize reaches
+            // the library downloaders as params["max_filesize"]
+            // (bytes); the CLI's own download paths enforce the
+            // same limit in download_format_to.
+            Value params = Value::object({});
+            if (opts.max_filesize)
+                params.set("max_filesize",
+                           Value(static_cast<long long>(*opts.max_filesize)));
             ExtractContext ctx = make_context(
-                deps.fetch, Value::object({}),
+                deps.fetch, params,
                 [&err](const std::string& msg) {
                     err << "WARNING: " << msg << "\n";
                 },

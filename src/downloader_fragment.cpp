@@ -47,24 +47,19 @@ bool same_origin(const std::string& a, const std::string& b) {
     return x.valid && y.valid && x.scheme == y.scheme && x.host == y.host &&
            x.port == y.port;
 }
-bool sensitive_name(const std::string& n) {
-    std::string low = n;
-    for (auto& c : low) c = (char)std::tolower((unsigned char)c);
-    return low == "cookie" || low == "authorization" ||
-           low == "proxy-authorization" || low == "x-api-key" ||
-           low == "api-key" || low == "x-auth-token";
-}
 // Manifest/fragment URLs are attacker-controlled: sensitive
 // headers scoped to the manifest origin must not ride to a
-// different origin's segment/key URLs.
+// different origin's segment/key URLs.  An empty/unparseable
+// manifest URL proves nothing about the origin, so it strips
+// too (it used to bypass the check entirely).
 HTTPHeaderDict strip_sensitive_cross_origin(HTTPHeaderDict headers,
                                             const std::string& manifest_url,
                                             const std::string& target_url) {
-    if (manifest_url.empty() || same_origin(manifest_url, target_url))
+    if (!manifest_url.empty() && same_origin(manifest_url, target_url))
         return headers;
     HTTPHeaderDict out;
     for (const auto& kv : headers.items())
-        if (!sensitive_name(kv.first)) out.set(kv.first, kv.second);
+        if (!is_sensitive_http_header_name(kv.first)) out.set(kv.first, kv.second);
     return out;
 }
 Value strip_sensitive_value(const Value& hh, const std::string& manifest_url,
@@ -123,6 +118,35 @@ struct TempFragmentGuard {
         paths.erase(std::remove(paths.begin(), paths.end(), p), paths.end());
     }
 };
+
+// lstat-style check for a path an external/native writer is about
+// to truncate or a reader is about to slurp: symlink / FIFO /
+// device / socket / directory / hard link (nlink>1) are dangerous
+// (writing through them truncates a victim file or blocks on a
+// FIFO; reading a hard link leaks its content into the output).
+// Returns true when the path exists and is dangerous.
+bool path_is_dangerous(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::file_status st = fs::symlink_status(path, ec);
+    if (ec || st.type() == fs::file_type::not_found) return false;
+    if (fs::is_symlink(st) || !fs::is_regular_file(st)) return true;
+    std::error_code ec2;
+    auto nlink = fs::hard_link_count(path, ec2);
+    return !ec2 && nlink > 1;
+}
+// Remove a dangerous entry itself (unlink only; the target of a
+// symlink / the other hard-link name is untouched).  Directories
+// are never removed.  True when the path is now absent or was a
+// plain regular file to begin with.
+bool remove_dangerous_entry(const std::string& path) {
+    namespace fs = std::filesystem;
+    if (!path_is_dangerous(path)) return true;
+    std::error_code ec;
+    if (fs::is_directory(fs::symlink_status(path, ec))) return false;
+    fs::remove(path, ec);
+    return !ec && !path_is_dangerous(path);
+}
 
 // double param -> long long without UB on NaN/inf/huge values.
 long long clamp_param_ll(double v, long long lo, long long hi, long long fallback) {
@@ -226,6 +250,11 @@ void FragmentFD::prepare_frag_download(FragCtx& ctx) {
     quiet_hooks.to_screen = [](const std::string&) {};
     quiet_hooks.to_console_title = [](const std::string&) {};
     Value frag_params = params_.deep_copy();
+    // Normalize max_filesize to a number: a string value ("50M")
+    // would be ignored by HttpFD's numeric param reader and the
+    // limit would silently not apply to fragments at all.
+    if (auto max_filesize = max_filesize_from_params(params_))
+        frag_params.set("max_filesize", Value((double)*max_filesize));
     frag_params.set("noprogress", Value(true));
     frag_params.set("test", Value(false));
     frag_params.set("sleep_interval", Value(0.0));
@@ -234,6 +263,12 @@ void FragmentFD::prepare_frag_download(FragCtx& ctx) {
     auto dl = std::make_shared<HttpFD>(quiet_hooks, frag_params, urlopen_);
 
     std::string tmpfilename = temp_name(ctx.filename);
+    // A pre-planted symlink/FIFO/device/hard link at the .part
+    // name (or at the final name when temp_name returns it) must
+    // not be truncated/appended through.
+    if (tmpfilename != "-" && path_is_dangerous(tmpfilename))
+        throw DownloadError(
+            "refusing to download through non-regular file: " + tmpfilename);
     std::string open_mode = "wb";
     long long resume_len = filesize_or_none(tmpfilename);
     if (resume_len > 0) open_mode = "ab";
@@ -277,6 +312,8 @@ void FragmentFD::prepare_frag_download(FragCtx& ctx) {
     ctx.tmpfilename = opened.filename;
     ctx.complete_frags_downloaded_bytes = resume_len;
     ctx.appended_bytes = resume_len;
+    ctx.budget_committed_bytes =
+        std::make_shared<std::atomic<long long>>(resume_len);
 }
 
 double FragmentFD::start_frag_download(FragCtx& ctx, const Value& info_dict) {
@@ -299,7 +336,7 @@ double FragmentFD::start_frag_download(FragCtx& ctx, const Value& info_dict) {
     ctx.started = now_seconds();
     // NB: info_dict is captured BY VALUE: callers often pass a
     // temporary (like Python's closure keeping the dict alive).
-    ctx.dl->add_progress_hook(
+    auto progress_hook =
         [this, &ctx, info_dict, state, progress, hook_mutex, total_frags, ctx_id](Value& s) {
             std::lock_guard<std::mutex> lock(*hook_mutex);
             std::string status = s.get_string("status");
@@ -363,7 +400,10 @@ double FragmentFD::start_frag_download(FragCtx& ctx, const Value& info_dict) {
             auto eta = progress->eta().smooth();
             state->set("eta", eta ? Value(*eta) : Value());
             hook_progress(*state, info_dict);
-        });
+        };
+    ctx.frag_progress_hook =
+        std::make_shared<FileDownloader::ProgressHook>(progress_hook);
+    ctx.dl->add_progress_hook(progress_hook);
     return ctx.started;
 }
 
@@ -376,8 +416,20 @@ bool FragmentFD::finish_frag_download(FragCtx& ctx, const Value& info_dict) {
     double elapsed = now_seconds() - ctx.started;
 
     bool to_file = ctx.tmpfilename != "-";
+    if (to_file && path_is_dangerous(ctx.tmpfilename)) {
+        report_error("refusing non-regular downloaded file: " + ctx.tmpfilename);
+        return false;
+    }
     long long downloaded_bytes = to_file ? filesize_or_none(ctx.tmpfilename)
                                          : ctx.complete_frags_downloaded_bytes;
+    if (auto max_filesize = max_filesize_from_params(params_);
+        max_filesize && downloaded_bytes > *max_filesize) {
+        if (to_file) try_remove(ctx.tmpfilename);
+        report_error("File is larger than max-filesize (" +
+                     std::to_string(downloaded_bytes) + " bytes > " +
+                     std::to_string(*max_filesize) + " bytes). Aborting.");
+        return false;
+    }
     if (!downloaded_bytes) {
         if (to_file) try_remove(ctx.tmpfilename);
         report_error("The downloaded file is empty");
@@ -445,6 +497,18 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
     if (ctx.ctx_id) fragment_info_dict.set("ctx_id", Value(*ctx.ctx_id));
 
     if (!ctx.dl) throw DownloadError("FragmentFD: download_fragment before prepare");
+    // Pre-planted symlink/FIFO/device/hard link at the fragment
+    // name or its .part name: remove the entry itself before the
+    // inner downloader truncates/appends through it (a FIFO
+    // would also block the open).  A plain regular resume file
+    // is kept.
+    for (const std::string& candidate :
+         {fragment_filename, fragment_filename + ".part"}) {
+        if (!remove_dangerous_entry(candidate))
+            throw DownloadError(
+                "refusing to download fragment through non-regular file: " +
+                candidate);
+    }
     long long frag_resume_len = 0;
     if (ctx.dl->param_bool("continuedl", true)) {
         frag_resume_len = filesize_or_none(ctx.dl->temp_name(fragment_filename));
@@ -458,15 +522,80 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
     // parallel fragment throughput for race-freedom until HttpFD can
     // be cloned per worker with its progress hook re-registered.
     auto lock = lock_ctx_io(ctx);
-    auto [success, downloaded] = ctx.dl->download(fragment_filename, fragment_info_dict);
-    if (!success) return false;
-    if (auto ft = ctx.dl->last_filetime()) ctx.fragment_filetime = ft;
+    // max_filesize budget allocation: this fragment may use only
+    // what is left of the limit (resume bytes + every fragment
+    // downloaded so far count against it), so concurrent workers
+    // cannot each spend the full limit.  Downloads are serialized
+    // by the io lock, so the allocation is exact.  A fresh inner
+    // HttpFD carries the remaining budget as its max_filesize;
+    // its "larger than max-filesize" screen message is captured
+    // so the abort is not mistaken for a skippable fragment.
+    std::shared_ptr<HttpFD> dl = ctx.dl;
+    std::shared_ptr<std::string> max_exceeded_msg;
+    std::optional<long long> max_filesize = max_filesize_from_params(params_);
+    if (max_filesize) {
+        long long committed = ctx.budget_committed_bytes
+                                  ? ctx.budget_committed_bytes->load()
+                                  : ctx.appended_bytes;
+        long long remaining = *max_filesize - committed;
+        if (remaining <= 0)
+            throw std::runtime_error(
+                "File is larger than max-filesize (" +
+                std::to_string(committed) + " bytes >= " +
+                std::to_string(*max_filesize) + " bytes). Aborting.");
+        YdlHooks quiet_hooks = hooks_;
+        max_exceeded_msg = std::make_shared<std::string>();
+        quiet_hooks.to_screen = [max_exceeded_msg](const std::string& m) {
+            if (m.find("larger than max-filesize") != std::string::npos)
+                *max_exceeded_msg = m;
+        };
+        quiet_hooks.to_console_title = [](const std::string&) {};
+        Value frag_params = params_.deep_copy();
+        frag_params.set("max_filesize", Value((double)remaining));
+        frag_params.set("noprogress", Value(true));
+        frag_params.set("test", Value(false));
+        frag_params.set("sleep_interval", Value(0.0));
+        frag_params.set("max_sleep_interval", Value(0.0));
+        frag_params.set("sleep_interval_subtitles", Value(0.0));
+        dl = std::make_shared<HttpFD>(quiet_hooks, frag_params, urlopen_);
+        if (ctx.frag_progress_hook) dl->add_progress_hook(*ctx.frag_progress_hook);
+    }
+    auto [success, downloaded] = dl->download(fragment_filename, fragment_info_dict);
+    if (!success) {
+        if (max_exceeded_msg && !max_exceeded_msg->empty()) {
+            // Discard the partial fragment; the assembled file
+            // would exceed the limit, so this is fatal, not a
+            // skippable unavailable fragment.
+            try_remove(fragment_filename);
+            try_remove(fragment_filename + ".part");
+            throw std::runtime_error(*max_exceeded_msg);
+        }
+        return false;
+    }
+    if (max_filesize && ctx.budget_committed_bytes) {
+        long long frag_bytes = filesize_or_none(fragment_filename);
+        long long committed =
+            ctx.budget_committed_bytes->fetch_add(frag_bytes) + frag_bytes;
+        if (committed > *max_filesize) {
+            try_remove(fragment_filename);
+            throw std::runtime_error(
+                "File is larger than max-filesize (" +
+                std::to_string(committed) + " bytes > " +
+                std::to_string(*max_filesize) + " bytes). Aborting.");
+        }
+    }
+    if (auto ft = dl->last_filetime()) ctx.fragment_filetime = ft;
     ctx.fragment_filename_sanitized = fragment_filename;
     return true;
 }
 
 std::optional<std::vector<uint8_t>> FragmentFD::read_fragment(FragCtx& ctx) {
     if (ctx.fragment_filename_sanitized.empty()) return std::nullopt;
+    // Swapped-in symlink/FIFO/device/hard link: never read through
+    // it (FIFO blocks, hard link leaks the victim into the output).
+    if (path_is_dangerous(ctx.fragment_filename_sanitized))
+        throw DownloadError("refusing non-regular fragment file: " +
+                            ctx.fragment_filename_sanitized);
     try {
         OpenedFile opened = sanitize_open(ctx.fragment_filename_sanitized, "rb");
         ctx.fragment_filename_sanitized = opened.filename;
@@ -487,15 +616,14 @@ void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_
     if (!ctx.dest_stream) throw DownloadError("FragmentFD: append_fragment before prepare");
     // max_filesize applies to the assembled file: fragments that
     // are each under the limit must not add up past it.
-    if (auto max_filesize = param_opt_number("max_filesize");
+    if (auto max_filesize = max_filesize_from_params(params_);
         max_filesize &&
-        ctx.appended_bytes + (long long)frag_content.size() >
-            (long long)*max_filesize) {
+        ctx.appended_bytes + (long long)frag_content.size() > *max_filesize) {
         throw DownloadError("File is larger than max-filesize (" +
                             std::to_string(ctx.appended_bytes +
                                            (long long)frag_content.size()) +
                             " bytes > " +
-                            std::to_string((long long)*max_filesize) +
+                            std::to_string(*max_filesize) +
                             " bytes). Aborting.");
     }
     auto lock = lock_ctx_io(ctx);
@@ -797,10 +925,9 @@ bool FragmentFD::download_and_append_fragments(FragCtx& ctx, std::vector<Fragmen
         if (!tail.empty()) {
             if (!ctx.dest_stream)
                 throw DownloadError("FragmentFD: finish_func before prepare");
-            if (auto max_filesize = param_opt_number("max_filesize");
+            if (auto max_filesize = max_filesize_from_params(params_);
                 max_filesize &&
-                ctx.appended_bytes + (long long)tail.size() >
-                    (long long)*max_filesize)
+                ctx.appended_bytes + (long long)tail.size() > *max_filesize)
                 throw DownloadError(
                     "File is larger than max-filesize. Aborting.");
             auto lock = lock_ctx_io(ctx);

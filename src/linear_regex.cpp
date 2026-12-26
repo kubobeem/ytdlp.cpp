@@ -51,6 +51,7 @@ struct Node {
     int min_rep = 0;          // kRepeat
     int max_rep = -1;         // kRepeat, -1 = unbounded
     bool greedy = true;       // kRepeat
+    bool possessive = false;  // kRepeat (single-class body only)
     explicit Node(Kind k) : kind(k) {}
 };
 
@@ -185,13 +186,29 @@ struct Parser {
                 if (!parse_counted(lo, hi)) { i = save; break; }
             } else break;
             bool greedy = true;
+            bool possessive = false;
             if (peek() == '?') { greedy = false; ++i; }
-            else if (peek() == '+') throw ParseError{};  // possessive
+            else if (peek() == '+') {
+                // Possessive quantifier. Only the backtracking VM
+                // runs it, and only over a single character class
+                // (a++, [^x]*+): that compiles to one maximal-run
+                // instruction with no backtracking into the run.
+                // Possessive groups ((ab)++) would need atomic
+                // groups; they stay with the caller's fallback.
+                // Handing a++ to std::regex instead was actively
+                // harmful: ECMAScript reads it as the nested
+                // quantifier (a+)+ and backtracks exponentially.
+                if (!allow_backtrack || atom.kind != Node::kClass)
+                    throw ParseError{};
+                possessive = true;
+                ++i;
+            }
             if (hi != 1 && nullable(atom) && !allow_backtrack) throw ParseError{};
             Node n(Node::kRepeat);
             n.min_rep = lo;
             n.max_rep = hi;
             n.greedy = greedy;
+            n.possessive = possessive;
             n.kids.push_back(std::move(atom));
             atom = std::move(n);
             // A second quantifier directly after the first (a**)
@@ -573,6 +590,14 @@ struct Compiler {
 
     Frag compile_repeat(const Node& n) {
         const Node& body = n.kids[0];
+        if (n.possessive) {
+            // Parser guarantees a single-class body.
+            Inst in; in.op = Inst::kPossessiveChar; in.cls = body.cls;
+            in.min_rep = n.min_rep;
+            in.max_rep = n.max_rep;
+            int pc = emit(in);
+            return {pc, {{pc, 0}}};
+        }
         if (n.max_rep == 0) {  // {0} / {0,0}
             Inst in; in.op = Inst::kJmp;
             int pc = emit(in);
@@ -661,6 +686,17 @@ std::optional<LinearRegex> compile_impl(const std::string& pattern,
                     case Inst::kChar:
                         re.first_bits_ |= in.cls;
                         if (!via_bol) any_no_bol = true;
+                        break;
+                    case Inst::kPossessiveChar:
+                        if (in.min_rep > 0) {
+                            re.first_bits_ |= in.cls;
+                            if (!via_bol) any_no_bol = true;
+                        } else {
+                            // May match empty: what follows is also
+                            // epsilon-reachable.
+                            re.empty_possible_ = true;
+                            stack.emplace_back(in.x, via_bol);
+                        }
                         break;
                     case Inst::kMatch:
                         re.empty_possible_ = true;
@@ -853,6 +889,7 @@ bool LinearRegex::run(const std::string& text, size_t start,
                     break;
                 case Inst::kChar:
                 case Inst::kMatch:
+                case Inst::kPossessiveChar:  // backtracking VM only
                 case Inst::kBackref:  // backtracking VM only
                     list.push_back({cur_pc, std::move(cur_caps)});
                     break;
@@ -1012,6 +1049,11 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                         stack.push_back({in.y, t.pos, std::move(t.caps),
                                          t.epsilon_run + 1});
                     } else {
+                        // The slot copy is real work per branch;
+                        // charge it so a many-group pattern cannot
+                        // multiply the budget by the group count.
+                        steps += nslots;
+                        if (steps > kBacktrackStepBudget) return false;
                         Caps next(pool.acquire(), &pool);
                         std::memcpy(next.p->slots, t.caps.p->slots,
                                     nslots * sizeof(long));
@@ -1044,7 +1086,9 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                     size_t len = static_cast<size_t>(b - a);
                     if (t.pos + len > n) break;
                     bool eq = true;
+                    size_t compared = 0;
                     for (size_t k = 0; k < len; ++k) {
+                        ++compared;
                         unsigned char want = static_cast<unsigned char>(
                             text[static_cast<size_t>(a) + k]);
                         unsigned char got =
@@ -1055,10 +1099,40 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                         }
                         if (want != got) { eq = false; break; }
                     }
+                    // Charge every compared byte to the step
+                    // budget. Uncharged, ^(a+)\1b over a run of
+                    // a's compares O(n^2) bytes inside O(n) VM
+                    // steps (measured 31 ms at 10k, 1245 ms at
+                    // 80k) and the budget never fires.
+                    steps += compared;
+                    if (steps > kBacktrackStepBudget) return false;
                     if (eq)
                         stack.push_back({in.y, t.pos + len,
                                          std::move(t.caps),
                                          len ? 0 : t.epsilon_run + 1});
+                    break;
+                }
+                case Inst::kPossessiveChar: {
+                    // Maximal run, single successor thread: no
+                    // backtracking into the run (possessive
+                    // semantics). The scan is charged to the
+                    // budget like a backreference comparison.
+                    size_t limit = in.max_rep < 0
+                                       ? n - t.pos
+                                       : std::min(static_cast<size_t>(
+                                                      in.max_rep),
+                                                  n - t.pos);
+                    size_t run = 0;
+                    while (run < limit &&
+                           in.cls.test(static_cast<unsigned char>(
+                               text[t.pos + run])))
+                        ++run;
+                    steps += run;
+                    if (steps > kBacktrackStepBudget) return false;
+                    if (run >= static_cast<size_t>(in.min_rep))
+                        stack.push_back({in.x, t.pos + run,
+                                         std::move(t.caps),
+                                         run ? 0 : t.epsilon_run + 1});
                     break;
                 }
                 case Inst::kMatch:

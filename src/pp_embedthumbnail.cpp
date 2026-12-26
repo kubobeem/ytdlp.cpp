@@ -91,6 +91,21 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
         return {{}, info};
     }
     std::string temp_filename = prepend_extension(filename, "temp", std::nullopt);
+    {
+        // The temp name is predictable; a planted symlink/FIFO/
+        // device/hardlink there must not be written through by
+        // ffmpeg or AtomicParsley.
+        std::error_code ec;
+        auto st = fs::symlink_status(temp_filename, ec);
+        if (!ec && st.type() != fs::file_type::not_found &&
+            temp_filename != filename &&
+            (st.type() != fs::file_type::regular ||
+             fs::hard_link_count(temp_filename, ec) > 1)) {
+            report_warning("Skipping embedding the thumbnail because the "
+                           "temporary path is not a plain file.");
+            return {{}, info};
+        }
+    }
 
     const Value* thumbs = info.find("thumbnails");
     if (!thumbs || !thumbs->is_array() || thumbs->as_array().empty()) {

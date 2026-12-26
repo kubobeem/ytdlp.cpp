@@ -73,6 +73,16 @@ std::pair<std::optional<std::string>, std::optional<std::string>> resolve_mappin
 std::optional<std::string> imghdr_what_bytes(const std::vector<uint8_t>& data);
 std::optional<std::string> imghdr_what(const std::string& path);
 
+// True when the regular file at `path` starts with a playlist /
+// manifest header (HLS #EXTM3U, ffconcat, DASH <MPD, SDP) whose
+// demuxer follows embedded references to other files. Such a file
+// must never be handed to ffmpeg/ffprobe as a media input:
+// -protocol_whitelist file does not stop it, because the segment
+// references are local paths (an .m3u8 disguised as a download
+// would copy arbitrary local media into the output). Missing or
+// non-regular files return false; ffmpeg reports the real error.
+bool looks_like_ffmpeg_playlist(const std::string& path);
+
 struct FfmpegFeatures {
     bool fdk = false;
     bool setts = false;

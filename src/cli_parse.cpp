@@ -60,6 +60,7 @@
 #include "process_runner.hpp"
 #include "http_fetcher.hpp"
 #include "utils_errors.hpp"
+#include "utils_parse.hpp"
 
 
 namespace ytdlp {
@@ -503,6 +504,8 @@ std::string cli_help_text() {
         "                          (needs ffmpeg)\n"
         "      --skip-download     Do not download the video; write\n"
         "                          subtitles/thumbnails only\n"
+        "      --max-filesize SIZE Abort download if the file is larger\n"
+        "                          than SIZE, e.g. 50k or 44.6M\n"
         "      --audio-format FMT  mp3, wav, m4a, opus, flac, best\n"
         "  -h, --help              Show this help\n"
         "      --version           Show version\n"
@@ -594,7 +597,8 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                      name == "--srt-langs" || name == "--sub-format" ||
                      name == "--convert-subs" || name == "--convert-sub" ||
                      name == "--convert-subtitles" ||
-                     name == "--convert-thumbnails") {
+                     name == "--convert-thumbnails" ||
+                     name == "--max-filesize") {
                 auto v = take_value(name, inline_val);
                 if (!v) return {std::nullopt, "option " + name + " requires a value"};
                 if (name == "--format") o.format_spec = *v;
@@ -621,6 +625,17 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                 else if (name == "--audio-format") {
                     o.audio_format = *v;
                     o.extract_audio = true;
+                } else if (name == "--max-filesize") {
+                    // yt-dlp parse_bytes semantics: 1024-based
+                    // single-letter suffixes (50k, 44.6M), plain
+                    // numbers are bytes. Reject anything else
+                    // instead of silently ignoring the limit.
+                    auto parsed = parse_bytes(trim(*v));
+                    if (!parsed || *parsed < 0)
+                        return {std::nullopt,
+                                "invalid --max-filesize value: " + *v +
+                                    " (expected e.g. 50k or 44.6M)"};
+                    o.max_filesize = static_cast<std::int64_t>(*parsed);
                 }
                 else o.user_agent = *v;
             } else {

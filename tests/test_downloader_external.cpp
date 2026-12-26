@@ -7,6 +7,9 @@
 
 #include <filesystem>
 #include <fstream>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/stat.h>
+#endif
 
 #include "downloader_external.hpp"
 #include "process_runner.hpp"
@@ -316,13 +319,14 @@ int main() {
         auto jar = jar_with_cookie();
         HttpieFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner(), jar);
         Value info = base_info("https://example.com/v.mp4");
-        info.set("http_headers", Value::object({{"X-A", Value("1")},
-                                                {"Authorization", Value("Bearer t")}}));
+        info.set("http_headers",
+                 Value::object({{"X-Requested-With", Value("XMLHttpRequest")},
+                                {"Authorization", Value("Bearer t")}}));
         auto cmd = fd.make_cmd("/tmp/out.mp4", info);
         CHECK_EQ(cmd[0], "http");
         CHECK(has_arg(cmd, "--download"));
         CHECK(has_pair(cmd, "--output", "/tmp/out.mp4"));
-        CHECK(has_arg(cmd, "X-A:1"));
+        CHECK(has_arg(cmd, "X-Requested-With:XMLHttpRequest"));
         CHECK(!has_arg(cmd, "Cookie:session=abc"));
         for (const std::string& a : cmd) {
             CHECK(a.find("session=abc") == std::string::npos);
@@ -749,6 +753,331 @@ int main() {
         curl3.available_with_runner(fake2.as_runner());
         CHECK_THROWS(curl3.real_download(dir + "/w.mp4", bad));
     }
+
+
+    {
+        // ffmpeg -cookies: Secure gets "; secure", host-only omits
+        // domain, domain cookies keep it, public-suffix domains
+        // are treated as host-only, unrepresentable values drop.
+        FakeRunner fake;
+        auto jar = std::make_shared<YoutubeDLCookieJar>();
+        auto add = [&](const char* name, const char* value,
+                       const char* domain, bool specified, bool host_only,
+                       bool secure) {
+            Cookie c;
+            c.name = name;
+            c.value = value;
+            c.domain = domain;
+            c.domain_specified = specified;
+            c.host_only = host_only;
+            c.secure = secure;
+            c.path = "/";
+            jar->set_cookie(c);
+        };
+        add("sec", "s1", "example.com", true, false, true);
+        add("hostonly", "h1", "example.com", false, true, false);
+        add("dom", "d1", ".example.com", true, false, false);
+        add("bad", "x; domain=evil.com", "example.com", true, false, false);
+        add("ctrl", "x\r\nInjected: 1", "example.com", true, false, false);
+        FFmpegFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner(), jar);
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        auto args = fd.ffmpeg_args(
+            "/tmp/out.mp4", base_info("https://example.com/v.m3u8", "m3u8"), ffpp);
+        std::string cookies;
+        for (size_t i = 0; i + 1 < args.size(); ++i)
+            if (args[i] == "-cookies") cookies = args[i + 1];
+        CHECK(cookies.find("sec=s1; path=/; domain=example.com; secure;") !=
+              std::string::npos);
+        CHECK(cookies.find("hostonly=h1; path=/;") != std::string::npos);
+        CHECK(cookies.find("hostonly=h1; path=/; domain=") == std::string::npos);
+        CHECK(cookies.find("dom=d1; path=/; domain=example.com;") !=
+              std::string::npos);
+        CHECK(cookies.find("bad=") == std::string::npos);
+        CHECK(cookies.find("ctrl=") == std::string::npos);
+        CHECK(cookies.find("evil.com") == std::string::npos);
+        CHECK(cookies.find("Injected") == std::string::npos);
+        // Public-suffix host: domain must not widen to siblings.
+        auto jar2 = std::make_shared<YoutubeDLCookieJar>();
+        Cookie c;
+        c.name = "sess";
+        c.value = "v";
+        c.domain = "github.io";
+        c.domain_specified = false;
+        c.host_only = true;
+        c.path = "/";
+        jar2->set_cookie(c);
+        FFmpegFD fd2(YdlHooks(), Value::object({}), nullptr, fake.as_runner(), jar2);
+        auto args2 = fd2.ffmpeg_args(
+            "/tmp/out.mp4", base_info("https://github.io/v.m3u8", "m3u8"), ffpp);
+        std::string cookies2;
+        for (size_t i = 0; i + 1 < args2.size(); ++i)
+            if (args2[i] == "-cookies") cookies2 = args2[i + 1];
+        CHECK(cookies2.find("sess=v; path=/;") != std::string::npos);
+        CHECK(cookies2.find("domain=github.io") == std::string::npos);
+    }
+    {
+        // Sensitive-header allowlist: api-key / auth-token / unknown
+        // custom headers never follow redirects, never ride in
+        // httpie argv, and are dropped for ffmpeg; UA/Referer/
+        // Accept/Origin pass through.
+        FakeRunner fake;
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("http_headers",
+                 Value::object({{"X-Api-Key", Value("key-1")},
+                                {"X-Radiko-AuthToken", Value("tok-1")},
+                                {"X-Custom-Thing", Value("custom-1")},
+                                {"User-Agent", Value("ua")},
+                                {"Referer", Value("https://example.com/")},
+                                {"Accept", Value("*/*")},
+                                {"Origin", Value("https://example.com")}}));
+        CurlFD curl(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        curl.available_with_runner(fake.as_runner());
+        CHECK(!has_arg(curl.make_cmd("/tmp/out.mp4", info), "--location"));
+        AxelFD axel(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK(has_arg(axel.make_cmd("/tmp/out.mp4", info), "--max-redirect=0"));
+        WgetFD wget(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK(has_arg(wget.make_cmd("/tmp/out.mp4", info), "--max-redirect=0"));
+        Aria2cFD aria(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK(has_arg(aria.make_cmd("/tmp/out.mp4", info), "--max-redirect=0"));
+        HttpieFD httpie(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        auto hcmd = httpie.make_cmd("/tmp/out.mp4", info);
+        CHECK(has_arg(hcmd, "--max-redirects=0"));
+        for (const std::string& a : hcmd) {
+            CHECK(a.find("key-1") == std::string::npos);
+            CHECK(a.find("tok-1") == std::string::npos);
+            CHECK(a.find("custom-1") == std::string::npos);
+        }
+        CHECK(has_arg(hcmd, "User-Agent:ua"));
+        std::string session_file;
+        for (const std::string& a : hcmd)
+            if (a.rfind("--session-read-only=", 0) == 0) session_file = a.substr(20);
+        CHECK(!session_file.empty());
+        std::string session_json = read_file(session_file);
+        CHECK(session_json.find("key-1") != std::string::npos);
+        CHECK(session_json.find("tok-1") != std::string::npos);
+        FFmpegFD ff(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        auto fargs = ff.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+        std::string headers;
+        for (size_t i = 0; i + 1 < fargs.size(); ++i)
+            if (fargs[i] == "-headers") headers = fargs[i + 1];
+        CHECK(headers.find("User-Agent: ua") != std::string::npos);
+        CHECK(headers.find("Referer: https://example.com/") != std::string::npos);
+        CHECK(headers.find("Accept: */*") != std::string::npos);
+        CHECK(headers.find("Origin: https://example.com") != std::string::npos);
+        CHECK(headers.find("key-1") == std::string::npos);
+        CHECK(headers.find("tok-1") == std::string::npos);
+        CHECK(headers.find("custom-1") == std::string::npos);
+        // Safe headers alone still follow redirects.
+        Value safe = base_info("https://example.com/v.mp4");
+        safe.set("http_headers",
+                 Value::object({{"User-Agent", Value("ua")},
+                                {"Referer", Value("https://example.com/")},
+                                {"Accept", Value("*/*")}}));
+        CHECK(has_arg(curl.make_cmd("/tmp/out.mp4", safe), "--location"));
+    }
+    {
+        // ffmpeg_args arity: dangling options are dropped whole and
+        // never eat the following whitelist; -shortest is valueless;
+        // muxer allowlist refuses tee/hls/segment/dash/image2;
+        // input-side -ss passes exactly once.
+        FakeRunner fake;
+        FFmpegFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        auto with_args = [&](Value::Array in, Value::Array out) {
+            Value info = base_info("https://example.com/v.m3u8", "m3u8");
+            info.set("downloader_options",
+                     Value::object({{"ffmpeg_args", Value(std::move(in))},
+                                    {"ffmpeg_args_out", Value(std::move(out))}}));
+            return fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+        };
+        // Dangling at end: whitelist pair stays intact.
+        auto a1 = with_args({Value("-live_start_index")}, {});
+        CHECK(!has_arg(a1, "-live_start_index"));
+        CHECK(has_pair(a1, "-protocol_whitelist", "http,https,tcp,tls,crypto"));
+        // Dangling before another option: only the dangling one drops.
+        auto a2 = with_args(
+            {Value("-live_start_index"), Value("-seekable"), Value("1")}, {});
+        CHECK(!has_arg(a2, "-live_start_index"));
+        CHECK(has_pair(a2, "-seekable", "1"));
+        // Normal input option + input -ss (exactly once, not doubled
+        // into the output side by the fallback).
+        Value info3 = base_info("https://example.com/v.m3u8", "m3u8");
+        info3.set("downloader_options",
+                  Value::object({{"ffmpeg_args",
+                                  Value::array({Value("-ss"), Value("30"),
+                                                Value("-live_start_index"),
+                                                Value("0")})}}));
+        auto a3 = fd.ffmpeg_args("/tmp/out.mp4", info3, ffpp);
+        CHECK(has_pair(a3, "-ss", "30"));
+        CHECK(has_pair(a3, "-live_start_index", "0"));
+        int ss_count = 0;
+        for (const std::string& a : a3)
+            if (a == "-ss") ++ss_count;
+        CHECK_EQ(ss_count, 1);
+        // Output dangling + valueless -shortest + muxer allowlist.
+        auto a4 = with_args({}, {Value("-shortest"), Value("-t"), Value("5")});
+        CHECK(has_arg(a4, "-shortest"));
+        CHECK(has_pair(a4, "-t", "5"));
+        auto a5 = with_args({}, {Value("-t")});
+        CHECK(!has_arg(a5, "-t"));
+        for (const char* muxer : {"tee", "hls", "segment", "dash", "image2",
+                                  "image2pipe", "mpjpeg"}) {
+            auto am = with_args({}, {Value("-f"), Value(muxer)});
+            CHECK(!has_pair(am, "-f", muxer));
+        }
+        auto a6 = with_args({}, {Value("-f"), Value("matroska")});
+        CHECK(has_pair(a6, "-f", "matroska"));
+        // Output-side -ss via ffmpeg_args_out still works.
+        auto a7 = with_args({}, {Value("-ss"), Value("10")});
+        CHECK(has_pair(a7, "-ss", "10"));
+    }
+    {
+        // max_filesize: post-download verification for every
+        // external tool (fake writes 11 bytes; limit is 10), and
+        // compression is disabled under a limit so a gzip body
+        // cannot expand past it.  String limits are honoured too.
+        std::string dir = tmpdir("ext_max_all");
+        Value params = Value::object({{"max_filesize", Value(10)}});
+        Value info = base_info("https://example.com/v.mp4");
+        {
+            FakeRunner fake;
+            CurlFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            fd.available_with_runner(fake.as_runner());
+            auto cmd = fd.make_cmd(dir + "/c.mp4.part", info);
+            CHECK(!has_arg(cmd, "--compressed"));
+            CHECK(has_pair(cmd, "--max-filesize", "10"));
+            CHECK(!fd.real_download(dir + "/c.mp4", info));
+            CHECK(!fs::exists(dir + "/c.mp4"));
+            CHECK(!fs::exists(dir + "/c.mp4.part"));
+        }
+        {
+            FakeRunner fake;
+            AxelFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            CHECK(!fd.real_download(dir + "/a.mp4", info));
+            CHECK(!fs::exists(dir + "/a.mp4"));
+            CHECK(!fs::exists(dir + "/a.mp4.part"));
+        }
+        {
+            FakeRunner fake;
+            WgetFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            CHECK(has_arg(fd.make_cmd(dir + "/w.mp4.part", info),
+                          "--compression=none"));
+            CHECK(!fd.real_download(dir + "/w.mp4", info));
+            CHECK(!fs::exists(dir + "/w.mp4"));
+        }
+        {
+            FakeRunner fake;
+            Aria2cFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            CHECK(has_arg(fd.make_cmd(dir + "/r.mp4.part", info),
+                          "--http-accept-gzip=false"));
+            CHECK(!fd.real_download(dir + "/r.mp4", info));
+            CHECK(!fs::exists(dir + "/r.mp4"));
+        }
+        {
+            FakeRunner fake;
+            HttpieFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            CHECK(has_arg(fd.make_cmd(dir + "/h.mp4.part", info),
+                          "Accept-Encoding:identity"));
+            CHECK(!fd.real_download(dir + "/h.mp4", info));
+            CHECK(!fs::exists(dir + "/h.mp4"));
+        }
+        {
+            FakeRunner fake;
+            FFmpegFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            PpYdl ydl;
+            FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+            auto args = fd.ffmpeg_args(dir + "/f.mp4.part",
+                                       base_info("https://example.com/v.m3u8",
+                                                 "m3u8"),
+                                       ffpp);
+            CHECK(has_pair(args, "-fs", "11"));  // limit + 1
+            CHECK(!fd.real_download(
+                dir + "/f.mp4",
+                base_info("https://example.com/v.m3u8", "m3u8")));
+            CHECK(!fs::exists(dir + "/f.mp4"));
+            CHECK(!fs::exists(dir + "/f.mp4.part"));
+        }
+        {
+            // Limit as a CLI-style string is not silently ignored.
+            FakeRunner fake;
+            Value str_params =
+                Value::object({{"max_filesize", Value("10")}});
+            WgetFD fd(YdlHooks(), str_params, nullptr, fake.as_runner());
+            CHECK(!fd.real_download(dir + "/s.mp4", info));
+            CHECK(!fs::exists(dir + "/s.mp4"));
+            // A limit covering the output succeeds as before.
+            FakeRunner fake2;
+            Value ok_params = Value::object({{"max_filesize", Value(11)}});
+            WgetFD fd2(YdlHooks(), ok_params, nullptr, fake2.as_runner());
+            CHECK(fd2.real_download(dir + "/ok.mp4", info));
+            CHECK_EQ(read_file(dir + "/ok.mp4"), "fake-output");
+        }
+    }
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__MSYS__)
+    {
+        // FIFO / hard link at the .part name: refused, victim
+        // untouched, tool never runs.  FIFO at the final name
+        // (temp_name returns it) likewise.  Dangerous .aria2 /
+        // FragN entries are removed and the download proceeds.
+        std::string dir = tmpdir("part_dangerous");
+        std::string victim = dir + "/victim.txt";
+        write_file(victim, "keep-me");
+        {
+            std::string file = dir + "/fifo.mp4";
+            CHECK(::mkfifo((file + ".part").c_str(), 0600) == 0);
+            FakeRunner fake;
+            CurlFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+            CHECK(!fd.real_download(file, base_info("https://example.com/v.mp4")));
+            CHECK_EQ(read_file(victim), "keep-me");
+            CHECK(fs::is_fifo(file + ".part"));
+            CHECK(fake.calls.empty());
+        }
+        {
+            std::string file = dir + "/hard.mp4";
+            std::error_code ec;
+            fs::create_hard_link(victim, file + ".part", ec);
+            CHECK(!ec);
+            FakeRunner fake;
+            CurlFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+            CHECK(!fd.real_download(file, base_info("https://example.com/v.mp4")));
+            CHECK_EQ(read_file(victim), "keep-me");
+            CHECK(fake.calls.empty());
+        }
+        {
+            std::string file = dir + "/finalfifo.mp4";
+            CHECK(::mkfifo(file.c_str(), 0600) == 0);
+            FakeRunner fake;
+            CurlFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+            CHECK(!fd.real_download(file, base_info("https://example.com/v.mp4")));
+            CHECK(fake.calls.empty());
+        }
+        {
+            std::string file = dir + "/side.mp4";
+            CHECK(::mkfifo((file + ".part.aria2").c_str(), 0600) == 0);
+            std::error_code ec;
+            fs::create_hard_link(victim, file + ".part-Frag0", ec);
+            CHECK(!ec);
+            FakeRunner fake;
+            fake.make_fragments = true;
+            CurlFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+            fd.available_with_runner(fake.as_runner());
+            Value info = base_info("https://example.com/v.mp4");
+            info.set("fragments",
+                     Value::array({
+                         Value::object({{"url", Value("https://example.com/f0")}}),
+                         Value::object({{"url", Value("https://example.com/f1")}}),
+                     }));
+            CHECK(fd.real_download(file, info));
+            CHECK_EQ(read_file(file), "frag0;frag1;");
+            CHECK_EQ(read_file(victim), "keep-me");
+            CHECK(!fs::exists(file + ".part.aria2"));
+        }
+    }
+#endif
 
     return test_finish("downloader_external");
 }

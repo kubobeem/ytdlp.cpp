@@ -22,7 +22,10 @@
 // Deliberately unsupported by compile() (returns nullopt):
 // backreferences (\1, \k<..>), repeats of nullable bodies,
 // lookaround, possessive quantifiers, and anything else outside
-// the subset. compile_backtracking() accepts the first two and
+// the subset. compile_backtracking() accepts backreferences,
+// repeats of nullable bodies, and possessive quantifiers over a
+// single character class (a++, [^x]*+, .{2,3}+ -- compiled to one
+// maximal-run instruction, so no backtracking into the run), and
 // runs them on an explicit-stack backtracking VM with a hard
 // step budget, so nested quantifiers plus a backreference
 // (((a+)+)b\1 on a run of a's) stop after a bounded number of
@@ -108,13 +111,16 @@ public:
     // NFA instruction (internal; public only so the compiler in
     // linear_regex.cpp can build programs).
     struct Inst {
-        enum Op { kChar, kSplit, kJmp, kSave, kAssert, kMatch, kBackref } op;
+        enum Op { kChar, kSplit, kJmp, kSave, kAssert, kMatch, kBackref,
+                  kPossessiveChar } op;
         std::bitset<256> cls;  // kChar: accepted bytes
         int x = -1;            // kSplit/kJmp: target; kSave: slot;
                                // kBackref: capture group (1-based)
         int y = -1;            // kSplit: lower-priority target;
                                // kSave/kBackref: next pc
         int assert_kind = 0;   // kAssert: 0=^ 1=$ 2=\b 3=\B
+        int min_rep = 0;       // kPossessiveChar: run length bounds
+        int max_rep = -1;      // kPossessiveChar: -1 = unbounded
     };
     std::vector<Inst> prog_;
     size_t groups_ = 0;

@@ -2,18 +2,25 @@
 #include "cli_sidecars.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <random>
 #include <regex>
 #include <set>
 #include <utility>
 
+#include "pp_ffmpeg.hpp"  // looks_like_ffmpeg_playlist
+
 #if defined(__unix__) || defined(__APPLE__)
 #include <csignal>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -89,10 +96,6 @@ std::string ext_of(const std::string& path) {
     return lower(path.substr(dot + 1));
 }
 
-bool is_symlink_path(const std::string& path) {
-    std::error_code ec;
-    return std::filesystem::is_symlink(path, ec);
-}
 bool exists_path(const std::string& path) {
     std::error_code ec;
     return std::filesystem::exists(path, ec);
@@ -102,24 +105,254 @@ void remove_quiet(const std::string& path) {
     std::filesystem::remove(path, ec);
 }
 
-// Write `data` to `path` without following a pre-planted symlink.
-bool write_file_no_follow(const std::string& path, const std::string& data) {
-    if (is_symlink_path(path)) return false;
+// True when `path` already exists as something an output must
+// never be written through or replaced onto: a symlink, FIFO,
+// device, socket, directory, or a regular file with more than
+// one hard link (writing/replacing it would truncate or hijack
+// the victim file sharing the inode). A missing path is safe.
+bool unsafe_existing_output(const std::string& path) {
 #if defined(__unix__) || defined(__APPLE__)
-    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
-                    0644);
-    if (fd < 0) return false;
-    size_t off = 0;
-    while (off < data.size()) {
-        ssize_t n = ::write(fd, data.data() + off, data.size() - off);
-        if (n <= 0) {
-            ::close(fd);
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) != 0) return errno != ENOENT;
+    if (!S_ISREG(st.st_mode)) return true;
+    return st.st_nlink > 1;
+#else
+    std::error_code ec;
+    auto status = std::filesystem::symlink_status(path, ec);
+    if (status.type() == std::filesystem::file_type::not_found)
+        return false;
+    if (ec || !std::filesystem::is_regular_file(status)) return true;
+    ec.clear();
+    auto links = std::filesystem::hard_link_count(path, ec);
+    return !ec && links > 1;
+#endif
+}
+
+// Random sibling temp name preserving the extension (ffmpeg picks
+// the muxer from it): "out.mp4" -> "out.tmp-<rand>.mp4".
+std::string random_temp_sibling(const std::string& path) {
+    static std::atomic<unsigned long long> counter{0};
+    std::random_device rd;
+    char buf[48];
+    std::snprintf(buf, sizeof buf, ".tmp-%016llx%llu",
+                  (unsigned long long)(((uint64_t)rd() << 32) | rd()),
+                  counter.fetch_add(1, std::memory_order_relaxed));
+    size_t slash = path.find_last_of("/\\");
+    size_t dot = path.rfind('.');
+    if (dot != std::string::npos && dot > 0 &&
+        (slash == std::string::npos || dot > slash + 1))
+        return path.substr(0, dot) + buf + path.substr(dot);
+    return path + buf;
+}
+
+// A claimed temp output: created empty with O_EXCL under a random
+// name so ffmpeg -y truncates our inode, never a pre-planted
+// symlink/FIFO/hardlink. Removed on scope exit unless dismiss()ed
+// after a successful replace.
+struct TempOutput {
+    std::string path;
+#if defined(__unix__) || defined(__APPLE__)
+    dev_t dev{};
+    ino_t ino{};
+    bool have_id = false;
+#endif
+    TempOutput() = default;
+    TempOutput(const TempOutput&) = delete;
+    TempOutput& operator=(const TempOutput&) = delete;
+    ~TempOutput() {
+        if (!path.empty()) remove_quiet(path);
+    }
+    void dismiss() { path.clear(); }
+};
+
+bool create_temp_output(const std::string& dest, TempOutput& tmp) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        std::string cand = random_temp_sibling(dest);
+#if defined(__unix__) || defined(__APPLE__)
+        // 0666: same umask-derived mode ffmpeg would create.
+        int fd = ::open(cand.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0666);
+        if (fd < 0) {
+            if (errno == EEXIST) continue;
             return false;
         }
+        struct stat st {};
+        bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                  st.st_nlink == 1;
+        if (::close(fd) != 0) ok = false;
+        if (!ok) {
+            remove_quiet(cand);
+            return false;
+        }
+        tmp.path = cand;
+        tmp.dev = st.st_dev;
+        tmp.ino = st.st_ino;
+        tmp.have_id = true;
+        return true;
+#elif defined(_WIN32)
+        HANDLE h = CreateFileA(cand.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_EXISTS) continue;
+            return false;
+        }
+        CloseHandle(h);
+        tmp.path = cand;
+        return true;
+#else
+        if (exists_path(cand)) continue;
+        std::ofstream fp(cand, std::ios::binary);
+        if (!fp) return false;
+        fp.close();
+        tmp.path = cand;
+        return true;
+#endif
+    }
+    return false;
+}
+
+// After ffmpeg ran: the temp must still be the single-link
+// regular file we claimed (same inode), with content.
+bool temp_output_intact(const TempOutput& tmp) {
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat st {};
+    if (::lstat(tmp.path.c_str(), &st) != 0) return false;
+    return S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_size > 0 &&
+           (!tmp.have_id || (st.st_dev == tmp.dev && st.st_ino == tmp.ino));
+#else
+    std::error_code ec;
+    auto size = std::filesystem::file_size(tmp.path, ec);
+    return !ec && size > 0 && !unsafe_existing_output(tmp.path);
+#endif
+}
+
+// Stream-copy `from` into the claimed temp `staging` (never opens
+// the final destination). Both ends are verified regular
+// single-link files before any byte moves.
+bool copy_into_temp(const std::string& from, const TempOutput& staging) {
+#if defined(__unix__) || defined(__APPLE__)
+    int in = ::open(from.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return false;
+    int out = ::open(staging.path.c_str(),
+                     O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    bool ok = out >= 0;
+    struct stat st {};
+    if (ok && (::fstat(in, &st) != 0 || !S_ISREG(st.st_mode))) ok = false;
+    if (ok && (::fstat(out, &st) != 0 || !S_ISREG(st.st_mode) ||
+               st.st_nlink != 1 ||
+               (staging.have_id &&
+                (st.st_dev != staging.dev || st.st_ino != staging.ino)) ||
+               ::ftruncate(out, 0) != 0))
+        ok = false;
+    char buf[65536];
+    while (ok) {
+        ssize_t n = ::read(in, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { ok = false; break; }
+        if (n == 0) break;
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = ::write(out, buf + off, (size_t)(n - off));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = false; break; }
+            off += w;
+        }
+    }
+    ::close(in);
+    if (out >= 0 && ::close(out) != 0) ok = false;
+    return ok;
+#else
+    if (unsafe_existing_output(from) ||
+        unsafe_existing_output(staging.path))
+        return false;
+    std::ifstream in(from, std::ios::binary);
+    std::ofstream out(staging.path, std::ios::binary | std::ios::trunc);
+    if (!in || !out) return false;
+    out << in.rdbuf();
+    out.close();
+    return static_cast<bool>(out);
+#endif
+}
+
+// Replace `to` with the claimed temp `from`: rename first; the
+// cross-device / Windows fallback copies into a fresh claimed
+// staging file next to `to` and renames that over it, so the
+// destination itself is never opened for writing. A destination
+// that exists as a symlink/FIFO/device/hardlink is refused
+// outright, on both paths, re-checked before the final rename.
+bool replace_file_checked(const std::string& from, const std::string& to) {
+    if (from == to) return true;
+    if (unsafe_existing_output(to)) return false;
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+    if (!ec) return true;
+    TempOutput staging;
+    if (!create_temp_output(to, staging)) return false;
+    if (!copy_into_temp(from, staging) || !temp_output_intact(staging))
+        return false;
+    if (unsafe_existing_output(to)) return false;
+    ec.clear();
+    std::filesystem::rename(staging.path, to, ec);
+    if (!ec) {
+        staging.dismiss();
+        remove_quiet(from);
+        return true;
+    }
+    // Windows rename() will not replace an existing destination:
+    // move it aside to a random unused name, rename staging in,
+    // restore the original on failure.
+    if (!exists_path(to) || unsafe_existing_output(to)) return false;
+    std::string backup;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        std::string cand = random_temp_sibling(to);
+        std::error_code bec;
+        auto status = std::filesystem::symlink_status(cand, bec);
+        if (status.type() == std::filesystem::file_type::not_found) {
+            backup = cand;
+            break;
+        }
+    }
+    if (backup.empty()) return false;
+    ec.clear();
+    std::filesystem::rename(to, backup, ec);
+    if (ec) return false;
+    ec.clear();
+    std::filesystem::rename(staging.path, to, ec);
+    if (ec) {
+        std::error_code rec;
+        std::filesystem::rename(backup, to, rec);  // restore original
+        return false;
+    }
+    staging.dismiss();
+    remove_quiet(backup);
+    remove_quiet(from);
+    return true;
+}
+
+// Write `data` to `path` without writing through a pre-planted
+// symlink/FIFO/hardlink: open non-blocking without O_TRUNC,
+// verify via fstat a regular single-link inode, then truncate.
+bool write_file_no_follow(const std::string& path, const std::string& data) {
+#if defined(__unix__) || defined(__APPLE__)
+    int fd = ::open(path.c_str(),
+                    O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+                    0644);
+    if (fd < 0) return false;
+    struct stat st {};
+    bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_nlink == 1 && ::ftruncate(fd, 0) == 0;
+    size_t off = 0;
+    while (ok && off < data.size()) {
+        ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ok = false; break; }
         off += static_cast<size_t>(n);
     }
-    return ::close(fd) == 0;
+    if (::close(fd) != 0) ok = false;
+    return ok;
 #else
+    if (unsafe_existing_output(path)) return false;
     std::ofstream fp(path, std::ios::binary | std::ios::trunc);
     fp << data;
     fp.close();
@@ -145,11 +378,14 @@ bool http_url(const std::string& url) {
 }
 
 // Download url to path via the CLI deps (cookies/redirects are the
-// deps' business). Refuses non-HTTP(S) URLs and symlink targets.
+// deps' business). Refuses non-HTTP(S) URLs and targets that
+// already exist as a symlink/FIFO/device/hardlink, so the deps'
+// writer can never be aimed through a planted path.
 bool download_sidecar(const Value& info, const Value& entry,
                       const std::string& path, const CliDeps& deps) {
     std::string url = fstr(entry, "url");
-    if (!http_url(url) || is_symlink_path(path) || !deps.download_file)
+    if (!http_url(url) || unsafe_existing_output(path) ||
+        !deps.download_file)
         return false;
     std::optional<std::int64_t> bytes;
     try {
@@ -235,16 +471,26 @@ bool run_ffmpeg(const std::vector<std::string>& args) {
 
 bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
                     const std::vector<std::string>& extra = {}) {
-    if (is_symlink_path(out_path)) return false;
-    std::vector<std::string> args = {"-i", ffmpeg_local_path(in_path)};
+    // Refuse a planted output (symlink/FIFO/device/hardlink) and a
+    // playlist/manifest disguised as the input: its demuxer would
+    // follow embedded local-file references even with the file-only
+    // protocol whitelist.
+    if (unsafe_existing_output(out_path)) return false;
+    if (looks_like_ffmpeg_playlist(in_path)) return false;
+    // ffmpeg -y writes to a claimed random temp sibling, never
+    // directly to out_path; the result is renamed over it only
+    // after the temp is verified intact. On failure out_path and
+    // any pre-existing file there are left untouched.
+    TempOutput tmp;
+    if (!create_temp_output(out_path, tmp)) return false;
+    std::vector<std::string> args = {"-protocol_whitelist", "file", "-i",
+                                     ffmpeg_local_path(in_path)};
     args.insert(args.end(), extra.begin(), extra.end());
-    args.push_back(ffmpeg_local_path(out_path));
-    std::error_code ec;
-    if (run_ffmpeg(args) && std::filesystem::file_size(out_path, ec) > 0 &&
-        !ec)
-        return true;
-    remove_quiet(out_path);
-    return false;
+    args.push_back(ffmpeg_local_path(tmp.path));
+    if (!run_ffmpeg(args) || !temp_output_intact(tmp)) return false;
+    if (!replace_file_checked(tmp.path, out_path)) return false;
+    tmp.dismiss();
+    return true;
 }
 
 // ---- subtitle selection --------------------------------------------
@@ -655,8 +901,9 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
             << media_path << "\n";
         return 0;
     }
-    if (is_symlink_path(media_path)) {
-        err << "ERROR: refusing to embed into a symlinked file: "
+    if (unsafe_existing_output(media_path)) {
+        err << "ERROR: refusing to embed into a symlinked, "
+               "non-regular or hard-linked file: "
             << media_path << "\n";
         return 1;
     }
@@ -692,7 +939,24 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     want_subs = !subs.empty();
     if (!want_subs && !want_thumb) return 0;
 
+    // A playlist/manifest disguised as any input would make ffmpeg
+    // follow embedded local-file references (the file-only
+    // protocol whitelist does not stop absolute segment paths).
+    bool playlist_input = looks_like_ffmpeg_playlist(media_path) ||
+                          (want_thumb &&
+                           looks_like_ffmpeg_playlist(files.thumbnail));
+    for (const auto& sub : subs)
+        playlist_input = playlist_input ||
+                         looks_like_ffmpeg_playlist(sub.path);
+    if (playlist_input) {
+        err << "ERROR: refusing to embed from a playlist/manifest "
+               "file disguised as media; original file and sidecars "
+               "kept\n";
+        return 1;
+    }
+
     // mp4-family cover art wants JPEG; convert other formats first.
+    // Random temp name: a fixed one could be pre-planted.
     std::string thumb_path = files.thumbnail;
     std::string thumb_tmp;
     if (want_thumb &&
@@ -700,7 +964,8 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
          container == "mp3")) {
         std::string ext = ext_of(thumb_path);
         if (ext != "jpg" && ext != "jpeg") {
-            thumb_tmp = stem_of(media_path) + ".embed-thumb.jpg";
+            thumb_tmp = random_temp_sibling(stem_of(media_path) +
+                                            ".embed-thumb.jpg");
             if (ffmpeg_convert(thumb_path, thumb_tmp))
                 thumb_path = thumb_tmp;
             else
@@ -708,13 +973,18 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
         }
     }
 
-    std::string tmp_path = stem_of(media_path) + ".embed-tmp." + container;
-    auto build_args = [&](bool with_disposition) {
-        std::vector<std::string> args = {"-i", ffmpeg_local_path(media_path)};
+    auto build_args = [&](const std::string& tmp_path,
+                          bool with_disposition) {
+        // Every input is a local file: file-only whitelist on each.
+        std::vector<std::string> args = {"-protocol_whitelist", "file",
+                                         "-i",
+                                         ffmpeg_local_path(media_path)};
         for (const auto& sub : subs)
-            args.insert(args.end(), {"-i", ffmpeg_local_path(sub.path)});
+            args.insert(args.end(), {"-protocol_whitelist", "file", "-i",
+                                     ffmpeg_local_path(sub.path)});
         if (want_thumb)
-            args.insert(args.end(), {"-i", ffmpeg_local_path(thumb_path)});
+            args.insert(args.end(), {"-protocol_whitelist", "file", "-i",
+                                     ffmpeg_local_path(thumb_path)});
         args.insert(args.end(), {"-map", "0"});
         for (size_t i = 0; i < subs.size(); ++i)
             args.insert(args.end(),
@@ -761,38 +1031,29 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
                         : want_subs             ? "Subtitle"
                                                 : "Thumbnail")
         << "] Embedding into \"" << media_path << "\"\n";
+    // ffmpeg writes to a claimed random temp sibling (never the
+    // old predictable ".embed-tmp" name, never media_path itself);
+    // the verified temp is then renamed over media_path through
+    // replace_file_checked, whose copy fallback goes through a
+    // claimed staging file with the same destination checks.
     bool ok = false;
-    if (!is_symlink_path(tmp_path)) {
-        ok = run_ffmpeg(build_args(true));
-        std::error_code ec;
-        if (!ok || std::filesystem::file_size(tmp_path, ec) == 0 || ec) {
-            remove_quiet(tmp_path);
-            ok = run_ffmpeg(build_args(false));
-            ec.clear();
-            if (std::filesystem::file_size(tmp_path, ec) == 0 || ec)
-                ok = false;
+    for (bool with_disposition : {true, false}) {
+        TempOutput tmp;
+        if (!create_temp_output(media_path, tmp)) break;
+        if (!run_ffmpeg(build_args(tmp.path, with_disposition)) ||
+            !temp_output_intact(tmp))
+            continue;  // retry without disposition; guard cleans up
+        if (replace_file_checked(tmp.path, media_path)) {
+            tmp.dismiss();
+            ok = true;
         }
+        break;  // a replace failure is not a disposition problem
     }
     if (!thumb_tmp.empty()) remove_quiet(thumb_tmp);
     if (!ok) {
-        remove_quiet(tmp_path);
         err << "ERROR: embedding failed (is ffmpeg installed?); original "
                "file and sidecars kept\n";
         return 1;
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp_path, media_path, ec);
-    if (ec) {
-        // Cross-device or Windows replace semantics: copy over.
-        std::filesystem::copy_file(
-            tmp_path, media_path,
-            std::filesystem::copy_options::overwrite_existing, ec);
-        remove_quiet(tmp_path);
-        if (ec) {
-            err << "ERROR: could not replace " << media_path
-                << " with the embedded version\n";
-            return 1;
-        }
     }
     return 0;
 }

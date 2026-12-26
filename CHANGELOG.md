@@ -4,6 +4,98 @@ Notable changes to ytdlp.cpp, newest first. The section for a version
 becomes the GitHub Release notes when its tag is pushed, so add a
 `## vX.Y.Z` section here before tagging a release.
 
+## Unreleased
+
+### Fixed
+
+- `--max-filesize SIZE` is now actually wired up in the CLI: it
+  was defined in the options table but never parsed, so passing
+  it was an unknown-option error. The value (yt-dlp `parse_bytes`
+  semantics, e.g. `50k`, `44.6M`) reaches the library
+  downloaders as `params["max_filesize"]`, and the CLI download
+  paths enforce it: exact-size refusal up front, cumulative
+  abort for HLS/fragment downloads and for the streaming `-x`
+  path. The plain HTTP CLI path checks the completed download
+  and discards it if over the limit, because its progress
+  callback cannot abort the transfer -- the bytes have already
+  crossed the network there. Merged formats are limited
+  per format file, not on their sum.
+- Regex backtracking VM: backreference comparisons (and capture
+  copies) are charged to the step budget. Uncharged,
+  `^(a+)\1b` over a run of a's compared O(n^2) bytes inside
+  O(n) steps (31 ms at 10k a's, 1245 ms at 80k) and the budget
+  never fired. Exhausting the budget still reports no match, so
+  a legitimate match needing more than the budget is a false
+  negative.
+- Possessive quantifiers over a single character class (`a++`,
+  `[^x]*+`, `.{2,3}+`) run on the backtracking VM as a
+  maximal-run instruction instead of reaching `std::regex`,
+  which reads `a++` as the nested quantifier `(a+)+` and
+  backtracks exponentially. Possessive groups still use the
+  `std::regex` fallback.
+- The `std::regex` fallback (patterns neither engine accepts)
+  now has a 1 s time budget per match, enforced by abandoning
+  the worker thread and reporting no match; at most 4 abandoned
+  workers may accumulate before fallback matches fail closed
+  immediately. Abandoned workers keep burning CPU until they
+  finish -- the budget bounds the caller's wait, not total CPU.
+  Matches ending exactly at the 256 KiB fallback window edge
+  are re-verified with a shifted window and rejected when they
+  cannot be verified, instead of false-matching on `$`/`\b` at
+  the window end. Matches that start or extend past the window
+  can still be missed.
+- JS interpreter: whitespace-heavy code is linear again
+  (table-driven `separate` scan with whitespace-run skipping,
+  interval caches for the function-extraction forward searches,
+  and a linear right-hand-side rebuild in the operator
+  splitter). 464 KiB of whitespace in nested functions took
+  ~18 s before.
+- The CLI worker thread no longer retries on a halved stack
+  (512 -> 128 -> 32 MiB): if the full 512 MiB stack cannot be
+  created, the CLI fails loudly instead of running an execution
+  whose stack does not meet the requirement.
+  `pthread_attr_setstacksize` return values are checked in the
+  CLI runner and in `run_with_regex_stack`.
+- `parse_url_authority` fails closed on over-long labels: an
+  IDN label whose punycode form exceeds 63 bytes used to throw
+  out of the IDNA encoder into cookie/origin/redirect handling;
+  ASCII labels over 63 bytes and hosts over 253 bytes are now
+  rejected as invalid authorities instead.
+- Native HTTP redirects drop sensitive headers on origin
+  change using the same allowlist as the external/fragment
+  downloaders (everything not known-safe is stripped), not
+  just `Authorization`/`Proxy-Authorization`. `X-Api-Key` and
+  unknown custom credential headers no longer cross origins.
+- CI ccache keys use `~` as the field delimiter (`~` cannot
+  appear in a git ref name), so the `restore-keys` prefix for
+  one ref can no longer match another ref's cache
+  (`main` vs `main-foo`).
+
+### Known limits
+
+- The public-suffix list is a built-in subset, not the full
+  PSL; some extractor regexes still run on the large worker
+  stack or the capped/time-budgeted `std::regex` fallback.
+- Local-attacker TOCTOU is only partly covered. Swapping an
+  intermediate directory during a download is out of scope.
+  The final component is protected on the temp-file + rename
+  paths, but `make_temp_sibling` creates the temp file and
+  then reopens it by name, so swapping that name in between
+  is a remaining window; the external downloader's `.part`
+  file, the CLI sidecar writer and the Windows
+  `write_text_file` path check the final component and then
+  open it as a separate step, which has the same kind of
+  check-to-open window. None of this protects against an
+  attacker who can already write to the output directory
+  throughout the download.
+- Hardening claims in the v0.1.3 notes below describe the
+  audited paths and the budgets/caps in place, not a proof
+  that hostile pages, manifests or extractor-supplied
+  arguments can never crash, hang or escape the intended
+  limits. Windows symlink behaviour is exercised in CI with
+  native symlinks; junction handling is not separately
+  verified.
+
 ## v0.1.3 - 2026-12-26
 
 YouTube formats that used to be dropped are back, subtitles and
@@ -46,9 +138,12 @@ another pass over the v0.1.2 leftovers.
 ### Changed
 
 - Extractor patterns run on a linear-time (Pike VM) regex engine
-  instead of `std::regex`, so hostile pages cannot trigger
-  catastrophic backtracking or stack overflows. Webpage-wide
-  shapes use hand-written linear scans.
+  instead of `std::regex` where the pattern fits the supported
+  subset, which removes the recursive-backtracker stack
+  overflows and catastrophic backtracking on those paths.
+  Patterns outside the subset use a step-budgeted backtracking
+  VM or a capped `std::regex` fallback (see Known limits).
+  Webpage-wide shapes use hand-written linear scans.
 - Extractor dispatch is indexed by host, so resolving a URL no
   longer walks every registered extractor.
 - Release builds use LTO and are stripped.
@@ -75,17 +170,22 @@ another pass over the v0.1.2 leftovers.
   `ftp://` and friends are refused). ffmpeg inputs get a minimal
   `-protocol_whitelist` per input kind.
 - Request headers are validated before sending, and explicit
-  cookies / proxy credentials no longer leak to a different origin
-  on redirect.
+  cookies and `Authorization`/`Proxy-Authorization` are dropped
+  when a redirect crosses origins. Other credential headers
+  (e.g. `X-Api-Key`) were still forwarded cross-origin by the
+  native fetcher in this release; that is fixed in Unreleased.
 - Webpage and manifest fetches have a default size cap (counted
-  after decompression), and `--max-filesize` is enforced on the
-  bytes actually received, including chunked/gzip responses and
-  fragment downloads.
-- Hostile pages and manifests can no longer crash or hang the
-  process: regex matching on huge inputs, deeply nested
+  after decompression). The library downloaders enforce
+  `params["max_filesize"]` on the bytes actually received,
+  including chunked/gzip responses and fragment downloads, but
+  the CLI did not yet expose `--max-filesize` in this release
+  (wired up in Unreleased).
+- Hostile pages and manifests are bounded on the audited
+  paths: regex matching on huge inputs, deeply nested
   JSON/XML/devalue/JS, and manifest fragment expansion
-  (`SegmentTimeline` repeats, `$Number%...d$` widths) are all
-  bounded.
+  (`SegmentTimeline` repeats, `$Number%...d$` widths) all have
+  caps or budgets. That is not a guarantee that every hostile
+  input is crash- and hang-free; see Known limits.
 - Output files are written via a random temp name and rename, so
   a pre-planted symlink at the destination (including merge and
   `-x` conversion targets) is replaced instead of followed.
@@ -98,20 +198,26 @@ another pass over the v0.1.2 leftovers.
   site), two-label public suffixes (`co.uk`, `github.io`, ...)
   are rejected on set and filtered on send, `Domain=` equal to
   the host is host-only, and `Secure` cookies work on loopback.
-- External downloaders no longer follow redirects while carrying
-  sensitive headers (curl/wget/aria2c/axel/httpie), only the
+- External downloaders are restricted from following redirects
+  while carrying headers classified as sensitive
+  (curl/wget/aria2c/axel/httpie), only the
   cookies for the target URL are handed over (never the whole
   cookie file), ffmpeg no longer receives sensitive headers it
   would resend to every segment, and fragment downloads strip
   sensitive headers cross-origin.
 - Extractor-supplied `ffmpeg_args`/`ffmpeg_args_out` are
-  allowlisted, so they cannot add inputs, extra outputs or widen
-  the protocol whitelist; ffmpeg postprocessor outputs go
+  filtered through an allowlist intended to keep them from
+  adding inputs, extra outputs or widening the protocol
+  whitelist; the allowlist reduces that surface but should not
+  be read as a proof for every ffmpeg option combination.
+  ffmpeg postprocessor outputs go
   through a random temp file + rename like downloads, and concat
   spec / metadata files are never written through a symlink.
-- Regex matching is capped by input length (no more stack-size
-  escalation or halved-stack retry), catastrophic-backtracking
-  patterns hit a step budget instead of hanging, and several
+- Regex matching is capped by input length,
+  catastrophic-backtracking patterns on the backtracking VM hit
+  a step budget instead of hanging (the `std::regex` fallback
+  had no time budget in this release; added in Unreleased),
+  and several
   hand-written scanners that were quadratic on hostile pages
   (HTML comments, og/title, XML entities/namespaces, JS function
   extraction) are linear now. `YTDLP_CPP_NO_BIG_STACK` disables
@@ -129,11 +235,16 @@ another pass over the v0.1.2 leftovers.
   names include `COM0`/`LPT0`/`CLOCK$` in the library too.
 - Known limits: the public-suffix list is a built-in subset, not
   the full PSL; some extractor regexes still run on the large
-  worker stack; an active local attacker swapping intermediate
-  directories during a download (TOCTOU) is out of scope -- the
-  final component is protected, intermediate ones are not.
-  Windows symlink behaviour is exercised in CI with native
-  symlinks; junction handling is not separately verified.
+  worker stack or the capped `std::regex` fallback. An active
+  local attacker swapping intermediate directories during a
+  download (TOCTOU) is out of scope. The final component is
+  protected on the temp-file + rename paths, but the temp name
+  created by `make_temp_sibling` is reopened by name (a swap
+  window), and the external downloader's `.part` file, the CLI
+  sidecar writer and the Windows `write_text_file` path check
+  the final component and open it in two steps. Windows
+  symlink behaviour is exercised in CI with native symlinks;
+  junction handling is not separately verified.
 
 ### Known limitations
 

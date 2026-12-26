@@ -495,6 +495,137 @@ int main() {
         CHECK_EQ(*html_extract_title("<title>Real</title>"), "Real");
     }
 
+    // ---- ld_json / iframe scans: normal output, then linear ----
+    {
+        CHECK_EQ(ld_json_blocks(
+                     R"(<script type="application/ld+json">{"a":1}</script>)"),
+                 (std::vector<std::string>{R"({"a":1})"}));
+        CHECK_EQ(ld_json_blocks(
+                     R"(<script id="x" type='application/ld+json' data-y="1">{"b":2}</script>)"
+                     R"(<script type="text/javascript">no</script>)"
+                     R"(<script type="application/ld+json">{"c":3}</script>)"),
+                 (std::vector<std::string>{R"({"b":2})", R"({"c":3})"}));
+        // Last usable type= wins; an unusable later one backtracks.
+        CHECK_EQ(ld_json_blocks(
+                     R"(<script type="text/javascript" type="application/ld+json">{"d":4}</script>)"),
+                 (std::vector<std::string>{R"({"d":4})"}));
+        CHECK_EQ(ld_json_blocks(
+                     R"(<script type="application/ld+json" type="text/javascript">no</script>)"),
+                 (std::vector<std::string>{"no"}));
+        // A nested "<script" inside the tag matches through it.
+        CHECK_EQ(ld_json_blocks(
+                     R"(<script <script type="application/ld+json">{"e":5}</script>)"),
+                 (std::vector<std::string>{R"({"e":5})"}));
+        CHECK_EQ(ld_json_blocks(
+                     R"(<script>var x=1;</script><script type="application/ld+json">{"f":6}</script>)"),
+                 (std::vector<std::string>{R"({"f":6})"}));
+        CHECK(ld_json_blocks(
+                  R"(<scripttype="application/ld+json">x</script>)")
+                  .empty());
+        CHECK(ld_json_blocks(
+                  R"(<script type="application/ld+json">{"g":7})")
+                  .empty());
+
+        CHECK_EQ(iframe_src_values(
+                     R"(<iframe src="https://e.com/embed/1"></iframe>)"),
+                 (std::vector<std::string>{"https://e.com/embed/1"}));
+        CHECK_EQ(iframe_src_values(
+                     R"(<iframe width="560" src='https://e.com/2' allowfullscreen></iframe>)"),
+                 (std::vector<std::string>{"https://e.com/2"}));
+        // Last usable src= wins; an empty later one backtracks.
+        CHECK_EQ(iframe_src_values(R"(<iframe src="a" src="b">)"),
+                 (std::vector<std::string>{"b"}));
+        CHECK_EQ(iframe_src_values(R"(<iframe src="a" src="">)"),
+                 (std::vector<std::string>{"a"}));
+        // \b before src: xsrc does not count, data-src does.
+        CHECK(iframe_src_values(R"(<iframe xsrc="a">)").empty());
+        CHECK_EQ(iframe_src_values(R"(<iframe data-src="a">)"),
+                 (std::vector<std::string>{"a"}));
+        CHECK_EQ(iframe_src_values(R"(<iframe <iframe src="a">)"),
+                 (std::vector<std::string>{"a"}));
+        CHECK_EQ(iframe_src_values(
+                     R"(<iframe src="a"></iframe><iframe src="b"></iframe>)"),
+                 (std::vector<std::string>{"a", "b"}));
+        CHECK_EQ(iframe_src_values(R"(<iframe></iframe><iframe src="c">)"),
+                 (std::vector<std::string>{"c"}));
+    }
+    {
+        auto timed = [](auto&& fn) {
+            auto t0 = std::chrono::steady_clock::now();
+            fn();
+            return std::chrono::duration<double>(
+                       std::chrono::steady_clock::now() - t0)
+                .count();
+        };
+        // Nested "<script" / "<iframe" starts before one far '>':
+        // resuming at tag + 1 with an unbounded rfind for type= /
+        // src= was quadratic (20000 starts over 140 KiB took ~15 s).
+        // A type=/src= before the run must not be rescanned either.
+        std::string script_page = R"(type="x")";
+        for (int i = 0; i < 20000; ++i) script_page += "<script";
+        script_page += ">";
+        script_page +=
+            R"(<script type="application/ld+json">{"ok":1}</script>)";
+        std::vector<std::string> blocks;
+        double secs = timed([&] { blocks = ld_json_blocks(script_page); });
+        CHECK(secs < 5.0);
+        CHECK_EQ(blocks, (std::vector<std::string>{R"({"ok":1})"}));
+
+        std::string iframe_page = R"(src="x")";
+        for (int i = 0; i < 20000; ++i) iframe_page += "<iframe";
+        iframe_page += ">";
+        iframe_page += R"(<iframe src="ok"></iframe>)";
+        std::vector<std::string> srcs;
+        secs = timed([&] { srcs = iframe_src_values(iframe_page); });
+        CHECK(secs < 5.0);
+        CHECK_EQ(srcs, (std::vector<std::string>{"ok"}));
+
+        // title: many starts, a '>' but no '<' after it. Continuing
+        // to the next candidate rescanned for that '<' each time.
+        std::string title_page;
+        for (int i = 0; i < 20000; ++i) title_page += "<title ";
+        title_page += ">x";
+        std::optional<std::string> title;
+        secs = timed([&] { title = html_extract_title(title_page); });
+        CHECK(secs < 5.0);
+        CHECK(!title);
+        // No '>' at all, and a title value clean_html used to
+        // segfault on (a million spaces through the \s+ regex).
+        secs = timed([&] {
+            title = html_extract_title(title_page.substr(
+                0, title_page.size() - 2));
+        });
+        CHECK(secs < 5.0);
+        CHECK(!title);
+        secs = timed([&] {
+            title = html_extract_title("<title>" +
+                                       std::string(1000000, ' ') +
+                                       "</title>");
+        });
+        CHECK(secs < 5.0);
+        CHECK(title && title->empty());
+
+        // rta: the acknowledgement phrase repeated with no '>' /
+        // '<' markers, and with one far-behind '>'. rfind from
+        // each occurrence rescanned the whole prefix.
+        std::string rta_page;
+        for (int i = 0; i < 20000; ++i)
+            rta_page += "you acknowledge you are at least x years old ";
+        std::optional<int> age;
+        secs = timed([&] { age = rta_search(rta_page); });
+        CHECK(secs < 5.0);
+        CHECK(!age);
+        std::string rta_page2 = ">";
+        for (int i = 0; i < 20000; ++i)
+            rta_page2 += "you acknowledge you are at least 21 years olx ";
+        secs = timed([&] { age = rta_search(rta_page2); });
+        CHECK(secs < 5.0);
+        CHECK(!age);
+        CHECK_EQ(*rta_search(
+                     ">you acknowledge you are at least 21 years old"),
+                 21);
+    }
+
     // ---- XML entity decode / namespace scopes stay linear ----
     {
         CHECK_EQ(xml_unescape("&amp;&lt;&#65;&#x42;&unknown;&"),

@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -584,6 +585,172 @@ int main() {
         CHECK(fd2.download_and_append_fragments(ctx2, frags,
                                                 Value::object({})));
         CHECK_EQ(read_file(fn2), "F1-data;F2-data;F3-data;");
+    }
+
+    // 21. Empty manifest URL must not bypass sensitive-header
+    // stripping; same-origin keeps them, cross-origin strips
+    // api-key/auth-token/unknown headers but keeps UA/Referer.
+    {
+        FragmentFD fd(YdlHooks{}, Value::object({}), nullptr);
+        auto headers_of = [](const Request& r) {
+            std::string out;
+            for (const auto& kv : r.headers().items())
+                out += kv.first + "=" + kv.second + ";";
+            return out;
+        };
+        Value info = Value::object({});
+        info.set("http_headers",
+                 Value::object({{"Authorization", Value("Bearer t")},
+                                {"X-Api-Key", Value("k")},
+                                {"X-Radiko-AuthToken", Value("tok")},
+                                {"X-Custom-Thing", Value("c")},
+                                {"User-Agent", Value("ua")},
+                                {"Referer", Value("https://example.com/")}}));
+        // No manifest URL at all: strip.
+        std::string h = headers_of(fd.prepare_url(info, "https://cdn.other/x"));
+        CHECK(h.find("Bearer t") == std::string::npos);
+        CHECK(h.find("X-Api-Key") == std::string::npos);
+        CHECK(h.find("X-Radiko-AuthToken") == std::string::npos);
+        CHECK(h.find("X-Custom-Thing") == std::string::npos);
+        CHECK(h.find("User-Agent=ua") != std::string::npos);
+        CHECK(h.find("Referer=https://example.com/") != std::string::npos);
+        // Same origin: keep.
+        info.set("url", Value("https://example.com/manifest.m3u8"));
+        h = headers_of(fd.prepare_url(info, "https://example.com/seg1"));
+        CHECK(h.find("Bearer t") != std::string::npos);
+        CHECK(h.find("X-Api-Key=k") != std::string::npos);
+        // Cross origin: strip.
+        h = headers_of(fd.prepare_url(info, "https://cdn.other/seg1"));
+        CHECK(h.find("Bearer t") == std::string::npos);
+        CHECK(h.find("X-Radiko-AuthToken") == std::string::npos);
+        CHECK(h.find("User-Agent=ua") != std::string::npos);
+        // Scheme downgrade is cross-origin too.
+        h = headers_of(fd.prepare_url(info, "http://example.com/seg1"));
+        CHECK(h.find("Bearer t") == std::string::npos);
+    }
+    // 22. max_filesize budget is shared: concurrent workers and
+    // sequential fragments allocate from the remaining budget,
+    // an over-budget fragment is fatal (not skippable), and a
+    // string limit is honoured.
+    for (int concurrent : {1, 3}) {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(3);  // 8 bytes each
+        FragmentFD fd(YdlHooks{},
+                      Value::object(
+                          {{"max_filesize", Value(20)},
+                           {"concurrent_fragment_downloads", Value(concurrent)},
+                           {"skip_unavailable_fragments", Value(true)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 3;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2"),
+                                       frag(3, "http://example.com/frag3")};
+        CHECK_THROWS(fd.download_and_append_fragments(ctx, frags,
+                                                      Value::object({})));
+        CHECK(!fs::exists(fn));
+    }
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(3);
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value("20")}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 3;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2"),
+                                       frag(3, "http://example.com/frag3")};
+        CHECK_THROWS(fd.download_and_append_fragments(ctx, frags,
+                                                      Value::object({})));
+        CHECK(!fs::exists(fn));
+        // Exactly-at-limit still succeeds.
+        std::string fn2 = dir + "/out2.bin";
+        FragmentFD fd2(YdlHooks{},
+                       Value::object({{"max_filesize", Value("24")}}),
+                       [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx2;
+        ctx2.filename = fn2;
+        ctx2.total_frags = 3;
+        fd2.prepare_and_start_frag_download(ctx2, Value::object({}));
+        CHECK(fd2.download_and_append_fragments(ctx2, frags, Value::object({})));
+        CHECK_EQ(read_file(fn2), "F1-data;F2-data;F3-data;");
+    }
+    // 23. FIFO/hard link at the .part name is refused at prepare;
+    // dangerous fragment entries are removed, victim untouched.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        CHECK(::mkfifo((fn + ".part").c_str(), 0600) == 0);
+        auto ft = transport_with_frags(1);
+        FragmentFD fd(YdlHooks{}, Value::object({}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        CHECK_THROWS(fd.prepare_and_start_frag_download(ctx, Value::object({})));
+        CHECK_EQ(ft->calls.load(), 0);
+    }
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        std::string victim = dir + "/victim.txt";
+        write_file(victim, "keep-me");
+        std::error_code ec;
+        fs::create_hard_link(victim, fn + ".part", ec);
+        CHECK(!ec);
+        auto ft = transport_with_frags(1);
+        FragmentFD fd(YdlHooks{}, Value::object({}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        CHECK_THROWS(fd.prepare_and_start_frag_download(ctx, Value::object({})));
+        CHECK_EQ(read_file(victim), "keep-me");
+    }
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        std::string victim = dir + "/victim.txt";
+        write_file(victim, "keep-me");
+        auto ft = transport_with_frags(2);
+        FragmentFD fd(YdlHooks{}, Value::object({}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 2;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        // Pre-planted hard link at Frag1 name and FIFO at its
+        // .part name (fragment_index starts at 0 in ctx, the
+        // first download uses frag_index 1 -> "-Frag1").
+        std::error_code ec;
+        fs::create_hard_link(victim, fn + ".part-Frag1", ec);
+        CHECK(!ec);
+        CHECK(::mkfifo((fn + ".part-Frag1.part").c_str(), 0600) == 0);
+        std::vector<Fragment> frags = {frag(1, "http://example.com/frag1"),
+                                       frag(2, "http://example.com/frag2")};
+        CHECK(fd.download_and_append_fragments(ctx, frags, Value::object({})));
+        CHECK_EQ(read_file(fn), "F1-data;F2-data;");
+        CHECK_EQ(read_file(victim), "keep-me");
+    }
+    {
+        // read_fragment refuses a swapped-in hard link.
+        std::string dir = tmpdir();
+        std::string victim = dir + "/victim.txt";
+        write_file(victim, "secret");
+        std::error_code ec;
+        fs::create_hard_link(victim, dir + "/frag", ec);
+        CHECK(!ec);
+        FragmentFD fd(YdlHooks{}, Value::object({}), nullptr);
+        FragCtx ctx;
+        ctx.fragment_filename_sanitized = dir + "/frag";
+        CHECK_THROWS(fd.read_fragment(ctx));
     }
     return test_finish("downloader_fragment");
 }

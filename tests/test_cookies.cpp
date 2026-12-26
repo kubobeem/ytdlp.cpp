@@ -1015,6 +1015,107 @@ static void test_cookie_url_and_set_cookie_security() {
 }
 
 
+static void test_public_suffix_list() {
+    const int64_t now = 1700000000LL;
+    // Domain= naming a public suffix is rejected, for the full
+    // embedded PSL (ICANN + private, wildcard and legacy rules),
+    // not just the old hand-written subset.
+    const struct {
+        const char* host_url;
+        const char* domain;
+    } rejected[] = {
+        {"https://www.example.com.qa/", "com.qa"},
+        {"https://www.foo.sch.uk/", "foo.sch.uk"},   // *.sch.uk wildcard
+        {"https://www.foo.sch.uk/", "sch.uk"},       // wildcard parent
+        {"https://www.example.uk.com/", "uk.com"},
+        {"https://www.example.co.gg/", "co.gg"},
+        {"https://www.example.com.mt/", "com.mt"},
+        {"https://www.tunnel.ngrok-free.app/", "ngrok-free.app"},
+        {"https://www.myapp.hf.space/", "hf.space"},
+        {"https://www.foo.kawasaki.jp/", "foo.kawasaki.jp"},  // wildcard
+        {"https://a.test.ck/", "test.ck"},                    // *.ck
+        {"https://a.b.compute.amazonaws.com/", "b.compute.amazonaws.com"},
+        {"https://a.b.compute.amazonaws.com/", "compute.amazonaws.com"},
+        {"https://www.blog.wordpress.com/", "wordpress.com"},  // legacy
+        {"https://www.example.co.uk/", "co.uk"},
+        {"https://www.example.github.io/", "github.io"},
+        // IDN suffix in punycode form (the request host form).
+        {"https://www.xn--55qx5d.cn/", "xn--55qx5d.cn"},
+    };
+    for (const auto& c : rejected) {
+        YoutubeDLCookieJar j;
+        CHECK(!add_set_cookie_header(
+            j, c.host_url,
+            std::string("X=1; Domain=") + c.domain + "; Path=/", now));
+        CHECK(j.empty());
+    }
+    // Registrable domains (public suffix + one label), exception
+    // rules and ordinary domains still work, including subdomain
+    // sharing.
+    const struct {
+        const char* host_url;
+        const char* domain;
+        const char* sibling_url;
+    } accepted[] = {
+        {"https://www.example.com.qa/", "example.com.qa",
+         "https://other.example.com.qa/"},
+        {"https://www.example.uk.com/", "example.uk.com",
+         "https://other.example.uk.com/"},
+        {"https://www.tunnel.ngrok-free.app/", "tunnel.ngrok-free.app",
+         "https://other.tunnel.ngrok-free.app/"},
+        {"https://a.www.foo.sch.uk/", "www.foo.sch.uk",
+         "https://b.www.foo.sch.uk/"},
+        // Exception rules: city.kawasaki.jp / www.ck are
+        // registrable despite the wildcard covering siblings.
+        {"https://www.city.kawasaki.jp/", "city.kawasaki.jp",
+         "https://other.city.kawasaki.jp/"},
+        {"https://a.www.ck/", "www.ck", "https://b.www.ck/"},
+        {"https://www.example.co.uk/", "example.co.uk",
+         "https://other.example.co.uk/"},
+        {"https://sub.example.com/", "example.com",
+         "https://other.example.com/"},
+    };
+    for (const auto& c : accepted) {
+        YoutubeDLCookieJar j;
+        CHECK(add_set_cookie_header(
+            j, c.host_url,
+            std::string("X=1; Domain=") + c.domain + "; Path=/", now));
+        CHECK_EQ(j.get_cookie_header(c.sibling_url, now),
+                 std::optional<std::string>("X=1"));
+    }
+    // Domain == host stays allowed (host-only) even when the host
+    // itself is a public suffix; it must not widen to subdomains.
+    {
+        YoutubeDLCookieJar j;
+        CHECK(add_set_cookie_header(j, "https://foo.sch.uk/",
+                                    "X=1; Domain=foo.sch.uk; Path=/", now));
+        CHECK(j.get_cookie_header("https://foo.sch.uk/", now));
+        CHECK(!j.get_cookie_header("https://www.foo.sch.uk/", now));
+    }
+    // Direct set_cookie (file load / browser import) cannot plant
+    // a non-host-only public-suffix cookie either, in punycode or
+    // Unicode form.
+    {
+        YoutubeDLCookieJar j;
+        Cookie c;
+        c.name = "P";
+        c.value = "1";
+        c.path = "/";
+        c.expires = 1893456000LL;
+        c.host_only = false;
+        for (const char* d : {".com.qa", ".foo.sch.uk", ".uk.com",
+                              ".ngrok-free.app", ".hf.space",
+                              ".xn--55qx5d.cn",
+                              ".\xe5\x85\xac\xe5\x8f\xb8.cn"}) {
+            c.domain = d;
+            j.set_cookie(c);
+        }
+        CHECK(j.empty());
+        CHECK(!j.get_cookie_header("https://www.example.com.qa/", now));
+        CHECK(!j.get_cookie_header("https://www.foo.sch.uk/", now));
+    }
+}
+
 int main() {
     test_pbkdf2_and_derive();
     test_desktop_environment();
@@ -1022,6 +1123,7 @@ int main() {
     test_safari();
     test_jar();
     test_cookie_url_and_set_cookie_security();
+    test_public_suffix_list();
     test_lenient();
     test_sqlite_extraction();
     // --- hardening: injection, caps, atomic save ---

@@ -377,7 +377,13 @@ std::optional<std::string> title_scan(const std::string& html, bool icase) {
     // only move forward, so a cached position at or after the
     // current search start is still the first one. Without this,
     // many nested "<title" starts before one far-away '>'
-    // rescanned the gap for each candidate (quadratic).
+    // rescanned the gap for each candidate (quadratic). A search
+    // that finds nothing ends the scan instead of continuing:
+    // search starts (and so gt and v) only move forward, so no
+    // later candidate can match either, and continuing would
+    // rescan to the end for every remaining "<title" start in a
+    // page with no '<' after the '>' (quadratic; npos alone
+    // cannot tell "not searched yet" from "none in the rest").
     size_t cached_gt = std::string::npos;
     size_t cached_lt = std::string::npos;
     for (size_t pos = find_lit(html, "<title", 0, icase); pos != std::string::npos;
@@ -393,8 +399,9 @@ std::optional<std::string> title_scan(const std::string& html, bool icase) {
         size_t v = gt + 1;
         if (cached_lt == std::string::npos || cached_lt < v)
             cached_lt = html.find('<', v);
+        if (cached_lt == std::string::npos) return std::nullopt;
         size_t lt = cached_lt;
-        if (lt == std::string::npos || lt == v) continue;  // ([^<]+)
+        if (lt == v) continue;  // ([^<]+)
         if (!lit_at(html, lt, "</title>", icase)) continue;
         return html.substr(v, lt - v);
     }
@@ -708,6 +715,25 @@ std::optional<std::string> html_search_meta(const std::vector<std::string>& name
 // once per character (segfault on tens of KiB; see
 // linear_regex.hpp). Each is a single left-to-right scan.
 
+namespace {
+
+// Last occurrence of lit starting in [lo, hi], or npos. The search
+// stays inside the range: std::string::rfind would scan the whole
+// prefix before lo when the tag contains no candidate, which made
+// a page of nested "<script" / "<iframe" starts before one far
+// '>' quadratic (140 KiB took ~15 s).
+size_t find_last_lit_in_range(const std::string& s, const std::string& lit,
+                              size_t lo, size_t hi) {
+    if (lo > hi || lo >= s.size()) return std::string::npos;
+    if (hi >= s.size()) hi = s.size() - 1;
+    for (size_t i = hi + 1; i-- > lo;) {
+        if (s.compare(i, lit.size(), lit) == 0) return i;
+    }
+    return std::string::npos;
+}
+
+}  // namespace
+
 std::vector<std::string> ld_json_blocks(const std::string& html) {
     // <script[^>]+type=(["'])application/ld\+json\1[^>]*>([\s\S]*?)</script>
     static const std::string kOpen = "<script";
@@ -727,9 +753,11 @@ std::vector<std::string> ld_json_blocks(const std::string& html) {
         // win, so scan candidates from the end of the tag.
         bool matched = false;
         size_t content_begin = 0;
-        for (size_t t = html.rfind(kType, gt);
-             t != std::string::npos && t > tag + kOpen.size();
-             t = (t == 0 ? std::string::npos : html.rfind(kType, t - 1))) {
+        for (size_t t = find_last_lit_in_range(html, kType,
+                                               tag + kOpen.size() + 1, gt);
+             t != std::string::npos;
+             t = find_last_lit_in_range(html, kType,
+                                        tag + kOpen.size() + 1, t - 1)) {
             size_t q = t + kType.size();
             if (q >= gt) continue;
             char quote = html[q];
@@ -743,7 +771,13 @@ std::vector<std::string> ld_json_blocks(const std::string& html) {
             break;
         }
         if (!matched) {
-            pos = tag + 1;
+            // Skip the whole tag, not just "<script": a nested
+            // "<script" inside it could only match through the
+            // same type= and the same '>', which would have made
+            // this tag match too, so no match is lost. Resuming
+            // at tag + 1 rescanned the tag for every nested start
+            // (quadratic on "<script" repeated before one '>').
+            pos = gt + 1;
             continue;
         }
         size_t close = html.find(kClose, content_begin);
@@ -810,9 +844,11 @@ std::vector<std::string> iframe_src_values(const std::string& html) {
         if (gt == std::string::npos) break;
         bool matched = false;
         size_t match_end = 0;
-        for (size_t t = html.rfind(kSrc, gt);
-             t != std::string::npos && t > tag + kOpen.size();
-             t = (t == 0 ? std::string::npos : html.rfind(kSrc, t - 1))) {
+        for (size_t t = find_last_lit_in_range(html, kSrc,
+                                               tag + kOpen.size() + 1, gt);
+             t != std::string::npos;
+             t = find_last_lit_in_range(html, kSrc,
+                                        tag + kOpen.size() + 1, t - 1)) {
             if (is_word(html[t - 1])) continue;  // \b before src
             size_t q = t + kSrc.size();
             if (q >= gt) continue;
@@ -829,7 +865,10 @@ std::vector<std::string> iframe_src_values(const std::string& html) {
             match_end = end + 1;
             break;
         }
-        pos = matched ? match_end : tag + 1;
+        // Unmatched: skip the whole tag (see ld_json_blocks; a
+        // nested "<iframe" could only match through the same src=
+        // and '>', which would have made this tag match too).
+        pos = matched ? match_end : gt + 1;
     }
     return out;
 }
@@ -866,12 +905,25 @@ std::optional<int> rta_search(const std::string& html) {
     {
         static const std::string kPhrase = "you acknowledge you are at least ";
         static const std::string kSuffix = " years old";
+        // Last '>' / '<' before each phrase occurrence, maintained
+        // in one forward pass (occurrences only move forward).
+        // rfind from each occurrence rescanned the whole prefix
+        // when the markers were absent or far behind, which made
+        // a page repeating the phrase quadratic.
+        size_t scan = 0;
+        size_t last_gt = std::string::npos;
+        size_t last_lt = std::string::npos;
         for (size_t pos = html.find(kPhrase); pos != std::string::npos;
              pos = html.find(kPhrase, pos + 1)) {
+            while (scan < pos) {
+                if (html[scan] == '>') last_gt = scan;
+                else if (html[scan] == '<') last_lt = scan;
+                ++scan;
+            }
             if (pos == 0) continue;
-            size_t gt = html.rfind('>', pos - 1);
+            size_t gt = last_gt;
             if (gt == std::string::npos) continue;
-            size_t lt = html.rfind('<', pos - 1);
+            size_t lt = last_lt;
             if (lt != std::string::npos && lt > gt) continue;
             size_t d = pos + kPhrase.size();
             size_t dend = d;

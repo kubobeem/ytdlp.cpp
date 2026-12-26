@@ -205,6 +205,15 @@ std::string idna_label(const std::string& label) {
         }
         return label;
     }
+    // A label whose punycode form fits in 63 bytes has at most
+    // 63 code points (the encoded form is at least as long as
+    // the code-point count, plus "xn--"), hence at most 252
+    // UTF-8 bytes. Reject longer labels up front instead of
+    // running the O(n^2) punycode encoder (with its int delta
+    // arithmetic) over an attacker-sized label first.
+    if (label.size() > 252) {
+        throw std::runtime_error("label empty or too long");
+    }
     std::vector<uint32_t> cps = utf8_to_codepoints(label);
     for (uint32_t& cp : cps) cp = nameprep_fold(cp);
     bool now_ascii = true;
@@ -501,6 +510,35 @@ UrlAuthority parse_url_authority(const std::string& url) {
         if (host.empty() || host.front() == '.' || host.back() == '.' ||
             host.find("..") != std::string::npos)
             return out;
+        // DNS length limits, fail-closed: a label over 63 bytes
+        // (ASCII) or a host over 253 bytes is not a host the
+        // fetcher can resolve, and letting it through would make
+        // cookie/origin matching disagree with resolution. IDN
+        // labels are checked after punycode encoding below.
+        {
+            bool any_non_ascii = false;
+            size_t label_start = 0;
+            while (label_start <= host.size()) {
+                size_t dot = host.find('.', label_start);
+                size_t label_len =
+                    (dot == std::string::npos ? host.size() : dot) -
+                    label_start;
+                bool label_ascii = true;
+                for (size_t i = label_start; i < label_start + label_len;
+                     ++i)
+                    if (static_cast<unsigned char>(host[i]) >= 0x80)
+                        label_ascii = false;
+                if (!label_ascii) any_non_ascii = true;
+                if (label_ascii && label_len > 63) return out;
+                if (dot == std::string::npos) break;
+                label_start = dot + 1;
+            }
+            // Total-length check here only for ASCII hosts; an
+            // IDN host's UTF-8 form may exceed 253 bytes while
+            // its punycode form fits, so that case is checked
+            // after encoding below.
+            if (!any_non_ascii && host.size() > 253) return out;
+        }
         // Non-canonical numeric hosts (0x7f.1, 2130706433,
         // 0177.0.0.1, 127.1) are interpreted as IPs by curl but
         // would not string-match the canonical form in cookie /
@@ -564,8 +602,17 @@ UrlAuthority parse_url_authority(const std::string& url) {
         for (unsigned char c : host)
             if (c >= 0x80) non_ascii = true;
         if (non_ascii) {
-            host = idna_encode(host);
-            if (host.empty()) return out;
+            // idna_encode throws on an empty/over-long label
+            // (e.g. an IDN label whose punycode form exceeds 63
+            // bytes). Callers of parse_url_authority expect an
+            // invalid authority, not an exception escaping into
+            // cookie/origin/redirect handling: fail closed.
+            try {
+                host = idna_encode(host);
+            } catch (...) {
+                return out;
+            }
+            if (host.empty() || host.size() > 253) return out;
         }
     }
     out.host = to_lower_ascii(host);

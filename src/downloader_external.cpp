@@ -76,19 +76,140 @@ std::string header_arg_str(const std::string& name, const std::string& v,
     check_header_value(v);
     return name + sep + v;
 }
-// Cookie fields embedded in ffmpeg's CRLF-joined -cookies string:
-// strip the separators/control chars instead of rejecting the jar.
-std::string strip_crlf(std::string v) {
-    v.erase(std::remove_if(v.begin(), v.end(),
-                           [](char c) { return c == '\r' || c == '\n' || c == '\0'; }),
-            v.end());
-    return v;
+// Build ffmpeg's CRLF-joined -cookies string (Set-Cookie syntax)
+// without widening any cookie's scope.  ffmpeg matches the
+// domain attribute by suffix, so:
+//  - Secure cookies get "; secure" (otherwise ffmpeg would send
+//    them over plain http on a redirect/segment request);
+//  - host-only cookies omit the domain attribute entirely
+//    (ffmpeg then binds them to the initial host; passing
+//    domain=<host> would leak them to every subdomain, and for
+//    a public-suffix host like github.io / co.uk to all
+//    siblings);
+//  - a domain cookie whose domain is itself a public suffix
+//    (only reachable for the exact host, the jar filters the
+//    rest) is likewise treated as host-only;
+//  - cookies whose name/value/path/domain contain ';', control
+//    characters or whitespace cannot be represented safely and
+//    are dropped instead of being mangled into extra attributes.
+struct FfmpegCookies {
+    std::string str;
+    int dropped = 0;
+};
+bool cookie_name_ok(const std::string& n) {
+    if (n.empty()) return false;
+    for (unsigned char c : n) {
+        if (std::isalnum(c)) continue;
+        if (std::string("!#$%&'*+-.^_`|~").find((char)c) == std::string::npos)
+            return false;
+    }
+    return true;
+}
+bool cookie_value_ok(const std::string& v) {
+    for (unsigned char c : v) {
+        if (c <= 0x20 || c == 0x7F || c == ';') return false;
+    }
+    return true;
+}
+bool cookie_path_ok(const std::string& p) {
+    if (p.empty() || p[0] != '/') return false;
+    for (unsigned char c : p) {
+        if (c <= 0x20 || c == 0x7F || c == ';') return false;
+    }
+    return true;
+}
+bool cookie_domain_ok(const std::string& d) {
+    if (d.empty() || d.front() == '.' || d.back() == '.') return false;
+    bool label_start = true;
+    for (unsigned char c : d) {
+        if (c == '.') {
+            if (label_start) return false;
+            label_start = true;
+        } else if (std::isalnum(c) || c == '_' ||
+                   (c == '-' && !label_start)) {
+            label_start = false;
+        } else {
+            return false;
+        }
+    }
+    return !label_start;
+}
+bool is_public_suffix_like(const std::string& bare) {
+    if (bare.find('.') == std::string::npos) return true;  // single label
+    static const char* const kSuffixes[] = {
+        "ac.uk", "amazonaws.com", "appspot.com", "azurewebsites.net",
+        "blogspot.com", "cloudfront.net", "co.id", "co.il", "co.in",
+        "co.jp", "co.ke", "co.kr", "co.nz", "co.th", "co.uk", "co.za",
+        "com.ar", "com.au", "com.bd", "com.bo", "com.br", "com.cn",
+        "com.co", "com.cu", "com.do", "com.ec", "com.eg", "com.gh",
+        "com.gt", "com.hk", "com.jm", "com.kh", "com.lk", "com.mm",
+        "com.mx", "com.my", "com.ng", "com.ni", "com.np", "com.pa",
+        "com.pe", "com.ph", "com.pk", "com.pl", "com.pr", "com.py",
+        "com.ru", "com.sa", "com.sg", "com.sv", "com.tr", "com.tt",
+        "com.tw", "com.ua", "com.uy", "com.ve", "com.vn",
+        "firebaseapp.com", "github.io", "gitlab.io", "herokuapp.com",
+        "net.au", "netlify.app", "org.au", "org.uk", "pages.dev",
+        "s3.amazonaws.com", "vercel.app", "web.app", "wordpress.com",
+        "workers.dev",
+    };
+    for (const char* suffix : kSuffixes)
+        if (bare == suffix) return true;
+    return false;
+}
+FfmpegCookies build_ffmpeg_cookies(const std::vector<Cookie>& cookies) {
+    FfmpegCookies out;
+    for (const Cookie& c : cookies) {
+        std::string value = c.value.value_or("");
+        std::string path = c.path.empty() ? "/" : c.path;
+        std::string domain = c.domain;
+        if (!domain.empty() && domain[0] == '.') domain.erase(0, 1);
+        for (auto& ch : domain) ch = (char)std::tolower((unsigned char)ch);
+        if (!cookie_name_ok(c.name) || !cookie_value_ok(value) ||
+            !cookie_path_ok(path) ||
+            (!domain.empty() && !cookie_domain_ok(domain))) {
+            ++out.dropped;
+            continue;
+        }
+        out.str += c.name + "=" + value + "; path=" + path;
+        bool host_only = c.host_only || !c.domain_specified || domain.empty() ||
+                         is_public_suffix_like(domain);
+        if (!host_only) out.str += "; domain=" + domain;
+        if (c.secure) out.str += "; secure";
+        out.str += ";\r\n";
+    }
+    return out;
 }
 
-bool sensitive_header_name(std::string n) {
-    for (auto& c : n) c = (char)std::tolower((unsigned char)c);
-    return n == "cookie" || n == "authorization" || n == "proxy-authorization" ||
-           n == "x-api-key" || n == "api-key" || n == "x-auth-token";
+// Allowlist方式の共通判定 (downloader_fragment.hpp): 安全と
+// 分かるヘッダ以外は敏感扱い. X-Api-Key / X-Radiko-AuthToken 等の
+// 資格情報ヘッダがリダイレクト・越境で漏れるのを防ぐ.
+bool sensitive_header_name(const std::string& n) {
+    return is_sensitive_http_header_name(n);
+}
+
+// lstat-style check for paths the external tool truncates
+// directly (curl -o, ffmpeg -y, aria2 --out, ...): symlink /
+// FIFO / device / socket / directory / hard link (nlink>1) are
+// dangerous -- writing through them truncates a victim file or
+// blocks on a FIFO.  True when the path exists and is dangerous.
+bool path_is_dangerous(const std::string& path) {
+    std::error_code ec;
+    fs::file_status st = fs::symlink_status(path, ec);
+    if (ec || st.type() == fs::file_type::not_found) return false;
+    if (fs::is_symlink(st) || !fs::is_regular_file(st)) return true;
+    std::error_code ec2;
+    auto nlink = fs::hard_link_count(path, ec2);
+    return !ec2 && nlink > 1;
+}
+// Remove a dangerous entry itself (unlink only; a symlink target
+// / the other hard-link name is untouched).  Directories are
+// never removed.  True when absent or a plain regular file.
+bool remove_dangerous_entry(const std::string& path) {
+    if (!path_is_dangerous(path)) return true;
+    std::error_code ec;
+    if (fs::is_directory(fs::symlink_status(path, ec))) return false;
+    fs::remove(path, ec);
+    return !ec && !path_is_dangerous(path);
 }
 
 bool has_sensitive_headers(const Value& info_dict) {
@@ -279,15 +400,40 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
     report_destination(filename);
     std::string tmpfilename = temp_name(filename);
     // The external tool writes tmpfilename directly (curl -o,
-    // ffmpeg -y, ...): a pre-planted symlink at that predictable
-    // .part name would truncate its target. Refuse instead.
-    {
-        std::error_code ec;
-        if (tmpfilename != "-" &&
-            fs::is_symlink(fs::symlink_status(tmpfilename, ec))) {
-            report_error("refusing to download through symlink: " +
-                         tmpfilename);
-            return false;
+    // ffmpeg -y, ...): a pre-planted symlink/FIFO/device/hard
+    // link at that predictable .part name would truncate its
+    // target or block.  temp_name also returns the final name
+    // itself when it exists and is not a regular file (or with
+    // nopart), so this check covers the final name too.  Refuse
+    // instead of deleting a possibly-legitimate .part resume file.
+    if (tmpfilename != "-" && path_is_dangerous(tmpfilename)) {
+        report_error("refusing to download through non-regular file: " +
+                     tmpfilename);
+        return false;
+    }
+    // Control/fragment names the tool creates next to tmpfilename:
+    // remove dangerous pre-planted entries (aria2 control file,
+    // fragment files, fragment URL list) before it writes them.
+    if (tmpfilename != "-") {
+        // .aria2 = aria2 control file, .st = axel state file.
+        std::vector<std::string> side_names = {tmpfilename + ".aria2",
+                                               tmpfilename + ".frag.urls",
+                                               tmpfilename + ".st"};
+        if (const Value* frags = info_dict.find("fragments");
+            frags && frags->is_array()) {
+            for (size_t i = 0; i < frags->as_array().size(); ++i) {
+                std::string frag_name =
+                    tmpfilename + "-Frag" + std::to_string(i);
+                side_names.push_back(frag_name);
+                side_names.push_back(frag_name + ".aria2");
+                side_names.push_back(frag_name + ".st");
+            }
+        }
+        for (const std::string& side : side_names) {
+            if (!remove_dangerous_entry(side)) {
+                report_error("refusing non-regular side file: " + side);
+                return false;
+            }
         }
     }
     for (std::string* f : {&cookies_tempfile_, &session_tempfile_}) {
@@ -326,6 +472,28 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
                 report_error(get_basename() + " exited with code 0 but produced no file");
                 return false;
             }
+            // The tool may have replaced tmpfilename with a
+            // symlink/FIFO/hard link, or produced more than
+            // max_filesize (only curl had a native cap, and its
+            // --max-filesize counted the compressed transfer):
+            // verify the finished file before renaming it into
+            // place, and discard it when over the limit.
+            if (path_is_dangerous(tmpfilename)) {
+                report_error("refusing non-regular downloaded file: " +
+                             tmpfilename);
+                return false;
+            }
+            if (auto max_filesize = max_filesize_from_params(params_);
+                max_filesize &&
+                fsize > (std::uintmax_t)*max_filesize) {
+                try_remove(tmpfilename);
+                report_error("File is larger than max-filesize (" +
+                             std::to_string((unsigned long long)fsize) +
+                             " bytes > " +
+                             std::to_string(*max_filesize) +
+                             " bytes). Aborting.");
+                return false;
+            }
             try_rename(tmpfilename, filename);
             // try_rename swallows failures (report only); verify.
             if (tmpfilename != filename && fs::exists(tmpfilename, ec)) {
@@ -350,22 +518,36 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         for (const auto& frag : frags->as_array())
             require_http_url(frag.get_string("url"));
     }
-    // Pre-planted symlinks at fragment/control names must not be
-    // written through by the external tool (it truncates whatever
-    // it opens): remove the links themselves first.
-    {
-        std::error_code ec;
-        auto remove_if_symlink = [&](const std::string& path) {
-            if (fs::is_symlink(fs::symlink_status(path, ec))) {
-                fs::remove(path, ec);
-                ec.clear();
-            }
-        };
-        remove_if_symlink(tmpfilename + ".aria2");
+    // Pre-planted symlink/FIFO/device/hard link at fragment or
+    // control names must not be written through by the external
+    // tool (it truncates whatever it opens): remove the entries
+    // themselves first.  The tmp file itself is refused, not
+    // removed, when dangerous (it may be a resume file).
+    if (tmpfilename != "-" && path_is_dangerous(tmpfilename)) {
+        report_error("refusing to download through non-regular file: " +
+                     tmpfilename);
+        return -1;
+    }
+    if (tmpfilename != "-") {
+        // .aria2 = aria2 control file, .st = axel state file.
+        std::vector<std::string> side_names = {tmpfilename + ".aria2",
+                                               tmpfilename + ".frag.urls",
+                                               tmpfilename + ".st"};
         if (const Value* frags = info_dict.find("fragments");
             frags && frags->is_array()) {
-            for (size_t i = 0; i < frags->as_array().size(); ++i)
-                remove_if_symlink(tmpfilename + "-Frag" + std::to_string(i));
+            for (size_t i = 0; i < frags->as_array().size(); ++i) {
+                std::string frag_name =
+                    tmpfilename + "-Frag" + std::to_string(i);
+                side_names.push_back(frag_name);
+                side_names.push_back(frag_name + ".aria2");
+                side_names.push_back(frag_name + ".st");
+            }
+        }
+        for (const std::string& side : side_names) {
+            if (!remove_dangerous_entry(side)) {
+                report_error("refusing non-regular side file: " + side);
+                return -1;
+            }
         }
     }
     std::vector<std::string> cmd = make_cmd(tmpfilename, info_dict);
@@ -375,6 +557,28 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
     if (!fragments || !fragments->is_array()) {
         ProcessResult r = call_process(cmd, info_dict);
         if (r.returncode && !r.stderr_text.empty()) hooks_.to_stderr(r.stderr_text);
+        if (!r.returncode && tmpfilename != "-") {
+            if (path_is_dangerous(tmpfilename)) {
+                report_error("refusing non-regular downloaded file: " +
+                             tmpfilename);
+                return -1;
+            }
+            std::error_code ec;
+            auto fsize = fs::file_size(tmpfilename, ec);
+            if (!ec) {
+                if (auto max_filesize = max_filesize_from_params(params_);
+                    max_filesize &&
+                    fsize > (std::uintmax_t)*max_filesize) {
+                    try_remove(tmpfilename);
+                    report_error("File is larger than max-filesize (" +
+                                 std::to_string((unsigned long long)fsize) +
+                                 " bytes > " +
+                                 std::to_string(*max_filesize) +
+                                 " bytes). Aborting.");
+                    return -1;
+                }
+            }
+        }
         return r.returncode;
     }
 
@@ -397,22 +601,55 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
     if (!skip_unavailable && had_error) return -1;
 
     Decrypter decrypt_fragment = decrypter(info_dict);
+    // The tool ran since the entry check: never truncate a
+    // swapped-in symlink/FIFO/hard link as the assembly target.
+    if (tmpfilename != "-" && path_is_dangerous(tmpfilename)) {
+        report_error("refusing non-regular assembly file: " + tmpfilename);
+        return -1;
+    }
     OpenedFile dest_opened = sanitize_open(tmpfilename, "wb");
     if (!dest_opened.file) {
         report_error("Unable to open " + tmpfilename);
         return -1;
     }
     const auto& frag_list = fragments->as_array();
-    auto max_filesize = param_opt_number("max_filesize");
+    auto max_filesize = max_filesize_from_params(params_);
     long long assembled_bytes = 0;
+    auto discard_assembly = [&]() {
+        // Over-limit output is discarded, not left as a resume
+        // file that a later run would rename into place.
+        if (dest_opened.file) dest_opened.file->close();
+        if (tmpfilename != "-") try_remove(tmpfilename);
+        if (!param_bool("keep_fragments", false)) {
+            for (size_t i = 0; i < frag_list.size(); ++i)
+                try_remove(tmpfilename + "-Frag" + std::to_string(i));
+        }
+    };
     for (size_t frag_index = 0; frag_index < frag_list.size(); ++frag_index) {
         std::string fragment_filename = tmpfilename + "-Frag" + std::to_string(frag_index);
-        // A fragment that is (now) a symlink was swapped in after
-        // the download: never read through it into the output.
-        {
+        // A fragment that is (now) a symlink/FIFO/device/hard
+        // link was swapped in after the download: never read
+        // through it into the output.
+        if (path_is_dangerous(fragment_filename)) {
+            report_error("Refusing non-regular fragment file");
+            return -1;
+        }
+        // Cumulative budget check before reading the fragment
+        // into memory: fragments each under the limit must not
+        // add up past it, and one huge fragment must not be
+        // slurped whole before the limit is consulted.
+        if (max_filesize) {
             std::error_code ec;
-            if (fs::is_symlink(fs::symlink_status(fragment_filename, ec))) {
-                report_error("Refusing symlinked fragment file");
+            auto frag_size = fs::file_size(fragment_filename, ec);
+            if (!ec &&
+                frag_size >
+                    (std::uintmax_t)(*max_filesize - assembled_bytes)) {
+                report_error("File is larger than max-filesize (" +
+                             std::to_string(assembled_bytes) + "+" +
+                             std::to_string((unsigned long long)frag_size) +
+                             " bytes > " + std::to_string(*max_filesize) +
+                             " bytes). Aborting.");
+                discard_assembly();
                 return -1;
             }
         }
@@ -433,13 +670,12 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
             // max_filesize applies to the assembled file, not to
             // each fragment on its own.
             assembled_bytes += (long long)out->size();
-            if (max_filesize &&
-                assembled_bytes > (long long)*max_filesize) {
+            if (max_filesize && assembled_bytes > *max_filesize) {
                 report_error("File is larger than max-filesize (" +
                              std::to_string(assembled_bytes) + " bytes > " +
-                             std::to_string((long long)*max_filesize) +
+                             std::to_string(*max_filesize) +
                              " bytes). Aborting.");
-                dest_opened.file->close();
+                discard_assembly();
                 return -1;
             }
             dest_opened.file->write(*out);
@@ -642,7 +878,12 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
     require_http_url(info_dict.get_string("url"));
     std::vector<std::string> cmd = {exe(), "--proto", "=http,https",
                                     "--proto-redir", "=http,https", "-o",
-                                    tmpfilename, "--compressed"};
+                                    tmpfilename};
+    // With max_filesize set, do not request compressed transfer:
+    // curl's --max-filesize bounds the compressed bytes, so a
+    // gzip body could expand far past the limit on disk (the
+    // post-download size check in real_download is the backstop).
+    if (!max_filesize_from_params(params_)) cmd.push_back("--compressed");
     // curl resends custom headers (incl. Proxy-Authorization) on
     // redirect, even cross-origin. With sensitive headers present,
     // do not follow redirects at all; jar cookies are domain
@@ -683,8 +924,8 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
         if (retry[1] == "inf" || retry[1] == "infinite") retry[1] = "2147483647";
         cmd.insert(cmd.end(), retry.begin(), retry.end());
     }
-    auto maxfs = option("--max-filesize", "max_filesize");
-    cmd.insert(cmd.end(), maxfs.begin(), maxfs.end());
+    if (auto max_filesize = max_filesize_from_params(params_))
+        cmd += {"--max-filesize", std::to_string(*max_filesize)};
     auto iface = option("--interface", "source_address");
     cmd.insert(cmd.end(), iface.begin(), iface.end());
     auto proxy = option("--proxy", "proxy");
@@ -749,7 +990,12 @@ std::vector<std::string> AxelFD::make_cmd(const std::string& tmpfilename,
 std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
                                           const Value& info_dict) {
     require_http_url(info_dict.get_string("url"));
-    std::vector<std::string> cmd = {exe(), "-O", tmpfilename, "-nv", "--compression=auto"};
+    // No gzip decompression when a size limit is set (same
+    // expansion-past-the-limit issue as curl --compressed).
+    std::vector<std::string> cmd = {
+        exe(), "-O", tmpfilename, "-nv",
+        max_filesize_from_params(params_) ? "--compression=none"
+                                          : "--compression=auto"};
     // wget resends --header on redirect and will follow http->ftp.
     // Restrict schemes, and do not follow redirects when sensitive
     // headers or jar cookies are present.
@@ -797,7 +1043,10 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
     require_http_url(info_dict.get_string("url"));
     std::vector<std::string> cmd = {exe(), "--no-conf", "--auto-save-interval=10",
                                     "--console-log-level=warn", "--summary-interval=0",
-                                    "--download-result=hide", "--http-accept-gzip=true",
+                                    "--download-result=hide",
+                                    max_filesize_from_params(params_)
+                                        ? "--http-accept-gzip=false"
+                                        : "--http-accept-gzip=true",
                                     "--file-allocation=none", "-x16", "-j16", "-s16",
                                     "--min-split-size", "1M"};
     cmd += {"--load-cookies=" + write_cookies(info_dict.get_string("url"))};
@@ -866,6 +1115,19 @@ std::vector<std::string> HttpieFD::make_cmd(const std::string& tmpfilename,
         (void)header_arg_str("Cookie", *ch, ":");  // CR/LF validation
         sensitive.emplace_back("Cookie", *ch);
     }
+    // HTTPie decompresses gzip by default; with a size limit,
+    // ask for identity encoding so the body cannot expand past
+    // it (unless the caller set Accept-Encoding explicitly).
+    if (max_filesize_from_params(params_)) {
+        bool has_accept_encoding = false;
+        if (headers && headers->is_object()) {
+            for (const auto& kv : headers->as_object()) {
+                if (lower_str_local(kv.first) == "accept-encoding")
+                    has_accept_encoding = true;
+            }
+        }
+        if (!has_accept_encoding) items.push_back("Accept-Encoding:identity");
+    }
     std::vector<std::string> cmd = {exe(), "--download", "--output", tmpfilename};
     if (!sensitive.empty()) cmd.push_back("--max-redirects=0");
     if (!sensitive.empty())
@@ -906,50 +1168,105 @@ std::string num_str(double d) {
 // cookies is dropped. Values must be plain tokens.
 std::vector<std::string> sanitize_ffmpeg_args(
     const std::vector<std::string>& args, bool output) {
-    static const char* const kInput[] = {
-        "-live_start_index", "-seekable", "-http_seekable", "-reconnect",
-        "-reconnect_streamed", "-reconnect_delay_max", "-reconnect_at_eof",
-        "-rw_timeout", "-timeout", "-listen_timeout", "-multiple_requests",
-        "-icy", "-seek_timestamp", "-start_at_zero", "-use_wallclock_as_timestamps",
+    // Arity table: every allowlisted option and how many values
+    // it takes.  A dangling option (missing value, or the next
+    // token is another option) is dropped whole -- emitting it
+    // would make ffmpeg consume the following real argument
+    // (e.g. -protocol_whitelist) as its value.
+    struct OptArity {
+        const char* name;
+        int arity;
     };
-    static const char* const kOutput[] = {
-        "-f", "-c", "-c:v", "-c:a", "-c:s", "-codec", "-vcodec", "-acodec",
-        "-scodec", "-map", "-movflags", "-bsf:a", "-bsf:v", "-avoid_negative_ts",
-        "-max_muxing_queue_size", "-shortest", "-t", "-ss", "-to",
+    static const OptArity kInput[] = {
+        {"-live_start_index", 1}, {"-seekable", 1}, {"-http_seekable", 1},
+        {"-reconnect", 1}, {"-reconnect_streamed", 1},
+        {"-reconnect_delay_max", 1}, {"-reconnect_at_eof", 1},
+        {"-reconnect_on_network_error", 1},
+        {"-reconnect_on_http_error", 1}, {"-rw_timeout", 1},
+        {"-timeout", 1}, {"-listen_timeout", 1},
+        {"-multiple_requests", 1}, {"-icy", 1}, {"-seek_timestamp", 1},
+        {"-start_at_zero", 1}, {"-use_wallclock_as_timestamps", 1},
+        // Input-side seek (francetv/radiko downloader_options):
+        // dropping it silently changed the download's meaning.
+        {"-ss", 1},
+    };
+    static const OptArity kOutput[] = {
+        {"-f", 1}, {"-c", 1}, {"-c:v", 1}, {"-c:a", 1}, {"-c:s", 1},
+        {"-codec", 1}, {"-vcodec", 1}, {"-acodec", 1}, {"-scodec", 1},
+        {"-map", 1}, {"-movflags", 1}, {"-bsf:a", 1}, {"-bsf:v", 1},
+        {"-avoid_negative_ts", 1}, {"-max_muxing_queue_size", 1},
+        {"-shortest", 0}, {"-t", 1}, {"-ss", 1}, {"-to", 1},
+    };
+    // Muxers that write exactly the one output file.  hls / dash /
+    // segment / image2 / tee / mpjpeg etc. spawn extra files or
+    // outputs and are refused.
+    static const char* const kMuxers[] = {
+        "3gp", "aac", "adts", "ass", "asf", "avi", "flac", "flv", "gif",
+        "ipod", "matroska", "mov", "mp3", "mp4", "mpeg", "mpegts", "mxf",
+        "nut", "ogg", "opus", "psp", "rm", "srt", "wav", "webm", "webvtt",
+    };
+    auto lookup = [&](const std::string& a) -> int {
+        const OptArity* table = output ? kOutput : kInput;
+        size_t n = output ? sizeof(kOutput) / sizeof(kOutput[0])
+                          : sizeof(kInput) / sizeof(kInput[0]);
+        for (size_t t = 0; t < n; ++t)
+            if (a == table[t].name) return table[t].arity;
+        // -c:<stream> / -bsf:<stream> forms (one value).
+        if (output && (a.rfind("-c:", 0) == 0 || a.rfind("-bsf:", 0) == 0) &&
+            a.find_first_of(" \t\r\n") == std::string::npos)
+            return 1;
+        return -1;
+    };
+    auto value_ok = [&](const std::string& opt, const std::string& v) {
+        if (v.empty()) return false;
+        // No whitespace/control characters in any value, and no
+        // URL-ish payload for input options (they take numbers).
+        for (unsigned char c : v)
+            if (c <= 0x20 || c == 0x7F) return false;
+        if (!output && v.find("://") != std::string::npos) return false;
+        if (opt == "-f") {
+            for (const char* m : kMuxers)
+                if (v == m) return true;
+            return false;
+        }
+        return true;
+    };
+    auto looks_like_value = [](const std::string& v) {
+        // A value token: not option-like, except negative numbers
+        // / negative stream maps ("-0:v").
+        if (v.empty() || v[0] != '-') return true;
+        return v.size() > 1 && std::isdigit((unsigned char)v[1]);
     };
     std::vector<std::string> out;
     for (size_t i = 0; i < args.size();) {
         const std::string& a = args[i];
-        bool allowed = false;
-        const char* const* table = output ? kOutput : kInput;
-        size_t table_n = output ? sizeof(kOutput) / sizeof(kOutput[0])
-                                : sizeof(kInput) / sizeof(kInput[0]);
-        for (size_t t = 0; t < table_n; ++t)
-            if (a == table[t]) allowed = true;
-        // -c:<stream> / -bsf:<stream> forms
-        if (output && (a.rfind("-c:", 0) == 0 || a.rfind("-bsf:", 0) == 0) &&
-            a.find_first_of(" \t\r\n") == std::string::npos)
-            allowed = true;
-        if (!allowed) {
-            // Skip the option and, if the next token looks like its
-            // value, that too.
+        int arity = lookup(a);
+        if (arity < 0) {
+            // Unknown option/positional: skip it and, if the next
+            // token looks like its value, that too.
             ++i;
-            if (i < args.size() && (args[i].empty() || args[i][0] != '-')) ++i;
+            if (i < args.size() && looks_like_value(args[i]) &&
+                !args[i].empty() && args[i][0] != '-')
+                ++i;
+            continue;
+        }
+        if (arity == 0) {
+            out.push_back(a);
+            ++i;
+            continue;
+        }
+        // arity == 1: the value must be present and be a value.
+        if (i + 1 >= args.size() || !looks_like_value(args[i + 1])) {
+            ++i;  // dangling option: drop it, keep the next token
+            continue;
+        }
+        if (!value_ok(a, args[i + 1])) {
+            i += 2;  // drop option and its bad value together
             continue;
         }
         out.push_back(a);
-        ++i;
-        if (i < args.size() && (args[i].empty() || args[i][0] != '-' ||
-                                (args[i].size() > 1 &&
-                                 std::isdigit((unsigned char)args[i][1])))) {
-            // Value: no control chars, no URL-ish / path-ish payload
-            // for input options (they take numbers/flags).
-            const std::string& v = args[i];
-            bool bad = v.find_first_of("\r\n") != std::string::npos ||
-                       (!output && v.find("://") != std::string::npos);
-            if (!bad) out.push_back(v);
-            ++i;
-        }
+        out.push_back(args[i + 1]);
+        i += 2;
     }
     return out;
 }
@@ -1075,14 +1392,17 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         if (is_http) {
             std::vector<Cookie> cookies = cookies_for_url(url);
             if (!cookies.empty()) {
-                argv_credentials = true;
-                std::string cookie_str;
-                for (const auto& c : cookies) {
-                    cookie_str += strip_crlf(c.name) + "=" + strip_crlf(c.value.value_or("")) +
-                                  "; path=" + strip_crlf(c.path) +
-                                  "; domain=" + strip_crlf(c.domain) + ";\r\n";
+                FfmpegCookies built = build_ffmpeg_cookies(cookies);
+                if (built.dropped > 0) {
+                    report_warning(
+                        "Dropping " + std::to_string(built.dropped) +
+                        " cookie(s) for ffmpeg downloader (cannot be "
+                        "represented safely in -cookies)");
                 }
-                args += {"-cookies", cookie_str};
+                if (!built.str.empty()) {
+                    argv_credentials = true;
+                    args += {"-cookies", built.str};
+                }
             }
         }
         const Value* http_headers = fmt.find("http_headers");
@@ -1190,8 +1510,20 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
     // ffmpeg only takes -cookies/-headers as argv options (no
     // file/stdin channel for them).
     if (argv_credentials) warn_argv_credentials("ffmpeg");
-    if (param_bool("test", false)) {
-        args += {"-fs", std::to_string(kTestFileSize)};
+    {
+        // -fs caps the output file size inside ffmpeg itself.
+        // max_filesize+1 (not the limit exactly) so a truncated
+        // file is distinguishable from a complete one by the
+        // post-download size check in real_download.
+        std::optional<long long> fs_limit;
+        if (param_bool("test", false)) fs_limit = kTestFileSize;
+        if (auto max_filesize = max_filesize_from_params(params_)) {
+            long long cap = *max_filesize < (long long)4e18
+                                ? *max_filesize + 1
+                                : *max_filesize;
+            if (!fs_limit || cap < *fs_limit) fs_limit = cap;
+        }
+        if (fs_limit) args += {"-fs", std::to_string(*fs_limit)};
     }
 
     std::string ext = info_dict.get_string("ext");
@@ -1238,7 +1570,9 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
     std::vector<std::string> out_args = ffmpeg_args_from(info_dict, true);
     if (out_args.empty()) {
         // Fall back to ffmpeg_args as output args only through the
-        // output allowlist as well.
+        // output allowlist as well.  -ss is excluded here: it was
+        // already applied on the input side, and applying it
+        // again as an output seek would double the offset.
         const Value* opts = info_dict.find("downloader_options");
         if (!(opts && opts->is_object() && opts->find("ffmpeg_args_out")))
             out_args = sanitize_ffmpeg_args(
@@ -1253,6 +1587,15 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
                     return raw;
                 }(),
                 true);
+        std::vector<std::string> filtered;
+        for (size_t i = 0; i < out_args.size();) {
+            if (out_args[i] == "-ss" && i + 1 < out_args.size()) {
+                i += 2;
+                continue;
+            }
+            filtered.push_back(out_args[i++]);
+        }
+        out_args = std::move(filtered);
     }
     args.insert(args.end(), out_args.begin(), out_args.end());
 

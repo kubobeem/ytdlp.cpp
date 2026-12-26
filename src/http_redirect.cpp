@@ -519,11 +519,44 @@ std::optional<RawResponse> raw_fetch_once(const PreparedRequest& p,
 #endif
 }
 
+// Sensitive-header判定. downloader_fragment.hpp の
+// is_sensitive_http_header_name (external / fragment 経路の共通
+// 実装) と同じ allowlist 基準をここにも置く: 安全と分かる
+// ヘッダ以外はすべて敏感扱いにし、異オリジンへのリダイレクト
+// では剥離する. Authorization / Proxy-Authorization だけを
+// 剥離していた頃は X-Api-Key や X-Radiko-AuthToken のような
+// 資格情報ヘッダ、未知のカスタム認証ヘッダがそのまま越境して
+// いた. User-Agent / Referer / Accept / Origin / Range 等の
+// 通常ヘッダは通す. リストを変える場合は両方を揃えること.
+bool is_sensitive_header_name(const std::string& name) {
+    std::string n = lower(name);
+    static const char* const kSafe[] = {
+        "accept", "accept-charset", "accept-encoding", "accept-language",
+        "access-control-request-headers", "access-control-request-method",
+        "cache-control", "connection", "content-type", "dnt",
+        "if-match", "if-modified-since", "if-none-match", "if-range",
+        "if-unmodified-since", "keep-alive", "max-forwards", "origin",
+        "pragma", "priority", "range", "referer", "referrer", "te",
+        "upgrade-insecure-requests", "user-agent", "via",
+        "x-correlation-id", "x-forwarded-for", "x-forwarded-host",
+        "x-forwarded-proto", "x-real-ip", "x-request-id",
+        "x-requested-with",
+    };
+    for (const char* safe : kSafe)
+        if (n == safe) return false;
+    // Browser hint headers carry no credential.
+    if (n.rfind("sec-fetch-", 0) == 0 || n.rfind("sec-ch-ua", 0) == 0 ||
+        n == "sec-purpose")
+        return false;
+    return true;
+}
+
 // One request with manual redirect following: Cookie is recomputed
 // for every hop (no leaking to other domains; a caller-supplied
 // Cookie is bound to its original origin), Set-Cookie is stored
-// per hop, Authorization/Proxy-Authorization are dropped whenever
-// the origin changes (host, scheme downgrade, or port; see
+// per hop, sensitive headers (allowlist判定 above: everything
+// not known-safe, incl. Authorization and X-Api-Key) are dropped
+// whenever the origin changes (host, scheme downgrade, or port; see
 // url_origin), redirects to non-http/https URLs fail, and
 // 301/302/303 turn POST into GET like browsers/curl -L do.
 std::optional<RawResponse> raw_fetch_redirects(
@@ -616,8 +649,7 @@ std::optional<RawResponse> raw_fetch_redirects(
         }
         if (url_origin(next_url) != url_origin(cur.url)) {
             for (auto it = base.begin(); it != base.end();) {
-                std::string lk = lower(it->first);
-                if (lk == "authorization" || lk == "proxy-authorization")
+                if (is_sensitive_header_name(it->first))
                     it = base.erase(it);
                 else
                     ++it;

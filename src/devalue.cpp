@@ -96,6 +96,60 @@ const std::map<std::string, ArrayTypeInfo>& array_type_lookup() {
     return kLookup;
 }
 
+// Construction budget, charged *before* the allocation it pays for.
+//
+// The index graph amplifies a small payload: one 100 KB leaf string
+// referenced 10000 times is ~120 KB of input but every reference is a
+// fresh std::string copy in the result (Value strings are by value),
+// a TypedArray expands its backing buffer into one Value per item,
+// and a DataView substr copies the viewed bytes per view. Validating
+// the finished tree (the walk at the end of devalue_parse_iter) is
+// too late: gigabytes are already allocated by then. So charge
+// cumulatively while building, against the same limits the final
+// walk enforces:
+//  - bytes: every string/key copy actually made (a referenced string
+//    is charged per reference, since each is a real copy), every
+//    base64 decode (estimated before decoding), every DataView
+//    result (its expanded length);
+//  - nodes: every container slot created (array/Set/Map/object
+//    entries) and every TypedArray item, before allocating them.
+// Exceeding either throws BudgetExceeded, which aborts the whole
+// parse; the partially built graph is dismantled iteratively.
+constexpr int kMaxDepth = 512;
+constexpr size_t kMaxNodes = size_t(1) << 20;
+constexpr size_t kMaxBytes = size_t(64) << 20;
+
+struct BudgetExceeded {};  // not a std::exception: branch handlers must not swallow it
+
+struct Budget {
+    size_t bytes = 0;
+    size_t nodes = 0;
+    void charge_bytes(size_t n) {
+        if (n > kMaxBytes - bytes) throw BudgetExceeded{};
+        bytes += n;
+    }
+    void charge_nodes(size_t n) {
+        if (n > kMaxNodes - nodes) throw BudgetExceeded{};
+        nodes += n;
+    }
+};
+
+// Upper bound on the decoded size of a base64 string, for charging
+// before decoding. Padding only shrinks the result.
+size_t base64_decoded_estimate(const std::string& s) {
+    size_t pad = 0;
+    if (!s.empty() && s.back() == '=') ++pad;
+    if (s.size() > 1 && s[s.size() - 2] == '=') ++pad;
+    size_t est = ((s.size() + 3) / 4) * 3;
+    return est > pad ? est - pad : 0;
+}
+
+// Type names come from the payload and can be megabytes long; keep
+// them out of error strings (which would copy them per reference).
+std::string short_name(const std::string& s) {
+    return s.size() > 64 ? s.substr(0, 64) + "..." : s;
+}
+
 // One stack entry. Either resolve `source` (an index into parsed) into
 // target[index], or run a reviver on the already-resolved target[index].
 struct Frame {
@@ -118,12 +172,47 @@ void assign(Value& target, const std::variant<long long, std::string>& index, Va
     }
 }
 
-Value fetch(const Value& target, const std::variant<long long, std::string>& index) {
+// Pointer to the already-resolved child, without copying it (a string
+// child copy is exactly the amplification the budget exists to stop).
+const Value* fetch_ptr(const Value& target,
+                       const std::variant<long long, std::string>& index) {
     if (std::holds_alternative<long long>(index)) {
-        return target.as_array().at(static_cast<size_t>(std::get<long long>(index)));
+        return &target.as_array().at(static_cast<size_t>(std::get<long long>(index)));
     }
-    const Value* v = target.find(std::get<std::string>(index));
-    return v ? *v : Value();
+    return target.find(std::get<std::string>(index));
+}
+
+// Iteratively clear every container created here that is reachable
+// from root, so destroying a cyclic/deep graph does not recurse.
+// Only containers are queued (Value copies of them are shared_ptr
+// bumps); queueing string Values would copy the very strings whose
+// total size forced the rejection. Containers aliased from the
+// parsed input or built by a reviver are traversed but not cleared.
+// Each created container is also held by `resolved`/the frame stack,
+// so clearing one cannot cascade into destroying the next.
+void dismantle(const Value& root,
+               const std::unordered_set<const void*>& created_containers) {
+    std::vector<Value> pending;
+    std::unordered_set<const void*> seen;
+    if (root.is_array() || root.is_object()) pending.push_back(root);
+    while (!pending.empty()) {
+        Value v = std::move(pending.back());
+        pending.pop_back();
+        const void* id = v.is_array()
+                             ? static_cast<const void*>(&v.as_array())
+                             : static_cast<const void*>(&v.as_object());
+        if (!seen.insert(id).second) continue;
+        if (v.is_array()) {
+            for (const Value& e : v.as_array())
+                if (e.is_array() || e.is_object()) pending.push_back(e);
+            if (created_containers.count(id)) v.as_array().clear();
+        } else {
+            for (const auto& kv : v.as_object())
+                if (kv.second.is_array() || kv.second.is_object())
+                    pending.push_back(kv.second);
+            if (created_containers.count(id)) v.as_object().clear();
+        }
+    }
 }
 
 }  // namespace
@@ -155,6 +244,7 @@ std::pair<Value, std::string> devalue_parse_iter(
     if (parsed.as_array().empty()) return {Value(), "expected a non-empty list as input"};
     const Value::Array& parsed_arr = parsed.as_array();
 
+    Budget budget;
     Value return_value = Value::array({Value()});
     // Identities of containers created here (not aliased from the
     // parsed input), for dismantling a rejected result below.
@@ -162,241 +252,362 @@ std::pair<Value, std::string> devalue_parse_iter(
     std::vector<Frame> stack;
     stack.push_back(Frame{return_value, 0LL, false, 0, "", 0, nullptr});
 
-    while (!stack.empty()) {
-        Frame frame = stack.back();
-        stack.pop_back();
+    try {
+        budget.charge_nodes(1);  // the root slot
+        while (!stack.empty()) {
+            Frame frame = std::move(stack.back());
+            stack.pop_back();
 
-        if (frame.is_reviver) {
-            try {
-                Value cur = fetch(frame.target, frame.index);
-                assign(frame.target, frame.index, frame.reviver(cur));
-            } catch (const std::exception& e) {
-                note_error("failed to parse " + std::to_string(frame.reviver_source) +
-                           " as '" + frame.reviver_name + "': " + e.what());
-                assign(frame.target, frame.index, Value());
+            if (frame.is_reviver) {
+                try {
+                    static const Value kNull;
+                    const Value* cur = fetch_ptr(frame.target, frame.index);
+                    if (!cur) cur = &kNull;
+                    Value revived = frame.reviver(*cur);
+                    // Charge what the reviver handed back before it
+                    // is retained: a copied string by its size, a
+                    // fresh container by its slots/keys (shallow;
+                    // the final walk bounds the expanded tree). An
+                    // identity reviver returning the same container
+                    // allocated nothing new.
+                    bool same_container =
+                        (revived.is_array() && cur->is_array() &&
+                         &revived.as_array() == &cur->as_array()) ||
+                        (revived.is_object() && cur->is_object() &&
+                         &revived.as_object() == &cur->as_object());
+                    if (!same_container) {
+                        if (revived.is_string()) {
+                            budget.charge_bytes(revived.as_string().size());
+                        } else if (revived.is_array()) {
+                            budget.charge_nodes(revived.as_array().size());
+                        } else if (revived.is_object()) {
+                            budget.charge_nodes(revived.as_object().size());
+                            for (const auto& kv : revived.as_object())
+                                budget.charge_bytes(kv.first.size());
+                        }
+                    }
+                    assign(frame.target, frame.index, std::move(revived));
+                } catch (const BudgetExceeded&) {
+                    throw;
+                } catch (const std::exception& e) {
+                    note_error("failed to parse " + std::to_string(frame.reviver_source) +
+                               " as '" + short_name(frame.reviver_name) + "': " + e.what());
+                    assign(frame.target, frame.index, Value());
+                }
+                continue;
             }
-            continue;
-        }
 
-        long long source = frame.source;
-        auto res_it = resolved.find(source);
-        if (res_it != resolved.end()) {
-            assign(frame.target, frame.index, res_it->second);
-            continue;
-        }
-        if (source < 0) {
-            note_error("invalid index: " + std::to_string(source));
-            continue;
-        }
-        if (source >= static_cast<long long>(parsed_arr.size())) {
-            note_error("list index out of range");
-            continue;
-        }
-        const Value& value = parsed_arr[static_cast<size_t>(source)];
+            long long source = frame.source;
+            auto res_it = resolved.find(source);
+            if (res_it != resolved.end()) {
+                // Containers are shared (cheap; expanded size is the
+                // final walk's concern). A string here is an
+                // ArrayBuffer retained for TypedArray/DataView
+                // backing: assigning it copies every byte.
+                if (res_it->second.is_string())
+                    budget.charge_bytes(res_it->second.as_string().size());
+                assign(frame.target, frame.index, res_it->second);
+                continue;
+            }
+            if (source < 0) {
+                note_error("invalid index: " + std::to_string(source));
+                continue;
+            }
+            if (source >= static_cast<long long>(parsed_arr.size())) {
+                note_error("list index out of range");
+                continue;
+            }
+            const Value& value = parsed_arr[static_cast<size_t>(source)];
 
-        Value result;
-        bool created_container = false;
-        if (value.is_array()) {
-            const Value::Array& arr = value.as_array();
-            if (!arr.empty() && arr[0].is_string()) {
-                std::string type_name = arr[0].as_string();
-                auto rev_it = revivers.find(type_name);
-                if (rev_it != revivers.end()) {
-                    auto child = as_int(arr.size() > 1 ? arr[1] : Value());
-                    if (!child || *child == source) {
-                        note_error("'" + type_name +
-                                   "' cannot point to itself (index: " + std::to_string(source) + ")");
+            Value result;
+            bool created_container = false;
+            if (value.is_array()) {
+                const Value::Array& arr = value.as_array();
+                if (!arr.empty() && arr[0].is_string()) {
+                    const std::string& type_name = arr[0].as_string();
+                    auto rev_it = revivers.find(type_name);
+                    if (rev_it != revivers.end()) {
+                        auto child = as_int(arr.size() > 1 ? arr[1] : Value());
+                        if (!child || *child == source) {
+                            note_error("'" + short_name(type_name) +
+                                       "' cannot point to itself (index: " + std::to_string(source) + ")");
+                            continue;
+                        }
+                        Frame rev;
+                        rev.target = frame.target;
+                        rev.index = frame.index;
+                        rev.is_reviver = true;
+                        rev.reviver_name = type_name;
+                        rev.reviver_source = *child;
+                        rev.reviver = rev_it->second;
+                        stack.push_back(std::move(rev));
+                        Frame child_frame;
+                        child_frame.target = frame.target;
+                        child_frame.index = frame.index;
+                        child_frame.source = *child;
+                        stack.push_back(std::move(child_frame));
                         continue;
                     }
-                    Frame rev;
-                    rev.target = frame.target;
-                    rev.index = frame.index;
-                    rev.is_reviver = true;
-                    rev.reviver_name = type_name;
-                    rev.reviver_source = *child;
-                    rev.reviver = rev_it->second;
-                    stack.push_back(rev);
-                    Frame child_frame;
-                    child_frame.target = frame.target;
-                    child_frame.index = frame.index;
-                    child_frame.source = *child;
-                    stack.push_back(child_frame);
-                    continue;
-                }
-                if (type_name == "Date") {
-                    result = arr.size() > 1 && arr[1].is_string() ? Value(arr[1].as_string()) : Value();
-                } else if (type_name == "Set") {
-                    result = Value::Array(arr.size() - 1, Value());
-                    created_container = true;
-                    for (size_t off = 0; off + 1 < arr.size(); ++off) {
-                        auto src = as_int(arr[off + 1]);
-                        if (!src) { note_error("invalid index in Set"); continue; }
-                        stack.push_back(Frame{result, static_cast<long long>(off), false, *src, "", 0, nullptr});
-                    }
-                } else if (type_name == "Map") {
-                    result = Value::array({});
-                    created_container = true;
-                    for (size_t off = 1; off + 1 < arr.size(); off += 2) {
-                        auto k = as_int(arr[off]);
-                        auto v = as_int(arr[off + 1]);
-                        if (!k || !v) { note_error("invalid index in Map"); continue; }
-                        Value pair = Value::array({Value(), Value()});
-                        stack.push_back(Frame{pair, 0LL, false, *k, "", 0, nullptr});
-                        stack.push_back(Frame{pair, 1LL, false, *v, "", 0, nullptr});
-                        result.as_array().push_back(pair);
-                    }
-                } else if (type_name == "RegExp") {
-                    result = arr.size() > 1 && arr[1].is_string() ? Value(arr[1].as_string()) : Value();
-                } else if (type_name == "Object") {
-                    result = arr.size() > 1 ? arr[1] : Value();
-                } else if (type_name == "BigInt") {
-                    // int(value[1]) in Python; value[1] is a digit string.
-                    if (arr.size() > 1 && arr[1].is_string()) {
+                    if (type_name == "Date" || type_name == "RegExp") {
+                        // RegExp flags in value[2] are ignored, as in Python.
+                        if (arr.size() > 1 && arr[1].is_string()) {
+                            budget.charge_bytes(arr[1].as_string().size());
+                            result = Value(arr[1].as_string());
+                        }
+                    } else if (type_name == "Set") {
+                        budget.charge_nodes(arr.size() - 1);
+                        result = Value::Array(arr.size() - 1, Value());
+                        created_container = true;
+                        for (size_t off = 0; off + 1 < arr.size(); ++off) {
+                            auto src = as_int(arr[off + 1]);
+                            if (!src) { note_error("invalid index in Set"); continue; }
+                            stack.push_back(Frame{result, static_cast<long long>(off), false, *src, "", 0, nullptr});
+                        }
+                    } else if (type_name == "Map") {
+                        size_t pairs = arr.size() > 1 ? (arr.size() - 1) / 2 : 0;
+                        budget.charge_nodes(pairs * 3);  // result slots + pair slots
+                        result = Value::array({});
+                        created_container = true;
+                        result.as_array().reserve(pairs);
+                        for (size_t off = 1; off + 1 < arr.size(); off += 2) {
+                            auto k = as_int(arr[off]);
+                            auto v = as_int(arr[off + 1]);
+                            if (!k || !v) { note_error("invalid index in Map"); continue; }
+                            Value pair = Value::array({Value(), Value()});
+                            stack.push_back(Frame{pair, 0LL, false, *k, "", 0, nullptr});
+                            stack.push_back(Frame{pair, 1LL, false, *v, "", 0, nullptr});
+                            result.as_array().push_back(pair);
+                        }
+                    } else if (type_name == "Object") {
+                        if (arr.size() > 1) {
+                            // A string is copied; a container is
+                            // aliased from the parsed input as-is.
+                            if (arr[1].is_string())
+                                budget.charge_bytes(arr[1].as_string().size());
+                            result = arr[1];
+                        }
+                    } else if (type_name == "BigInt") {
+                        // int(value[1]) in Python; value[1] is a digit string.
+                        if (arr.size() > 1 && arr[1].is_string()) {
+                            // Charged per reference: re-parsing a
+                            // huge digit string per reference is the
+                            // amplification, not the result.
+                            budget.charge_bytes(arr[1].as_string().size());
+                            try {
+                                result = Value(static_cast<double>(std::stoll(arr[1].as_string())));
+                            } catch (...) {
+                                result = Value();
+                            }
+                        }
+                    } else if (type_name == "null") {
+                        budget.charge_nodes(arr.size() > 1 ? (arr.size() - 1) / 2 : 0);
+                        result = Value::object({});
+                        created_container = true;
+                        for (size_t off = 1; off + 1 < arr.size(); off += 2) {
+                            if (!arr[off].is_string()) { note_error("invalid key in null-object"); continue; }
+                            auto v = as_int(arr[off + 1]);
+                            if (!v) { note_error("invalid index in null-object"); continue; }
+                            // Key is copied into the frame and again
+                            // into the object entry on assign.
+                            budget.charge_bytes(arr[off].as_string().size() * 2);
+                            stack.push_back(Frame{result, arr[off].as_string(), false, *v, "", 0, nullptr});
+                        }
+                    } else if (type_name == "ArrayBuffer") {
                         try {
-                            result = Value(static_cast<double>(std::stoll(arr[1].as_string())));
-                        } catch (...) {
+                            if (arr.size() < 2 || !arr[1].is_string())
+                                throw std::runtime_error("Invalid ArrayBuffer encoding");
+                            if (arr[1].as_string().size() > (90u << 20))
+                                throw std::runtime_error("ArrayBuffer too large");
+                            budget.charge_bytes(base64_decoded_estimate(arr[1].as_string()));
+                            auto bytes = base64_decode_bytes(arr[1].as_string());
+                            if (bytes.size() > (64u << 20))
+                                throw std::runtime_error("ArrayBuffer too large");
+                            result = Value(std::string(bytes.begin(), bytes.end()));
+                        } catch (const BudgetExceeded&) {
+                            throw;
+                        } catch (const std::exception& e) {
+                            note_error(std::string("Invalid ArrayBuffer at ") + std::to_string(source) + ": " + e.what());
+                            result = Value();
+                        }
+                    } else if (array_type_lookup().count(type_name) || type_name == "DataView") {
+                        try {
+                            if (arr.size() < 2) throw std::runtime_error("Missing ArrayBuffer reference");
+                            // View the backing bytes in place where
+                            // possible: copying the whole buffer per
+                            // view is the amplification. `owned`
+                            // holds an inline decode; otherwise the
+                            // bytes live in the parsed input or in
+                            // the retained resolved buffer, both of
+                            // which outlive this branch.
+                            std::vector<uint8_t> owned;
+                            const uint8_t* data = nullptr;
+                            size_t data_size = 0;
+                            if (arr[1].is_string()) {
+                                if (arr[1].as_string().size() > (90u << 20))
+                                    throw std::runtime_error("ArrayBuffer too large");
+                                budget.charge_bytes(base64_decoded_estimate(arr[1].as_string()));
+                                owned = base64_decode_bytes(arr[1].as_string());
+                                if (owned.size() > (64u << 20))
+                                    throw std::runtime_error("ArrayBuffer too large");
+                                data = owned.data();
+                                data_size = owned.size();
+                            } else {
+                                auto buffer_index = as_int(arr[1]);
+                                if (!buffer_index || *buffer_index < 0 ||
+                                    *buffer_index >= static_cast<long long>(parsed_arr.size()))
+                                    throw std::runtime_error("Invalid ArrayBuffer index");
+                                auto buf_it = resolved.find(*buffer_index);
+                                if (buf_it != resolved.end()) {
+                                    if (!buf_it->second.is_string())
+                                        throw std::runtime_error("Invalid ArrayBuffer reference");
+                                    const std::string& buf = buf_it->second.as_string();
+                                    data = reinterpret_cast<const uint8_t*>(buf.data());
+                                    data_size = buf.size();
+                                } else {
+                                    const Value& buffer = parsed_arr[static_cast<size_t>(*buffer_index)];
+                                    if (buffer.is_string()) {
+                                        const std::string& buf = buffer.as_string();
+                                        data = reinterpret_cast<const uint8_t*>(buf.data());
+                                        data_size = buf.size();
+                                    } else if (buffer.is_array() && buffer.as_array().size() >= 2 &&
+                                               buffer.as_array()[0].is_string() &&
+                                               buffer.as_array()[0].as_string() == "ArrayBuffer" &&
+                                               buffer.as_array()[1].is_string()) {
+                                        const std::string& enc = buffer.as_array()[1].as_string();
+                                        if (enc.size() > (90u << 20))
+                                            throw std::runtime_error("ArrayBuffer too large");
+                                        budget.charge_bytes(base64_decoded_estimate(enc));
+                                        auto bytes = base64_decode_bytes(enc);
+                                        if (bytes.size() > (64u << 20))
+                                            throw std::runtime_error("ArrayBuffer too large");
+                                        // Retain for later views (and
+                                        // for the buffer's own slot,
+                                        // charged again if assigned).
+                                        resolved[*buffer_index] =
+                                            Value(std::string(bytes.begin(), bytes.end()));
+                                        const std::string& buf =
+                                            resolved[*buffer_index].as_string();
+                                        data = reinterpret_cast<const uint8_t*>(buf.data());
+                                        data_size = buf.size();
+                                    } else {
+                                        throw std::runtime_error("Invalid ArrayBuffer reference");
+                                    }
+                                }
+                            }
+                            auto offset_v = arr.size() > 2 ? as_int(arr[2]) : std::optional<long long>(0);
+                            if (!offset_v || *offset_v < 0) throw std::runtime_error("Invalid byte offset");
+                            size_t offset = static_cast<size_t>(*offset_v);
+                            std::optional<long long> length =
+                                arr.size() > 3 ? as_int(arr[3]) : std::nullopt;
+                            if (arr.size() > 3 && !length) throw std::runtime_error("Invalid length");
+                            if (length && *length < 0) throw std::runtime_error("Invalid length");
+                            if (offset > data_size)
+                                throw std::runtime_error("View exceeds ArrayBuffer length");
+
+                            if (type_name == "DataView") {
+                                size_t view_len = length ? static_cast<size_t>(*length)
+                                                         : data_size - offset;
+                                if (view_len > data_size - offset)
+                                    throw std::runtime_error("View exceeds ArrayBuffer length");
+                                // Expanded bytes, charged before the copy.
+                                budget.charge_bytes(view_len);
+                                result = Value(std::string(
+                                    reinterpret_cast<const char*>(data + offset), view_len));
+                            } else {
+                                const ArrayTypeInfo& info = array_type_lookup().at(type_name);
+                                if (offset % info.size)
+                                    throw std::runtime_error("Byte offset is not aligned");
+                                size_t count;
+                                if (!length) {
+                                    if ((data_size - offset) % info.size)
+                                        throw std::runtime_error("Byte length is not a multiple of item size");
+                                    count = (data_size - offset) / info.size;
+                                } else {
+                                    count = static_cast<size_t>(*length);
+                                    if (count > (data_size - offset) / info.size)
+                                        throw std::runtime_error("View exceeds ArrayBuffer length");
+                                }
+                                if (count > (1u << 20))
+                                    throw std::runtime_error("TypedArray too large");
+                                // One Value per item, charged as
+                                // nodes before allocating the array.
+                                budget.charge_nodes(count);
+                                Value::Array items;
+                                items.reserve(count);
+                                for (size_t i = 0; i < count; ++i) {
+                                    const uint8_t* bytes = data + offset + i * info.size;
+                                    double v;
+                                    if (info.code == 'e') {
+                                        uint16_t h = static_cast<uint16_t>(bytes[0] | (bytes[1] << 8));
+                                        v = half_to_double(h);
+                                    } else if (info.is_float) {
+                                        v = read_le_double(bytes, info.size);
+                                    } else if (info.is_signed) {
+                                        v = read_le_int(bytes, info.size);
+                                    } else {
+                                        v = read_le_unsigned(bytes, info.size);
+                                    }
+                                    items.push_back(Value(v));
+                                }
+                                result = Value(std::move(items));
+                                created_container = true;
+                            }
+                        } catch (const BudgetExceeded&) {
+                            throw;
+                        } catch (const std::exception& e) {
+                            note_error(std::string("Invalid ") + short_name(type_name) + " at " +
+                                       std::to_string(source) + ": " + e.what());
                             result = Value();
                         }
                     } else {
-                        result = Value();
-                    }
-                } else if (type_name == "null") {
-                    result = Value::object({});
-                    created_container = true;
-                    for (size_t off = 1; off + 1 < arr.size(); off += 2) {
-                        if (!arr[off].is_string()) { note_error("invalid key in null-object"); continue; }
-                        auto v = as_int(arr[off + 1]);
-                        if (!v) { note_error("invalid index in null-object"); continue; }
-                        stack.push_back(Frame{result, arr[off].as_string(), false, *v, "", 0, nullptr});
-                    }
-                } else if (type_name == "ArrayBuffer") {
-                    try {
-                        if (arr.size() < 2 || !arr[1].is_string())
-                            throw std::runtime_error("Invalid ArrayBuffer encoding");
-                        if (arr[1].as_string().size() > (90u << 20))
-                            throw std::runtime_error("ArrayBuffer too large");
-                        auto bytes = base64_decode_bytes(arr[1].as_string());
-                        if (bytes.size() > (64u << 20))
-                            throw std::runtime_error("ArrayBuffer too large");
-                        result = Value(std::string(bytes.begin(), bytes.end()));
-                    } catch (const std::exception& e) {
-                        note_error(std::string("Invalid ArrayBuffer at ") + std::to_string(source) + ": " + e.what());
-                        result = Value();
-                    }
-                } else if (array_type_lookup().count(type_name) || type_name == "DataView") {
-                    try {
-                        if (arr.size() < 2) throw std::runtime_error("Missing ArrayBuffer reference");
-                        std::string data;
-                        if (arr[1].is_string()) {
-                            auto bytes = base64_decode_bytes(arr[1].as_string());
-                            data = std::string(bytes.begin(), bytes.end());
-                        } else {
-                            auto buffer_index = as_int(arr[1]);
-                            if (!buffer_index || *buffer_index < 0 ||
-                                *buffer_index >= static_cast<long long>(parsed_arr.size()))
-                                throw std::runtime_error("Invalid ArrayBuffer index");
-                            auto buf_it = resolved.find(*buffer_index);
-                            if (buf_it != resolved.end()) {
-                                if (!buf_it->second.is_string())
-                                    throw std::runtime_error("Invalid ArrayBuffer reference");
-                                data = buf_it->second.as_string();
-                            } else {
-                                const Value& buffer = parsed_arr[static_cast<size_t>(*buffer_index)];
-                                if (!buffer.is_array() || buffer.as_array().size() < 2 ||
-                                    !buffer.as_array()[0].is_string() ||
-                                    buffer.as_array()[0].as_string() != "ArrayBuffer" ||
-                                    !buffer.as_array()[1].is_string())
-                                    throw std::runtime_error("Invalid ArrayBuffer reference");
-                                auto bytes = base64_decode_bytes(buffer.as_array()[1].as_string());
-                                data = std::string(bytes.begin(), bytes.end());
-                                resolved[*buffer_index] = Value(data);
-                            }
-                        }
-                        auto offset_v = arr.size() > 2 ? as_int(arr[2]) : std::optional<long long>(0);
-                        if (!offset_v || *offset_v < 0) throw std::runtime_error("Invalid byte offset");
-                        size_t offset = static_cast<size_t>(*offset_v);
-                        std::optional<long long> length =
-                            arr.size() > 3 ? as_int(arr[3]) : std::nullopt;
-                        if (arr.size() > 3 && !length) throw std::runtime_error("Invalid length");
-
-                        if (type_name == "DataView") {
-                            size_t end = length ? offset + static_cast<size_t>(*length) : data.size();
-                            if (offset > data.size() || end > data.size())
-                                throw std::runtime_error("View exceeds ArrayBuffer length");
-                            result = Value(data.substr(offset, end - offset));
-                        } else {
-                            const ArrayTypeInfo& info = array_type_lookup().at(type_name);
-                            if (offset % info.size)
-                                throw std::runtime_error("Byte offset is not aligned");
-                            if (offset > data.size())
-                                throw std::runtime_error("View exceeds ArrayBuffer length");
-                            size_t end;
-                            if (!length) {
-                                if ((data.size() - offset) % info.size)
-                                    throw std::runtime_error("Byte length is not a multiple of item size");
-                                end = data.size();
-                            } else {
-                                end = offset + static_cast<size_t>(*length) * info.size;
-                                if (end > data.size())
-                                    throw std::runtime_error("View exceeds ArrayBuffer length");
-                            }
-                            if ((end - offset) / info.size > (1u << 20))
-                                throw std::runtime_error("TypedArray too large");
-                            Value::Array items;
-                            for (size_t p = offset; p < end; p += info.size) {
-                                const auto* bytes = reinterpret_cast<const uint8_t*>(data.data() + p);
-                                double v;
-                                if (info.code == 'e') {
-                                    uint16_t h = static_cast<uint16_t>(bytes[0] | (bytes[1] << 8));
-                                    v = half_to_double(h);
-                                } else if (info.is_float) {
-                                    v = read_le_double(bytes, info.size);
-                                } else if (info.is_signed) {
-                                    v = read_le_int(bytes, info.size);
-                                } else {
-                                    v = read_le_unsigned(bytes, info.size);
-                                }
-                                items.push_back(Value(v));
-                            }
-                            result = Value(std::move(items));
-                        }
-                    } catch (const std::exception& e) {
-                        note_error(std::string("Invalid ") + type_name + " at " +
-                                   std::to_string(source) + ": " + e.what());
+                        note_error("Invalid type at " + std::to_string(source) + ": '" + short_name(type_name) + "'");
                         result = Value();
                     }
                 } else {
-                    note_error("Invalid type at " + std::to_string(source) + ": '" + type_name + "'");
-                    result = Value();
+                    budget.charge_nodes(arr.size());
+                    result = Value::Array(arr.size(), Value());
+                    created_container = true;
+                    for (size_t off = 0; off < arr.size(); ++off) {
+                        auto src = as_int(arr[off]);
+                        if (!src) { note_error("invalid index in array"); continue; }
+                        stack.push_back(Frame{result, static_cast<long long>(off), false, *src, "", 0, nullptr});
+                    }
+                }
+            } else if (value.is_object()) {
+                budget.charge_nodes(value.as_object().size());
+                result = Value::object({});
+                created_container = true;
+                for (const auto& [key, child] : value.as_object()) {
+                    auto src = as_int(child);
+                    if (!src) { note_error("invalid index in object"); continue; }
+                    budget.charge_bytes(key.size() * 2);  // frame copy + entry copy
+                    stack.push_back(Frame{result, key, false, *src, "", 0, nullptr});
                 }
             } else {
-                result = Value::Array(arr.size(), Value());
-                created_container = true;
-                for (size_t off = 0; off < arr.size(); ++off) {
-                    auto src = as_int(arr[off]);
-                    if (!src) { note_error("invalid index in array"); continue; }
-                    stack.push_back(Frame{result, static_cast<long long>(off), false, *src, "", 0, nullptr});
-                }
+                // Plain scalar/string leaf. A string is copied into
+                // the result on every reference (it is not retained
+                // in `resolved`), so charge per reference.
+                if (value.is_string()) budget.charge_bytes(value.as_string().size());
+                result = value;
             }
-        } else if (value.is_object()) {
-            result = Value::object({});
-            created_container = true;
-            for (const auto& [key, child] : value.as_object()) {
-                auto src = as_int(child);
-                if (!src) { note_error("invalid index in object"); continue; }
-                stack.push_back(Frame{result, key, false, *src, "", 0, nullptr});
-            }
-        } else {
-            result = value;
-        }
 
-        assign(frame.target, frame.index, result);
-        resolved[source] = result;
-        if (created_container) {
-            created_containers.insert(result.is_array()
-                                          ? static_cast<const void*>(&result.as_array())
-                                          : static_cast<const void*>(&result.as_object()));
+            // Only containers are retained for later references:
+            // they must keep identity (shared mutation, cycles),
+            // while retaining a string would add a second copy of
+            // every leaf on top of the one in the tree. Scalars and
+            // strings are re-resolved (and re-charged) per reference.
+            if (result.is_array() || result.is_object()) resolved[source] = result;
+            if (created_container) {
+                created_containers.insert(result.is_array()
+                                              ? static_cast<const void*>(&result.as_array())
+                                              : static_cast<const void*>(&result.as_object()));
+            }
+            assign(frame.target, frame.index, std::move(result));
         }
+    } catch (const BudgetExceeded&) {
+        dismantle(return_value.as_array().at(0), created_containers);
+        return {Value(), first_error.empty() ? "devalue data expands too large"
+                                             : first_error};
     }
 
     // The index graph can describe structures the JSON parser would
@@ -405,67 +616,45 @@ std::pair<Value, std::string> devalue_parse_iter(
     // DAGs that expand exponentially when serialized ([[1,1],[2,2],
     // ...]). Value::dump/deep_copy/destruction recurse over the
     // result, so validate it iteratively before handing it out:
-    // depth at most the JSON cap, expanded node count bounded.
+    // depth at most the JSON cap, expanded node/byte counts bounded.
+    // Construction charging above bounds what was allocated; this
+    // walk bounds what sharing expands to. It walks pointers, not
+    // Value copies, so checking a shared 100 KB leaf does not copy
+    // it per visit.
     {
-        constexpr int kMaxDepth = 512;
-        constexpr size_t kMaxExpandedNodes = size_t(1) << 20;
-        // Expanded byte budget too: a DAG reusing one 100 KB leaf
-        // string stays under the node cap while dump() expands to
-        // gigabytes. Charge string/key bytes on every visit.
-        constexpr size_t kMaxExpandedBytes = size_t(64) << 20;
         bool too_deep = false;
         bool too_large = false;
-        size_t visits = 0;
+        size_t visits = 1;  // the root, counted when queued below
         size_t expanded_bytes = 0;
-        std::vector<std::pair<Value, int>> walk;
-        walk.emplace_back(return_value.as_array().at(0), 0);
+        std::vector<std::pair<const Value*, int>> walk;
+        walk.emplace_back(&return_value.as_array().at(0), 0);
         while (!walk.empty() && !too_deep && !too_large) {
-            auto [v, depth] = std::move(walk.back());
+            auto [v, depth] = walk.back();
             walk.pop_back();
-            if (++visits > kMaxExpandedNodes) { too_large = true; break; }
             if (depth > kMaxDepth) { too_deep = true; break; }
-            if (v.is_string()) {
-                expanded_bytes += v.as_string().size() + 2;
-                if (expanded_bytes > kMaxExpandedBytes) { too_large = true; break; }
-            } else if (v.is_array()) {
+            if (v->is_string()) {
+                expanded_bytes += v->as_string().size() + 2;
+                if (expanded_bytes > kMaxBytes) { too_large = true; break; }
+            } else if (v->is_array()) {
                 expanded_bytes += 2;
-                for (const Value& e : v.as_array()) walk.emplace_back(e, depth + 1);
-            } else if (v.is_object()) {
-                expanded_bytes += 2;
-                for (const auto& kv : v.as_object()) {
-                    expanded_bytes += kv.first.size() + 3;
-                    walk.emplace_back(kv.second, depth + 1);
+                for (const Value& e : v->as_array()) {
+                    if (++visits > kMaxNodes) { too_large = true; break; }
+                    walk.emplace_back(&e, depth + 1);
                 }
-                if (expanded_bytes > kMaxExpandedBytes) { too_large = true; break; }
+            } else if (v->is_object()) {
+                expanded_bytes += 2;
+                for (const auto& kv : v->as_object()) {
+                    expanded_bytes += kv.first.size() + 3;
+                    if (expanded_bytes > kMaxBytes) { too_large = true; break; }
+                    if (++visits > kMaxNodes) { too_large = true; break; }
+                    walk.emplace_back(&kv.second, depth + 1);
+                }
             }
         }
         if (too_deep || too_large) {
             note_error(too_deep ? "devalue data nested too deep"
                                 : "devalue data expands too large");
-            // Dismantle the containers created here so destroying
-            // the cyclic/deep graph does not recurse either. Each
-            // is also held by `resolved`, so clearing one cannot
-            // cascade into destroying the next.
-            std::vector<Value> pending;
-            std::unordered_set<const void*> seen;
-            pending.push_back(return_value.as_array().at(0));
-            while (!pending.empty()) {
-                Value v = std::move(pending.back());
-                pending.pop_back();
-                const void* id = v.is_array()
-                                     ? static_cast<const void*>(&v.as_array())
-                                     : v.is_object()
-                                           ? static_cast<const void*>(&v.as_object())
-                                           : nullptr;
-                if (!id || !seen.insert(id).second) continue;
-                if (v.is_array()) {
-                    for (const Value& e : v.as_array()) pending.push_back(e);
-                    if (created_containers.count(id)) v.as_array().clear();
-                } else {
-                    for (const auto& kv : v.as_object()) pending.push_back(kv.second);
-                    if (created_containers.count(id)) v.as_object().clear();
-                }
-            }
+            dismantle(return_value.as_array().at(0), created_containers);
             return {Value(), first_error};
         }
     }

@@ -5,6 +5,7 @@
 #include "utils_date.hpp"
 #include "utils_str.hpp"
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <chrono>
@@ -442,26 +443,61 @@ std::vector<std::string> JSInterpreter::separate(const std::string& expr, const 
 std::vector<std::string_view> JSInterpreter::separate_view(std::string_view expr,
                                                            std::string_view delim,
                                                            int max_split) {
-    static const std::string OP_CHARS = "+-*/%&|^=<>!,;{}:[";
-    static const std::string QUOTES = "'\"/";
+    // Table-driven version of the original std::map/string::find
+    // scan. Semantics are unchanged, but the per-character cost
+    // matters: separate_at_paren_view rescans the body at every
+    // nesting level of extract_function_from_code (depth cap
+    // 100), so a 464 KiB whitespace body was scanned ~100 times
+    // with several tree/string lookups per character (~18 s).
+    // Whitespace runs outside quotes are skipped in a tight loop:
+    // they change no counter/quote/after-op state, and with no
+    // partial delimiter match pending they cannot split (unless
+    // the delimiter itself starts with whitespace, checked once).
+    static const std::array<bool, 256> kOpChars = [] {
+        std::array<bool, 256> t{};
+        for (char c : std::string_view("+-*/%&|^=<>!,;{}:["))
+            t[static_cast<unsigned char>(c)] = true;
+        return t;
+    }();
     std::vector<std::string_view> out;
     if (expr.empty()) return out;
-    std::map<char, int> counters;
-    for (char c : std::string(")}]")) counters[c] = 0;
-    std::map<char, char> matching = {{'(', ')'}, {'{', '}'}, {'[', ']'}};
+    if (delim.empty()) return {expr};
+    const bool delim_starts_ws =
+        std::isspace(static_cast<unsigned char>(delim[0])) != 0;
+    int counters[256] = {};  // only ')' '}' ']' are used
+    int counter_total = 0;
     size_t start = 0, splits = 0, pos = 0;
     size_t delim_len = delim.size() - 1;
     char in_quote = 0;
     bool escaping = false, in_regex_char_group = false;
-    // after_op tri-state: 1=True (start), 0=False, 2=operator char (in after_op_ch)
+    // after_op tri-state: 1=True (start), 0=False, 2=operator char
     int after_op_state = 1;
-    char after_op_ch = 0;
     for (size_t idx = 0; idx < expr.size(); ++idx) {
+        unsigned char uch = static_cast<unsigned char>(expr[idx]);
+        if (!in_quote && pos == 0 && !delim_starts_ws &&
+            std::isspace(uch)) {
+            // Skip the whole whitespace run. escaping is false
+            // whenever in_quote is 0, counters/after_op are
+            // unchanged by whitespace, and no delimiter can start
+            // inside the run.
+            while (idx + 1 < expr.size() &&
+                   std::isspace(static_cast<unsigned char>(expr[idx + 1])))
+                ++idx;
+            continue;
+        }
         char ch = expr[idx];
-        if (!in_quote && matching.count(ch)) counters[matching[ch]] += 1;
-        else if (!in_quote && counters.count(ch)) { if (counters[ch]) counters[ch] -= 1; }
-        else if (!escaping) {
-            if (QUOTES.find(ch) != std::string::npos && (in_quote == 0 || in_quote == ch)) {
+        if (!in_quote && (ch == '(' || ch == '{' || ch == '[')) {
+            char close = ch == '(' ? ')' : ch == '{' ? '}' : ']';
+            counters[static_cast<unsigned char>(close)] += 1;
+            counter_total += 1;
+        } else if (!in_quote && (ch == ')' || ch == '}' || ch == ']')) {
+            if (counters[uch]) {
+                counters[uch] -= 1;
+                counter_total -= 1;
+            }
+        } else if (!escaping) {
+            if ((ch == '\'' || ch == '"' || ch == '/') &&
+                (in_quote == 0 || in_quote == ch)) {
                 // Python: `if in_quote or after_op or char != '/'` — after_op
                 // is truthy for True AND for an operator char (state 1 or 2).
                 if (in_quote || after_op_state != 0 || ch != '/')
@@ -474,13 +510,13 @@ std::vector<std::string_view> JSInterpreter::separate_view(std::string_view expr
         bool in_unary_op = !in_quote && !in_regex_char_group &&
             after_op_state == 2 && (ch == '-' || ch == '+');
         // update after_op for the next iteration
-        if (!in_quote && OP_CHARS.find(ch) != std::string::npos) { after_op_state = 2; after_op_ch = ch; }
-        else if (std::isspace((unsigned char)ch)) { /* unchanged */ }
-        else { after_op_state = 0; after_op_ch = 0; }
-        (void)after_op_ch;
-        bool any_counter = false;
-        for (auto& kv : counters) if (kv.second) any_counter = true;
-        if (ch != delim[pos] || any_counter || in_quote || in_unary_op) { pos = 0; continue; }
+        if (!in_quote && kOpChars[uch]) after_op_state = 2;
+        else if (std::isspace(uch)) { /* unchanged */ }
+        else after_op_state = 0;
+        if (ch != delim[pos] || counter_total || in_quote || in_unary_op) {
+            pos = 0;
+            continue;
+        }
         if (pos != delim_len) { pos += 1; continue; }
         out.push_back(expr.substr(start, idx - delim_len - start));
         start = idx + 1; pos = 0;
@@ -1125,6 +1161,20 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement_inner(const std::str
         auto separated = separate(expr, opstr);
         std::string right_expr = separated.back();
         separated.pop_back();
+        // The loop below prepends to right_expr once per popped
+        // segment; rebuilding the string each time copies the
+        // accumulated suffix, which is quadratic when the suffix
+        // is a long whitespace run split by many operators.
+        // Collect the prepended pieces instead and join once.
+        // Each iteration prepends opstr, then (except for "-")
+        // popped + opstr in front of that, so an iteration's
+        // final contribution is popped + opstr + opstr, with
+        // later iterations in front of earlier ones. The loop
+        // condition only needs right_expr's emptiness and first
+        // character, tracked separately.
+        std::vector<std::string> prepended;
+        size_t right_len = right_expr.size();
+        char right_first = right_expr.empty() ? '\0' : right_expr[0];
         while (true) {
             // NOTE: the right_expr rebuild below runs after EVERY iteration
             // that does not break (including the pop-empty-segment branch);
@@ -1132,14 +1182,34 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement_inner(const std::str
             if ((opstr == "?" || opstr == "<" || opstr == ">" || opstr == "*" || opstr == "-") &&
                 separated.size() > 1 && trim_str(separated.back()).empty()) {
                 separated.pop_back();
-            } else if (!(separated.size() && opstr == "?" && !right_expr.empty() && right_expr[0] == '.')) {
+            } else if (!(separated.size() && opstr == "?" && right_len && right_first == '.')) {
                 break;
             }
-            right_expr = opstr + right_expr;
-            if (opstr != "-") {
+            if (opstr == "-") {
+                prepended.push_back(opstr);
+                right_len += opstr.size();
+                right_first = opstr[0];
+            } else {
                 std::string popped = separated.back(); separated.pop_back();
-                right_expr = popped + opstr + right_expr;
+                right_first = popped.empty() ? opstr[0] : popped[0];
+                right_len += popped.size() + 2 * opstr.size();
+                prepended.push_back(std::move(popped));
             }
+        }
+        if (!prepended.empty()) {
+            std::string joined;
+            joined.reserve(right_len);
+            for (size_t i = prepended.size(); i-- > 0;) {
+                if (opstr == "-") {
+                    joined += prepended[i];
+                } else {
+                    joined += prepended[i];
+                    joined += opstr;
+                    joined += opstr;
+                }
+            }
+            joined += right_expr;
+            right_expr = std::move(joined);
         }
         if (separated.empty()) continue;
         // A left-associative chain recurses once per operand, so a
@@ -1406,40 +1476,53 @@ std::pair<std::vector<std::string>, std::string> JSInterpreter::extract_function
     // position), like regex backtracking.
     std::string_view code(code_);
     auto is_ws = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
-    // One-entry caches for the repeated forward searches below.
-    // Candidates are tried in order, so a cached result at or
-    // after the current search start is still the first hit;
-    // without this, thousands of candidate definitions in code
-    // with no ')' / '}' rescanned the rest of the file for each
-    // candidate (quadratic: 20000 unclosed definitions took
-    // ~14 s).
-    size_t ws_from = std::string_view::npos, ws_result = 0;
+    // Interval caches for the repeated forward searches below.
+    // Candidates are tried in order, but parse_tail jumps ahead
+    // of the next candidate, so a one-entry cache was invalidated
+    // between candidates and each one rescanned the same long
+    // whitespace run / searched for the same ')' again
+    // (quadratic on candidate-dense code with a huge whitespace
+    // run: 20000 unclosed definitions took ~14 s before any
+    // caching). Whitespace runs are cached by their full extent
+    // (run start -> first non-whitespace), so each run is scanned
+    // once however many candidates land inside it; ')' searches
+    // are cached by search start, and a cached result at or
+    // after the current start is still the first hit.
+    std::map<size_t, size_t> ws_runs;
     auto skip_ws = [&](size_t p, bool required) -> std::optional<size_t> {
-        size_t q;
-        if (ws_from != std::string_view::npos && ws_from <= p && p <= ws_result) {
-            q = ws_result;
-        } else {
-            q = p;
-            while (q < code.size() && is_ws(code[q])) ++q;
-            ws_from = p;
-            ws_result = q;
+        size_t q = p;
+        if (p < code.size() && is_ws(code[p])) {
+            auto it = ws_runs.upper_bound(p);
+            if (it != ws_runs.begin() &&
+                std::prev(it)->first <= p && p < std::prev(it)->second) {
+                q = std::prev(it)->second;
+            } else {
+                while (q < code.size() && is_ws(code[q])) ++q;
+                size_t run_start = p;
+                while (run_start > 0 && is_ws(code[run_start - 1]))
+                    --run_start;
+                ws_runs[run_start] = q;
+            }
         }
         if (required && q == p) return std::nullopt;
         return q;
     };
-    size_t paren_from = std::string_view::npos;
-    size_t paren_result = std::string_view::npos;
+    std::map<size_t, size_t> paren_cache;
     bool paren_dead = false;
+    size_t paren_dead_from = std::string_view::npos;
     auto find_close_paren = [&](size_t from) -> size_t {
-        if (paren_dead) return std::string_view::npos;
-        if (paren_from != std::string_view::npos && paren_from <= from &&
-            from <= paren_result)
-            return paren_result;
+        if (paren_dead && from >= paren_dead_from)
+            return std::string_view::npos;
+        auto it = paren_cache.upper_bound(from);
+        if (it != paren_cache.begin() &&
+            std::prev(it)->first <= from && from <= std::prev(it)->second)
+            return std::prev(it)->second;
         size_t result = code.find(')', from);
-        if (result == std::string_view::npos) paren_dead = true;
-        else {
-            paren_from = from;
-            paren_result = result;
+        if (result == std::string_view::npos) {
+            paren_dead = true;
+            paren_dead_from = std::min(paren_dead_from, from);
+        } else {
+            paren_cache[from] = result;
         }
         return result;
     };
@@ -1581,16 +1664,43 @@ std::shared_ptr<JSFunction> JSInterpreter::extract_function_from_code(
     size_t pos = 0;        // scan position
     size_t copied = 0;     // code[..copied) is already in code2
     size_t nested_count = 0;
+    // Caches for the forward searches below: candidates that fail
+    // the '{' check resume one character later, so without these
+    // every "function(" candidate before a long whitespace run
+    // rescanned the run looking for the same ')' / '{'
+    // (candidates x run length). Scan positions only move
+    // forward, so a cached result at or after the current start
+    // is still the first hit.
+    size_t paren_from = std::string_view::npos;
+    size_t paren_result = std::string_view::npos;
+    size_t ws_from = std::string_view::npos;
+    size_t ws_result = 0;
     while (true) {
         size_t start = code.find("function(", pos);
         if (start == std::string_view::npos) break;
         size_t args_begin = start + 9;  // strlen("function(")
-        size_t args_end = code.find(')', args_begin);
-        if (args_end == std::string_view::npos) break;
+        size_t args_end;
+        if (paren_from != std::string_view::npos &&
+            paren_from <= args_begin && args_begin <= paren_result) {
+            args_end = paren_result;
+        } else {
+            args_end = code.find(')', args_begin);
+            if (args_end == std::string_view::npos) break;
+            paren_from = args_begin;
+            paren_result = args_end;
+        }
         size_t brace = args_end + 1;
-        while (brace < code.size() &&
-               std::isspace(static_cast<unsigned char>(code[brace])))
-            ++brace;
+        if (ws_from != std::string_view::npos && ws_from <= brace &&
+            brace <= ws_result) {
+            brace = ws_result;
+        } else {
+            size_t ws_start = brace;
+            while (brace < code.size() &&
+                   std::isspace(static_cast<unsigned char>(code[brace])))
+                ++brace;
+            ws_from = ws_start;
+            ws_result = brace;
+        }
         if (brace >= code.size() || code[brace] != '{') {
             pos = start + 1;
             continue;

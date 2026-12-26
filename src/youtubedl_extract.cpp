@@ -481,26 +481,75 @@ void YoutubeDL::load_cookies(const std::string& data, bool autoscope_flag,
         c.expires = expiry;
         c.discard = false;
         c.httponly = morsel.flag_attrs.count("httponly") != 0;
+        // Info-dict / header cookies are extractor-controlled:
+        // both the Domain-scoped and the unscoped form must be
+        // validated against the format URL exactly like a
+        // Set-Cookie response header, otherwise an extractor
+        // could plant cookies for another domain, overwrite or
+        // delete a Secure / __Host- cookie from an http URL, or
+        // store an already-expired cookie over a live one.
+        // Rebuild a Set-Cookie header and let
+        // add_set_cookie_header() apply all of those rules
+        // (__Secure-/__Host- prefixes, secure-context and
+        // Secure-overwrite/deletion checks, expiry deletion).
+        auto apply_via_set_cookie = [&](bool with_domain) {
+            // A ';' or control character in a field (reachable via
+            // a quoted value like a="x; Domain=victim.example")
+            // would inject extra attributes into the rebuilt
+            // header; such a cookie cannot be sent safely either.
+            auto field_ok = [](const std::string& v) {
+                for (unsigned char ch : v)
+                    if (ch == ';' || ch < 0x20 || ch == 0x7F) return false;
+                return true;
+            };
+            if (key.empty() || key.find('=') != std::string::npos ||
+                key.find(' ') != std::string::npos || !field_ok(key) ||
+                !field_ok(morsel.value) || !field_ok(c.path) ||
+                (with_domain && !field_ok(domain))) {
+                report_warning(
+                    "Dropping cookie with characters that cannot be "
+                    "represented in a Set-Cookie header");
+                return;
+            }
+            std::string sc = key + "=" + morsel.value;
+            if (with_domain) sc += "; Domain=" + domain;
+            if (!c.path.empty()) {
+                sc += "; Path=" + c.path;
+            } else if (!with_domain &&
+                       lower_str(key).rfind("__host-", 0) != 0) {
+                // Unscoped cookies were host-only at Path=/;
+                // keep that instead of the Set-Cookie default
+                // (request directory). A __Host- cookie must
+                // carry an explicit Path=/ of its own, so it
+                // gets no synthesised attribute and is rejected
+                // by the prefix check when it has none.
+                sc += "; Path=/";
+            }
+            if (c.secure) sc += "; Secure";
+            if (c.httponly) sc += "; HttpOnly";
+            if (c.expires) {
+                // Clamp before subtracting: add_set_cookie_header
+                // clamps Max-Age to +/-10 years anyway, and a
+                // hostile Expires near INT64_MIN/MAX must not
+                // overflow the subtraction.
+                const int64_t kCap = 10LL * 365 * 24 * 3600;
+                const int64_t now_s = (int64_t)std::time(nullptr);
+                int64_t delta;
+                if (*c.expires > now_s + kCap) delta = kCap;
+                else if (*c.expires < now_s - kCap) delta = -kCap;
+                else delta = *c.expires - now_s;
+                sc += "; Max-Age=" + std::to_string(delta);
+            }
+            add_set_cookie_header(cookiejar(), autoscope_url, sc);
+        };
         if (!domain.empty()) {
-            // Info-dict / header cookies are extractor-controlled:
-            // a Domain attribute must be validated against the
-            // format URL exactly like a Set-Cookie response header,
-            // otherwise an extractor for evil.example could plant
-            // cookies for victim.example (incl. __Host- ones).
             // Without a URL to validate against, drop it.
             if (autoscope_url.empty()) {
                 report_warning(
                     "Dropping cookie with a Domain attribute that "
                     "cannot be validated against a URL");
             } else {
-                std::string sc = key + "=" + morsel.value;
-                sc += "; Domain=" + domain;
-                if (!c.path.empty()) sc += "; Path=" + c.path;
-                if (c.secure) sc += "; Secure";
-                if (c.httponly) sc += "; HttpOnly";
-                if (c.expires) sc += "; Max-Age=" + std::to_string(
-                    *c.expires - (int64_t)std::time(nullptr));
-                add_set_cookie_header(cookiejar(), autoscope_url, sc);
+                apply_via_set_cookie(true);
             }
         } else if (autoscope_flag) {
             deprecation_warning(
@@ -515,19 +564,13 @@ void YoutubeDL::load_cookies(const std::string& data, bool autoscope_flag,
                 true);
             apply_header_cookies(autoscope_url);
             // apply_header_cookies scopes the pending header cookies;
-            // this one was not pending yet, so scope it directly.
-            // Shared authority parser: a URL it rejects scopes
-            // nothing, and the cookie is host-only.
-            Cookie scoped = c;
-            UrlAuthority auth = parse_url_authority(autoscope_url);
-            if (auth.valid && !auth.host.empty()) {
-                scoped.domain = auth.host;
-                scoped.host_only = true;
-                scoped.domain_specified = false;
-                scoped.domain_initial_dot = false;
-                if (scoped.path.empty()) scoped.path = "/";
-                cookiejar().set_cookie(scoped);
-            }
+            // this one was not pending yet. Scope it to the URL
+            // host through the same Set-Cookie validation as the
+            // Domain form above (no Domain attribute, so the
+            // result stays host-only): a direct set_cookie() here
+            // let an http format URL overwrite a __Host- cookie
+            // or delete a Secure cookie with an expired one.
+            apply_via_set_cookie(false);
         } else {
             report_error("Unscoped cookies are not allowed; please specify some sort of scoping",
                          false);

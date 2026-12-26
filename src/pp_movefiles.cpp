@@ -2,6 +2,8 @@
 #include "pp_movefiles.hpp"
 
 #include <atomic>
+#include <cstdio>
+#include <random>
 #include <filesystem>
 #include <system_error>
 #include <utility>
@@ -19,15 +21,24 @@ fs::path staging_path(const fs::path& to, const char* tag) {
     static std::atomic<unsigned long long> counter{0};
     fs::path parent = to.parent_path();
     std::string base = to.filename().string();
+    std::random_device rd;
     for (int i = 0; i < 1000; ++i) {
-        std::string name = base + ".ytdlp-cpp-" + tag + "-" +
-                           std::to_string(counter.fetch_add(1)) + ".tmp";
+        char suffix[24];
+        std::snprintf(suffix, sizeof(suffix), "%016llx",
+                      static_cast<unsigned long long>(
+                          (static_cast<unsigned long long>(rd()) << 32) ^ rd() ^
+                          counter.fetch_add(1)));
+        std::string name = base + ".ytdlp-cpp-" + tag + "-" + suffix + ".tmp";
         fs::path cand = parent.empty() ? fs::path(name) : parent / name;
         std::error_code ec;
-        // On error (e.g. parent is not a directory) still return
-        // the candidate: the copy/rename then fails with the real
-        // error instead of a misleading "no staging name".
-        if (!fs::exists(cand, ec)) return cand;
+        // symlink_status, not exists(): a dangling symlink planted
+        // at a predictable staging name must not be handed out
+        // (copy_file would follow it). On error (e.g. parent is
+        // not a directory) still return the candidate: the
+        // copy/rename then fails with the real error instead of a
+        // misleading "no staging name".
+        auto st = fs::symlink_status(cand, ec);
+        if (ec || st.type() == fs::file_type::not_found) return cand;
     }
     throw PostProcessingError("Unable to move file: no free staging name next to " +
                               to.string());

@@ -16,7 +16,21 @@
 //    (cookies file) and httpie (0600 --session-read-only file for
 //    sensitive headers) keep cookies out of argv. axel and ffmpeg
 //    offer no such channel, so their cookies/sensitive headers
-//    still go in argv and a one-time warning says so.
+//    still go in argv and a one-time warning says so.  Sensitive
+//    headers use the shared allowlist判定
+//    (is_sensitive_http_header_name): anything not known-safe
+//    (X-Api-Key, X-Radiko-AuthToken, unknown custom headers, ...)
+//    disables redirect following and is dropped for ffmpeg.
+//    ffmpeg -cookies preserves Secure ("; secure") and host-only
+//    (domain attribute omitted) scope.
+//  - max_filesize (params, number or "50M" string) is verified
+//    after every external download and over-limit output is
+//    discarded; under a limit, gzip decompression is disabled
+//    (curl/wget/aria2c/httpie) and ffmpeg gets -fs limit+1, so a
+//    compressed body cannot expand past the limit unchecked.
+//    Pre-planted symlink/FIFO/device/hard-link entries at the
+//    .part, control (.aria2/.st) and fragment names are refused
+//    or removed before the tool writes through them.
 
 #pragma once
 

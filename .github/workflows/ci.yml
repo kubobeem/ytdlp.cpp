@@ -24,12 +24,18 @@ jobs:
       # LTO (fat objects) makes a cold compile several times
       # slower; ccache keeps CI wall time in single-digit minutes
       # like the windows/sanitizers jobs.
+      # Cache keys use '~' as the field delimiter: restore-keys is
+      # a prefix match, and with '-' delimiters the restore prefix
+      # for ref "main" (ccache-linux-main-) also matched caches
+      # saved by ref "main-foo" (ccache-linux-main-foo-<sha>).
+      # '~' cannot appear in a git ref name, so the prefix
+      # ccache-linux~<ref>~ can only match that exact ref.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         id: ccache-restore
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-linux-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: ccache-linux-${{ github.ref_name }}-
+          key: ccache-linux~${{ github.ref_name }}~${{ github.sha }}
+          restore-keys: ccache-linux~${{ github.ref_name }}~
 
       # Shared library (like windows): with a static lib, each of
       # the ~150 test binaries links the whole section-split
@@ -49,7 +55,7 @@ jobs:
         if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-linux-${{ github.ref_name }}-${{ github.sha }}
+          key: ccache-linux~${{ github.ref_name }}~${{ github.sha }}
 
       - name: Test
         run: ctest --test-dir build --output-on-failure -j"$(nproc)"
@@ -109,8 +115,8 @@ jobs:
         id: ccache-restore
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-sanitizers-${{ matrix.name }}-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: ccache-sanitizers-${{ matrix.name }}-${{ github.ref_name }}-
+          key: ccache-sanitizers~${{ matrix.name }}~${{ github.ref_name }}~${{ github.sha }}
+          restore-keys: ccache-sanitizers~${{ matrix.name }}~${{ github.ref_name }}~
 
       # -O1 -g1 + shared library: the first ASan run (static lib,
       # -O2, full debug info) filled the runner disk linking ~150
@@ -143,7 +149,7 @@ jobs:
         if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-sanitizers-${{ matrix.name }}-${{ github.ref_name }}-${{ github.sha }}
+          key: ccache-sanitizers~${{ matrix.name }}~${{ github.ref_name }}~${{ github.sha }}
 
       - name: Test
         run: |
@@ -187,8 +193,8 @@ jobs:
         id: ccache-restore
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-windows-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: ccache-windows-${{ github.ref_name }}-
+          key: ccache-windows~${{ github.ref_name }}~${{ github.sha }}
+          restore-keys: ccache-windows~${{ github.ref_name }}~
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBUILD_SHARED_LIBS=ON
@@ -204,7 +210,7 @@ jobs:
         if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-windows-${{ github.ref_name }}-${{ github.sha }}
+          key: ccache-windows~${{ github.ref_name }}~${{ github.sha }}
 
       - name: Test
         id: test

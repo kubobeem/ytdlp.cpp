@@ -1,5 +1,7 @@
 // Tests for utils_html (yt_dlp/utils/_utils.py HTML helpers), translated
 // from test/test_utils.py.
+#include <chrono>
+
 #include "test_common.hpp"
 #include "utils_html.hpp"
 
@@ -28,6 +30,10 @@ static void test_fix_xml_ampersands() {
     CHECK_EQ(fix_xml_ampersands("&#128512;&#x1F600;"), "&#128512;&#x1F600;");
     CHECK_EQ(fix_xml_ampersands("&#;&#x;"), "&amp;#;&amp;#x;");
     CHECK_EQ(fix_xml_ampersands("&#&#"), "&amp;#&amp;#");
+    // Only lowercase #x is a valid entity; long digit/hex runs are.
+    CHECK_EQ(fix_xml_ampersands("&#X41;"), "&amp;#X41;");
+    CHECK_EQ(fix_xml_ampersands("&#123456789;&#xABCDEF;"),
+             "&#123456789;&#xABCDEF;");
 }
 
 static void test_extract_attributes() {
@@ -76,6 +82,90 @@ static void test_clean_html() {
     CHECK_EQ(clean_html(std::string("a:\n   \"b\"")), std::string("a: \"b\""));
     CHECK_EQ(clean_html(std::string("a<br>\xc2\xa0" "b")), std::string("a\nb"));
     CHECK(!clean_html(std::nullopt).has_value());
+    // Whitespace collapse, then <br> / </p><p> breaks, then tag strip:
+    // same output as the regex passes these replaced.
+    CHECK_EQ(clean_html(std::string("a  \t\n\v\f\r  b")), std::string("a b"));
+    CHECK_EQ(clean_html(std::string("a<br>b")), std::string("a\nb"));
+    CHECK_EQ(clean_html(std::string("a <br/> b")), std::string("a\nb"));
+    CHECK_EQ(clean_html(std::string("a < br > b")), std::string("a\nb"));
+    CHECK_EQ(clean_html(std::string("a<BR>b")), std::string("ab"));  // case-sensitive
+    CHECK_EQ(clean_html(std::string("<p>a</p><p>b</p>")), std::string("a\nb"));
+    CHECK_EQ(clean_html(std::string("<p>a</p> <p class=\"x\">b</p>")),
+             std::string("a\nb"));
+    CHECK_EQ(clean_html(std::string("a</p><px>b")), std::string("a\nb"));
+    CHECK_EQ(clean_html(std::string("a<b>c</b>d")), std::string("acd"));
+    CHECK_EQ(clean_html(std::string("a< b >c")), std::string("ac"));
+    CHECK_EQ(clean_html(std::string("a<>b")), std::string("ab"));
+    // '<' with no '>' before a newline (or at all) is literal text.
+    // (The newline here comes from the <br> pass; raw newlines are
+    // collapsed to spaces by the first pass.)
+    CHECK_EQ(clean_html(std::string("a<<br>b>c")), std::string("a<\nb>c"));
+    CHECK_EQ(clean_html(std::string("a<b")), std::string("a<b"));
+    CHECK_EQ(clean_html(std::string("a<<<<b")), std::string("a<<<<b"));
+    // Entities are unescaped after tag stripping.
+    CHECK_EQ(clean_html(std::string("x &lt;tag&gt; &amp; y")),
+             std::string("x <tag> & y"));
+    CHECK_EQ(clean_html(std::string(" \t\n ")), std::string(""));
+}
+
+// Adversarial inputs for the linear clean_html / fix_xml_ampersands
+// scans: the std::regex versions segfaulted on ~50k whitespace
+// characters (one stack frame per character a quantifier consumed)
+// and rescanned quadratically on unclosed tag starts.
+static void test_clean_html_adversarial() {
+    auto timed = [](auto&& fn) {
+        auto t0 = std::chrono::steady_clock::now();
+        fn();
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+    std::optional<std::string> out;
+    double secs = timed([&] { out = clean_html(std::string(1000000, ' ')); });
+    CHECK(secs < 5.0);
+    CHECK_EQ(out.value_or("<null>"), "");
+    secs = timed(
+        [&] { out = clean_html("a" + std::string(1000000, ' ') + "b"); });
+    CHECK(secs < 5.0);
+    CHECK_EQ(out.value_or("<null>"), "a b");
+    // Repeated "</p><p" starts: each match's [^>]* consumes
+    // through the next "</p>", leaving "\n<p" per pair (minus the
+    // trimmed leading newline).
+    std::string unclosed_p;
+    for (int i = 0; i < 20000; ++i) unclosed_p += "</p><p";
+    secs = timed([&] { out = clean_html(unclosed_p); });
+    CHECK(secs < 5.0);
+    CHECK(out && out->size() == 29999);
+    // A run of '<' before a newline barrier.
+    std::string angles(200000, '<');
+    angles += "<br>";
+    secs = timed([&] { out = clean_html(angles); });
+    CHECK(secs < 5.0);
+    CHECK(out && out->size() == 200000);  // the '<'s; '\n' trimmed
+    // One huge tag / huge <p ...> attribute run.
+    secs = timed(
+        [&] { out = clean_html("<p" + std::string(1000000, 'a') + ">x"); });
+    CHECK(secs < 5.0);
+    CHECK_EQ(out.value_or("<null>"), "x");
+    secs = timed([&] {
+        out = clean_html("a</p><p " + std::string(1000000, 'a') + ">b");
+    });
+    CHECK(secs < 5.0);
+    CHECK_EQ(out.value_or("<null>"), "a\nb");
+    // fix_xml_ampersands: bare '&' runs and unterminated entities.
+    std::string fixed;
+    secs = timed([&] { fixed = fix_xml_ampersands(std::string(200000, '&')); });
+    CHECK(secs < 5.0);
+    CHECK_EQ(fixed.size(), (size_t)1000000);
+    std::string digits = "&#" + std::string(1000000, '1');
+    secs = timed([&] { fixed = fix_xml_ampersands(digits); });
+    CHECK(secs < 5.0);
+    CHECK_EQ(fixed.size(), digits.size() + 4);  // one "&amp;" expansion
+    std::string repeated;
+    for (int i = 0; i < 50000; ++i) repeated += "&#111";
+    secs = timed([&] { fixed = fix_xml_ampersands(repeated); });
+    CHECK(secs < 5.0);
+    CHECK_EQ(fixed.size(), repeated.size() + 4 * 50000);
 }
 
 static void test_get_elements() {
@@ -157,6 +247,7 @@ int main() {
     test_fix_xml_ampersands();
     test_extract_attributes();
     test_clean_html();
+    test_clean_html_adversarial();
     test_get_elements();
     test_get_element_by_tag();
     return test_finish("utils_html");

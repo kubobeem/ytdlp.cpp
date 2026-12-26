@@ -921,6 +921,111 @@ static void test_headers_and_render() {
     CHECK(st.find("vtt") != std::string::npos);
 }
 
+static void test_load_cookies_unscoped_security() {
+    const int64_t now = 1700000000LL;
+    Cap cap;
+    YoutubeDL ydl = make_ydl(Value::object({}), cap, std::make_shared<FakeIE>());
+    // Existing Secure / __Host- cookies, set over https.
+    CHECK(add_set_cookie_header(ydl.cookiejar(), "https://example.com/",
+                                "__Host-sess=good; Path=/; Secure", now));
+    CHECK(add_set_cookie_header(ydl.cookiejar(), "https://example.com/",
+                                "SID=good; Path=/; Secure", now));
+    auto header = [&] {
+        return ydl.cookiejar().get_cookie_header("https://example.com/",
+                                                 now);
+    };
+    // Unscoped info-dict cookies (calc_headers route) from an
+    // http format URL must not overwrite the __Host- cookie,
+    // with or without a Secure attribute of their own.
+    for (const char* evil :
+         {"__Host-sess=evil; Path=/; Secure", "__Host-sess=evil; Path=/"}) {
+        Value info = make_video("vid1");
+        info.set("url", S("http://example.com/v.mp4"));
+        info.set("cookies", S(evil));
+        (void)ydl.calc_headers(info, true);
+        auto h = header();
+        CHECK(h && h->find("__Host-sess=good") != std::string::npos);
+        CHECK(h && h->find("evil") == std::string::npos);
+    }
+    // Nor overwrite or delete (via an expired cookie) the plain
+    // Secure cookie from http.
+    ydl.load_cookies("SID=evil; Path=/", false, "http://example.com/v.mp4");
+    ydl.load_cookies("SID=; Path=/; Expires=1", false,
+                     "http://example.com/v.mp4");
+    {
+        auto h = header();
+        CHECK(h && h->find("SID=good") != std::string::npos);
+        CHECK(h && h->find("evil") == std::string::npos);
+    }
+    // __Host- without an explicit Path=/ is rejected even over
+    // https; __Secure- / Secure cookies cannot be planted from
+    // http at all.
+    ydl.load_cookies("__Host-new=evil; Secure", false,
+                     "https://example.com/acme/page");
+    ydl.load_cookies("__Secure-new=evil; Path=/; Secure", false,
+                     "http://example.com/v.mp4");
+    ydl.load_cookies("NEWSEC=evil; Path=/; Secure", false,
+                     "http://example.com/v.mp4");
+    {
+        auto h = header();
+        CHECK(h && h->find("__Host-new") == std::string::npos);
+        CHECK(h && h->find("__Secure-new") == std::string::npos);
+        CHECK(h && h->find("NEWSEC") == std::string::npos);
+    }
+    // A quoted value must not inject attributes into the rebuilt
+    // Set-Cookie header (here: widening host-only to the parent).
+    ydl.load_cookies("INJ=\"x; Domain=example.com\"", false,
+                     "https://sub.example.com/v.mp4");
+    CHECK(!ydl.cookiejar().get_cookie_header("https://example.com/", now) ||
+          ydl.cookiejar()
+                  .get_cookie_header("https://example.com/", now)
+                  ->find("INJ") == std::string::npos);
+    CHECK(!ydl.cookiejar().get_cookie_header("https://sub.example.com/",
+                                             now));
+
+    // Normal unscoped cookies still work: host-only at Path=/,
+    // sent to the host (any path) but not to subdomains.
+    ydl.load_cookies("pref=dark", false, "https://example.com/acme/page");
+    {
+        auto h = ydl.cookiejar().get_cookie_header(
+            "https://example.com/other", now);
+        CHECK(h && h->find("pref=dark") != std::string::npos);
+        CHECK(!ydl.cookiejar().get_cookie_header(
+            "https://sub.example.com/", now));
+    }
+    // ... with an explicit Path and Secure over https.
+    ydl.load_cookies("acme=1; Path=/acme; Secure", false,
+                     "https://example.com/acme/page");
+    {
+        auto h = ydl.cookiejar().get_cookie_header(
+            "https://example.com/acme/page", now);
+        CHECK(h && h->find("acme=1") != std::string::npos);
+        auto h2 = ydl.cookiejar().get_cookie_header(
+            "http://example.com/acme/page", now);
+        CHECK(!h2 || h2->find("acme=1") == std::string::npos);
+    }
+    // A valid __Host- cookie over https is accepted.
+    ydl.load_cookies("__Host-ok=1; Path=/; Secure", false,
+                     "https://example.com/");
+    {
+        auto h = header();
+        CHECK(h && h->find("__Host-ok=1") != std::string::npos);
+    }
+    // Expiry handling: an expired unscoped cookie over https
+    // deletes the stored one instead of being stored expired,
+    // and a fresh expired name is not stored at all.
+    ydl.load_cookies("SID=; Path=/; Expires=1", false,
+                     "https://example.com/v.mp4");
+    ydl.load_cookies("OLD=1; Path=/; Expires=1", false,
+                     "https://example.com/v.mp4");
+    {
+        auto h = header();
+        CHECK(h && h->find("SID=") == std::string::npos);
+        CHECK(h && h->find("OLD") == std::string::npos);
+        CHECK(h && h->find("__Host-sess=good") != std::string::npos);
+    }
+}
+
 static void test_archive() {
     const std::string arch = (fs::temp_directory_path() / "ydl_test_archive3.txt").string();
     fs::remove(arch);
@@ -1051,6 +1156,7 @@ int main() {
     test_fill_common_fields();
     test_thumbnails();
     test_headers_and_render();
+    test_load_cookies_unscoped_security();
     test_archive();
     test_download_and_writers();
 

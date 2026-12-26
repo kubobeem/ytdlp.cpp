@@ -84,6 +84,11 @@ struct CliOptions {
     std::string convert_thumbnails;      // --convert-thumbnails FMT
     bool embed_thumbnail = false;        // --embed-thumbnail
     bool skip_download = false;          // --skip-download
+    // --max-filesize SIZE (bytes, parsed from e.g. 50k / 44.6M);
+    // nullopt = no limit. Wired into the extractor/downloader
+    // params as "max_filesize" and enforced by the CLI download
+    // paths (see cli_run.cpp).
+    std::optional<std::int64_t> max_filesize;
 };
 
 struct CliParseResult {

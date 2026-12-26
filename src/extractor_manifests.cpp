@@ -617,19 +617,31 @@ struct MsInfo {
 constexpr long long kMaxManifestFragments = 1000000;
 // Byte budget as well as count: 10k fragments with 10 KB URLs are
 // 100 MB of fragment list from a small manifest, and the count cap
-// alone allows ~10 GB. Charge URL/template bytes plus per-entry
-// overhead against 64 MiB.
+// alone allows ~10 GB. Every fragment is charged
+// max(expanded URL length, 256) against 64 MiB: the 256 floor is
+// the per-entry overhead (fragment object + slots + string), so no
+// fragment is ever free, and the length charged is the URL after
+// template expansion, not the template -- %(Number)32d repeated 16
+// times is a 192-char template that expands to a 512-char URL per
+// fragment, which a template-length charge (or a free-under-256
+// threshold) priced at zero. With the floor, the byte budget binds
+// first at 262144 fragments total across representations, still far
+// above a real VOD manifest (a 3h title at 2s segments is 5400
+// fragments per representation); the count cap stays as a backstop.
 constexpr long long kMaxManifestFragmentBytes = 64LL << 20;
+constexpr long long kMinFragmentCharge = 256;
 
 struct FragmentBudget {
     long long remaining = kMaxManifestFragments;
     long long remaining_bytes = kMaxManifestFragmentBytes;
     bool warned = false;
-    // Take one fragment slot; false when the budget is exhausted.
-    bool take(const WarnFn2& warn, long long bytes = 256) {
-        // Byte budget charges long fragment URLs/templates;
-        // short ones are bounded by the count cap alone.
-        long long charge = bytes > 256 ? bytes : 0;
+    // Take one fragment slot, charged by its expanded URL length
+    // (floored at kMinFragmentCharge); false when exhausted. Call
+    // before expanding/allocating the fragment.
+    bool take(const WarnFn2& warn, long long expanded_url_bytes = 0) {
+        long long charge = expanded_url_bytes > kMinFragmentCharge
+                               ? expanded_url_bytes
+                               : kMinFragmentCharge;
         if (remaining > 0 && remaining_bytes >= charge) {
             --remaining;
             remaining_bytes -= charge;
@@ -760,6 +772,51 @@ std::string apply_template(const std::string& tmpl,
         out += tmpl[i++];
     }
     return out;
+}
+
+// Length of apply_template(tmpl, vals) without building it, mirroring
+// its parsing (including the width cap at 32), so the fragment
+// budget can be charged the expanded URL length before allocating.
+long long template_expanded_length(
+    const std::string& tmpl, const std::map<std::string, long long>& vals) {
+    long long total = 0;
+    for (size_t i = 0; i < tmpl.size();) {
+        if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] == '%') {
+            total += 1;
+            i += 2;
+            continue;
+        }
+        if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] == '(') {
+            size_t close = tmpl.find(')', i + 2);
+            if (close == std::string::npos) { total += 1; ++i; continue; }
+            std::string name = tmpl.substr(i + 2, close - (i + 2));
+            size_t j = close + 1;
+            std::string spec;
+            while (j < tmpl.size() && std::string("diouxX").find(tmpl[j]) == std::string::npos)
+                spec += tmpl[j++];
+            if (j >= tmpl.size()) {
+                total += static_cast<long long>(close + 1 - i);
+                i = close + 1;
+                continue;
+            }
+            long long v = 0;
+            auto it = vals.find(name);
+            if (it != vals.end()) v = it->second;
+            long long num_len = static_cast<long long>(std::to_string(v).size());
+            long long width = 0;
+            for (char c : spec) {
+                if (!std::isdigit(static_cast<unsigned char>(c))) continue;
+                width = width * 10 + (c - '0');
+                if (width > 32) width = 32;
+            }
+            total += width > num_len ? width : num_len;
+            i = j + 1;
+            continue;
+        }
+        total += 1;
+        ++i;
+    }
+    return total;
 }
 
 MsInfo extract_multisegment_info(const XmlNode& element, const MsInfo& parent,
@@ -1041,11 +1098,13 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         rep_ms.has_fragments = true;
                         long long total = rep_ms.total_number.value_or(0);
                         for (long long i = 0; i < total; ++i) {
-                            if (!budget.take(deps.warn, (long long)media_template.size() + 64)) break;
                             long long n = sat_add_ll(rep_ms.start_number, i);
-                            std::string u = apply_template(
-                                media_template,
-                                {{"Number", n}, {"Bandwidth", bandwidth.value_or(0)}});
+                            std::map<std::string, long long> vals{
+                                {"Number", n}, {"Bandwidth", bandwidth.value_or(0)}};
+                            if (!budget.take(deps.warn,
+                                             template_expanded_length(media_template, vals)))
+                                break;
+                            std::string u = apply_template(media_template, vals);
                             Value frag = Value::object({
                                 {media_key, Value(u)},
                                 {"duration", num_or_null(segment_duration)},
@@ -1059,14 +1118,14 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         std::optional<long long> segment_d;
                         long long segment_number = rep_ms.start_number;
                         auto add_segment = [&]() {
+                            std::map<std::string, long long> vals{
+                                {"Time", segment_time},
+                                {"Bandwidth", bandwidth.value_or(0)},
+                                {"Number", segment_number}};
                             if (!budget.take(deps.warn,
-                                             (long long)media_template.size() + 64))
+                                             template_expanded_length(media_template, vals)))
                                 return false;
-                            std::string u = apply_template(
-                                media_template,
-                                {{"Time", segment_time},
-                                 {"Bandwidth", bandwidth.value_or(0)},
-                                 {"Number", segment_number}});
+                            std::string u = apply_template(media_template, vals);
                             Value frag = Value::object({
                                 {media_key, Value(u)},
                                 {"duration", segment_d && rep_ms.timescale != 0
@@ -1389,12 +1448,25 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
                     frag_duration = (next_time - frag_time) / repeat;
                 }
                 for (long long i = 0; i < repeat; ++i) {
-                    if (!budget.take(warn, (long long)track_url_pattern.size() + 64))
-                        break;
+                    // Charge the expanded URL length (pattern with
+                    // {start time}/{start_time} substituted), before
+                    // building it. Both tokens are 12 chars; the
+                    // digit string cannot form a new token, so the
+                    // occurrence count in the pattern is exact.
+                    std::string time_str = std::to_string(frag_time);
+                    long long expanded = (long long)track_url_pattern.size();
+                    for (const char* token : {"{start time}", "{start_time}"}) {
+                        size_t p = 0;
+                        while ((p = track_url_pattern.find(token, p)) !=
+                               std::string::npos) {
+                            expanded += (long long)time_str.size() - 12;
+                            p += 12;
+                        }
+                    }
+                    if (!budget.take(warn, expanded)) break;
                     // \{start[ _]time\} by hand: re_sub recompiled a
                     // regex per fragment.
                     std::string u = track_url_pattern;
-                    std::string time_str = std::to_string(frag_time);
                     for (const char* token : {"{start time}", "{start_time}"}) {
                         size_t p = 0;
                         while ((p = u.find(token, p)) != std::string::npos) {

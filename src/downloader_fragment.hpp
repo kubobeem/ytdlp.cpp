@@ -22,6 +22,8 @@
 #pragma once
 
 #include <atomic>
+#include <cctype>
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -37,6 +39,57 @@
 #include "networking.hpp"
 
 namespace ytdlp {
+
+// Sensitive-header判定の共通実装 (external / fragment で共有).
+// Allowlist方式: 安全と分かるヘッダ以外はすべて敏感扱いにする.
+// Authorization / Cookie / X-Api-Key / X-Radiko-AuthToken のような
+// 資格情報はもちろん、未知のカスタムヘッダ (CDN認証に使われがち)
+// も越境・リダイレクト追随・argv露出の対象から外す.
+// User-Agent / Referer / Accept / Origin / Range 等の通常ヘッダは通す.
+inline bool is_sensitive_http_header_name(const std::string& name) {
+    std::string n;
+    n.reserve(name.size());
+    for (unsigned char c : name) n += (char)std::tolower(c);
+    static const char* const kSafe[] = {
+        "accept", "accept-charset", "accept-encoding", "accept-language",
+        "access-control-request-headers", "access-control-request-method",
+        "cache-control", "connection", "content-type", "dnt",
+        "if-match", "if-modified-since", "if-none-match", "if-range",
+        "if-unmodified-since", "keep-alive", "max-forwards", "origin",
+        "pragma", "priority", "range", "referer", "referrer", "te",
+        "upgrade-insecure-requests", "user-agent", "via",
+        "x-correlation-id", "x-forwarded-for", "x-forwarded-host",
+        "x-forwarded-proto", "x-real-ip", "x-request-id",
+        "x-requested-with",
+    };
+    for (const char* s : kSafe)
+        if (n == s) return false;
+    // Browser hint headers carry no credential.
+    if (n.rfind("sec-fetch-", 0) == 0 || n.rfind("sec-ch-ua", 0) == 0 ||
+        n == "sec-purpose")
+        return false;
+    return true;
+}
+
+// params["max_filesize"] の共通解釈. CLI配線が数値 (bytes) で渡す
+// 前提だが、文字列 ("50M" 等) のまま来ても parse_bytes で解釈する:
+// 文字列を黙って無視すると上限が丸ごと素通りになるため.
+// 負数・NaN・inf は「上限なし」として扱う (inf は実質無制限).
+inline std::optional<long long> max_filesize_from_params(const Value& params) {
+    const Value* v = params.find("max_filesize");
+    if (!v || v->is_null()) return std::nullopt;
+    if (v->is_number()) {
+        double d = v->as_number();
+        if (!std::isfinite(d) || d < 0) return std::nullopt;
+        if (d > 9.0e18) d = 9.0e18;
+        return (long long)d;
+    }
+    if (v->is_string()) {
+        std::optional<long long> parsed = FileDownloader::parse_bytes(v->as_string());
+        if (parsed && *parsed >= 0) return parsed;
+    }
+    return std::nullopt;
+}
 
 // One fragment (Python dict): frag_index / url / decrypt_info /
 // byte_range {start, end} / media_sequence / fragment_count / index.
@@ -76,6 +129,17 @@ struct FragCtx {
     // Bytes already in the destination (resume length plus every
     // appended fragment), for cumulative max_filesize enforcement.
     long long appended_bytes = 0;
+    // max_filesize budget already committed (resume length plus
+    // every downloaded fragment, appended or not).  Shared between
+    // FragCtx copies so concurrent workers allocate from one
+    // remaining budget instead of each getting the full limit
+    // (N workers x limit on disk).  Reset by prepare_frag_download.
+    std::shared_ptr<std::atomic<long long>> budget_committed_bytes =
+        std::make_shared<std::atomic<long long>>(0);
+    // Progress hook registered by start_frag_download, kept so a
+    // per-fragment inner HttpFD (built with the remaining
+    // max_filesize budget) can re-register it.
+    std::shared_ptr<FileDownloader::ProgressHook> frag_progress_hook;
     double started = 0;
     double speed = 0;
     std::optional<long long> max_progress;

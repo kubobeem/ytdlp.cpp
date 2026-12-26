@@ -8,6 +8,9 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 
 #include "pp_ffmpeg.hpp"
 #include "utils_str.hpp"
@@ -1035,6 +1038,96 @@ int main() {
         CHECK(!saw_i);
         CHECK(!saw_passwd);
         CHECK(!saw_http);
+    }
+
+    // ---- security: playlist/manifest disguised as media ----
+    {
+        // -protocol_whitelist file does not stop an HLS/ffconcat/
+        // DASH demuxer from following embedded local segment
+        // references, so such inputs are refused before ffmpeg or
+        // ffprobe ever sees them.
+        std::string dir = tmpdir("playlist_disguise");
+        std::string secret = dir + "/secret.m4a";
+        write_file(secret, "secret-media");
+        std::string evil_m3u8 = dir + "/video.mp4";
+        write_file(evil_m3u8,
+                   "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1.0,\n" + secret +
+                       "\n#EXT-X-ENDLIST\n");
+        std::string evil_concat = dir + "/movie.mkv";
+        write_file(evil_concat,
+                   "ffconcat version 1.0\nfile '" + secret + "'\n");
+        std::string evil_mpd = dir + "/clip.webm";
+        write_file(evil_mpd,
+                   "<?xml version=\"1.0\"?><MPD><Period><BaseURL>" +
+                       secret + "</BaseURL></Period></MPD>");
+        CHECK(looks_like_ffmpeg_playlist(evil_m3u8));
+        CHECK(looks_like_ffmpeg_playlist(evil_concat));
+        CHECK(looks_like_ffmpeg_playlist(evil_mpd));
+        CHECK(!looks_like_ffmpeg_playlist(dir + "/missing.mp4"));
+
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        size_t calls_before = fake.calls.size();
+        CHECK_THROWS(pp.run_ffmpeg(evil_m3u8, dir + "/out.mp4",
+                                   {"-c", "copy"}));
+        CHECK_THROWS(pp.run_ffmpeg(evil_concat, dir + "/out.mp4",
+                                   {"-c", "copy"}));
+        CHECK_THROWS(pp.run_ffmpeg(evil_mpd, dir + "/out.mp4",
+                                   {"-c", "copy"}));
+        // Nothing reached the runner and no output was produced.
+        CHECK_EQ(fake.calls.size(), calls_before);
+        CHECK(!fs::exists(dir + "/out.mp4"));
+        CHECK(!pp.get_audio_codec(evil_m3u8).has_value());
+        CHECK_THROWS(pp.get_metadata_object(evil_m3u8));
+
+        // Normal media still converts, and our own ffconcat spec
+        // (explicit -f concat) still works via concat_files.
+        std::string normal = dir + "/normal.mp4";
+        write_file(normal, "fake-mp4-data");
+        CHECK(!looks_like_ffmpeg_playlist(normal));
+        pp.run_ffmpeg(normal, dir + "/converted.mp4", {"-c", "copy"});
+        CHECK_EQ(read_file(dir + "/converted.mp4"), "fake-output");
+        pp.concat_files({normal, normal}, dir + "/joined.mp4");
+        CHECK(fs::exists(dir + "/joined.mp4"));
+    }
+
+    // ---- security: write_text_file hardlink/FIFO/symlink ----
+    {
+        // chapter_opts writes through write_text_file to a
+        // predictable name: planted hardlink/FIFO/symlink targets
+        // must be refused without truncating or blocking.
+        std::string dir = tmpdir("write_text_guard");
+        std::vector<Value> chapters = {parse_json(
+            R"({"start_time":0,"end_time":5,"title":"C1"})")};
+        // Normal write, then overwrite of a regular file.
+        std::string meta = dir + "/v.meta";
+        auto opts = FFmpegMetadataPP::chapter_opts(chapters, meta);
+        CHECK(has_pair(opts, "-map_metadata", "1"));
+        CHECK(read_file(meta).rfind(";FFMETADATA1", 0) == 0);
+        FFmpegMetadataPP::chapter_opts(chapters, meta);
+        CHECK(read_file(meta).find("[CHAPTER]") != std::string::npos);
+
+        std::string victim = dir + "/victim.txt";
+        write_file(victim, "keep-me");
+        std::error_code ec;
+        fs::create_hard_link(victim, dir + "/hard.meta", ec);
+        CHECK(!ec);
+        CHECK_THROWS(
+            FFmpegMetadataPP::chapter_opts(chapters, dir + "/hard.meta"));
+        CHECK_EQ(read_file(victim), "keep-me");
+
+        fs::create_symlink(victim, dir + "/link.meta", ec);
+        CHECK(!ec);
+        CHECK_THROWS(
+            FFmpegMetadataPP::chapter_opts(chapters, dir + "/link.meta"));
+        CHECK_EQ(read_file(victim), "keep-me");
+#if !defined(_WIN32)
+        CHECK_EQ(::mkfifo((dir + "/fifo.meta").c_str(), 0600), 0);
+        // Must throw, not block forever opening the FIFO.
+        CHECK_THROWS(
+            FFmpegMetadataPP::chapter_opts(chapters, dir + "/fifo.meta"));
+#endif
     }
 
     return test_finish("pp_ffmpeg");

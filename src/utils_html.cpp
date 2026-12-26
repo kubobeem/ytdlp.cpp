@@ -4,6 +4,7 @@
 #include <cctype>
 #include <regex>
 #include <sstream>
+#include <string_view>
 #include "html_entities.hpp"
 
 namespace ytdlp {
@@ -73,10 +74,6 @@ std::string regex_escape(const std::string& s) {
         out += c;
     }
     return out;
-}
-
-std::string regex_replace_all(const std::string& s, const std::regex& re, const std::string& repl) {
-    return std::regex_replace(s, re, repl);
 }
 
 // ---- single-tag scanner (CPython html.parser rules, see header) ----
@@ -235,9 +232,194 @@ std::string escape_html(const std::string& text) {
     return out;
 }
 
+namespace {
+
+// Hand-written linear equivalents of the std::regex passes clean_html
+// and fix_xml_ampersands used to run. std::regex recurses once per
+// character a quantifier consumes, so a title/og value with ~50k
+// whitespace characters (or a long <p ...> / <...> run) overflowed
+// the default stack and segfaulted. Each pass below is a single
+// left-to-right scan with the same leftmost-match, non-overlapping
+// replacement semantics as std::regex_replace for its pattern:
+//   \s+                              -> " "
+//   \s?<\s?br\s?/?\s?>\s?           -> "\n"
+//   \s?</\s?p\s?>\s?<\s?p[^>]*>     -> "\n"
+//   <.*?>  ('.' excludes \n and \r)  -> ""
+// The \s? slots are deterministic: the next token is a non-space
+// literal, so a whitespace character there can only be taken by the
+// \s? itself. Patterns are case-sensitive, like the regexes were.
+
+// std::regex ECMAScript \s.
+bool is_regex_space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+}
+
+size_t skip_opt_space(const std::string& s, size_t p) {
+    return p < s.size() && is_regex_space(s[p]) ? p + 1 : p;
+}
+
+// \s+ -> " "
+std::string collapse_regex_space(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        if (is_regex_space(s[i])) {
+            out += ' ';
+            while (i < s.size() && is_regex_space(s[i])) ++i;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+// \s?<\s?br\s?/?\s?>\s? -> "\n" (bounded match attempt per position)
+std::string replace_br_tags(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t p = skip_opt_space(s, i);
+        bool matched = false;
+        if (p < s.size() && s[p] == '<') {
+            p = skip_opt_space(s, p + 1);
+            if (s.compare(p, 2, "br") == 0) {
+                p = skip_opt_space(s, p + 2);
+                if (p < s.size() && s[p] == '/') ++p;
+                p = skip_opt_space(s, p);
+                if (p < s.size() && s[p] == '>') {
+                    p = skip_opt_space(s, p + 1);
+                    matched = true;
+                }
+            }
+        }
+        if (matched) {
+            out += '\n';
+            i = p;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+// \s?</\s?p\s?>\s?<\s?p[^>]*> -> "\n"
+// [^>]*> ends at the first '>' after the second "<p", so a prefix
+// match either consumes through that '>' or (when there is none in
+// the rest of the input) every later attempt fails too; remembering
+// where the '>' search came up empty keeps a page full of unclosed
+// "</p><p" starts from rescanning to the end for each one.
+std::string replace_p_breaks(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    size_t dead_from = std::string::npos;  // no '>' at or after here
+    while (i < s.size()) {
+        size_t p = skip_opt_space(s, i);
+        size_t gt = std::string::npos;
+        if (s.compare(p, 2, "</") == 0) {
+            p = skip_opt_space(s, p + 2);
+            if (p < s.size() && s[p] == 'p') {
+                p = skip_opt_space(s, p + 1);
+                if (p < s.size() && s[p] == '>') {
+                    p = skip_opt_space(s, p + 1);
+                    if (p < s.size() && s[p] == '<') {
+                        p = skip_opt_space(s, p + 1);
+                        if (p < s.size() && s[p] == 'p') {
+                            ++p;  // [^>]* starts here
+                            if (dead_from == std::string::npos) {
+                                gt = s.find('>', p);
+                                if (gt == std::string::npos) dead_from = p;
+                            } else if (p < dead_from) {
+                                // Only a '>' before dead_from can close it.
+                                for (size_t k = p; k < dead_from; ++k) {
+                                    if (s[k] == '>') {
+                                        gt = k;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (gt != std::string::npos) {
+            out += '\n';
+            i = gt + 1;
+        } else {
+            out += s[i++];
+        }
+    }
+    return out;
+}
+
+// <.*?> -> "" ('.' excludes \n and \r)
+// A '<' matches through the first '>' after it, unless a newline
+// comes first (then no later '>' can close it either). Caching that
+// first '>'/newline barrier keeps a run of '<' before one newline
+// (or no '>' at all) from rescanning the gap for each '<'; barrier
+// searches only move forward, so the pass stays linear.
+std::string strip_tags(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0;
+    size_t barrier = std::string::npos;  // first '>' / '\n' / '\r' found
+    bool barrier_valid = false;          // barrier == npos: none in rest
+    while (i < s.size()) {
+        if (s[i] != '<') {
+            out += s[i++];
+            continue;
+        }
+        if (!barrier_valid || (barrier != std::string::npos && barrier < i + 1)) {
+            barrier = s.find_first_of(">\n\r", i + 1);
+            barrier_valid = true;
+        }
+        if (barrier == std::string::npos || s[barrier] != '>') {
+            out += s[i++];
+            continue;
+        }
+        i = barrier + 1;
+    }
+    return out;
+}
+
+// True when the '&' at s[amp] starts a valid XML entity:
+// amp; | lt; | gt; | apos; | quot; | #x[0-9a-fA-F]+; | #[0-9]+;
+bool xml_entity_at(const std::string& s, size_t amp) {
+    static const std::string_view kNamed[] = {"amp;", "lt;", "gt;", "apos;", "quot;"};
+    for (std::string_view name : kNamed) {
+        if (s.compare(amp + 1, name.size(), name.data(), name.size()) == 0) return true;
+    }
+    if (s.compare(amp + 1, 2, "#x") == 0) {
+        size_t j = amp + 3;
+        while (j < s.size() && std::isxdigit(static_cast<unsigned char>(s[j]))) ++j;
+        return j > amp + 3 && j < s.size() && s[j] == ';';
+    }
+    if (amp + 1 < s.size() && s[amp + 1] == '#') {
+        size_t j = amp + 2;
+        while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) ++j;
+        return j > amp + 2 && j < s.size() && s[j] == ';';
+    }
+    return false;
+}
+
+}  // namespace
+
 std::string fix_xml_ampersands(const std::string& xml_str) {
-    static const std::regex re(R"(&(?!amp;|lt;|gt;|apos;|quot;|#x[0-9a-fA-F]+;|#[0-9]+;))");
-    return std::regex_replace(xml_str, re, "&amp;");
+    // &(?!amp;|lt;|gt;|apos;|quot;|#x[0-9a-fA-F]+;|#[0-9]+;) -> &amp;
+    // The digit/hex runs an entity check scans contain no '&', so
+    // consecutive checks scan disjoint segments: linear overall.
+    std::string out;
+    out.reserve(xml_str.size());
+    for (size_t i = 0; i < xml_str.size(); ++i) {
+        if (xml_str[i] == '&' && !xml_entity_at(xml_str, i))
+            out += "&amp;";
+        else
+            out += xml_str[i];
+    }
+    return out;
 }
 
 std::optional<std::string> clean_html(const std::optional<std::string>& html) {
@@ -253,11 +435,10 @@ std::optional<std::string> clean_html(const std::optional<std::string>& html) {
             tmp += s[i];
         }
     }
-    s = std::move(tmp);
-    s = regex_replace_all(s, std::regex(R"(\s+)"), " ");
-    s = regex_replace_all(s, std::regex(R"(\s?<\s?br\s?/?\s?>\s?)"), "\n");
-    s = regex_replace_all(s, std::regex(R"(\s?</\s?p\s?>\s?<\s?p[^>]*>)"), "\n");
-    s = regex_replace_all(s, std::regex(R"(<.*?>)"), "");
+    s = collapse_regex_space(tmp);
+    s = replace_br_tags(s);
+    s = replace_p_breaks(s);
+    s = strip_tags(s);
     s = unescape_html(s);
     size_t a = s.find_first_not_of(" \t\n\r\f");
     if (a == std::string::npos) return "";

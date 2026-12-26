@@ -6,12 +6,19 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cerrno>
 #include <filesystem>
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#else
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
 #endif
 #include <random>
+#include <tuple>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -95,19 +102,27 @@ std::string ffmpeg_escape(const std::string& text) {
 }
 
 void write_text_file(const std::string& path, const std::string& content) {
-    // Never write through a pre-planted symlink/FIFO: the concat
-    // spec and ffmetadata files are predictable names in the
-    // download directory.
+    // Never write through a pre-planted symlink/FIFO/hardlink: the
+    // concat spec and ffmetadata files are predictable names in the
+    // download directory. O_NOFOLLOW alone stops symlinks only; a
+    // hardlink would truncate the victim file and a FIFO would
+    // block forever. So open non-blocking without O_TRUNC, verify
+    // via fstat that the inode is a regular file with a single
+    // link, and only then truncate and write. A freshly created
+    // file (O_CREAT) trivially satisfies the check.
 #ifndef _WIN32
     int fd = ::open(path.c_str(),
-                    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                    O_WRONLY | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
                     0600);
     if (fd < 0) throw PostProcessingError("Unable to write file: " + path);
+    struct stat st {};
+    bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              st.st_nlink == 1 && ::ftruncate(fd, 0) == 0;
     size_t written = 0;
-    bool ok = true;
-    while (written < content.size()) {
+    while (ok && written < content.size()) {
         ssize_t n = ::write(fd, content.data() + written,
                             content.size() - written);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { ok = false; break; }
         written += (size_t)n;
     }
@@ -115,13 +130,63 @@ void write_text_file(const std::string& path, const std::string& content) {
     if (!ok) throw PostProcessingError("Unable to write file: " + path);
 #else
     std::error_code ec;
-    if (fs::is_symlink(fs::symlink_status(path, ec)))
-        throw PostProcessingError("Unable to write file: " + path);
-    std::ofstream f(path, std::ios::binary);
+    auto status = fs::symlink_status(path, ec);
+    if (!ec && status.type() != fs::file_type::not_found) {
+        // Existing path: regular file with a single link only
+        // (rejects symlink/FIFO/device/hardlink plants).
+        if (!fs::is_regular_file(status))
+            throw PostProcessingError("Unable to write file: " + path);
+        ec.clear();
+        auto links = fs::hard_link_count(path, ec);
+        if (!ec && links > 1)
+            throw PostProcessingError("Unable to write file: " + path);
+    }
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) throw PostProcessingError("Unable to write file: " + path);
     f << content;
     f.flush();
     if (!f) throw PostProcessingError("Unable to write file: " + path);
+#endif
+}
+
+// Create an empty regular file that must not already exist:
+// 1 = created, 0 = name taken (retry with a fresh random name),
+// -1 = other error. Used to claim a random temp output name
+// before ffmpeg -y truncates whatever sits there, so a
+// pre-planted symlink/FIFO/hardlink at a guessed name is never
+// written through.
+int create_exclusive_file(const std::string& path) {
+#ifndef _WIN32
+    // 0666 so the claimed temp (and thus the renamed output)
+    // carries the same umask-derived mode ffmpeg would create.
+    int fd = ::open(path.c_str(),
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    0666);
+    if (fd < 0) return errno == EEXIST ? 0 : -1;
+    return ::close(fd) == 0 ? 1 : -1;
+#else
+    int fd = ::_open(path.c_str(),
+                     _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                     _S_IREAD | _S_IWRITE);
+    if (fd < 0) return errno == EEXIST ? 0 : -1;
+    return ::_close(fd) == 0 ? 1 : -1;
+#endif
+}
+
+// True when `path` itself (lstat, no symlink following) is a
+// regular file with exactly one hard link.
+bool is_single_link_regular(const std::string& path) {
+#ifndef _WIN32
+    struct stat st {};
+    return ::lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+           st.st_nlink == 1;
+#else
+    std::error_code ec;
+    auto status = fs::symlink_status(path, ec);
+    if (ec || !fs::is_regular_file(status)) return false;
+    ec.clear();
+    auto links = fs::hard_link_count(path, ec);
+    return ec || links == 1;
 #endif
 }
 
@@ -324,6 +389,64 @@ std::vector<double> ordered_doubles(const std::vector<double>& items) {
 }
 
 }  // namespace
+
+bool looks_like_ffmpeg_playlist(const std::string& path) {
+    std::string p = path.rfind("file:", 0) == 0 ? path.substr(5) : path;
+    if (p.empty() || p == "-" || p.rfind("pipe:", 0) == 0) return false;
+    std::error_code ec;
+    if (!fs::is_regular_file(p, ec)) return false;
+    std::string head;
+#ifndef _WIN32
+    // O_NONBLOCK: never hang if the path was swapped for a FIFO
+    // between the check above and the open.
+    int fd = ::open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return true;  // swapped under us: refuse the input
+    }
+    char buf[4096];
+    ssize_t n;
+    do {
+        n = ::read(fd, buf, sizeof buf);
+    } while (n < 0 && errno == EINTR);
+    ::close(fd);
+    if (n <= 0) return false;
+    head.assign(buf, (size_t)n);
+#else
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return false;
+    char buf[4096];
+    f.read(buf, sizeof buf);
+    head.assign(buf, (size_t)f.gcount());
+    if (head.empty()) return false;
+#endif
+    size_t i = 0;
+    if (head.size() >= 3 && (unsigned char)head[0] == 0xEF &&
+        (unsigned char)head[1] == 0xBB && (unsigned char)head[2] == 0xBF)
+        i = 3;  // UTF-8 BOM
+    while (i < head.size() &&
+           (head[i] == ' ' || head[i] == '\t' || head[i] == '\r' ||
+            head[i] == '\n'))
+        ++i;
+    std::string s = head.substr(i);
+    // HLS playlist / ffconcat spec: segment/file references are
+    // followed as local paths under -protocol_whitelist file.
+    if (starts_with(s, "#EXTM3U") || starts_with(s, "#EXT-X-") ||
+        starts_with(s, "ffconcat version"))
+        return true;
+    // SDP session description (network endpoints in m=/c= lines).
+    if (starts_with(s, "v=0") &&
+        (s.size() == 3 || s[3] == '\n' || s[3] == '\r'))
+        return true;
+    // DASH manifest: BaseURL/SegmentTemplate references. Only the
+    // <MPD element counts, so XML subtitles (TTML) stay allowed.
+    if (!s.empty() && s[0] == '<' &&
+        s.find("<MPD") != std::string::npos)
+        return true;
+    return false;
+}
 
 const std::map<std::string, std::string>& ext_to_out_formats() {
     static const std::map<std::string, std::string> kMap = {
@@ -649,6 +772,9 @@ void FFmpegPostProcessor::check_version() {
 }
 
 std::optional<std::string> FFmpegPostProcessor::get_audio_codec(const std::string& path) {
+    // A playlist/manifest disguised as media would make the probe
+    // follow embedded local-file references; treat as unprobeable.
+    if (looks_like_ffmpeg_playlist(path)) return std::nullopt;
     bool use_ffprobe = probe_available();
     if (!use_ffprobe && !available()) {
         throw PostProcessingError(
@@ -705,6 +831,10 @@ std::optional<std::string> FFmpegPostProcessor::get_audio_codec(const std::strin
 
 Value FFmpegPostProcessor::get_metadata_object(const std::string& path,
                                               const std::vector<std::string>& opts) {
+    if (looks_like_ffmpeg_playlist(path)) {
+        throw PostProcessingError(
+            "Refusing to probe a playlist/manifest file as media: " + path);
+    }
     if (probe_basename() != "ffprobe") {
         if (probe_available()) {
             report_warning("Only ffprobe is supported for metadata extraction");
@@ -850,6 +980,26 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
     const std::vector<std::pair<std::optional<std::string>, std::vector<std::string>>>& input_path_opts,
     const std::vector<std::pair<std::optional<std::string>, std::vector<std::string>>>& output_path_opts,
     const std::vector<int>& expected_retcodes) {
+    // Reject playlist/manifest inputs before anything runs: the
+    // HLS/concat/DASH demuxers follow embedded references to other
+    // local files even under -protocol_whitelist file, so a
+    // crafted download (e.g. an .m3u8 naming an absolute segment
+    // path) would copy arbitrary local media into the output.
+    // The one legitimate playlist input is our own validated
+    // ffconcat spec, identified by its explicit `-f concat`.
+    for (const auto& [path, opts] : input_path_opts) {
+        if (!path) continue;
+        bool own_concat_spec = false;
+        for (size_t k = 0; k + 1 < opts.size(); ++k)
+            if (opts[k] == "-f" && opts[k + 1] == "concat")
+                own_concat_spec = true;
+        if (!own_concat_spec && looks_like_ffmpeg_playlist(*path)) {
+            throw FFmpegPostProcessorError(
+                "Refusing to process a playlist/manifest file as media "
+                "input: " +
+                *path);
+        }
+    }
     check_version();
     std::optional<double> oldest_mtime;
     for (const auto& [path, opts] : input_path_opts) {
@@ -898,7 +1048,12 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
     // destination: ffmpeg -y truncates whatever it is pointed at,
     // so a pre-planted symlink at the output path must not be
     // followed, and a failed run must not destroy the old file.
-    std::vector<std::pair<std::string, std::string>> temp_outputs;
+    // The temp name is claimed with O_EXCL first, so even a
+    // guessed name cannot be pre-planted as a symlink/FIFO/
+    // hardlink for ffmpeg to write through.
+    // (temp, destination, temp mtime at claim time)
+    std::vector<std::tuple<std::string, std::string, fs::file_time_type>>
+        temp_outputs;
     TempFileGuard temp_guard;
     i = 0;
     for (const auto& [path, opts] : output_path_opts) {
@@ -906,8 +1061,23 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
         if (!path) continue;
         std::optional<std::string> effective = path;
         if (*path != "-" && path->rfind("pipe:", 0) != 0) {
-            std::string tmp = random_temp_sibling(*path);
-            temp_outputs.emplace_back(tmp, *path);
+            std::string tmp;
+            for (int attempt = 0; attempt < 100; ++attempt) {
+                std::string cand = random_temp_sibling(*path);
+                int created = create_exclusive_file(cand);
+                if (created == 1) {
+                    tmp = cand;
+                    break;
+                }
+                if (created < 0) break;
+            }
+            if (tmp.empty()) {
+                throw FFmpegPostProcessorError(
+                    "Unable to create a temporary output file for: " + *path);
+            }
+            std::error_code mec;
+            auto claimed_mtime = fs::last_write_time(tmp, mec);
+            temp_outputs.emplace_back(tmp, *path, claimed_mtime);
             temp_guard.add(tmp);
             effective = tmp;
         }
@@ -931,8 +1101,29 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
         }
         throw FFmpegPostProcessorError(last);
     }
-    for (const auto& [tmp, dest] : temp_outputs) {
+    for (const auto& [tmp, dest, claimed_mtime] : temp_outputs) {
         if (path_lexists(tmp)) {
+            // The temp must still be the single-link regular file
+            // we claimed; if it was swapped for a symlink/FIFO/
+            // hardlink during the run, do not rename it over the
+            // destination (the guard removes the planted name).
+            if (!is_single_link_regular(tmp)) {
+                throw FFmpegPostProcessorError(
+                    "Temporary output file was replaced during "
+                    "processing: " +
+                    tmp);
+            }
+            // ffmpeg never touched the claimed temp (e.g. a null
+            // muxer from user args): keep the destination as-is,
+            // as when no output file was created at all. A
+            // genuinely empty output still replaces, because
+            // opening it for writing updated its mtime.
+            std::error_code sec;
+            auto size = fs::file_size(tmp, sec);
+            std::error_code mec;
+            auto mtime = fs::last_write_time(tmp, mec);
+            if (!sec && size == 0 && !mec && mtime == claimed_mtime)
+                continue;
             replace_file(tmp, dest);
             temp_guard.dismiss(tmp);
         }
