@@ -80,16 +80,20 @@ jobs:
           key: ccache-sanitizers-${{ matrix.name }}-${{ github.sha }}
           restore-keys: ccache-sanitizers-${{ matrix.name }}-
 
-      # Debug build type + explicit -O1: RelWithDebInfo (-O2) made
-      # the ASan build of ~150 targets take >25 min; -O1 keeps
-      # sanitizer coverage and usable stack traces at a fraction
-      # of the compile/link cost.
+      # -O1 -g1 + shared library: the first ASan run (static lib,
+      # -O2, full debug info) filled the runner disk linking ~150
+      # test binaries, each carrying its own copy of the library.
+      # A shared ytdlp_cpp means one instrumented copy; -g1 keeps
+      # file/line in sanitizer reports without the bulk.
       - name: Configure
         run: >-
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O1 -g1 -DNDEBUG"
+          -DBUILD_SHARED_LIBS=ON
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_FLAGS="${{ matrix.flags }} -O1 -fno-omit-frame-pointer"
+          -DCMAKE_CXX_FLAGS="${{ matrix.flags }} -fno-omit-frame-pointer"
           -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.flags }}"
+          -DCMAKE_SHARED_LINKER_FLAGS="${{ matrix.flags }}"
 
       - name: Build
         run: |
