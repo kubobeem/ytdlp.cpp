@@ -15,6 +15,20 @@ using namespace ytdlp;
 
 namespace {
 
+std::string tmpdir(const std::string& name) {
+    auto d = std::filesystem::temp_directory_path() /
+             ("ytdlp_modify_chapters_test_" + name);
+    std::error_code ec;
+    std::filesystem::remove_all(d, ec);
+    std::filesystem::create_directories(d);
+    return d.string();
+}
+
+void write_file(const std::string& path, const std::string& content) {
+    std::ofstream out(path, std::ios::binary);
+    out << content;
+}
+
 std::string cat_title(const std::string& cat) {
     for (const auto& kv : SponsorBlockPP::categories()) {
         if (kv.first == cat) return kv.second;
@@ -790,6 +804,31 @@ int main() {
         {"a.mp4"}, {ConcatOpts{{"file", "/etc/passwd"}}}));
     CHECK_THROWS(ModifyChaptersPP::concat_spec(
         {"a.mp4"}, {ConcatOpts{{"duration", "-1"}}}));
+    // A playlist/manifest disguised as a subtitle entry is
+    // refused by content, not just by path: the concat demuxer
+    // would open it with the DASH demuxer and follow its local
+    // segment references. remove_chapters checks the same way
+    // (subtitle files are never probed before concat).
+    {
+        std::string dir = tmpdir("evil_sub");
+        std::string evil = dir + "/evil.srt";
+        write_file(evil,
+                   "<?xml version=\"1.0\"?>\n<!--" +
+                       std::string(6000, 'x') +
+                       "-->\n<mpd><Period><BaseURL>/secret</BaseURL>"
+                       "</Period></mpd>");
+        CHECK_THROWS(ModifyChaptersPP::concat_spec({evil}, {}));
+        PpYdl ydl2;
+        bool concat_called = false;
+        FfmpegRunner runner;
+        runner.concat_files =
+            [&](const std::vector<std::string>&, const std::string&,
+                const std::vector<ConcatOpts>&) { concat_called = true; };
+        ModifyChaptersPP pp3(&ydl2, {}, {}, {}, "[SponsorBlock]: %(category_names)l",
+                             false, runner);
+        CHECK_THROWS(pp3.remove_chapters(evil, {}, {{}}, false));
+        CHECK(!concat_called);
+    }
     // Windows drive paths and quoted names still work.
     CHECK(ModifyChaptersPP::concat_spec({"C:\\videos\\a b.mp4"}, {})
               .find("file 'file:C:\\videos\\a b.mp4'") != std::string::npos);

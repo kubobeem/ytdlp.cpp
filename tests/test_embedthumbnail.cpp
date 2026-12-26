@@ -32,6 +32,12 @@ void write_file(const std::string& path, const std::string& content) {
     out << content;
 }
 
+std::string read_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+}
+
 bool has_arg(const std::vector<std::string>& argv, const std::string& want) {
     return std::find(argv.begin(), argv.end(), want) != argv.end();
 }
@@ -359,6 +365,27 @@ int main() {
         CHECK_THROWS(pp.run_wrapped(info_with_thumb(file, "mp3", thumb)));
         CHECK(fs::exists(file));
         CHECK(!fs::exists(dir + "/song.temp.mp3"));
+        fs::remove_all(dir);
+    }
+
+    {
+        // A user's own file (or a planted symlink) at the old
+        // predictable ".temp." name is neither overwritten nor
+        // deleted: the embed writes to a claimed random temp.
+        std::string dir = tmpdir("planted_temp");
+        std::string file = dir + "/song.mp3", thumb = dir + "/cover.jpg";
+        write_file(file, "audio");
+        write_file(thumb, "jpgdata");
+        write_file(dir + "/song.temp.mp3", "keep-me");
+        PpYdl ydl;
+        FakeRunner fake;
+        EmbedThumbnailPP pp(&ydl, false, fake.as_runner());
+        pp.run_wrapped(info_with_thumb(file, "mp3", thumb));
+        CHECK_EQ(read_file(dir + "/song.temp.mp3"), "keep-me");
+        bool pattern_none = false;
+        for (const auto& c : fake.calls)
+            if (has_pair(c, "-pattern_type", "none")) pattern_none = true;
+        CHECK(pattern_none);
         fs::remove_all(dir);
     }
 

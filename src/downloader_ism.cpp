@@ -172,7 +172,11 @@ std::vector<uint8_t> extract_box_data(const std::vector<uint8_t>& data,
     return extract_box_data_at(data, 0, data.size(), box_sequence, 0);
 }
 
-void write_piff_header(OutputSink& stream, const Value& params) {
+// The PIFF header as bytes, so the downloader can write it
+// through FragmentFD::append_direct (max_filesize accounting)
+// instead of straight to the destination stream.
+std::vector<uint8_t> piff_header_bytes(const Value& params) {
+    std::vector<uint8_t> header;
     uint32_t track_id = clamp_u32(params.get_number("track_id", 0));
     std::string fourcc = params.get_string("fourcc");
     uint64_t duration = clamp_u64(params.get_number("duration", 0));
@@ -188,7 +192,10 @@ void write_piff_header(OutputSink& stream, const Value& params) {
     std::vector<uint8_t> ftyp_payload = {'i', 's', 'm', 'l'};
     put_u32(ftyp_payload, 1);
     ftyp_payload.insert(ftyp_payload.end(), {'p', 'i', 'f', 'f', 'i', 's', 'o', '2'});
-    stream.write(make_box("ftyp", ftyp_payload));
+    {
+        std::vector<uint8_t> ftyp_box = make_box("ftyp", ftyp_payload);
+        header.insert(header.end(), ftyp_box.begin(), ftyp_box.end());
+    }
 
     // unity_matrix: (s32(0x10000) + s32(0)*3) * 2 + s32(0x40000000)
     std::vector<uint8_t> unity_matrix;
@@ -433,7 +440,15 @@ void write_piff_header(OutputSink& stream, const Value& params) {
     auto mvex_box = make_box("mvex", mvex_payload);
     moov_payload.insert(moov_payload.end(), mvex_box.begin(), mvex_box.end());
 
-    stream.write(make_box("moov", moov_payload));
+    {
+        std::vector<uint8_t> moov_box = make_box("moov", moov_payload);
+        header.insert(header.end(), moov_box.begin(), moov_box.end());
+    }
+    return header;
+}
+
+void write_piff_header(OutputSink& stream, const Value& params) {
+    stream.write(piff_header_bytes(params));
 }
 
 IsmFD::IsmFD(YdlHooks hooks, Value params, UrlOpener urlopen)
@@ -492,8 +507,7 @@ bool IsmFD::real_download(const std::string& filename, const Value& info_dict) {
                         throw DownloadError("ISM: no _download_params in info dict");
                     }
                     dl_params->set("track_id", Value((double)track_id));
-                    if (!ctx.dest_stream) throw DownloadError("ISM: no destination stream");
-                    write_piff_header(*ctx.dest_stream, *dl_params);
+                    append_direct(ctx, piff_header_bytes(*dl_params));
                     ctx.extra_state.set("ism_track_written", Value(true));
                 }
                 append_fragment(ctx, *frag_content);

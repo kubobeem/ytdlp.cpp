@@ -43,7 +43,7 @@ Bits class_bits(char kind) {  // d w s D W S
 
 // ---- AST ----
 struct Node {
-    enum Kind { kEmpty, kClass, kAssert, kGroup, kConcat, kAlt, kRepeat, kBackref } kind;
+    enum Kind { kEmpty, kClass, kAssert, kGroup, kConcat, kAlt, kRepeat, kBackref, kAtomic } kind;
     Bits cls;                 // kClass
     int assert_kind = 0;      // kAssert
     int group = 0;            // kGroup (1-based)
@@ -69,6 +69,7 @@ bool nullable(const Node& n) {
         case Node::kClass: return false;
         case Node::kAssert: return true;
         case Node::kGroup: return nullable(n.kids[0]);
+        case Node::kAtomic: return nullable(n.kids[0]);
         case Node::kConcat:
             for (const Node& k : n.kids)
                 if (!nullable(k)) return false;
@@ -190,16 +191,17 @@ struct Parser {
             if (peek() == '?') { greedy = false; ++i; }
             else if (peek() == '+') {
                 // Possessive quantifier. Only the backtracking VM
-                // runs it, and only over a single character class
-                // (a++, [^x]*+): that compiles to one maximal-run
-                // instruction with no backtracking into the run.
-                // Possessive groups ((ab)++) would need atomic
-                // groups; they stay with the caller's fallback.
-                // Handing a++ to std::regex instead was actively
-                // harmful: ECMAScript reads it as the nested
-                // quantifier (a+)+ and backtracks exponentially.
-                if (!allow_backtrack || atom.kind != Node::kClass)
-                    throw ParseError{};
+                // runs it: over a single character class (a++,
+                // [^x]*+) it compiles to one maximal-run
+                // instruction, over anything else ((ab)++) the
+                // repeat is wrapped in an atomic group. Handing
+                // either to std::regex instead was actively
+                // harmful: ECMAScript reads a++ as the nested
+                // quantifier (a+)+ and backtracks exponentially,
+                // and the timed fallback then had to abandon the
+                // worker, which poisoned the fallback slot pool
+                // for unrelated patterns.
+                if (!allow_backtrack) throw ParseError{};
                 possessive = true;
                 ++i;
             }
@@ -436,8 +438,14 @@ struct Parser {
         if (c == '(') {
             ++i;
             int group = 0;
+            bool atomic = false;
             if (peek() == '?') {
                 if (peek2() == ':') {
+                    i += 2;
+                } else if (peek2() == '>') {
+                    // Atomic group (?>...): backtracking VM only.
+                    if (!allow_backtrack) throw ParseError{};
+                    atomic = true;
                     i += 2;
                 } else {
                     throw ParseError{};  // lookaround / named / flags
@@ -448,6 +456,11 @@ struct Parser {
             Node inner = parse_alt();
             if (peek() != ')') throw ParseError{};
             ++i;
+            if (atomic) {
+                Node n(Node::kAtomic);
+                n.kids.push_back(std::move(inner));
+                return n;
+            }
             if (group == 0) return inner;
             Node n(Node::kGroup);
             n.group = group;
@@ -557,6 +570,16 @@ struct Compiler {
                 }
                 return {start, std::move(outs)};
             }
+            case Node::kAtomic: {
+                Inst b; b.op = Inst::kAtomicBegin;
+                int pcb = emit(b);
+                Frag body = compile(n.kids[0]);
+                prog[static_cast<size_t>(pcb)].x = body.start;
+                Inst e; e.op = Inst::kAtomicEnd;
+                int pce = emit(e);
+                patch(body.outs, pce);
+                return {pcb, {{pce, 0}}};
+            }
             case Node::kRepeat:
                 return compile_repeat(n);
             case Node::kBackref: {
@@ -590,14 +613,31 @@ struct Compiler {
 
     Frag compile_repeat(const Node& n) {
         const Node& body = n.kids[0];
-        if (n.possessive) {
-            // Parser guarantees a single-class body.
+        if (n.possessive && body.kind == Node::kClass) {
             Inst in; in.op = Inst::kPossessiveChar; in.cls = body.cls;
             in.min_rep = n.min_rep;
             in.max_rep = n.max_rep;
             int pc = emit(in);
             return {pc, {{pc, 0}}};
         }
+        if (n.possessive) {
+            // Possessive repeat over a group/alternation is an
+            // atomic group around the plain repeat: once the
+            // repeat exits, no alternative inside it is retried.
+            Inst b; b.op = Inst::kAtomicBegin;
+            int pcb = emit(b);
+            Frag inner = compile_repeat_plain(n);
+            prog[static_cast<size_t>(pcb)].x = inner.start;
+            Inst e; e.op = Inst::kAtomicEnd;
+            int pce = emit(e);
+            patch(inner.outs, pce);
+            return {pcb, {{pce, 0}}};
+        }
+        return compile_repeat_plain(n);
+    }
+
+    Frag compile_repeat_plain(const Node& n) {
+        const Node& body = n.kids[0];
         if (n.max_rep == 0) {  // {0} / {0,0}
             Inst in; in.op = Inst::kJmp;
             int pc = emit(in);
@@ -703,6 +743,8 @@ std::optional<LinearRegex> compile_impl(const std::string& pattern,
                         if (!via_bol) any_no_bol = true;
                         break;
                     case Inst::kJmp:
+                    case Inst::kAtomicBegin:
+                    case Inst::kAtomicEnd:
                         stack.emplace_back(in.x, via_bol);
                         break;
                     case Inst::kSplit:
@@ -861,6 +903,8 @@ bool LinearRegex::run(const std::string& text, size_t start,
             const Inst& in = prog_[static_cast<size_t>(cur_pc)];
             switch (in.op) {
                 case Inst::kJmp:
+                case Inst::kAtomicBegin:  // backtracking VM only
+                case Inst::kAtomicEnd:    // backtracking VM only
                     stack.emplace_back(in.x, std::move(cur_caps));
                     break;
                 case Inst::kSplit:
@@ -979,9 +1023,19 @@ bool LinearRegex::run(const std::string& text, size_t start,
 // start positions of one search, so a long text cannot multiply
 // the work either.
 bool LinearRegex::run_backtrack(const std::string& text, size_t start,
-                                Mode mode, RegexMatch& m) const {
+                                Mode mode, RegexMatch& m,
+                                size_t* budget) const {
     const size_t n = text.size();
     if (start > n) return false;
+    // Shared allowance (subn) or this call's own budget, sized
+    // to the input (see step_budget). Steps used are deducted
+    // from a shared allowance on every exit path.
+    const size_t step_limit = budget ? *budget : step_budget(n);
+    size_t steps = 0;
+    auto finish = [&](bool result) {
+        if (budget) *budget = steps >= *budget ? 0 : *budget - steps;
+        return result;
+    };
     const size_t nslots = 2 * (groups_ + 1);
     // A path that traverses more epsilon instructions than this
     // without consuming input is looping through a nullable
@@ -997,13 +1051,12 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
     };
     CapsPool pool(nslots);
     std::vector<BThread> stack;
-    size_t steps = 0;
 
     // Start positions to try, leftmost first.
     size_t first = start;
     size_t last = mode == kSearch ? n : start;
     if (mode == kSearch && anchored_start_) {
-        if (start > 0) return false;  // ^ can only match at 0
+        if (start > 0) return finish(false);  // ^ can only match at 0
         last = 0;
     }
     for (size_t attempt = first; attempt <= last; ++attempt) {
@@ -1017,7 +1070,7 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
         for (size_t i = 0; i < nslots; ++i) caps.p->slots[i] = -1;
         stack.push_back({0, attempt, std::move(caps), 0});
         while (!stack.empty()) {
-            if (++steps > kBacktrackStepBudget) return false;
+            if (++steps > step_limit) return finish(false);
             BThread t = std::move(stack.back());
             stack.pop_back();
             if (t.pc < 0) continue;
@@ -1053,7 +1106,7 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                         // charge it so a many-group pattern cannot
                         // multiply the budget by the group count.
                         steps += nslots;
-                        if (steps > kBacktrackStepBudget) return false;
+                        if (steps > step_limit) return finish(false);
                         Caps next(pool.acquire(), &pool);
                         std::memcpy(next.p->slots, t.caps.p->slots,
                                     nslots * sizeof(long));
@@ -1105,7 +1158,7 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                     // steps (measured 31 ms at 10k, 1245 ms at
                     // 80k) and the budget never fires.
                     steps += compared;
-                    if (steps > kBacktrackStepBudget) return false;
+                    if (steps > step_limit) return finish(false);
                     if (eq)
                         stack.push_back({in.y, t.pos + len,
                                          std::move(t.caps),
@@ -1128,11 +1181,33 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                                text[t.pos + run])))
                         ++run;
                     steps += run;
-                    if (steps > kBacktrackStepBudget) return false;
+                    if (steps > step_limit) return finish(false);
                     if (run >= static_cast<size_t>(in.min_rep))
                         stack.push_back({in.x, t.pos + run,
                                          std::move(t.caps),
                                          run ? 0 : t.epsilon_run + 1});
+                    break;
+                }
+                case Inst::kAtomicBegin: {
+                    if (t.epsilon_run >= max_epsilon_run) break;
+                    // Marker below every alternative the atomic
+                    // body pushes; kAtomicEnd truncates the stack
+                    // back to it, discarding those alternatives
+                    // (the cut). If the body fails outright the
+                    // marker is popped and discarded, and
+                    // alternatives from before the group remain.
+                    stack.push_back({-2, t.pos, Caps(), 0});
+                    stack.push_back({in.x, t.pos, std::move(t.caps),
+                                     t.epsilon_run + 1});
+                    break;
+                }
+                case Inst::kAtomicEnd: {
+                    if (t.epsilon_run >= max_epsilon_run) break;
+                    while (!stack.empty() && stack.back().pc != -2)
+                        stack.pop_back();
+                    if (!stack.empty()) stack.pop_back();  // marker
+                    stack.push_back({in.x, t.pos, std::move(t.caps),
+                                     t.epsilon_run + 1});
                     break;
                 }
                 case Inst::kMatch:
@@ -1149,29 +1224,29 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                         }
                     }
                     m.pos = t.caps.p->slots[0];
-                    return true;
+                    return finish(true);
             }
         }
         if (attempt == n) break;
     }
-    return false;
+    return finish(false);
 }
 
 bool LinearRegex::search(const std::string& text, size_t start,
-                         RegexMatch& m) const {
-    return backtrack_ ? run_backtrack(text, start, kSearch, m)
+                         RegexMatch& m, size_t* budget) const {
+    return backtrack_ ? run_backtrack(text, start, kSearch, m, budget)
                       : run(text, start, kSearch, m);
 }
 
 bool LinearRegex::fullmatch(const std::string& text, size_t start,
-                            RegexMatch& m) const {
-    return backtrack_ ? run_backtrack(text, start, kFull, m)
+                            RegexMatch& m, size_t* budget) const {
+    return backtrack_ ? run_backtrack(text, start, kFull, m, budget)
                       : run(text, start, kFull, m);
 }
 
 bool LinearRegex::match_at(const std::string& text, size_t start,
-                           RegexMatch& m) const {
-    return backtrack_ ? run_backtrack(text, start, kAt, m)
+                           RegexMatch& m, size_t* budget) const {
+    return backtrack_ ? run_backtrack(text, start, kAt, m, budget)
                       : run(text, start, kAt, m);
 }
 

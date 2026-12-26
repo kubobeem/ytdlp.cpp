@@ -73,15 +73,57 @@ std::pair<std::optional<std::string>, std::optional<std::string>> resolve_mappin
 std::optional<std::string> imghdr_what_bytes(const std::vector<uint8_t>& data);
 std::optional<std::string> imghdr_what(const std::string& path);
 
-// True when the regular file at `path` starts with a playlist /
-// manifest header (HLS #EXTM3U, ffconcat, DASH <MPD, SDP) whose
-// demuxer follows embedded references to other files. Such a file
-// must never be handed to ffmpeg/ffprobe as a media input:
+// True when the file at `path` starts with a playlist / manifest
+// header (HLS #EXTM3U, ffconcat, DASH <MPD, SDP) whose demuxer
+// follows embedded references to other files. Such a file must
+// never be handed to ffmpeg/ffprobe as a media input:
 // -protocol_whitelist file does not stop it, because the segment
 // references are local paths (an .m3u8 disguised as a download
-// would copy arbitrary local media into the output). Missing or
-// non-regular files return false; ffmpeg reports the real error.
+// would copy arbitrary local media into the output). The XML
+// prolog (declaration, comments, PIs, DOCTYPE, BOM, whitespace)
+// is skipped in chunks up to a cap before the root element is
+// judged case-insensitively, so comment padding or a lowercase
+// <mpd> cannot slip past; a prolog too large to judge is treated
+// as a playlist. An existing non-regular path (FIFO, device,
+// directory, socket, dangling/non-regular symlink target) is
+// also true: handing it to ffmpeg could block or read a device.
+// A missing path returns false; ffmpeg reports the real error.
 bool looks_like_ffmpeg_playlist(const std::string& path);
+
+// True when `path` exists but is not a plain single-link regular
+// file (symlink, FIFO, device, directory, hardlink, ...): an
+// output must never be written through it, and a planted input
+// must not be read through it. A missing path is false.
+bool unsafe_existing_file(const std::string& path);
+
+// Muxers that write exactly the one output file. hls / dash /
+// segment / image2 / tee etc. spawn extra files at predictable
+// names and are refused wherever a format name comes from
+// extractor metadata or a filename extension.
+bool ffmpeg_muxer_allowed(const std::string& name);
+
+// A temp file claimed under a random name (O_EXCL create next to
+// the destination, extension preserved so ffmpeg still picks the
+// right muxer). Predictable ".temp." names can be pre-planted as
+// a symlink/FIFO/hardlink or simply be a user's own file that a
+// postprocessor would overwrite and delete; a claimed random
+// name cannot. dev/ino identify the claimed inode on POSIX.
+struct ClaimedTempFile {
+    std::string path;  // empty on failure
+    unsigned long long dev = 0;
+    unsigned long long ino = 0;
+    bool have_id = false;
+};
+ClaimedTempFile claim_temp_file(const std::string& dest_like,
+                                const std::string& marker = "tmp");
+// After an external tool ran: the temp must still be the claimed
+// single-link regular file (same inode), optionally non-empty.
+bool claimed_temp_intact(const ClaimedTempFile& tmp,
+                         bool require_nonempty = false);
+// Stream-copy `from` (verified regular) into the claimed temp,
+// never opening any final destination.
+bool copy_into_claimed_temp(const std::string& from,
+                            const ClaimedTempFile& tmp);
 
 struct FfmpegFeatures {
     bool fdk = false;
@@ -156,6 +198,16 @@ protected:
     std::map<std::string, std::string> paths_;
 
 private:
+    // real_run_ffmpeg with an optional trusted ffconcat spec
+    // input (the spec concat_files just wrote after validating
+    // every entry). Public callers never get the exemption: a
+    // caller-supplied "-f concat" must not waive the playlist
+    // check on the spec file itself.
+    std::string real_run_ffmpeg_trusted(
+        const std::vector<std::pair<std::optional<std::string>, std::vector<std::string>>>& input_path_opts,
+        const std::vector<std::pair<std::optional<std::string>, std::vector<std::string>>>& output_path_opts,
+        const std::vector<int>& expected_retcodes,
+        const std::string& trusted_concat_spec);
     // (version, features) for a program path; cached across instances.
     std::pair<std::optional<std::string>, FfmpegFeatures> get_ffmpeg_version(
         const std::string& prog);

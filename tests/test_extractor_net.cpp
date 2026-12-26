@@ -4,6 +4,8 @@
 // serves canned manifests, so no real site is contacted.
 #include "extractor_net.hpp"
 
+#include <chrono>
+
 #include "test_common.hpp"
 
 using namespace ytdlp;
@@ -162,6 +164,58 @@ int main() {
         Value def = resolve_nuxt_array(parse_json(R"([["Nope",1],"x"])"), "x", false,
                                        Value::object({{"d", Value(1)}}));
         CHECK_NEAR(def.get_number("d"), 1, 0);
+        // EmptyRef embedded-JSON amplification: ~4 MB of
+        // "[[0],[0],...]" used to allocate ~370 MB inside the
+        // reviver before devalue's budget rejected it. It must
+        // now fail fast (fatal) / fall back (non-fatal).
+        {
+            std::string embedded = "[";
+            for (int i = 0; i < 1000000; ++i) {
+                if (i) embedded += ',';
+                embedded += "[0]";
+            }
+            embedded += ']';
+            Value::Array parsed;
+            parsed.push_back(
+                Value::array({Value("EmptyRef"), Value(1.0)}));
+            parsed.push_back(Value(embedded));
+            auto t0 = std::chrono::steady_clock::now();
+            CHECK_THROWS(resolve_nuxt_array(Value(parsed), "x", true));
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(secs < 5.0);
+            Value fb = resolve_nuxt_array(
+                Value(std::move(parsed)), "x", false,
+                Value::object({{"d", Value(2)}}));
+            CHECK_NEAR(fb.get_number("d"), 2, 0);
+        }
+        // A normal EmptyRef payload still resolves.
+        {
+            Value v = resolve_nuxt_array(
+                parse_json(R"([["EmptyRef",1],"{\"k\": [1, 2]}"])"), "x", true);
+            CHECK(v.is_object());
+            CHECK_EQ(v.find("k")->as_array().size(), 2u);
+        }
+        // Many medium EmptyRefs share one budget: 100 x 20000-node
+        // documents exceed it together though each fits alone.
+        {
+            std::string embedded = "[";
+            for (int i = 0; i < 10000; ++i) {
+                if (i) embedded += ',';
+                embedded += "[0]";
+            }
+            embedded += ']';
+            Value::Array root;
+            Value::Array parsed;
+            for (int i = 0; i < 100; ++i) root.push_back(Value((double)(i + 1)));
+            parsed.push_back(Value(std::move(root)));
+            for (int i = 0; i < 100; ++i)
+                parsed.push_back(Value::array(
+                    {Value("EmptyRef"), Value((double)(101 + i))}));
+            for (int i = 0; i < 100; ++i) parsed.push_back(Value(embedded));
+            CHECK_THROWS(resolve_nuxt_array(Value(std::move(parsed)), "x", true));
+        }
     }
     // ---- JWPlayer ----
     {

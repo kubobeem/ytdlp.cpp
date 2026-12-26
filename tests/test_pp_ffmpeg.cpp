@@ -317,7 +317,11 @@ int main() {
         // Python: force_keyframes returns the keyframes temp file,
         // timestamps formatted %.6f.
         std::string out = pp.force_keyframes(file, {0, 5, 5, 10});
-        CHECK_EQ(out, dir + "/v.keyframes.temp.mp4");
+        // Claimed random temp name, not the predictable
+        // "v.keyframes.temp.mp4" a planted file could occupy.
+        CHECK(out != dir + "/v.keyframes.temp.mp4");
+        CHECK(out.find(".keyframes.temp-") != std::string::npos);
+        CHECK(fs::exists(out));
         bool found = false;
         bool wl = false;
         for (const auto& c : fake.calls) {
@@ -948,6 +952,25 @@ int main() {
         CHECK(!fs::exists(dir + "/v.meta"));
     }
     {
+        // A user's own files at the old predictable .temp/.meta
+        // names survive a successful metadata run untouched.
+        std::string dir = tmpdir("metadata_planted");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "original");
+        write_file(dir + "/v.temp.mp4", "keep-temp");
+        write_file(dir + "/v.meta", "keep-meta");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegMetadataPP pp(&ydl, true, true, Value(false), fake.as_runner());
+        Value info = info_with(file, "mp4");
+        info.set("title", Value("T"));
+        info.set("chapters", parse_json(R"([{"start_time":0,"end_time":5,"title":"C1"}])"));
+        pp.run_wrapped(info);
+        CHECK_EQ(read_file(dir + "/v.temp.mp4"), "keep-temp");
+        CHECK_EQ(read_file(dir + "/v.meta"), "keep-meta");
+        CHECK_EQ(read_file(file), "fake-output");
+    }
+    {
         // Fixup failure: original preserved, temp gone.
         std::string dir = tmpdir("fixup_fail");
         std::string file = dir + "/v.mp4";
@@ -1090,6 +1113,73 @@ int main() {
         CHECK_EQ(read_file(dir + "/converted.mp4"), "fake-output");
         pp.concat_files({normal, normal}, dir + "/joined.mp4");
         CHECK(fs::exists(dir + "/joined.mp4"));
+
+        // DASH detection cannot be evaded by prolog padding or
+        // case: comment padding past any fixed head window,
+        // lowercase/namespaced root, DOCTYPE internal subset.
+        std::string pad_mpd = dir + "/pad.mp4";
+        write_file(pad_mpd, "<?xml version=\"1.0\"?>\n<!--" +
+                                std::string(6000, 'x') +
+                                "-->\n<MPD><Period><BaseURL>" + secret +
+                                "</BaseURL></Period></MPD>");
+        CHECK(looks_like_ffmpeg_playlist(pad_mpd));
+        std::string lower_mpd = dir + "/lower.mp4";
+        write_file(lower_mpd, "<?xml version=\"1.0\"?>\n<mpd></mpd>");
+        CHECK(looks_like_ffmpeg_playlist(lower_mpd));
+        std::string ns_mpd = dir + "/ns.mp4";
+        write_file(ns_mpd,
+                   "\xef\xbb\xbf<?xml version=\"1.0\"?>"
+                   "<!DOCTYPE MPD [<!ENTITY x \"a>b\">]>"
+                   "<dash:MPD></dash:MPD>");
+        CHECK(looks_like_ffmpeg_playlist(ns_mpd));
+        // TTML subtitles stay allowed, even with a long prolog;
+        // a prolog past the cap is refused (safe side).
+        std::string ttml = dir + "/sub.ttml";
+        write_file(ttml, "<?xml version=\"1.0\"?>\n<!--" +
+                             std::string(6000, 'x') +
+                             "-->\n<tt><body/></tt>");
+        CHECK(!looks_like_ffmpeg_playlist(ttml));
+        std::string huge = dir + "/huge.ttml";
+        write_file(huge, "<?xml version=\"1.0\"?>\n<!--" +
+                             std::string(1100000, 'x') +
+                             "-->\n<tt><body/></tt>");
+        CHECK(looks_like_ffmpeg_playlist(huge));
+#if !defined(_WIN32)
+        // Existing non-regular paths are unsafe, not "not a
+        // playlist": a FIFO input must be refused, not block.
+        std::string fifo = dir + "/fifo.mp4";
+        CHECK_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+        CHECK(looks_like_ffmpeg_playlist(fifo));
+        CHECK(looks_like_ffmpeg_playlist(dir));
+        std::error_code ec2;
+        fs::create_symlink(fifo, dir + "/fifo-link.mp4", ec2);
+        CHECK(!ec2);
+        CHECK(looks_like_ffmpeg_playlist(dir + "/fifo-link.mp4"));
+#endif
+        // Concat entries are checked by content: an MPD
+        // disguised as a subtitle entry is refused, as is a
+        // caller-supplied "-f concat" spec (no exemption) and
+        // explicit dash/hls formats on either side.
+        std::string evil_srt = dir + "/evil.srt";
+        write_file(evil_srt,
+                   "<?xml version=\"1.0\"?>\n<mpd><Period><BaseURL>" +
+                       secret + "</BaseURL></Period></mpd>");
+        CHECK_THROWS(pp.concat_files({normal, evil_srt},
+                                     dir + "/joined2.mp4"));
+        CHECK(!fs::exists(dir + "/joined2.mp4"));
+        std::string spec = dir + "/spec.txt";
+        write_file(spec, "ffconcat version 1.0\nfile '" + secret + "'\n");
+        CHECK_THROWS(pp.real_run_ffmpeg(
+            {{spec, {"-f", "concat", "-safe", "0"}}},
+            {{dir + "/spec-out.mp4", {"-c", "copy"}}}));
+        CHECK_THROWS(pp.real_run_ffmpeg(
+            {{pad_mpd, {"-f", "dash"}}},
+            {{dir + "/dash-out.mp4", {"-c", "copy"}}}));
+        CHECK_THROWS(pp.run_ffmpeg(normal, dir + "/hls-out.mp4",
+                                   {"-f", "hls"}));
+        CHECK_THROWS(pp.run_ffmpeg(normal, dir + "/out.m3u8",
+                                   {"-c", "copy"}));
+        CHECK(!fs::exists(dir + "/spec-out.mp4"));
     }
 
     // ---- security: write_text_file hardlink/FIFO/symlink ----

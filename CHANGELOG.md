@@ -71,23 +71,89 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   one ref can no longer match another ref's cache
   (`main` vs `main-foo`).
 
+- Playlist-disguise detection no longer stops at a 4 KiB
+  window: the XML prolog (declaration, comments, processing
+  instructions, DOCTYPE, BOM, UTF-16) is scanned in chunks and
+  the root element is matched case-insensitively, so a padded
+  or lowercase `<mpd>` cannot slip a local DASH manifest past
+  the ffmpeg input check. Concat entries are content-checked
+  (and must be regular files) instead of trusting the path
+  string, and a caller-supplied `-f concat`/`-f dash` input no
+  longer exempts itself from the check. Internal `-f` muxer
+  choices go through the same allowlist as extractor-supplied
+  `ffmpeg_args_out`; FIFO/device inputs and pre-planted
+  symlink/hardlink sidecars are refused instead of blocking or
+  being read; postprocessor temp files are randomly claimed
+  with `O_EXCL` and inode-checked instead of predictable
+  `.temp.` names; thumbnail inputs use
+  `-f image2 -pattern_type none` so a `%03d` name cannot pull
+  in sibling frames.
+- ffmpeg `-cookies` scope is version-gated: the `; secure`
+  attribute and domain-less host-only form are only emitted
+  for ffmpeg >= 9.1, the first release verified to honour
+  them. Older or unknown versions get a form that cannot
+  widen scope (Secure cookies withheld, host-only cookies
+  keep their domain or are withheld for public suffixes).
+  Cookie identity is unified between host-only and domain
+  forms (no duplicate `Cookie` headers), `load_cookies`
+  honours `Max-Age`/`Expires`, and the embedded public
+  suffix list is the complete PSL (ICANN + private, 10637
+  rules, including wildcard/exception/private-section
+  entries), regenerable with
+  `scripts/update_public_suffix_list.py`.
+- Byte budgets now charge before allocation, not after:
+  devalue reviver payloads are parsed under a node/byte
+  budget, devalue object construction is linear (40k keys:
+  18.4 s -> 0.7 s), manifest templates are rejected before
+  expansion when the expanded URL would exceed the cap
+  (`$RepresentationID$` amplification), ISM substitution is
+  single-pass, and fragment header/metadata writes count
+  against `max_filesize` like fragment bodies.
+- The `std::regex` fallback reserves its abandoned-worker
+  slots before spawning, so parallel hostile patterns cannot
+  exceed the cap, and slot exhaustion is an explicit error
+  instead of a silent no-match. Possessive/atomic groups run
+  on the backtracking VM, the step budget scales with input
+  length, `subn` shares one budget across the whole
+  substitution, window-edge `\b`/`\B` use the real preceding
+  character, and multiple repeats (`a+++b`) are rejected at
+  translation like Python.
+- `--max-filesize` now bounds transfers while they run, not
+  just after completion: plain HTTP (including chunked and
+  gzip), HLS segments, fragments, merged formats (serialised
+  under a limit so the parts share one budget), sidecars and
+  ffmpeg conversion outputs are cut off at the limit and the
+  partial file is discarded. External downloaders are killed
+  by a watchdog when their output passes the limit, over-limit
+  output is discarded whatever the exit code, and
+  `Accept-Encoding` is stripped under a limit for every tool.
+  The limit is per playlist item, as in yt-dlp, not summed
+  over the playlist. Sensitive-header classification is one
+  shared exact-match list (`Sec-Fetch-Token` and friends are
+  sensitive; the old prefix match let them through).
+- Note on the v0.1.3 notes below: the byte-budget and
+  full-PSL items described there landed after the v0.1.3 tag
+  and are part of Unreleased, not of the v0.1.3 binaries.
+
 ### Known limits
 
-- The public-suffix list is a built-in subset, not the full
-  PSL; some extractor regexes still run on the large worker
-  stack or the capped/time-budgeted `std::regex` fallback.
+- Some extractor regexes still run on the large worker stack
+  or the capped/time-budgeted `std::regex` fallback. When all
+  fallback slots are held by abandoned workers, fallback
+  matches fail with an explicit error until a slot frees;
+  abandoned workers keep burning CPU until they finish.
 - Local-attacker TOCTOU is only partly covered. Swapping an
   intermediate directory during a download is out of scope.
   The final component is protected on the temp-file + rename
-  paths, but `make_temp_sibling` creates the temp file and
-  then reopens it by name, so swapping that name in between
-  is a remaining window; the external downloader's `.part`
-  file, the CLI sidecar writer and the Windows
-  `write_text_file` path check the final component and then
-  open it as a separate step, which has the same kind of
-  check-to-open window. None of this protects against an
-  attacker who can already write to the output directory
-  throughout the download.
+  paths (randomly claimed temp files, inode-checked before
+  rename), but intermediate directory components are still
+  resolved by name, and a few paths (external downloader
+  `.part`, Windows `write_text_file`) check the final
+  component and then open it as a separate step. None of
+  this protects against an attacker who can already write to
+  the output directory throughout the download. Windows
+  junction/drive-relative behaviour and the external
+  downloader watchdog are not verified on real Windows.
 - Hardening claims in the v0.1.3 notes below describe the
   audited paths and the budgets/caps in place, not a proof
   that hostile pages, manifests or extractor-supplied

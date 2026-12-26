@@ -4,6 +4,7 @@
 // The fetcher serves canned pages, so no real site is contacted.
 #include "extractor_manifests.hpp"
 
+#include <chrono>
 #include <stdexcept>
 
 #include "test_common.hpp"
@@ -607,10 +608,12 @@ int main() {
                 std::nullopt, "", "https://example.com/m.mpd", deps);
             CHECK_EQ(fmts.size(), 1u);
             const Value* frags = fmts[0].find("fragments");
-            // Short URLs are charged the 256-byte floor each, so the
-            // 64 MiB byte budget binds at 262144 fragments, plus the
-            // initialization fragment.
-            CHECK(frags && frags->as_array().size() == 262145u);
+            // Each fragment is charged its URL length plus 512
+            // bytes of per-entry overhead, so the 64 MiB byte
+            // budget binds around 127k fragments (plus the
+            // initialization fragment, reserved first).
+            CHECK(frags && frags->as_array().size() > 100000u &&
+                  frags->as_array().size() <= 131072u);
             CHECK_EQ(warnings, 1);
         }
         // r=-1: upstream range(-1) == no repeats, exactly one segment.
@@ -654,7 +657,8 @@ int main() {
             auto [fmts, subs] = parse_mpd_formats_and_subtitles(
                 doc, std::nullopt, "", "https://example.com/m.mpd", deps);
             const Value* frags = fmts[0].find("fragments");
-            CHECK(frags && frags->as_array().size() == 262145u);
+            CHECK(frags && frags->as_array().size() > 100000u &&
+                  frags->as_array().size() <= 131072u);
             CHECK_EQ(warnings, 1);
         }
         // ISM repeat amplification + zero timescale (was SIGFPE).
@@ -672,13 +676,14 @@ int main() {
                 [&](const std::string&) { ++warnings; });
             CHECK_EQ(fmts.size(), 1u);
             const Value* frags = fmts[0].find("fragments");
-            CHECK(frags && frags->as_array().size() == 262144u);
+            CHECK(frags && frags->as_array().size() > 90000u &&
+                  frags->as_array().size() <= 131072u);
             CHECK_EQ(warnings, 1);
         }
         // Short template, long expansion: $Number%32d$ x16 prepares
         // to a 192-char template expanding to a 512-char URL per
-        // fragment. Charged by expanded length, the 64 MiB budget
-        // binds at 131072 fragments (+ init), not 1M.
+        // fragment. Charged expanded length + 512 overhead, the
+        // 64 MiB budget binds at 65535 fragments (+ init), not 1M.
         {
             ManifestDeps deps;
             int warnings = 0;
@@ -690,8 +695,8 @@ int main() {
                 std::nullopt, "", "https://example.com/m.mpd", deps);
             CHECK_EQ(fmts.size(), 1u);
             const Value* frags = fmts[0].find("fragments");
-            CHECK(frags && frags->as_array().size() == 131073u);
-            if (frags && frags->as_array().size() == 131073u)
+            CHECK(frags && frags->as_array().size() == 65536u);
+            if (frags && frags->as_array().size() == 65536u)
                 CHECK_EQ(frags->as_array()[1].get_string("path").size(), 512u);
             CHECK_EQ(warnings, 1);
         }
@@ -716,7 +721,7 @@ int main() {
             CHECK(frags && !frags->as_array().empty());
             if (frags && !frags->as_array().empty()) {
                 size_t url_len = frags->as_array()[0].get_string("url").size();
-                size_t charge = url_len > 256 ? url_len : 256;
+                size_t charge = url_len + 512;
                 CHECK(url_len > 256u);
                 CHECK_EQ(frags->as_array().size(), (64u << 20) / charge);
             }
@@ -734,6 +739,150 @@ int main() {
             const Value* frags = fmts[0].find("fragments");
             CHECK(frags && frags->as_array().size() == 10001u);
             CHECK_EQ(warnings, 0);
+        }
+        // $RepresentationID$ expansion happens before any fragment
+        // charge: media repeating the token ~5500 times with a
+        // 100 KB id (~200 KB manifest) used to expand to a 555 MB
+        // template. It must now be rejected before expanding, fast,
+        // leaving an empty fragment list (init still reserved).
+        {
+            ManifestDeps deps;
+            int warnings = 0;
+            deps.warn = [&](const std::string&) { ++warnings; };
+            std::string media;
+            for (int i = 0; i < 5555; ++i) media += "$RepresentationID$";
+            media += "-$Time$.m4s";
+            std::string rep_id(100000, 'x');
+            XmlNode doc = must_parse(
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\">"
+                "<Period><AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate timescale=\"1\" media=\"" + media +
+                "\" initialization=\"init.m4s\"><SegmentTimeline>"
+                "<S t=\"0\" d=\"6\" r=\"9\"/>"
+                "</SegmentTimeline></SegmentTemplate>"
+                "<Representation id=\"" + rep_id + "\" bandwidth=\"1000\"/>"
+                "</AdaptationSet></Period></MPD>");
+            auto t0 = std::chrono::steady_clock::now();
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/m.mpd", deps);
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(secs < 5.0);
+            CHECK_EQ(fmts.size(), 1u);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 1u);  // init only
+            CHECK(warnings >= 1);
+        }
+        // Same expansion through the initialization template: the
+        // init URL is dropped, media fragments still resolve.
+        {
+            ManifestDeps deps;
+            int warnings = 0;
+            deps.warn = [&](const std::string&) { ++warnings; };
+            std::string init;
+            for (int i = 0; i < 5555; ++i) init += "$RepresentationID$";
+            std::string rep_id(100000, 'x');
+            XmlNode doc = must_parse(
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\">"
+                "<Period><AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate timescale=\"1\" media=\"seg-$Time$.m4s\" "
+                "initialization=\"" + init +
+                "\"><SegmentTimeline><S t=\"0\" d=\"6\" r=\"2\"/>"
+                "</SegmentTimeline></SegmentTemplate>"
+                "<Representation id=\"" + rep_id + "\" bandwidth=\"1000\"/>"
+                "</AdaptationSet></Period></MPD>");
+            auto t0 = std::chrono::steady_clock::now();
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/m.mpd", deps);
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(secs < 5.0);
+            CHECK_EQ(fmts.size(), 1u);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 3u);  // no init
+            CHECK(warnings >= 1);
+        }
+        // Normal $RepresentationID$ use is unchanged.
+        {
+            ManifestDeps deps;
+            int warnings = 0;
+            deps.warn = [&](const std::string&) { ++warnings; };
+            XmlNode doc = must_parse(
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\">"
+                "<Period><AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate timescale=\"1\" "
+                "media=\"$RepresentationID$/seg-$Time$.m4s\" "
+                "initialization=\"$RepresentationID$/init.m4s\">"
+                "<SegmentTimeline><S t=\"0\" d=\"6\" r=\"1\"/>"
+                "</SegmentTimeline></SegmentTemplate>"
+                "<Representation id=\"v720\" bandwidth=\"1000\"/>"
+                "</AdaptationSet></Period></MPD>");
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/m.mpd", deps);
+            CHECK_EQ(fmts.size(), 1u);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 3u);
+            if (frags && frags->as_array().size() == 3u) {
+                CHECK_EQ(frags->as_array()[0].get_string("path"),
+                         "v720/init.m4s");
+                CHECK_EQ(frags->as_array()[1].get_string("path"),
+                         "v720/seg-0.m4s");
+                CHECK_EQ(frags->as_array()[2].get_string("path"),
+                         "v720/seg-6.m4s");
+            }
+            CHECK_EQ(warnings, 0);
+        }
+        // ISM pattern repeating {start_time} 10000 times: the
+        // per-fragment substitution used to be quadratic in the
+        // pattern length (~66 s estimated). One fragment now
+        // resolves in well under a second, with the expanded URL
+        // charged before building.
+        {
+            int warnings = 0;
+            std::string url = "QualityLevels({bitrate})/Fragments(video=";
+            for (int i = 0; i < 10000; ++i) url += "{start_time}";
+            url += ")";
+            XmlNode doc = must_parse(
+                "<SmoothStreamingMedia Duration=\"0\" TimeScale=\"10000000\">"
+                "<StreamIndex Type=\"video\" Url=\"" + url + "\">"
+                "<QualityLevel Bitrate=\"1500000\" FourCC=\"H264\"/>"
+                "<c t=\"12345\" d=\"20000000\" r=\"1\"/>"
+                "</StreamIndex></SmoothStreamingMedia>");
+            auto t0 = std::chrono::steady_clock::now();
+            auto [fmts, subs] = parse_ism_formats_and_subtitles(
+                doc, "https://example.com/m.ism/Manifest", "mss",
+                [&](const std::string&) { ++warnings; });
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(secs < 5.0);
+            CHECK_EQ(fmts.size(), 1u);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags && frags->as_array().size() == 1u);
+            if (frags && frags->as_array().size() == 1u) {
+                std::string frag_url = frags->as_array()[0].get_string("url");
+                CHECK(frag_url.find("{start_time}") == std::string::npos);
+                CHECK(frag_url.find("12345") != std::string::npos);
+            }
+        }
+        // ISM pattern past the template cap is ignored, not built.
+        {
+            int warnings = 0;
+            std::string url(1100000, 'x');
+            url += "{start_time}";
+            XmlNode doc = must_parse(
+                "<SmoothStreamingMedia Duration=\"0\" TimeScale=\"10000000\">"
+                "<StreamIndex Type=\"video\" Url=\"" + url + "\">"
+                "<QualityLevel Bitrate=\"1500000\" FourCC=\"H264\"/>"
+                "<c t=\"0\" d=\"20000000\" r=\"1\"/>"
+                "</StreamIndex></SmoothStreamingMedia>");
+            auto [fmts, subs] = parse_ism_formats_and_subtitles(
+                doc, "https://example.com/m.ism/Manifest", "mss",
+                [&](const std::string&) { ++warnings; });
+            CHECK(fmts.empty());
+            CHECK(warnings >= 1);
         }
     }
     return test_finish("test_extractor_manifests");

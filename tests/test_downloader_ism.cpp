@@ -309,5 +309,37 @@ int main() {
         CHECK_EQ((int)got[3], 7);
     }
 
+    {
+        // The PIFF header counts against max_filesize: it used to
+        // be written straight to the destination, bypassing the
+        // assembled-file accounting in append_fragment.
+        std::string dir = tmpdir("maxfs");
+        auto frag = make_fragment(7, "SEG1");
+        size_t header_size = piff_header_bytes(audio_params()).size();
+        CHECK(header_size > frag.size());
+        {
+            FakeOpener opener;
+            opener.bodies["https://x/seg1.m4s"] = frag;
+            Value params = Value::object(
+                {{"max_filesize", Value((double)(header_size - 1))}});
+            IsmFD fd(YdlHooks(), params, opener.as_opener());
+            Value info = ism_info({"https://x/seg1.m4s"});
+            CHECK_THROWS(fd.real_download(dir + "/out1.mp4", info));
+        }
+        {
+            // Exactly header + fragment fits.
+            FakeOpener opener;
+            opener.bodies["https://x/seg1.m4s"] = frag;
+            Value params = Value::object(
+                {{"max_filesize",
+                  Value((double)(header_size + frag.size()))}});
+            IsmFD fd(YdlHooks(), params, opener.as_opener());
+            Value info = ism_info({"https://x/seg1.m4s"});
+            CHECK(fd.real_download(dir + "/out2.mp4", info));
+            CHECK_EQ(read_file(dir + "/out2.mp4").size(),
+                     header_size + frag.size());
+        }
+    }
+
     return test_finish("downloader_ism");
 }

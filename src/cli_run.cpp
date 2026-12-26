@@ -114,9 +114,35 @@ std::string max_filesize_error(std::int64_t limit) {
            std::to_string(limit) + " bytes). Aborting.";
 }
 
+// Fetch one in-memory body with a hard cap enforced during the
+// transfer (HLS segment / fragment against the remaining
+// max-filesize budget).  Fixture deps without the capped call
+// fall back to get_bytes plus a size check, flagged via *over
+// so the caller can still report the limit instead of a
+// generic fetch failure.
+std::optional<std::string> fetch_bytes_capped(
+    const CliDeps& deps, const std::string& url,
+    const std::map<std::string, std::string>& headers,
+    std::int64_t cap, bool* over = nullptr) {
+    if (over) *over = false;
+    if (cap < 0) {  // budget already spent (e.g. by sidecars)
+        if (over) *over = true;
+        return std::nullopt;
+    }
+    if (deps.get_bytes_capped) return deps.get_bytes_capped(url, headers, cap);
+    auto data = deps.get_bytes(url, headers);
+    if (data && static_cast<std::int64_t>(data->size()) > cap) {
+        if (over) *over = true;
+        return std::nullopt;
+    }
+    return data;
+}
+
 // Download an HLS VOD playlist (following one master level) to path.
 // max_filesize, when set, is enforced on the cumulative bytes
-// written (init segment + segments, after decryption).
+// written (init segment + segments, after decryption), and each
+// segment fetch is capped at the remaining budget during the
+// transfer instead of being buffered whole first.
 std::optional<std::int64_t> download_hls(
     const std::string& url,
     const std::map<std::string, std::string>& headers,
@@ -127,7 +153,8 @@ std::optional<std::int64_t> download_hls(
         if (error) *error = msg;
         return std::nullopt;
     };
-    auto text = deps.get_bytes(url, headers);
+    // Playlists are text: cap them like webpages, not like media.
+    auto text = fetch_bytes_capped(deps, url, headers, 64 << 20);
     if (!text) return fail("failed to fetch HLS playlist: " + url);
     HlsPlaylist pl = parse_hls_playlist(*text, url);
     std::string media_url = url;
@@ -140,7 +167,7 @@ std::optional<std::int64_t> download_hls(
                 return a.bandwidth < b.bandwidth;
             });
         media_url = best->url;
-        text = deps.get_bytes(media_url, headers);
+        text = fetch_bytes_capped(deps, media_url, headers, 64 << 20);
         if (!text) return fail("failed to fetch HLS media playlist: " + media_url);
         pl = parse_hls_playlist(*text, media_url);
     }
@@ -153,7 +180,7 @@ std::optional<std::int64_t> download_hls(
     std::optional<std::string> key;
     if (pl.key_method == "AES-128") {
         if (!pl.key_url) return fail("HLS AES-128 key URI missing");
-        key = deps.get_bytes(*pl.key_url, headers);
+        key = fetch_bytes_capped(deps, *pl.key_url, headers, 1024);
         if (!key || key->size() != 16)
             return fail("failed to fetch HLS AES-128 key");
     }
@@ -169,7 +196,12 @@ std::optional<std::int64_t> download_hls(
         return ok;
     };
     if (pl.init_url) {
-        auto init = deps.get_bytes(*pl.init_url, headers);
+        bool over = false;
+        auto init = max_filesize
+                        ? fetch_bytes_capped(deps, *pl.init_url, headers,
+                                             *max_filesize - total, &over)
+                        : deps.get_bytes(*pl.init_url, headers);
+        if (over) return fail(max_filesize_error(*max_filesize));
         if (!init) return fail("failed to download HLS init segment");
         if (max_filesize &&
             total + static_cast<std::int64_t>(init->size()) > *max_filesize)
@@ -178,7 +210,15 @@ std::optional<std::int64_t> download_hls(
             return fail("failed to download HLS init segment");
     }
     for (size_t i = 0; i < pl.segments.size(); ++i) {
-        auto seg = deps.get_bytes(pl.segments[i].url, headers);
+        bool over = false;
+        // Encrypted segments carry up to one AES block of
+        // padding over the plaintext budget.
+        auto seg = max_filesize
+                       ? fetch_bytes_capped(
+                             deps, pl.segments[i].url, headers,
+                             *max_filesize - total + (key ? 16 : 0), &over)
+                       : deps.get_bytes(pl.segments[i].url, headers);
+        if (over) return fail(max_filesize_error(*max_filesize));
         if (!seg)
             return fail("failed to download HLS segment " +
                         std::to_string(i + 1) + "/" +
@@ -346,15 +386,13 @@ std::optional<std::string> normalize_url(const std::string& in,
 
 // Download one format to an exact path. Returns bytes or nullopt+error.
 // max_filesize (--max-filesize) enforcement on the CLI paths:
-// an exact filesize over the limit is refused up front; HLS and
-// fragment downloads abort on the cumulative bytes written; the
-// streaming -x path aborts in its sink (download_and_convert_audio).
-// The plain HTTP path goes through CliDeps::download_file, whose
-// progress callback cannot abort the transfer and whose HTTP
-// session takes no size cap, so there the limit is checked on
-// the completed download (the temp file is then discarded by the
-// caller) -- the bytes have already crossed the network. The
-// library downloader params carry the same limit (wired in
+// an exact filesize over the limit is refused up front; every
+// transfer path (plain HTTP, HLS, fragments, streaming -x) is
+// capped at the limit -- or the remaining budget of it --
+// during the transfer, so an endless chunked/gzip body is
+// aborted at the cap and its partial file discarded instead of
+// filling the disk and being measured afterwards.  The library
+// downloader params carry the same limit (wired in
 // run_cli_inner), where HttpFD enforces it during the transfer.
 std::optional<std::int64_t> download_format_to(
     const Value& info, const Value& fmt, const std::string& path,
@@ -368,6 +406,10 @@ std::optional<std::int64_t> download_format_to(
     std::optional<std::int64_t> bytes;
     const Value* fragments = fmt.find("fragments");
     double exact_size = fnum(fmt, "filesize");
+    if (max_filesize && *max_filesize < 0) {
+        if (error) *error = max_filesize_error(*max_filesize);
+        return std::nullopt;
+    }
     if (max_filesize && exact_size > static_cast<double>(*max_filesize)) {
         if (error) *error = max_filesize_error(*max_filesize);
         return std::nullopt;
@@ -436,12 +478,22 @@ std::optional<std::int64_t> download_format_to(
         };
         std::int64_t expected =
             static_cast<std::int64_t>(fnum(fmt, "filesize"));
-        bytes = deps.download_file_sized
-                    ? deps.download_file_sized(url, headers, path, progress,
-                                               expected > 0 ? expected : -1)
-                    : deps.download_file(url, headers, path, progress);
+        bool exceeded = false;
+        if (max_filesize && deps.download_file_capped) {
+            bytes = deps.download_file_capped(
+                url, headers, path, progress,
+                expected > 0 ? expected : -1, *max_filesize, &exceeded);
+        } else {
+            bytes = deps.download_file_sized
+                        ? deps.download_file_sized(
+                              url, headers, path, progress,
+                              expected > 0 ? expected : -1)
+                        : deps.download_file(url, headers, path, progress);
+        }
         err << "\n";
-        if (!bytes) dl_error = "download failed: " + url;
+        if (!bytes && exceeded && max_filesize)
+            dl_error = max_filesize_error(*max_filesize);
+        else if (!bytes) dl_error = "download failed: " + url;
         else if (max_filesize && *bytes > *max_filesize) {
             dl_error = max_filesize_error(*max_filesize);
             bytes = std::nullopt;
@@ -505,21 +557,53 @@ bool ffmpeg_output_ok(const std::string& out_path) {
     auto size = std::filesystem::file_size(out_path, ec);
     return !ec && size > 0;
 }
+// -fs cap for ffmpeg outputs under --max-filesize: conversion
+// can expand the capped input (opus -> wav is ~10x), so the
+// output is bounded inside ffmpeg at limit+1 (the +1 keeps an
+// exactly-at-limit output distinguishable), and callers verify
+// the finished size against the limit itself.
+void add_ffmpeg_size_cap(std::vector<std::string>& args,
+                         const std::optional<std::int64_t>& limit) {
+    if (limit && *limit >= 0)
+        args.insert(args.end() - 1,
+                    {"-fs", std::to_string(*limit + 1)});
+}
+bool ffmpeg_output_within(const std::string& out_path,
+                          const std::optional<std::int64_t>& limit) {
+    if (!limit) return true;
+    std::error_code ec;
+    auto size = std::filesystem::file_size(out_path, ec);
+    return !ec && size <= (std::uintmax_t)*limit;
+}
 
 // Mux video+audio files with ffmpeg (-c copy, re-encode audio as a
 // fallback). False when ffmpeg is missing or muxing fails.
 bool mux_with_ffmpeg(const std::string& video_path,
                      const std::string& audio_path,
-                     const std::string& out_path) {
+                     const std::string& out_path,
+                     const std::optional<std::int64_t>& limit = std::nullopt) {
     // ffmpeg -y truncates whatever out_path names, following a
     // pre-planted symlink; write to a temp sibling and rename.
     // Inputs are local files only: -protocol_whitelist file stops
     // a crafted container/playlist from making ffmpeg fetch
     // http:/concat:/etc. references embedded in metadata.
     if (looks_like_ffmpeg_playlist(video_path) ||
-        looks_like_ffmpeg_playlist(audio_path))
+        looks_like_ffmpeg_playlist(audio_path) ||
+        unsafe_existing_file(video_path) ||
+        unsafe_existing_file(audio_path))
         return false;
-    std::string tmp_path = make_temp_sibling(out_path);
+    // The output extension selects the muxer: .m3u8/.mpd would
+    // spawn segment files at predictable names.
+    {
+        std::string ext = lower(std::filesystem::path(out_path)
+                                    .extension()
+                                    .string());
+        if (ext == ".m3u8" || ext == ".mpd" || ext == ".hls" ||
+            ext == ".dash")
+            return false;
+    }
+    ClaimedTemp tmp = claim_temp_sibling(out_path);
+    std::string tmp_path = tmp.path;
     if (tmp_path.empty()) return false;
     for (int attempt = 0; attempt < 2; ++attempt) {
         std::vector<std::string> args = {
@@ -532,9 +616,12 @@ bool mux_with_ffmpeg(const std::string& video_path,
             "-c:v", "copy",
             "-c:a", attempt == 0 ? "copy" : "aac",
             ffmpeg_local_path(tmp_path)};
+        add_ffmpeg_size_cap(args, limit);
         int rc = run_ffmpeg(args);
         if (rc < 0) break;  // ffmpeg not started: retrying cannot help
-        if (rc == 0 && ffmpeg_output_ok(tmp_path) &&
+        if (rc == 0 && claimed_temp_intact(tmp) &&
+            ffmpeg_output_ok(tmp_path) &&
+            ffmpeg_output_within(tmp_path, limit) &&
             rename_replace(tmp_path, out_path))
             return true;
     }
@@ -572,15 +659,19 @@ std::string audio_out_path(const std::string& in_path,
 
 // Convert a downloaded file to an audio format with ffmpeg.
 // Returns the output path, or empty on failure.
-std::string convert_audio_with_ffmpeg(const std::string& in_path,
-                                      const std::string& format) {
+std::string convert_audio_with_ffmpeg(
+    const std::string& in_path, const std::string& format,
+    const std::optional<std::int64_t>& limit = std::nullopt) {
     if (!valid_audio_format(format) || format == "best") return "";
-    if (looks_like_ffmpeg_playlist(in_path)) return "";
+    if (looks_like_ffmpeg_playlist(in_path) ||
+        unsafe_existing_file(in_path))
+        return "";
     std::string out_path = audio_out_path(in_path, format);
     if (out_path == in_path) return out_path;
     // Temp sibling + rename: a symlink pre-planted at the derived
     // conversion path is replaced, never truncated through.
-    std::string tmp_path = make_temp_sibling(out_path);
+    ClaimedTemp tmp = claim_temp_sibling(out_path);
+    std::string tmp_path = tmp.path;
     if (tmp_path.empty()) return "";
     std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
                                      "-protocol_whitelist", "file",
@@ -589,8 +680,11 @@ std::string convert_audio_with_ffmpeg(const std::string& in_path,
     auto codec = audio_codec_args(format);
     args.insert(args.end(), codec.begin(), codec.end());
     args.push_back(ffmpeg_local_path(tmp_path));
+    add_ffmpeg_size_cap(args, limit);
     int rc = run_ffmpeg(args);
-    if (rc == 0 && ffmpeg_output_ok(tmp_path) &&
+    if (rc == 0 && claimed_temp_intact(tmp) &&
+        ffmpeg_output_ok(tmp_path) &&
+        ffmpeg_output_within(tmp_path, limit) &&
         rename_replace(tmp_path, out_path))
         return out_path;
     std::error_code ec;
@@ -612,15 +706,21 @@ std::string download_and_convert_audio(
     bool* max_filesize_exceeded = nullptr) {
     std::string protocol = format_protocol(fmt);
     const Value* fragments = fmt.find("fragments");
-    if (!deps.download_stream || !valid_audio_format(format) ||
+    if ((!deps.download_stream && !deps.download_stream_capped) ||
+        !valid_audio_format(format) ||
         format == "best" ||
         (protocol != "https" && protocol != "http" && !protocol.empty()) ||
         (fragments && fragments->is_array() &&
          !fragments->as_array().empty()))
         return "";
+    if (max_filesize && *max_filesize < 0) {
+        if (max_filesize_exceeded) *max_filesize_exceeded = true;
+        return "";
+    }
     std::string out_path = audio_out_path(path, format);
     if (out_path == path) return "";
-    std::string tmp_path = make_temp_sibling(out_path);
+    ClaimedTemp tmp = claim_temp_sibling(out_path);
+    std::string tmp_path = tmp.path;
     if (tmp_path.empty()) return "";
     // Whitelist pipe only: the streamed container must not make
     // ffmpeg open file/http references from its metadata.
@@ -630,6 +730,7 @@ std::string download_and_convert_audio(
     auto codec = audio_codec_args(format);
     args.insert(args.end(), codec.begin(), codec.end());
     args.push_back(ffmpeg_local_path(tmp_path));
+    add_ffmpeg_size_cap(args, max_filesize);
     // Spawn failure (no ffmpeg) returns before any download, so
     // the caller falls back to download-then-convert at once.
     auto child = spawn_streaming_child(args);
@@ -672,10 +773,19 @@ std::string download_and_convert_audio(
     std::int64_t expected = static_cast<std::int64_t>(fnum(fmt, "filesize"));
     std::optional<std::int64_t> bytes;
     try {
-        bytes = deps.download_stream(fstr(fmt, "url"),
-                                     merge_headers(info, fmt), sink,
-                                     progress,
-                                     expected > 0 ? expected : -1);
+        bool exceeded = false;
+        if (max_filesize && deps.download_stream_capped) {
+            bytes = deps.download_stream_capped(
+                fstr(fmt, "url"), merge_headers(info, fmt), sink, progress,
+                expected > 0 ? expected : -1, *max_filesize, &exceeded);
+            if (exceeded && max_filesize_exceeded)
+                *max_filesize_exceeded = true;
+        } else {
+            bytes = deps.download_stream(fstr(fmt, "url"),
+                                         merge_headers(info, fmt), sink,
+                                         progress,
+                                         expected > 0 ? expected : -1);
+        }
     } catch (...) {
         // Never leave a zombie / a ffmpeg blocked on stdin,
         // whatever the downloader throws (the child's destructor
@@ -689,7 +799,14 @@ std::string download_and_convert_audio(
     err << "\n";
     child->close_stdin();
     int rc = child->wait();
-    if (bytes && rc == 0 && ffmpeg_output_ok(tmp_path) &&
+    if (bytes && rc == 0 && claimed_temp_intact(tmp) &&
+        ffmpeg_output_ok(tmp_path) &&
+        !ffmpeg_output_within(tmp_path, max_filesize) &&
+        max_filesize_exceeded)
+        *max_filesize_exceeded = true;
+    if (bytes && rc == 0 && claimed_temp_intact(tmp) &&
+        ffmpeg_output_ok(tmp_path) &&
+        ffmpeg_output_within(tmp_path, max_filesize) &&
         rename_replace(tmp_path, out_path))
         return out_path;
     std::error_code ec;
@@ -844,9 +961,16 @@ int process_video(const Value& info_in, const std::string& extractor,
         std::filesystem::create_directories(fpath.parent_path(), ec);
     SidecarFiles sidecars;
     int sidecar_rc = 0;
+    std::int64_t sidecar_bytes = 0;
     if (sidecars_requested(opts))
         sidecar_rc = write_sidecars(info, path, opts, deps, out, err,
-                                    &sidecars);
+                                    &sidecars, &sidecar_bytes);
+    // --max-filesize is one budget for the whole item: sidecars
+    // already written and both merge parts draw from it, so the
+    // parts cannot each spend the full limit (2x on disk).
+    std::optional<std::int64_t> media_budget;
+    if (opts.max_filesize)
+        media_budget = *opts.max_filesize - sidecar_bytes;
     auto finish = [&](const std::string& media_path) {
         int rc = sidecar_rc;
         if (!opts.skip_download)
@@ -865,7 +989,7 @@ int process_video(const Value& info_in, const std::string& extractor,
             if (!want.empty() && want != "best" &&
                 want != lower(fstr(fmt, "ext"))) {
                 std::string converted =
-                    convert_audio_with_ffmpeg(path, want);
+                    convert_audio_with_ffmpeg(path, want, media_budget);
                 if (converted.empty()) {
                     err << "ERROR: audio conversion failed (is ffmpeg "
                            "installed?)\n";
@@ -890,7 +1014,7 @@ int process_video(const Value& info_in, const std::string& extractor,
                 bool max_exceeded = false;
                 std::string converted = download_and_convert_audio(
                     info, selected[0], path, want, deps, err,
-                    opts.max_filesize, &max_exceeded);
+                    media_budget, &max_exceeded);
                 if (max_exceeded) {
                     err << "ERROR: "
                         << max_filesize_error(*opts.max_filesize) << "\n";
@@ -913,7 +1037,7 @@ int process_video(const Value& info_in, const std::string& extractor,
         }
         std::string dl_error;
         auto bytes = download_format_to(info, selected[0], tmp_path, deps,
-                                        err, &dl_error, opts.max_filesize);
+                                        err, &dl_error, media_budget);
         if (!bytes) {
             std::filesystem::remove(tmp_path, ec);
             err << "ERROR: " << dl_error << "\n";
@@ -933,7 +1057,7 @@ int process_video(const Value& info_in, const std::string& extractor,
                 want != lower(fstr(fmt, "ext"))) {
                 err << "[ExtractAudio] Destination: " << want << "\n";
                 std::string converted =
-                    convert_audio_with_ffmpeg(path, want);
+                    convert_audio_with_ffmpeg(path, want, media_budget);
                 if (converted.empty()) {
                     err << "ERROR: audio conversion failed (is ffmpeg "
                            "installed?)\n";
@@ -969,15 +1093,27 @@ int process_video(const Value& info_in, const std::string& extractor,
     }
     std::string dl_error, dl_error2;
     std::optional<std::int64_t> vbytes, abytes;
-    {
+    if (media_budget) {
+        // Under a size limit the parts download one after the
+        // other against the remaining budget: in parallel each
+        // could spend the whole limit before either finished.
+        vbytes = download_format_to(info, selected[0], video_part, deps,
+                                    err, &dl_error, media_budget);
+        if (vbytes) {
+            std::optional<std::int64_t> rest = *media_budget - *vbytes;
+            abytes = download_format_to(info, selected[1], audio_part,
+                                        deps, err, &dl_error2, rest);
+            if (dl_error.empty()) dl_error = dl_error2;
+        }
+    } else {
         std::ostringstream err_v, err_a;
         std::thread tv([&] {
             vbytes = download_format_to(info, selected[0], video_part, deps,
-                                        err_v, &dl_error, opts.max_filesize);
+                                        err_v, &dl_error, media_budget);
         });
         std::thread ta([&] {
             abytes = download_format_to(info, selected[1], audio_part, deps,
-                                        err_a, &dl_error2, opts.max_filesize);
+                                        err_a, &dl_error2, media_budget);
         });
         tv.join();
         ta.join();
@@ -991,7 +1127,7 @@ int process_video(const Value& info_in, const std::string& extractor,
         return 1;
     }
     err << "[Merger] Merging formats into \"" << path << "\"\n";
-    if (mux_with_ffmpeg(video_part, audio_part, path)) {
+    if (mux_with_ffmpeg(video_part, audio_part, path, media_budget)) {
         remove_partial_output(video_part);
         remove_partial_output(audio_part);
         auto size = std::filesystem::file_size(fpath, ec);
@@ -1197,6 +1333,36 @@ CliDeps make_default_cli_deps(
                          const std::map<std::string, std::string>& headers) {
         return session->get_bytes(url, headers);
     };
+    deps.download_file_capped =
+        [session](const std::string& url,
+                  const std::map<std::string, std::string>& headers,
+                  const std::string& path,
+                  const std::function<void(std::int64_t, std::int64_t)>&
+                      progress,
+                  std::int64_t expected_size, std::int64_t max_bytes,
+                  bool* max_bytes_exceeded) {
+            return session->download_file(url, headers, path, progress,
+                                          expected_size, max_bytes,
+                                          max_bytes_exceeded);
+        };
+    deps.download_stream_capped =
+        [session](const std::string& url,
+                  const std::map<std::string, std::string>& headers,
+                  const std::function<bool(const char*, size_t)>& sink,
+                  const std::function<void(std::int64_t, std::int64_t)>&
+                      progress,
+                  std::int64_t expected_size, std::int64_t max_bytes,
+                  bool* max_bytes_exceeded) {
+            return session->download_stream(url, headers, sink, progress,
+                                            expected_size, max_bytes,
+                                            max_bytes_exceeded);
+        };
+    deps.get_bytes_capped =
+        [session](const std::string& url,
+                  const std::map<std::string, std::string>& headers,
+                  std::int64_t max_bytes) {
+            return session->get_bytes(url, headers, max_bytes);
+        };
     return deps;
 }
 

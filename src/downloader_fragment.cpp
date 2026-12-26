@@ -646,6 +646,33 @@ void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_
     ctx.fragment_filename_sanitized.clear();
 }
 
+void FragmentFD::append_direct(FragCtx& ctx, const std::vector<uint8_t>& data) {
+    if (!ctx.dest_stream) throw DownloadError("FragmentFD: append_direct before prepare");
+    if (data.empty()) return;
+    // Same assembled-file accounting as append_fragment.
+    if (auto max_filesize = max_filesize_from_params(params_);
+        max_filesize &&
+        ctx.appended_bytes + (long long)data.size() > *max_filesize) {
+        throw DownloadError("File is larger than max-filesize (" +
+                            std::to_string(ctx.appended_bytes +
+                                           (long long)data.size()) +
+                            " bytes > " +
+                            std::to_string(*max_filesize) +
+                            " bytes). Aborting.");
+    }
+    auto lock = lock_ctx_io(ctx);
+    ctx.dest_stream->write(data);
+    ctx.appended_bytes += (long long)data.size();
+    // Deliberately not charged to budget_committed_bytes: that
+    // counter tracks downloaded fragment bytes for
+    // download_fragment's allocation, and downloaded bytes are
+    // not output bytes (an F4M fragment downloads its box header
+    // too). Charging generated header bytes there made the
+    // allocation reject downloads whose assembled output fits
+    // exactly. The assembled total is enforced here and in
+    // append_fragment via appended_bytes.
+}
+
 FragmentFD::Decrypter FragmentFD::decrypter(const Value& info_dict) {
     auto key_cache = std::make_shared<std::map<std::string, std::vector<uint8_t>>>();
     auto mutex = std::make_shared<std::mutex>();
@@ -922,18 +949,7 @@ bool FragmentFD::download_and_append_fragments(FragCtx& ctx, std::vector<Fragmen
 
     if (opts.finish_func) {
         std::vector<uint8_t> tail = opts.finish_func();
-        if (!tail.empty()) {
-            if (!ctx.dest_stream)
-                throw DownloadError("FragmentFD: finish_func before prepare");
-            if (auto max_filesize = max_filesize_from_params(params_);
-                max_filesize &&
-                ctx.appended_bytes + (long long)tail.size() > *max_filesize)
-                throw DownloadError(
-                    "File is larger than max-filesize. Aborting.");
-            auto lock = lock_ctx_io(ctx);
-            ctx.dest_stream->write(tail);
-            ctx.appended_bytes += (long long)tail.size();
-        }
+        if (!tail.empty()) append_direct(ctx, tail);
     }
     return finish_frag_download(ctx, info_dict);
 }

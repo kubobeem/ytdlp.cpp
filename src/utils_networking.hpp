@@ -140,6 +140,22 @@ std::optional<std::string> select_proxy(
     const std::string& url,
     const std::map<std::string, std::optional<std::string>>& proxies);
 
+// Sensitive-header判定の唯一の実装 (in-process fetcher の
+// リダイレクト、fragment の越境、external downloader の
+// redirect/argv/session 振り分け、urllib_redirect_request で共有).
+// Allowlist方式: 安全と分かるヘッダ以外はすべて敏感扱いにする.
+// Authorization / Cookie / X-Api-Key / X-Radiko-AuthToken のような
+// 資格情報はもちろん、未知のカスタムヘッダ (CDN認証に使われがち)
+// も越境・リダイレクト追随・argv露出の対象から外す.
+// Referer は CDN の hotlink 判定に必須なことが多く、extractor が
+// その CDN 向けに明示した値なので通す. 一方 Origin /
+// X-Forwarded-* / X-Real-IP / Via は送信元を名乗るヘッダで、
+// 越境先へそのまま渡す理由がないため敏感扱いにする.
+// Sec-Fetch-* / Sec-Ch-Ua* も前方一致では通さない:
+// Sec-Fetch-Token のような資格情報っぽい名前が素通りするため、
+// ブラウザが実際に付ける名前だけを完全一致で列挙する.
+bool is_sensitive_http_header_name(const std::string& name);
+
 // Cross-origin redirect check (legacy UrllibRH only).
 bool should_strip_sensitive_headers(const std::string& old_url, const std::string& new_url);
 

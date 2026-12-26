@@ -29,6 +29,7 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -272,6 +273,48 @@ std::string make_temp_sibling(const std::string& final_path) {
 #endif
     }
     return "";
+}
+
+ClaimedTemp claim_temp_sibling(const std::string& final_path) {
+    ClaimedTemp tmp;
+    tmp.path = make_temp_sibling(final_path);
+    if (tmp.path.empty()) return tmp;
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat st {};
+    if (::lstat(tmp.path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_nlink == 1) {
+        tmp.dev = static_cast<unsigned long long>(st.st_dev);
+        tmp.ino = static_cast<unsigned long long>(st.st_ino);
+        tmp.have_id = true;
+    }
+#endif
+    return tmp;
+}
+
+// After ffmpeg ran: the temp must still be the claimed
+// single-link regular file (same inode) with content. A size
+// check alone would happily rename a swapped-in planted file
+// over the destination.
+bool claimed_temp_intact(const ClaimedTemp& tmp) {
+    if (tmp.path.empty()) return false;
+#if defined(__unix__) || defined(__APPLE__)
+    struct stat st {};
+    if (::lstat(tmp.path.c_str(), &st) != 0) return false;
+    return S_ISREG(st.st_mode) && st.st_nlink == 1 && st.st_size > 0 &&
+           (!tmp.have_id ||
+            (static_cast<unsigned long long>(st.st_dev) == tmp.dev &&
+             static_cast<unsigned long long>(st.st_ino) == tmp.ino));
+#else
+    std::error_code ec;
+    auto status = std::filesystem::symlink_status(tmp.path, ec);
+    if (ec || !std::filesystem::is_regular_file(status)) return false;
+    ec.clear();
+    auto links = std::filesystem::hard_link_count(tmp.path, ec);
+    if (!ec && links > 1) return false;
+    ec.clear();
+    auto size = std::filesystem::file_size(tmp.path, ec);
+    return !ec && size > 0;
+#endif
 }
 
 // rename() over the destination. POSIX rename atomically

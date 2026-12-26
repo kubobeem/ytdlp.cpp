@@ -175,6 +175,9 @@ struct ChunkedDownload {
     DownloadSink sink;     // stream mode when set
     DownloadProgress progress;
     std::int64_t expected_size = -1;
+    std::int64_t max_bytes = -1;  // hard size cap (-1 = none),
+                                  // enforced during the transfer
+    std::atomic<bool> over_limit{false};  // cap was the failure
 
     // Shared with detached hedge-loser threads, which may outlive
     // this struct (they are aborted but not joined; see the race
@@ -269,6 +272,14 @@ struct ChunkedDownload {
     }
     void learn_total(std::int64_t total) {
         if (total <= 0) return;
+        if (max_bytes >= 0 && total > max_bytes) {
+            // The real size is known and over the cap: cancel
+            // every in-flight chunk instead of downloading the
+            // rest and discarding it afterwards.
+            failed = true;
+            over_limit = true;
+            request_cancel();
+        }
         std::int64_t prev = verified_total->exchange(total);
         if (prev != total) {
             std::lock_guard<std::mutex> lock(mu);
@@ -495,10 +506,19 @@ struct ChunkedDownload {
                     report();
                 }
             };
+            // body_cap=size in both modes: a server answering a
+            // Range request with more than the requested bytes
+            // (or ignoring Range with a huge 200) is stopped at
+            // the chunk size instead of writing past its slot /
+            // buffering the whole file per worker.  With
+            // max_bytes set the worker also clamps size so the
+            // claimed slots never reach past the cap (plus one
+            // probe byte at exactly the cap, below).
             ChunkResult r = fetch_chunk_attempts(
                 ctx, offset, size, cfp, mem, cancel_flag.get(),
                 progress ? std::function<void(std::int64_t)>(on_bytes)
-                         : nullptr);
+                         : nullptr,
+                size /* body_cap */);
             apply_result(r, offset);
             if (r.ok)
                 record_chunk_time(
@@ -856,6 +876,18 @@ struct ChunkedDownload {
                 if (beyond > 0 && offset >= beyond) break;
                 std::int64_t size = chunk;
                 if (stop > 0) size = std::min(chunk, stop - offset);
+                if (max_bytes >= 0) {
+                    if (offset > max_bytes) break;
+                    // Never claim past the cap.  A 1-byte probe
+                    // at offset == max_bytes distinguishes
+                    // "exactly at the limit" (416 / short read)
+                    // from "over it" when no Content-Range total
+                    // ever arrives; learn_total cancels as soon
+                    // as a total over the cap is known.
+                    std::int64_t room = max_bytes - offset +
+                                        (offset == max_bytes ? 1 : 0);
+                    if (size > room) size = room;
+                }
                 inflight.fetch_add(1);
                 std::string mem;
                 auto tail_phase = [&]() {
@@ -937,9 +969,21 @@ struct ChunkedDownload {
         if (!path.empty()) {
             std::FILE* fp = open_output_file(path, false);
             if (!fp) return std::nullopt;
-            auto resp = raw_fetch(p, opts, fp, path, progress, jar.get());
+            // body_cap=max_bytes: FileSink (libcurl) and the
+            // curl-CLI streaming counter both abort the moment
+            // the decompressed body grows past the cap; the
+            // partial file is removed by download_file.  A
+            // fresh abort flag, not cancel_flag: the chunked
+            // path sets that when Range is ignored, which is
+            // exactly when this plain GET takes over.
+            std::atomic<bool> plain_abort{false};
+            auto resp = raw_fetch(p, opts, fp, path, progress, jar.get(),
+                                  &plain_abort, max_bytes);
             std::fclose(fp);
-            if (!resp || resp->status >= 400) return std::nullopt;
+            if (resp && resp->body_overflow && max_bytes >= 0)
+                over_limit = true;
+            if (!resp || resp->status >= 400 || resp->body_overflow)
+                return std::nullopt;
             std::int64_t size = -1;
             if (std::FILE* in = std::fopen(path.c_str(), "rb")) {
                 file_seek64(in, 0, SEEK_END);
@@ -1018,7 +1062,9 @@ struct ChunkedDownload {
             (void)v;
             has_range |= lower(k) == "range";
         }
-        if (chunking_off || has_range || !load_curl()) return plain_get();
+        if (chunking_off || has_range || !load_curl() ||
+            (max_bytes >= 0 && expected_size > max_bytes))
+            return plain_get();
 
         ParallelDownloadPlan plan = parallel_download_plan(
             expected_size, chunk_override, parallel_override);
@@ -1029,7 +1075,11 @@ struct ChunkedDownload {
             std::FILE* fp = open_output_file(path, false);
             if (!fp) return std::nullopt;
             if (expected_size > 0 &&
-                ftruncate(fileno(fp), static_cast<off_t>(expected_size)) != 0) {
+                ftruncate(fileno(fp),
+                          static_cast<off_t>(max_bytes >= 0
+                                                 ? std::min(expected_size,
+                                                            max_bytes)
+                                                 : expected_size)) != 0) {
                 std::fclose(fp);
                 return std::nullopt;
             }
@@ -1037,22 +1087,45 @@ struct ChunkedDownload {
         }
         start_deliver_thread();
         run_workers(0, expected_size);
+        if (max_bytes >= 0 && covered_end.load() > max_bytes) {
+            // The probe byte at the cap landed: the file is
+            // over the limit even though no total ever arrived.
+            over_limit = true;
+            finish_deliver_thread();
+            return std::nullopt;
+        }
         // A wrong-hint tail is fetched below; keep the delivery
         // thread alive across it, finish after the last pass.
         if (sink_failed) {
             finish_deliver_thread();
             return std::nullopt;
         }
+        if (over_limit.load()) {
+            finish_deliver_thread();
+            return std::nullopt;
+        }
         if (range_ignored) {
             if (sink) {
                 finish_deliver_thread();
-                std::lock_guard<std::mutex> lock(mu);
-                if (!sink_failed && assembler->complete())
-                    return assembler->delivered();
-                // Partial bytes may already have reached the sink;
-                // a plain-GET retry would duplicate them. Fail and
-                // let the caller fall back to a fresh download.
-                return std::nullopt;
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (!sink_failed && assembler->complete())
+                        return assembler->delivered();
+                    if (sink_failed || assembler->delivered() > 0 ||
+                        queued_bytes > 0) {
+                        // Partial bytes may already have reached
+                        // the sink; a plain-GET retry would
+                        // duplicate them. Fail and let the caller
+                        // fall back to a fresh download.
+                        return std::nullopt;
+                    }
+                }
+                // Nothing was delivered (e.g. the capped first
+                // chunk overflowed on a Range-ignoring 200):
+                // a plain capped GET is safe and decides the
+                // limit instead of failing generically.
+                downloaded->store(0);
+                return plain_get();
             } else if (whole_file_bytes.load() > 0 &&
                        !wrote_beyond_zero.load()) {
                 // Whole file landed at offset 0 untouched by
@@ -1073,6 +1146,11 @@ struct ChunkedDownload {
             return std::nullopt;
         }
         std::int64_t total = verified_total->load();
+        if (max_bytes >= 0 && total > max_bytes) {
+            over_limit = true;
+            finish_deliver_thread();
+            return std::nullopt;
+        }
         if (total < 0 && min_beyond_offset.load() > 0)
             total = min_beyond_offset.load();
         // No Content-Range total ever arrived, but every chunk up
@@ -1132,7 +1210,8 @@ std::optional<std::int64_t> HttpSession::download_file(
     const std::string& url,
     const std::map<std::string, std::string>& headers,
     const std::string& path, const DownloadProgress& progress,
-    std::int64_t expected_size) {
+    std::int64_t expected_size, std::int64_t max_bytes,
+    bool* max_bytes_exceeded) {
     // Never write through a symlink at the destination: the
     // fopen("wb")/chunk-reopen paths below would truncate the
     // link target, which may be outside the download directory.
@@ -1158,7 +1237,9 @@ std::optional<std::int64_t> HttpSession::download_file(
     dl.path = path;
     dl.progress = progress;
     dl.expected_size = expected_size;
+    dl.max_bytes = max_bytes;
     auto size = dl.run();
+    if (max_bytes_exceeded) *max_bytes_exceeded = dl.over_limit.load();
     if (!size) remove_partial_output(path);
     return size;
 }
@@ -1167,7 +1248,8 @@ std::optional<std::int64_t> HttpSession::download_stream(
     const std::string& url,
     const std::map<std::string, std::string>& headers,
     const DownloadSink& sink, const DownloadProgress& progress,
-    std::int64_t expected_size) {
+    std::int64_t expected_size, std::int64_t max_bytes,
+    bool* max_bytes_exceeded) {
     FetchRequest req;
     req.url = url;
     req.headers = headers;
@@ -1182,7 +1264,10 @@ std::optional<std::int64_t> HttpSession::download_stream(
     dl.sink = sink;
     dl.progress = progress;
     dl.expected_size = expected_size;
-    return dl.run();
+    dl.max_bytes = max_bytes;
+    auto size = dl.run();
+    if (max_bytes_exceeded) *max_bytes_exceeded = dl.over_limit.load();
+    return size;
 }
 
 

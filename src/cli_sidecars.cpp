@@ -377,28 +377,75 @@ bool http_url(const std::string& url) {
     return u.rfind("http://", 0) == 0 || u.rfind("https://", 0) == 0;
 }
 
+// Cumulative --max-filesize budget shared by every sidecar of
+// one item (subtitles + thumbnails together, not each).
+struct SidecarBudget {
+    std::optional<std::int64_t> limit;
+    std::int64_t used = 0;
+    std::int64_t remaining() const {
+        return limit ? *limit - used : -1;
+    }
+};
+
+std::int64_t file_size_or_zero(const std::string& path) {
+    std::error_code ec;
+    auto size = std::filesystem::file_size(path, ec);
+    return ec ? 0 : static_cast<std::int64_t>(size);
+}
+
+// Charge an already-present sidecar file against the budget.
+void account_existing(SidecarBudget& budget, const std::string& path) {
+    budget.used += file_size_or_zero(path);
+}
+
+// A conversion replaces orig with converted: charge the size
+// delta, and refuse (removing converted, keeping orig) when
+// the result would push the sidecars over the limit.
+bool account_converted(SidecarBudget& budget, const std::string& orig,
+                       const std::string& converted) {
+    std::int64_t delta =
+        file_size_or_zero(converted) - file_size_or_zero(orig);
+    if (budget.limit && budget.used + delta > *budget.limit) {
+        remove_quiet(converted);
+        return false;
+    }
+    budget.used += delta;
+    return true;
+}
+
 // Download url to path via the CLI deps (cookies/redirects are the
 // deps' business). Refuses non-HTTP(S) URLs and targets that
 // already exist as a symlink/FIFO/device/hardlink, so the deps'
-// writer can never be aimed through a planted path.
+// writer can never be aimed through a planted path.  Under a
+// size limit the transfer is capped at the remaining budget.
 bool download_sidecar(const Value& info, const Value& entry,
-                      const std::string& path, const CliDeps& deps) {
+                      const std::string& path, const CliDeps& deps,
+                      SidecarBudget& budget) {
     std::string url = fstr(entry, "url");
     if (!http_url(url) || unsafe_existing_output(path) ||
-        !deps.download_file)
+        (!deps.download_file && !deps.download_file_capped))
         return false;
+    if (budget.limit && budget.remaining() < 0) return false;
     std::optional<std::int64_t> bytes;
     try {
-        bytes = deps.download_file(
-            url, sidecar_headers(info, entry), path,
-            [](std::int64_t, std::int64_t) {});
+        if (budget.limit && deps.download_file_capped) {
+            bytes = deps.download_file_capped(
+                url, sidecar_headers(info, entry), path,
+                [](std::int64_t, std::int64_t) {}, -1,
+                budget.remaining(), nullptr);
+        } else if (deps.download_file) {
+            bytes = deps.download_file(
+                url, sidecar_headers(info, entry), path,
+                [](std::int64_t, std::int64_t) {});
+        }
     } catch (...) {
         bytes = std::nullopt;
     }
-    if (!bytes) {
+    if (!bytes || (budget.limit && *bytes > budget.remaining())) {
         remove_quiet(path);
         return false;
     }
+    budget.used += *bytes;
     return true;
 }
 
@@ -476,6 +523,15 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
     // follow embedded local-file references even with the file-only
     // protocol whitelist.
     if (unsafe_existing_output(out_path)) return false;
+    // The output extension selects the muxer: .m3u8/.mpd would
+    // spawn segment files at predictable names.
+    static const std::set<std::string> kBadOutExts = {
+        "m3u8", "mpd", "hls", "dash", "segment", "tee", "image2", "mpjpeg"};
+    if (kBadOutExts.count(ext_of(out_path))) return false;
+    // A planted symlink/hardlink/FIFO input must not be read
+    // through (an existing sidecar is reused without download,
+    // so its path may not be a file we wrote).
+    if (unsafe_existing_output(in_path)) return false;
     if (looks_like_ffmpeg_playlist(in_path)) return false;
     // ffmpeg -y writes to a claimed random temp sibling, never
     // directly to out_path; the result is renamed over it only
@@ -483,8 +539,18 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
     // any pre-existing file there are left untouched.
     TempOutput tmp;
     if (!create_temp_output(out_path, tmp)) return false;
-    std::vector<std::string> args = {"-protocol_whitelist", "file", "-i",
-                                     ffmpeg_local_path(in_path)};
+    std::vector<std::string> args = {"-protocol_whitelist", "file"};
+    // Image inputs: force the image2 demuxer with
+    // -pattern_type none so a thumbnail named img%03d.jpg does
+    // not read the whole sequence. (pattern_type alone is
+    // rejected by the webp/gif demuxers; GIF/AVIF use their own
+    // demuxers, which do not expand sequences.)
+    std::string in_ext = ext_of(in_path);
+    static const std::set<std::string> kImageExts = {
+        "jpg", "jpeg", "png", "webp", "bmp"};
+    if (kImageExts.count(in_ext))
+        args.insert(args.end(), {"-f", "image2", "-pattern_type", "none"});
+    args.insert(args.end(), {"-i", ffmpeg_local_path(in_path)});
     args.insert(args.end(), extra.begin(), extra.end());
     args.push_back(ffmpeg_local_path(tmp.path));
     if (!run_ffmpeg(args) || !temp_output_intact(tmp)) return false;
@@ -612,7 +678,8 @@ bool convertible_sub_ext(const std::string& ext) {
 
 int write_subtitles(const Value& info, const std::string& media_path,
                     const CliOptions& opts, const CliDeps& deps,
-                    std::ostream& out, std::ostream& err, SidecarFiles* files) {
+                    std::ostream& out, std::ostream& err, SidecarFiles* files,
+                    SidecarBudget& budget) {
     if (!opts.write_subs && !opts.write_auto_subs && !opts.embed_subs)
         return 0;
     AvailableSubs av = available_subs(info, opts);
@@ -651,17 +718,37 @@ int write_subtitles(const Value& info, const std::string& media_path,
                 << ", using " << ext << "\n";
         std::string path =
             stem + "." + sanitize_token(lang) + "." + ext;
+        if (exists_path(path) && unsafe_existing_output(path)) {
+            // Never reuse a planted symlink/FIFO/hardlink as the
+            // subtitle: converting or embedding it would read a
+            // private file into the output.
+            err << "ERROR: refusing to reuse existing subtitle file "
+                   "(not a plain file): "
+                << path << "\n";
+            rc = 1;
+            continue;
+        }
         if (exists_path(path) && !opts.force_overwrites) {
             out << "[info] Video subtitle " << lang << "." << ext
                 << " is already present\n";
+            account_existing(budget, path);
         } else {
             out << "[info] Writing video subtitles to: " << path << "\n";
             bool ok = false;
             const Value* data = entry->find("data");
-            if (data && data->is_string())
-                ok = write_file_no_follow(path, data->as_string());
-            else
-                ok = download_sidecar(info, *entry, path, deps);
+            if (data && data->is_string()) {
+                // Inline subtitle data is extractor-controlled
+                // too: it counts against the same budget.
+                if (!budget.limit ||
+                    static_cast<std::int64_t>(data->as_string().size()) <=
+                        budget.remaining()) {
+                    ok = write_file_no_follow(path, data->as_string());
+                    if (ok)
+                        budget.used +=
+                            static_cast<std::int64_t>(data->as_string().size());
+                }
+            } else
+                ok = download_sidecar(info, *entry, path, deps, budget);
             if (!ok) {
                 err << "ERROR: unable to download video subtitles for '"
                     << lang << "'\n";
@@ -677,7 +764,8 @@ int write_subtitles(const Value& info, const std::string& media_path,
             } else {
                 std::string converted =
                     stem + "." + sanitize_token(lang) + "." + convert;
-                if (ffmpeg_convert(path, converted)) {
+                if (ffmpeg_convert(path, converted) &&
+                    account_converted(budget, path, converted)) {
                     remove_quiet(path);
                     path = converted;
                     ext = convert;
@@ -711,7 +799,7 @@ std::string thumbnail_ext(const Value& thumb) {
 int write_thumbnails(const Value& info, const std::string& media_path,
                      const CliOptions& opts, const CliDeps& deps,
                      std::ostream& out, std::ostream& err,
-                     SidecarFiles* files) {
+                     SidecarFiles* files, SidecarBudget& budget) {
     if (!opts.write_thumbnail && !opts.write_all_thumbnails &&
         !opts.embed_thumbnail)
         return 0;
@@ -758,12 +846,20 @@ int write_thumbnails(const Value& info, const std::string& media_path,
             path += (id.empty() ? std::to_string(i) : id) + ".";
         }
         path += ext;
+        if (exists_path(path) && unsafe_existing_output(path)) {
+            err << "ERROR: refusing to reuse existing thumbnail file "
+                   "(not a plain file): "
+                << path << "\n";
+            if (!opts.write_all_thumbnails) rc = 1;
+            continue;
+        }
         if (exists_path(path) && !opts.force_overwrites) {
             out << "[info] Video thumbnail is already present: " << path
                 << "\n";
+            account_existing(budget, path);
         } else {
             out << "[info] Writing video thumbnail to: " << path << "\n";
-            if (!download_sidecar(info, thumb, path, deps)) {
+            if (!download_sidecar(info, thumb, path, deps, budget)) {
                 err << "WARNING: unable to download video thumbnail\n";
                 if (!opts.write_all_thumbnails) rc = 1;
                 continue;
@@ -772,7 +868,8 @@ int write_thumbnails(const Value& info, const std::string& media_path,
         if (!convert.empty() && convert != "none" && convert != ext &&
             !(convert == "jpg" && ext == "jpeg")) {
             std::string converted = stem_of(path) + "." + convert;
-            if (converted != path && ffmpeg_convert(path, converted)) {
+            if (converted != path && ffmpeg_convert(path, converted) &&
+                account_converted(budget, path, converted)) {
                 remove_quiet(path);
                 path = converted;
                 out << "[ThumbnailsConvertor] Converting thumbnail to "
@@ -876,11 +973,16 @@ std::string format_thumbnails_table(const Value& info) {
 int write_sidecars(const Value& info, const std::string& media_path,
                    const CliOptions& opts, const CliDeps& deps,
                    std::ostream& out, std::ostream& err,
-                   SidecarFiles* files) {
+                   SidecarFiles* files, std::int64_t* bytes_written) {
     SidecarFiles local;
     if (!files) files = &local;
-    int rc = write_subtitles(info, media_path, opts, deps, out, err, files);
-    rc |= write_thumbnails(info, media_path, opts, deps, out, err, files);
+    SidecarBudget budget;
+    budget.limit = opts.max_filesize;
+    int rc = write_subtitles(info, media_path, opts, deps, out, err, files,
+                             budget);
+    rc |= write_thumbnails(info, media_path, opts, deps, out, err, files,
+                           budget);
+    if (bytes_written) *bytes_written = budget.used;
     return rc;
 }
 
@@ -944,10 +1046,12 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     // protocol whitelist does not stop absolute segment paths).
     bool playlist_input = looks_like_ffmpeg_playlist(media_path) ||
                           (want_thumb &&
-                           looks_like_ffmpeg_playlist(files.thumbnail));
+                           (looks_like_ffmpeg_playlist(files.thumbnail) ||
+                            unsafe_existing_output(files.thumbnail)));
     for (const auto& sub : subs)
         playlist_input = playlist_input ||
-                         looks_like_ffmpeg_playlist(sub.path);
+                         looks_like_ffmpeg_playlist(sub.path) ||
+                         unsafe_existing_output(sub.path);
     if (playlist_input) {
         err << "ERROR: refusing to embed from a playlist/manifest "
                "file disguised as media; original file and sidecars "
@@ -982,9 +1086,21 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
         for (const auto& sub : subs)
             args.insert(args.end(), {"-protocol_whitelist", "file", "-i",
                                      ffmpeg_local_path(sub.path)});
-        if (want_thumb)
-            args.insert(args.end(), {"-protocol_whitelist", "file", "-i",
-                                     ffmpeg_local_path(thumb_path)});
+        if (want_thumb) {
+            args.insert(args.end(), {"-protocol_whitelist", "file"});
+            // -f image2 -pattern_type none: an img%03d.jpg
+            // thumbnail must not pull in the whole image
+            // sequence. (GIF/AVIF demuxers reject pattern_type
+            // and do not expand sequences.)
+            std::string thumb_ext = ext_of(thumb_path);
+            if (thumb_ext == "jpg" || thumb_ext == "jpeg" ||
+                thumb_ext == "png" || thumb_ext == "webp" ||
+                thumb_ext == "bmp")
+                args.insert(args.end(),
+                            {"-f", "image2", "-pattern_type", "none"});
+            args.insert(args.end(),
+                        {"-i", ffmpeg_local_path(thumb_path)});
+        }
         args.insert(args.end(), {"-map", "0"});
         for (size_t i = 0; i < subs.size(); ++i)
             args.insert(args.end(),
@@ -1023,6 +1139,11 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
                                          "-metadata:s:v",
                                          "comment=Cover (front)"});
         }
+        // Embedding must not expand past --max-filesize either
+        // (media + sidecars already share that budget).
+        if (opts.max_filesize && *opts.max_filesize >= 0)
+            args.insert(args.end(),
+                        {"-fs", std::to_string(*opts.max_filesize + 1)});
         args.push_back(ffmpeg_local_path(tmp_path));
         return args;
     };
@@ -1041,7 +1162,10 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
         TempOutput tmp;
         if (!create_temp_output(media_path, tmp)) break;
         if (!run_ffmpeg(build_args(tmp.path, with_disposition)) ||
-            !temp_output_intact(tmp))
+            !temp_output_intact(tmp) ||
+            (opts.max_filesize &&
+             file_size_or_zero(tmp.path) >
+                 (std::int64_t)*opts.max_filesize))
             continue;  // retry without disposition; guard cleans up
         if (replace_file_checked(tmp.path, media_path)) {
             tmp.dismiss();

@@ -82,6 +82,11 @@ std::vector<std::pair<long long, long long>> build_fragments_list(
 void write_flv_header(OutputSink& stream);
 void write_metadata_tag(OutputSink& stream,
                         const std::optional<std::vector<uint8_t>>& metadata);
+// Same bytes without writing (the downloader writes them through
+// FragmentFD::append_direct for max_filesize accounting).
+std::vector<uint8_t> flv_header_bytes();
+std::vector<uint8_t> metadata_tag_bytes(
+    const std::optional<std::vector<uint8_t>>& metadata);
 
 class F4mFD : public FragmentFD {
 public:

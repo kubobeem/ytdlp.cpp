@@ -8,7 +8,9 @@
 // stack (no 512 MiB CLI thread), so a return to std::regex on
 // these paths crashes or hangs here.
 #include "test_common.hpp"
+#include <atomic>
 #include <chrono>
+#include <thread>
 #include "../src/extractor_common.hpp"
 #include "../src/extractor_net.hpp"
 #include "../src/linear_regex.hpp"
@@ -261,30 +263,131 @@ int main() {
         CHECK(secs < 2.0);
     }
 
-    // ---- std::regex fallback: time budget + window-edge matches ----
+    // ---- Possessive groups and atomic groups ----
     {
-        // Possessive group: neither engine accepts it, so this is
-        // the std::regex fallback, where (a+)++$ backtracks
-        // exponentially (17.7 s at 26 a's unbudgeted). The time
-        // budget must cut it off and report no match.
-        PyRegex fallback_evil(R"((a+)++$)");
+        // (a)++ used to reach the std::regex fallback, where
+        // ECMAScript read it as nested quantifiers and
+        // backtracked exponentially; abandoned fallback workers
+        // then poisoned the slot pool for unrelated patterns.
+        // It now runs on the backtracking VM as an atomic repeat.
+        PyRegex possessive_group(R"((a)++$)");
+        CHECK(!possessive_group.linear());
+        CHECK(possessive_group.search_match("aaa", m));
+        CHECK_EQ(m[1].str(), "a");
+        CHECK(!possessive_group.search_match("aaab", m));
         auto t0 = std::chrono::steady_clock::now();
-        CHECK(!fallback_evil.search_match(std::string(26, 'a') + "!", m));
+        CHECK(!PyRegex(R"((a+)++$)").search_match(
+            std::string(26, 'a') + "!", m));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 2.0);
+        // No give-back into a possessive repeat or atomic group.
+        CHECK(!PyRegex(R"((a)++a)").search_match("aa", m));
+        CHECK(PyRegex(R"((ab)++c)").search_match("ababc", m));
+        CHECK_EQ(m[1].str(), "ab");
+        CHECK(!PyRegex(R"((?>a|ab)c)").search_match("abc", m));
+        CHECK(PyRegex(R"((?>a|ab)c)").search_match("ac", m));
+        CHECK(!PyRegex(R"((?>a+)a)").search_match("aa", m));
+        CHECK(!PyRegex(R"((a|ab)++c)").search_match("abc", m));
+        CHECK(PyRegex(R"((a|ab)+c)").search_match("abc", m));
+        CHECK(PyRegex(R"(((?>a|ab)c)+)").search_match("acabc", m));
+        CHECK_EQ(m[0].str(), "ac");
+        CHECK(PyRegex(R"((a){2,3}+a)").search_match("aaaa", m));
+        CHECK(!PyRegex(R"((a){2,3}+a)").search_match("aaa", m));
+        // The window-edge shape from the fallback era: the 'a'
+        // sits where a 256 KiB window would end and $ would
+        // falsely match; over the whole text it must not.
+        std::string edge = std::string((256u << 10) - 1, 'x') + "ab";
+        CHECK(!possessive_group.search_match(edge, m));
+        std::string real_end = std::string((256u << 10) - 1, 'x') + "a";
+        CHECK(possessive_group.search_match(real_end, m));
+        CHECK_EQ(m.position(), static_cast<long>((256u << 10) - 1));
+        // \b/\B at that position see the real preceding byte:
+        // 'x' and 'a' are both word bytes, so \b fails and \B
+        // matches.
+        std::string word_edge = std::string(262143, 'x') + "ab";
+        CHECK(!PyRegex(R"((?:\b(a)++b)|(?:(a)++$))")
+                   .search_match(word_edge, m));
+        CHECK(PyRegex(R"(\B(a)++b)").search_match(word_edge, m));
+        CHECK_EQ(m.position(), 262143L);
+    }
+
+    // ---- Multiple repeats are syntax errors, like Python ----
+    {
+        // std::regex accepts a+++ as nested quantifiers, so the
+        // translation must reject it before either engine runs.
+        CHECK_THROWS(PyRegex(R"(a+++b)"));
+        CHECK_THROWS(PyRegex(R"(a+?+)"));
+        CHECK_THROWS(PyRegex(R"(a{2}{3})"));
+        CHECK_THROWS(PyRegex(R"(a**)"));
+        CHECK(PyRegex(R"(a++b)").search_match("aab", m));
+        CHECK(PyRegex(R"(a+?b)").search_match("aab", m));
+        CHECK(PyRegex(R"(a{2,3}+b)").search_match("aaab", m));
+    }
+
+    // ---- Backtrack budget grows with the input ----
+    {
+        // A fixed step cap rejected legitimate long matches:
+        // each of these needs more steps than the old fixed
+        // budget just to walk the run once.
+        std::string run9m(9000000, 'a');
+        CHECK(PyRegex(R"(a++b)").search_match(run9m + "b", m));
+        CHECK_EQ(m.length(), 9000001L);
+        CHECK(PyRegex(R"(a*+b)")
+                  .search_match(std::string(9000000, 'x') + "b", m));
+        CHECK_EQ(m.position(), 9000000L);
+        std::string halves = std::string(2000000, 'a') +
+                             std::string(2000000, 'a') + "b";
+        CHECK(PyRegex(R"(^(a+)\1b)").search_match(halves, m));
+        CHECK_EQ(m[1].str().size(), 2000000u);
+        // An exponential pattern on a long input still stops:
+        // the budget is linear in the input, not unbounded.
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(!PyRegex(R"(((a+)+)b\1)")
+                   .search_match(std::string(100000, 'a'), m));
         double secs = std::chrono::duration<double>(
                           std::chrono::steady_clock::now() - t0)
                           .count();
         CHECK(secs < 5.0);
-        // Window-edge false match: the 'a' sits at the end of the
-        // 256 KiB fallback window, where $ would falsely match;
-        // the real text continues with 'b'. Verification with a
-        // shifted window must reject it.
-        PyRegex fallback_dollar(R"((a)++$)");
-        std::string edge = std::string((256u << 10) - 1, 'x') + "ab";
-        CHECK(!fallback_dollar.search_match(edge, m));
-        // The same shape at the real end of text matches.
-        std::string real_end = std::string((256u << 10) - 1, 'x') + "a";
-        CHECK(fallback_dollar.search_match(real_end, m));
-        CHECK_EQ(m.position(), static_cast<long>((256u << 10) - 1));
+    }
+
+    // ---- subn shares one budget across all its searches ----
+    {
+        // Per-search budgets reset on every match: this shape
+        // substituted one character per expensive search and
+        // took seconds over 4000 a's. With a shared allowance
+        // the substitution stops early instead.
+        auto t0 = std::chrono::steady_clock::now();
+        auto [out, n] =
+            PyRegex(R"((?:(a+)\1b)|a)").subn("X", std::string(4000, 'a'));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 2.0);
+        CHECK(n > 0 && n < 4000);
+        CHECK_EQ(out.size(), 4000u);
+        // A legitimate subn well inside the allowance is whole.
+        auto [out2, n2] = PyRegex(R"((a)\1)").subn("X", "aaaaaa");
+        CHECK_EQ(n2, 3);
+        CHECK_EQ(out2, "XXX");
+    }
+
+    // ---- std::regex fallback: window-edge \b/\B context ----
+    {
+        // \Q is an unknown escape for both engines, so these
+        // reach the fallback (where std::regex reads it as a
+        // literal Q). The candidate 'a' at the end of the first
+        // 256 KiB window is re-verified in a window starting at
+        // the 'a'; \b/\B there must see the preceding 'x'.
+        std::string text = std::string(262143, 'x') + "abQ";
+        PyRegex word_boundary(R"((?:\b(a)b\Q)|(?:(a)$))");
+        CHECK(!word_boundary.linear());
+        CHECK(!word_boundary.search_match(text, m));
+        PyRegex non_boundary(R"((?:\B(a)b\Q)|(?:(a)$))");
+        CHECK(non_boundary.search_match(text, m));
+        CHECK_EQ(m.position(), 262143L);
+        CHECK_EQ(m[0].str(), "abQ");
     }
 
     // ---- utils_str helpers on long server-controlled input ----
@@ -318,6 +421,52 @@ int main() {
         std::string json = js_to_json(js);
         CHECK(json.find("[1,2]") != std::string::npos);
         CHECK(json.size() > kLong);
+    }
+
+    // ---- Fallback slot pool: reservation cap + poisoning ----
+    // Last: the abandoned workers below keep burning CPU for a
+    // long time, which is exactly the state under test.
+    {
+        // \Q keeps this on the std::regex fallback, where the
+        // nested quantifier backtracks exponentially and every
+        // admitted worker is abandoned at its time budget.
+        PyRegex evil(R"(\Q(a+)+$)");
+        std::string evil_text = "Q" + std::string(30, 'a') + "!";
+        std::atomic<int> no_match{0};
+        std::atomic<int> errors{0};
+        auto t0 = std::chrono::steady_clock::now();
+        {
+            std::vector<std::thread> threads;
+            for (int i = 0; i < 16; ++i) {
+                threads.emplace_back([&] {
+                    RegexMatch mm;
+                    try {
+                        if (!evil.search_match(evil_text, mm))
+                            ++no_match;
+                    } catch (const std::runtime_error&) {
+                        ++errors;
+                    }
+                });
+            }
+            for (auto& t : threads) t.join();
+        }
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        // Slots are reserved before spawning, so exactly the cap
+        // (4) workers are admitted and abandoned; the other 12
+        // callers get an explicit error, not a 5th..16th worker.
+        CHECK_EQ(no_match.load(), 4);
+        CHECK_EQ(errors.load(), 12);
+        CHECK(secs < 5.0);
+        // A legitimate possessive pattern is unaffected: it runs
+        // on the backtracking VM, not the poisoned fallback.
+        CHECK(PyRegex(R"((a)++$)").search_match("aaa", m));
+        // A legitimate fallback pattern gets an explicit error
+        // rather than a silent no-match while abandoned workers
+        // hold every slot.
+        PyRegex legit_fallback(R"(\Q(a)b)");
+        CHECK_THROWS(legit_fallback.search_match("Qab", m));
     }
 
     return test_finish("linear_regex");

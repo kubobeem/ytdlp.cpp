@@ -1,9 +1,11 @@
 // Tests for downloader/external.py.
 // Python oracle: test/test_downloader_external.py (command builders)
 // + the module's own behaviour.  All external processes go through a
-// fake ProcessRunner; no real binary is ever invoked.
+// fake ProcessRunner; no real downloader binary is invoked
+// (one watchdog check runs `sh` through the real runner).
 #include "test_common.hpp"
 #include <algorithm>
+#include <chrono>
 
 #include <filesystem>
 #include <fstream>
@@ -756,9 +758,12 @@ int main() {
 
 
     {
-        // ffmpeg -cookies: Secure gets "; secure", host-only omits
-        // domain, domain cookies keep it, public-suffix domains
-        // are treated as host-only, unrepresentable values drop.
+        // ffmpeg -cookies with the fake's ffmpeg 6.1.1 (pre-9.1:
+        // "secure" ignored, missing domain = every host): Secure
+        // cookies are withheld, host-only cookies get their
+        // domain back, domain cookies keep it, a public-suffix
+        // host-only cookie is withheld, unrepresentable values
+        // drop. The >= 9.1 scoped form is covered below.
         FakeRunner fake;
         auto jar = std::make_shared<YoutubeDLCookieJar>();
         auto add = [&](const char* name, const char* value,
@@ -787,17 +792,22 @@ int main() {
         std::string cookies;
         for (size_t i = 0; i + 1 < args.size(); ++i)
             if (args[i] == "-cookies") cookies = args[i + 1];
-        CHECK(cookies.find("sec=s1; path=/; domain=example.com; secure;") !=
+        // Secure withheld (old ffmpeg would send it over http);
+        // host-only domain restored (omitting it would send the
+        // cookie to every host).
+        CHECK(cookies.find("sec=") == std::string::npos);
+        CHECK(cookies.find("secure") == std::string::npos);
+        CHECK(cookies.find("hostonly=h1; path=/; domain=example.com;") !=
               std::string::npos);
-        CHECK(cookies.find("hostonly=h1; path=/;") != std::string::npos);
-        CHECK(cookies.find("hostonly=h1; path=/; domain=") == std::string::npos);
         CHECK(cookies.find("dom=d1; path=/; domain=example.com;") !=
               std::string::npos);
         CHECK(cookies.find("bad=") == std::string::npos);
         CHECK(cookies.find("ctrl=") == std::string::npos);
         CHECK(cookies.find("evil.com") == std::string::npos);
         CHECK(cookies.find("Injected") == std::string::npos);
-        // Public-suffix host: domain must not widen to siblings.
+        // Public-suffix host-only cookie: domain=github.io would
+        // widen to all siblings and omitting domain is unscoped
+        // on old ffmpeg, so it is withheld entirely.
         auto jar2 = std::make_shared<YoutubeDLCookieJar>();
         Cookie c;
         c.name = "sess";
@@ -810,17 +820,98 @@ int main() {
         FFmpegFD fd2(YdlHooks(), Value::object({}), nullptr, fake.as_runner(), jar2);
         auto args2 = fd2.ffmpeg_args(
             "/tmp/out.mp4", base_info("https://github.io/v.m3u8", "m3u8"), ffpp);
-        std::string cookies2;
-        for (size_t i = 0; i + 1 < args2.size(); ++i)
-            if (args2[i] == "-cookies") cookies2 = args2[i + 1];
-        CHECK(cookies2.find("sess=v; path=/;") != std::string::npos);
-        CHECK(cookies2.find("domain=github.io") == std::string::npos);
+        CHECK(!has_arg(args2, "-cookies"));
+    }
+    {
+        // ffmpeg version gate + scoped (>= 9.1) cookie form.
+        CHECK(!ffmpeg_supports_scoped_cookies(std::nullopt));
+        CHECK(!ffmpeg_supports_scoped_cookies(""));
+        CHECK(!ffmpeg_supports_scoped_cookies("6.1.1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.0"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.0"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.0.1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1rc1"));
+        CHECK(!ffmpeg_supports_scoped_cookies("N-118000-gabcdef"));
+        CHECK(!ffmpeg_supports_scoped_cookies("unknown"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1.1"));
+        CHECK(ffmpeg_supports_scoped_cookies("n9.1"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.2-0ubuntu1"));
+        CHECK(ffmpeg_supports_scoped_cookies("10.0"));
+
+        auto mk = [](const char* name, const char* domain, bool specified,
+                     bool host_only, bool secure,
+                     std::optional<int64_t> expires = std::nullopt) {
+            Cookie c;
+            c.name = name;
+            c.value = "v";
+            c.domain = domain;
+            c.domain_specified = specified;
+            c.host_only = host_only;
+            c.secure = secure;
+            c.path = "/";
+            c.expires = expires;
+            return c;
+        };
+        std::vector<Cookie> cookies = {
+            mk("sec", "example.com", true, false, true),
+            mk("hostonly", "example.com", false, true, false),
+            mk("dom", ".example.com", true, false, false),
+            mk("suffix", "github.io", false, true, false),
+            mk("exp", ".example.com", true, false, false, 1893456000LL),
+            mk("gone", ".example.com", true, false, false, 1000LL),
+            mk("sess", ".example.com", true, false, false, 0LL),
+        };
+        // Scoped form: Secure kept with "; secure", host-only
+        // omits domain (incl. the public-suffix host), expiry
+        // rides along, expired dropped, session has no Expires.
+        auto scoped = build_ffmpeg_cookies(cookies, true);
+        CHECK(scoped.str.find("sec=v; path=/; domain=example.com; secure;") !=
+              std::string::npos);
+        CHECK(scoped.str.find("hostonly=v; path=/;\r\n") != std::string::npos);
+        CHECK(scoped.str.find("dom=v; path=/; domain=example.com;") !=
+              std::string::npos);
+        CHECK(scoped.str.find("suffix=v; path=/;\r\n") != std::string::npos);
+        CHECK(scoped.str.find("domain=github.io") == std::string::npos);
+        CHECK(scoped.str.find(
+                  "exp=v; path=/; domain=example.com; "
+                  "expires=Tue, 01 Jan 2030 00:00:00 GMT;") !=
+              std::string::npos);
+        CHECK(scoped.str.find("gone=") == std::string::npos);
+        CHECK(scoped.str.find("sess=v; path=/; domain=example.com;\r\n") !=
+              std::string::npos);
+        CHECK_EQ(scoped.dropped, 1);
+        // Old/unknown form: Secure and public-suffix host-only
+        // withheld, other host-only domain restored, Expires
+        // still attached.
+        auto old = build_ffmpeg_cookies(cookies, false);
+        CHECK(old.str.find("sec=") == std::string::npos);
+        CHECK(old.str.find("suffix=") == std::string::npos);
+        CHECK(old.str.find("hostonly=v; path=/; domain=example.com;") !=
+              std::string::npos);
+        CHECK(old.str.find("expires=Tue, 01 Jan 2030 00:00:00 GMT;") !=
+              std::string::npos);
+        CHECK(old.str.find("gone=") == std::string::npos);
+        CHECK_EQ(old.dropped, 3);
+    }
+    {
+        // write_cookies("") writes an empty jar, never the whole
+        // jar, even though every internal caller passes a URL.
+        FakeRunner fake;
+        WgetFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner(),
+                  jar_with_cookie());
+        std::string file = fd.write_cookies("");
+        CHECK(!file.empty());
+        CHECK(read_file(file).find("session") == std::string::npos);
+        std::string scoped_file = fd.write_cookies("https://example.com/v.mp4");
+        CHECK(read_file(scoped_file).find("session") != std::string::npos);
     }
     {
         // Sensitive-header allowlist: api-key / auth-token / unknown
         // custom headers never follow redirects, never ride in
         // httpie argv, and are dropped for ffmpeg; UA/Referer/
-        // Accept/Origin pass through.
+        // Accept pass through, Origin is sensitive.
         FakeRunner fake;
         Value info = base_info("https://example.com/v.mp4");
         info.set("http_headers",
@@ -866,7 +957,9 @@ int main() {
         CHECK(headers.find("User-Agent: ua") != std::string::npos);
         CHECK(headers.find("Referer: https://example.com/") != std::string::npos);
         CHECK(headers.find("Accept: */*") != std::string::npos);
-        CHECK(headers.find("Origin: https://example.com") != std::string::npos);
+        // Origin is sensitive now (it names the sender and
+        // ffmpeg would resend it cross-origin): dropped.
+        CHECK(headers.find("Origin:") == std::string::npos);
         CHECK(headers.find("key-1") == std::string::npos);
         CHECK(headers.find("tok-1") == std::string::npos);
         CHECK(headers.find("custom-1") == std::string::npos);
@@ -934,6 +1027,93 @@ int main() {
         // Output-side -ss via ffmpeg_args_out still works.
         auto a7 = with_args({}, {Value("-ss"), Value("10")});
         CHECK(has_pair(a7, "-ss", "10"));
+    }
+    {
+        // Internal "-f <ext>" goes through the muxer allowlist:
+        // ext/det naming hls/dash must not select a segment-
+        // spawning muxer, whatever the metadata says.
+        FakeRunner fake;
+        FFmpegFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        for (const char* ext : {"hls", "dash", "m3u8", "mpd", "segment"}) {
+            Value info = base_info("https://example.com/v.mp4");
+            info.set("ext", Value(ext));
+            CHECK_THROWS(fd.ffmpeg_args("/tmp/out.mp4", info, ffpp));
+        }
+        {
+            Value info = base_info("https://example.com/v.mp4");
+            info.set("ext", Value("unknown_video"));
+            CHECK_THROWS(fd.ffmpeg_args("/tmp/out.dash", info, ffpp));
+            auto args = fd.ffmpeg_args("/tmp/out.m4v", info, ffpp);
+            CHECK(has_pair(args, "-f", "mp4"));
+        }
+        // ffmpeg_args type validation: a non-string element or a
+        // non-array value discards the whole list instead of
+        // re-pairing options with wrong values.
+        {
+            Value info = base_info("https://example.com/v.m3u8", "m3u8");
+            info.set("downloader_options",
+                     Value::object({{"ffmpeg_args",
+                                     Value::array({Value("-ss"), Value(30),
+                                                   Value("-live_start_index"),
+                                                   Value("0")})}}));
+            auto args = fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+            CHECK(!has_arg(args, "-ss"));
+            CHECK(!has_arg(args, "-live_start_index"));
+            info.set("downloader_options",
+                     Value::object({{"ffmpeg_args", Value("-ss 30")}}));
+            args = fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+            CHECK(!has_arg(args, "-ss"));
+        }
+        // User section seek wins over extractor -ss (input -ss is
+        // last-one-wins), and extractor output -ss is dropped
+        // when a section is set.
+        {
+            Value info = base_info("https://example.com/v.m3u8", "m3u8");
+            info.set("section_start", Value(60));
+            info.set("section_end", Value(90));
+            info.set("downloader_options",
+                     Value::object(
+                         {{"ffmpeg_args",
+                           Value::array({Value("-ss"), Value("0")})},
+                          {"ffmpeg_args_out",
+                           Value::array({Value("-ss"), Value("5")})}}));
+            auto args = fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+            int ss_count = 0;
+            size_t ss_pos = 0, zero_pos = 0;
+            for (size_t i = 0; i < args.size(); ++i) {
+                if (args[i] == "-ss") { ++ss_count; ss_pos = i; }
+                if (args[i] == "0") zero_pos = i;
+            }
+            CHECK_EQ(ss_count, 2);  // extractor 0, then section 60
+            CHECK(ss_pos > zero_pos);
+            CHECK(has_pair(args, "-ss", "60"));
+            CHECK(!has_pair(args, "-ss", "5"));
+            CHECK(has_pair(args, "-t", "30"));
+        }
+        // -vf crop survives (with its -c:v), file-opening filters
+        // do not.
+        {
+            Value info = base_info("https://example.com/v.m3u8", "m3u8");
+            info.set("downloader_options",
+                     Value::object({{"ffmpeg_args_out",
+                                     Value::array(
+                                         {Value("-vf"),
+                                          Value("crop=trunc(iw/2)*2:ih:0:0"),
+                                          Value("-c:v"),
+                                          Value("libx264")})}}));
+            auto args = fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+            CHECK(has_pair(args, "-vf", "crop=trunc(iw/2)*2:ih:0:0"));
+            CHECK(has_pair(args, "-c:v", "libx264"));
+            info.set("downloader_options",
+                     Value::object({{"ffmpeg_args_out",
+                                     Value::array(
+                                         {Value("-vf"),
+                                          Value("movie=/etc/passwd")})}}));
+            args = fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+            CHECK(!has_arg(args, "-vf"));
+        }
     }
     {
         // max_filesize: post-download verification for every
@@ -1015,6 +1195,96 @@ int main() {
             WgetFD fd2(YdlHooks(), ok_params, nullptr, fake2.as_runner());
             CHECK(fd2.real_download(dir + "/ok.mp4", info));
             CHECK_EQ(read_file(dir + "/ok.mp4"), "fake-output");
+        }
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Watchdog: the runner kills a child that keeps
+        // running past the predicate (this is what stops an
+        // external downloader mid-write at --max-filesize).
+        ProcessOptions opts;
+        opts.max_output_bytes = 1024;
+        int polls = 0;
+        opts.watchdog = [&] { return ++polls > 3; };
+        auto t0 = std::chrono::steady_clock::now();
+        ProcessResult r = run_process(
+            {"sh", "-c", "while :; do echo x; done"}, opts);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK_EQ(r.term_signal, 9);
+        CHECK(secs < 5.0);
+    }
+#endif
+    {
+        // Over-limit output is discarded whatever the exit
+        // code, a pre-existing over-limit .part is not resumed,
+        // the watchdog is armed for the runner, and a caller
+        // Accept-Encoding cannot re-enable gzip under a limit.
+        std::string dir = tmpdir("ext_max_nonzero");
+        Value params = Value::object({{"max_filesize", Value(10)}});
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("http_headers",
+                 Value::object({{"Accept-Encoding", Value("gzip")}}));
+        // make_cmd: no tool keeps the caller's Accept-Encoding.
+        {
+            FakeRunner fake;
+            CurlFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            fd.available_with_runner(fake.as_runner());
+            for (const std::string& a : fd.make_cmd(dir + "/c.part", info))
+                CHECK(a.find("Accept-Encoding") == std::string::npos);
+            AxelFD axel(YdlHooks(), params, nullptr, fake.as_runner());
+            for (const std::string& a : axel.make_cmd(dir + "/a.part", info))
+                CHECK(a.find("Accept-Encoding") == std::string::npos);
+            WgetFD wget(YdlHooks(), params, nullptr, fake.as_runner());
+            for (const std::string& a : wget.make_cmd(dir + "/w.part", info))
+                CHECK(a.find("Accept-Encoding") == std::string::npos);
+            Aria2cFD aria(YdlHooks(), params, nullptr, fake.as_runner());
+            for (const std::string& a : aria.make_cmd(dir + "/r.part", info))
+                CHECK(a.find("Accept-Encoding") == std::string::npos);
+            HttpieFD httpie(YdlHooks(), params, nullptr, fake.as_runner());
+            auto hcmd = httpie.make_cmd(dir + "/h.part", info);
+            CHECK(has_arg(hcmd, "Accept-Encoding:identity"));
+            for (const std::string& a : hcmd)
+                CHECK(a.find("gzip") == std::string::npos);
+            FFmpegFD ff(YdlHooks(), params, nullptr, fake.as_runner());
+            PpYdl ydl;
+            FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+            for (const std::string& a : ff.ffmpeg_args(dir + "/f.part", info, ffpp))
+                CHECK(a.find("Accept-Encoding") == std::string::npos);
+        }
+        // Tool writes 11 bytes then exits non-zero: .part gone.
+        {
+            bool watchdog_seen = false;
+            ProcessRunner runner =
+                [&](const std::vector<std::string>& argv,
+                    const ProcessOptions& opts) {
+                    ProcessResult r;
+                    if (has_arg(argv, "-V")) {
+                        r.stdout_text = "curl 8.5.0\n";
+                        return r;
+                    }
+                    watchdog_seen = static_cast<bool>(opts.watchdog);
+                    write_file(dir + "/n.mp4.part", "fake-output");
+                    r.returncode = 3;
+                    return r;
+                };
+            CurlFD fd(YdlHooks(), params, nullptr, runner);
+            fd.available_with_runner(runner);
+            CHECK(!fd.real_download(dir + "/n.mp4", info));
+            CHECK(watchdog_seen);
+            CHECK(!fs::exists(dir + "/n.mp4"));
+            CHECK(!fs::exists(dir + "/n.mp4.part"));
+        }
+        // Pre-existing .part over the limit: discarded, tool
+        // never runs.
+        {
+            write_file(dir + "/p.mp4.part", "fake-output");
+            FakeRunner fake;
+            WgetFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+            CHECK(!fd.real_download(dir + "/p.mp4", info));
+            CHECK(fake.calls.empty());
+            CHECK(!fs::exists(dir + "/p.mp4.part"));
         }
     }
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__MSYS__)

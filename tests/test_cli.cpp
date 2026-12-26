@@ -1532,6 +1532,7 @@ int main() {
     {
         struct SecServer {
             std::atomic<bool> stop{false};
+            std::atomic<std::int64_t> endless_sent{0};
             std::mutex mu;
             std::vector<std::string> requests;  // raw request heads
             int listen_fd = -1;
@@ -1634,6 +1635,27 @@ int main() {
                     } else if (req.find(" /gzipbig ") !=
                                std::string::npos) {
                         respond("200 OK", "Content-Encoding: gzip\r\n", gz);
+                    } else if (req.find(" /endless ") !=
+                               std::string::npos) {
+                        // Endless chunked body (4 MiB offered in
+                        // 1 KiB chunks): a capped download must
+                        // abort early, not receive it all.
+                        send_all("HTTP/1.1 200 OK\r\n"
+                                 "Transfer-Encoding: chunked\r\n"
+                                 "Connection: close\r\n\r\n");
+                        std::string chunk = "400\r\n" +
+                                            std::string(1024, 'y') +
+                                            "\r\n";
+                        for (int i = 0; i < 4096; ++i) {
+                            ssize_t n = ::send(fd, chunk.data(),
+                                               chunk.size(),
+                                               MSG_NOSIGNAL);
+                            if (n <= 0) break;
+                            srv->endless_sent += 1024;
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(1));
+                        }
+                        send_all("0\r\n\r\n");
                     } else {
                         respond("404 Not Found", "", "");
                     }
@@ -1738,6 +1760,64 @@ int main() {
             HttpSession session2(roomy);
             auto r = session2.fetcher()(req);
             CHECK(r && r->content.size() == 4096u);
+        }
+        {
+            // --max-filesize cap on download_file: enforced
+            // during the transfer, partial file removed, and
+            // reported as the limit (not a network failure).
+            HttpSession session;
+            std::string out = (tmp / "capped.bin").string();
+            bool exceeded = false;
+            auto bytes = session.download_file(base + "/big", {}, out,
+                                               nullptr, -1, 1024,
+                                               &exceeded);
+            CHECK(!bytes);
+            CHECK(exceeded);
+            CHECK(!fs::exists(out));
+            // Exactly at the limit succeeds.
+            exceeded = false;
+            bytes = session.download_file(base + "/big", {}, out, nullptr,
+                                          -1, 4096, &exceeded);
+            CHECK(bytes && *bytes == 4096);
+            CHECK(!exceeded);
+            // get_bytes per-call cap (HLS segment budget), at
+            // the decompressed size for gzip.
+            CHECK(!session.get_bytes(base + "/big", {}, 1024));
+            auto body = session.get_bytes(base + "/big", {}, 4096);
+            CHECK(body && body->size() == 4096u);
+            CHECK(!session.get_bytes(base + "/gzipbig", {}, 1024));
+            // Streaming cap: sink never receives past the limit.
+            std::int64_t received = 0;
+            exceeded = false;
+            auto streamed = session.download_stream(
+                base + "/big", {},
+                [&](const char*, size_t n) {
+                    received += static_cast<std::int64_t>(n);
+                    return true;
+                },
+                nullptr, -1, 1024, &exceeded);
+            CHECK(!streamed);
+            CHECK(exceeded);
+            CHECK(received <= 1024);
+        }
+        {
+            // Endless chunked body vs a small cap: the client
+            // aborts mid-transfer (server offered 4 MiB) and no
+            // partial file is left behind.
+            setenv("YTDLP_CPP_CHUNK_SIZE", "0", 1);  // plain GET
+            HttpSession session;
+            std::string out = (tmp / "endless.bin").string();
+            bool exceeded = false;
+            auto bytes = session.download_file(base + "/endless", {}, out,
+                                               nullptr, -1, 8192,
+                                               &exceeded);
+            unsetenv("YTDLP_CPP_CHUNK_SIZE");
+            CHECK(!bytes);
+            CHECK(exceeded);
+            CHECK(!fs::exists(out));
+            // Server may have a few chunks in flight, but far
+            // less than the 4 MiB it offered.
+            CHECK(srv->endless_sent.load() < (1 << 20));
         }
         srv->stop = true;
         accept_thread.join();

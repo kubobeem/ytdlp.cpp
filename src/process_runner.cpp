@@ -31,6 +31,7 @@
 #include "process_runner.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <cwchar>
@@ -440,7 +441,25 @@ ProcessResult run_process_windows(const std::vector<std::string>& cmd,
             sink.append(buf, take);
         }
     };
-    std::thread out_thread, err_thread, in_thread;
+    std::thread out_thread, err_thread, in_thread, watchdog_thread;
+    std::atomic<bool> watchdog_done{false};
+    if (opts.watchdog) {
+        watchdog_thread = std::thread([&] {
+            while (!watchdog_done.load()) {
+                bool stop = false;
+                try {
+                    stop = opts.watchdog();
+                } catch (...) {
+                    stop = false;
+                }
+                if (stop) {
+                    TerminateProcess(process.h, 1);
+                    return;
+                }
+                Sleep(100);
+            }
+        });
+    }
     if (out_read.h)
         out_thread = std::thread(drain, out_read.h,
                                  std::ref(result.stdout_text));
@@ -468,6 +487,8 @@ ProcessResult run_process_windows(const std::vector<std::string>& cmd,
     if (err_thread.joinable()) err_thread.join();
     if (in_thread.joinable()) in_thread.join();
     WaitForSingleObject(process.h, INFINITE);
+    watchdog_done = true;
+    if (watchdog_thread.joinable()) watchdog_thread.join();
     DWORD code = 0;
     result.returncode =
         GetExitCodeProcess(process.h, &code) ? static_cast<int>(code) : -1;
@@ -823,6 +844,7 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
     int in_fd = opts.stdin_data ? in_pipe[1] : -1;
     bool child_done = false;
     bool reaped = false;
+    bool watchdog_killed = false;
     int status = 0;
     while (out_fd >= 0 || err_fd >= 0 || in_fd >= 0 || !child_done) {
         struct pollfd pfds[3];
@@ -887,6 +909,18 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
                 }
             }
             ++idx;
+        }
+        if (!child_done && opts.watchdog && !watchdog_killed) {
+            bool stop = false;
+            try {
+                stop = opts.watchdog();
+            } catch (...) {
+                stop = false;
+            }
+            if (stop) {
+                ::kill(pid, SIGKILL);
+                watchdog_killed = true;
+            }
         }
         if (!child_done) {
             pid_t w;

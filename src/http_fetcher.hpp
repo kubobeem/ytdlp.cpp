@@ -71,7 +71,9 @@ struct HttpOptions {
     // segments/keys and fragments, hence the larger cap; a single
     // segment beyond 256 MiB does not belong in memory anyway.
     // download_file/download_stream (media to disk/sink) are NOT
-    // capped by these. <= 0 disables the cap.
+    // capped by these; they take an explicit per-call max_bytes
+    // instead (--max-filesize), enforced during the transfer.
+    // <= 0 disables the cap.
     std::int64_t max_webpage_bytes = 64 << 20;
     std::int64_t max_get_bytes = 256 << 20;
 };
@@ -116,11 +118,17 @@ WebpageFetcher make_http_fetcher(const HttpOptions& opts = {});
 // single GET.
 using DownloadProgress =
     std::function<void(std::int64_t downloaded, std::int64_t total)>;
+// max_bytes >= 0 caps the downloaded file size during the
+// transfer (decompressed bytes, as written): the transfer is
+// aborted as soon as the body grows past it and the partial
+// file is removed, so an endless chunked/gzip body cannot fill
+// the disk before a post-download size check runs. -1 = no cap.
 std::optional<std::int64_t> http_download_file(
     const std::string& url, const std::map<std::string, std::string>& headers,
     const std::string& path, const HttpOptions& opts = {},
     const DownloadProgress& progress = nullptr,
-    std::int64_t expected_size = -1);
+    std::int64_t expected_size = -1, std::int64_t max_bytes = -1,
+    bool* max_bytes_exceeded = nullptr);
 
 // Chunking for the parallel Range downloader. total <= 0 means the
 // size is unknown yet. Overrides <= 0 mean "auto" (the
@@ -177,10 +185,14 @@ private:
 using DownloadSink = std::function<bool(const char* data, size_t size)>;
 
 // Fetch a URL fully into memory as bytes (HLS segments / keys).
-// Returns nullopt on failure or HTTP >= 400.
+// Returns nullopt on failure or HTTP >= 400. max_bytes >= 0
+// additionally caps this one body during the transfer (the
+// tighter of it and HttpOptions::max_get_bytes wins), so an
+// HLS segment is aborted at the caller's remaining budget
+// instead of being buffered up to the 256 MiB default first.
 std::optional<std::string> http_get_bytes(
     const std::string& url, const std::map<std::string, std::string>& headers,
-    const HttpOptions& opts = {});
+    const HttpOptions& opts = {}, std::int64_t max_bytes = -1);
 
 // One HTTP session: extraction fetcher + downloads sharing a cookie
 // jar (CDNs such as TikTok's require cookies set during extraction).
@@ -192,7 +204,8 @@ public:
         const std::string& url,
         const std::map<std::string, std::string>& headers,
         const std::string& path, const DownloadProgress& progress = nullptr,
-        std::int64_t expected_size = -1);
+        std::int64_t expected_size = -1, std::int64_t max_bytes = -1,
+        bool* max_bytes_exceeded = nullptr);
     // Parallel Range download delivered to sink strictly in order,
     // as soon as each prefix is complete (chunks still in flight
     // buffer in memory, bounded by chunk_size * parallel). Lets a
@@ -202,10 +215,12 @@ public:
         const std::string& url,
         const std::map<std::string, std::string>& headers,
         const DownloadSink& sink, const DownloadProgress& progress = nullptr,
-        std::int64_t expected_size = -1);
+        std::int64_t expected_size = -1, std::int64_t max_bytes = -1,
+        bool* max_bytes_exceeded = nullptr);
     std::optional<std::string> get_bytes(
         const std::string& url,
-        const std::map<std::string, std::string>& headers);
+        const std::map<std::string, std::string>& headers,
+        std::int64_t max_bytes = -1);
     // The session cookie jar (initial cookies + Set-Cookie updates).
     std::shared_ptr<YoutubeDLCookieJar> cookie_jar();
 

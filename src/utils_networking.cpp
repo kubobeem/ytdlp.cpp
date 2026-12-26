@@ -1113,4 +1113,31 @@ bool should_strip_sensitive_headers(const std::string& old_url, const std::strin
     return false;
 }
 
+bool is_sensitive_http_header_name(const std::string& name) {
+    std::string n;
+    n.reserve(name.size());
+    for (unsigned char c : name) n += (char)std::tolower(c);
+    static const char* const kSafe[] = {
+        "accept", "accept-charset", "accept-encoding", "accept-language",
+        "cache-control", "connection", "content-type", "dnt",
+        "if-match", "if-modified-since", "if-none-match", "if-range",
+        "if-unmodified-since", "keep-alive", "max-forwards", "pragma",
+        "priority", "range", "referer", "referrer", "te",
+        "upgrade-insecure-requests", "user-agent", "x-requested-with",
+        // Browser fetch-metadata / client-hint headers, exact
+        // names only (a prefix rule let Sec-Fetch-Token and
+        // Sec-Ch-Ua-Auth through as "safe").
+        "sec-ch-ua", "sec-ch-ua-arch", "sec-ch-ua-bitness",
+        "sec-ch-ua-form-factor", "sec-ch-ua-full-version",
+        "sec-ch-ua-full-version-list", "sec-ch-ua-mobile",
+        "sec-ch-ua-model", "sec-ch-ua-platform",
+        "sec-ch-ua-platform-version", "sec-ch-ua-wow64",
+        "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site",
+        "sec-fetch-user", "sec-purpose",
+    };
+    for (const char* safe : kSafe)
+        if (n == safe) return false;
+    return true;
+}
+
 }  // namespace ytdlp

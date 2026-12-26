@@ -74,7 +74,8 @@ WebpageFetcher HttpSession::fetcher() {
 
 std::optional<std::string> HttpSession::get_bytes(
     const std::string& url,
-    const std::map<std::string, std::string>& headers) {
+    const std::map<std::string, std::string>& headers,
+    std::int64_t max_bytes) {
     FetchRequest req;
     req.url = url;
     req.headers = headers;
@@ -83,6 +84,7 @@ std::optional<std::string> HttpSession::get_bytes(
     HttpOptions o = impl_->opts;
     if (o.timeout_sec == 30) o.timeout_sec = 60;
     std::int64_t cap = o.max_get_bytes > 0 ? o.max_get_bytes : -1;
+    if (max_bytes >= 0 && (cap < 0 || max_bytes < cap)) cap = max_bytes;
     auto resp =
         raw_fetch(*p, o, nullptr, "", nullptr, impl_->jar.get(), nullptr, cap);
     if (!resp || resp->body_overflow) return std::nullopt;
@@ -92,8 +94,8 @@ std::optional<std::string> HttpSession::get_bytes(
 
 std::optional<std::string> http_get_bytes(
     const std::string& url, const std::map<std::string, std::string>& headers,
-    const HttpOptions& opts) {
-    return HttpSession(opts).get_bytes(url, headers);
+    const HttpOptions& opts, std::int64_t max_bytes) {
+    return HttpSession(opts).get_bytes(url, headers, max_bytes);
 }
 
 
@@ -104,9 +106,11 @@ WebpageFetcher make_http_fetcher(const HttpOptions& opts) {
 std::optional<std::int64_t> http_download_file(
     const std::string& url, const std::map<std::string, std::string>& headers,
     const std::string& path, const HttpOptions& opts,
-    const DownloadProgress& progress, std::int64_t expected_size) {
+    const DownloadProgress& progress, std::int64_t expected_size,
+    std::int64_t max_bytes, bool* max_bytes_exceeded) {
     return HttpSession(opts).download_file(url, headers, path, progress,
-                                           expected_size);
+                                           expected_size, max_bytes,
+                                           max_bytes_exceeded);
 }
 
 

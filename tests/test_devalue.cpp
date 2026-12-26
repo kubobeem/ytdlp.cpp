@@ -2,6 +2,7 @@
 // Expected values come from the Python oracle (/tmp/oracle_nuxt.py).
 #include "devalue.hpp"
 
+#include <chrono>
 #include <cmath>
 
 #include "test_common.hpp"
@@ -187,6 +188,120 @@ int main() {
         auto [v6, err6] = devalue_parse_iter(Value(std::move(parsed6)));
         CHECK(!err6.empty());
         CHECK(v6.is_null());
+    }
+    // Budgeted JSON parse: "[[0],[0],...]" is 4 bytes per two
+    // nodes. Unbounded, 1M repetitions (~4 MB) allocated ~370 MB
+    // before any later check could reject it; the budget must
+    // bite during the parse.
+    {
+        std::string text = "[";
+        for (int i = 0; i < 1000000; ++i) {
+            if (i) text += ',';
+            text += "[0]";
+        }
+        text += ']';
+        size_t nodes_used = 0, bytes_used = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK_THROWS(parse_json_budgeted(text, size_t(1) << 20,
+                                         size_t(64) << 20, &nodes_used,
+                                         &bytes_used));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK(nodes_used > (size_t(1) << 20));
+        CHECK(nodes_used <= (size_t(1) << 20) + 1);
+        // Normal documents parse identically and report consumption.
+        Value v = parse_json_budgeted(R"({"a":[1,"xy"],"b":null})", 100, 100,
+                                      &nodes_used, &bytes_used);
+        CHECK_EQ(v.find("a")->as_array()[1].as_string(), "xy");
+        CHECK_EQ(nodes_used, 5u);   // object, array, 1, "xy", null
+        CHECK_EQ(bytes_used, 4u);   // "a" + "xy" + "b"
+        // String budget: keys and values both count.
+        CHECK_THROWS(parse_json_budgeted(R"({"abcdefghij":1})", 100, 5));
+        // Plain parse_json is unaffected.
+        CHECK(parse_json("[[0],[0]]").is_array());
+    }
+    // Reviver results are charged deep, not by top-level size: a
+    // reviver returning a 2M-node tree is rejected, while an
+    // identity reviver over an already-charged child is free.
+    {
+        DevalueRevivers rev;
+        rev["Big"] = [](const Value&) {
+            Value::Array inner(2000000, Value(0.0));
+            return Value(std::move(inner));
+        };
+        auto [v, err] = devalue_parse_iter(j(R"([["Big",1],"x"])"), rev);
+        CHECK(!err.empty());
+        CHECK(v.is_null());
+        // A modest reviver tree still resolves.
+        DevalueRevivers rev2;
+        rev2["Wrap"] = [](const Value& child) {
+            return Value::object({{"wrapped", child}});
+        };
+        Value w = devalue_parse(j(R"([["Wrap",1],"x"])"), rev2);
+        CHECK_EQ(w.get_string("wrapped"), "x");
+    }
+    // Large objects: assign used to linear-scan the object per key
+    // (40k keys ~18 s). Slot-based assignment must be fast and
+    // keep duplicate-key semantics identical to the small path:
+    // a duplicated key sits at its last occurrence's position and
+    // takes its first occurrence's value.
+    {
+        auto dup_case = [](int filler) {
+            // parsed[0] = object; values are indices into parsed.
+            Value::Object obj;
+            obj.emplace_back("dup", Value(1.0));  // -> "first"
+            for (int i = 0; i < filler; ++i)
+                obj.emplace_back("k" + std::to_string(i), Value(3.0));
+            obj.emplace_back("dup", Value(2.0));  // -> "second"
+            Value::Array parsed;
+            parsed.push_back(Value(std::move(obj)));
+            parsed.push_back(Value("first"));
+            parsed.push_back(Value("second"));
+            parsed.push_back(Value("filler"));
+            return devalue_parse(Value(std::move(parsed)));
+        };
+        for (int filler : {2, 100}) {
+            Value v = dup_case(filler);
+            CHECK(v.is_object());
+            CHECK_EQ(v.as_object().size(), static_cast<size_t>(filler) + 1);
+            // Keys land in reverse payload order (frames resolve
+            // off a stack); "dup" is assigned first (its last
+            // occurrence) and overwritten last (its first), so it
+            // sits at the front with the first occurrence's value.
+            CHECK_EQ(v.as_object()[0].first, "dup");
+            CHECK_EQ(v.get_string("dup"), "first");
+            CHECK_EQ(v.as_object().back().first, "k0");
+        }
+        // 40k distinct keys, object and null-object forms.
+        for (int form = 0; form < 2; ++form) {
+            Value::Array parsed;
+            if (form == 0) {
+                Value::Object obj;
+                for (int i = 0; i < 40000; ++i)
+                    obj.emplace_back("key" + std::to_string(i), Value(1.0));
+                parsed.push_back(Value(std::move(obj)));
+            } else {
+                Value::Array null_obj;
+                null_obj.push_back(Value("null"));
+                for (int i = 0; i < 40000; ++i) {
+                    null_obj.push_back(Value("key" + std::to_string(i)));
+                    null_obj.push_back(Value(1.0));
+                }
+                parsed.push_back(Value(std::move(null_obj)));
+            }
+            parsed.push_back(Value("v"));
+            auto t0 = std::chrono::steady_clock::now();
+            Value v = devalue_parse(Value(std::move(parsed)));
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(secs < 2.0);
+            CHECK(v.is_object() && v.as_object().size() == 40000u);
+            CHECK_EQ(v.get_string("key39999"), "v");
+            CHECK_EQ(v.get_string("key0"), "v");
+        }
     }
     return test_finish("devalue");
 }

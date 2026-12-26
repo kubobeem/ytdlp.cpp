@@ -527,18 +527,47 @@ void YoutubeDL::load_cookies(const std::string& data, bool autoscope_flag,
             }
             if (c.secure) sc += "; Secure";
             if (c.httponly) sc += "; HttpOnly";
-            if (c.expires) {
-                // Clamp before subtracting: add_set_cookie_header
-                // clamps Max-Age to +/-10 years anyway, and a
-                // hostile Expires near INT64_MIN/MAX must not
-                // overflow the subtraction.
-                const int64_t kCap = 10LL * 365 * 24 * 3600;
-                const int64_t now_s = (int64_t)std::time(nullptr);
-                int64_t delta;
-                if (*c.expires > now_s + kCap) delta = kCap;
-                else if (*c.expires < now_s - kCap) delta = -kCap;
-                else delta = *c.expires - now_s;
-                sc += "; Max-Age=" + std::to_string(delta);
+            // Expiry must be honoured, not dropped: an expired
+            // cookie deletes the stored one (or is not stored),
+            // it never becomes a session cookie. Forward both
+            // attributes and let add_set_cookie_header apply the
+            // RFC 6265 precedence (Max-Age wins over Expires).
+            if (expiry_s && !expiry_s->empty()) {
+                if (c.expires) {
+                    // Epoch-seconds Expires (yt-dlp info-dict
+                    // form). Clamp before subtracting:
+                    // add_set_cookie_header clamps Max-Age to
+                    // +/-10 years anyway, and a hostile Expires
+                    // near INT64_MIN/MAX must not overflow.
+                    const int64_t kCap = 10LL * 365 * 24 * 3600;
+                    const int64_t now_s = (int64_t)std::time(nullptr);
+                    int64_t delta;
+                    if (*c.expires > now_s + kCap) delta = kCap;
+                    else if (*c.expires < now_s - kCap) delta = -kCap;
+                    else delta = *c.expires - now_s;
+                    sc += "; Max-Age=" + std::to_string(delta);
+                } else if (field_ok(*expiry_s)) {
+                    // HTTP-date Expires, forwarded verbatim for
+                    // add_set_cookie_header to parse.
+                    sc += "; Expires=" + *expiry_s;
+                } else {
+                    report_warning(
+                        "Dropping cookie with characters that cannot be "
+                        "represented in a Set-Cookie header");
+                    return;
+                }
+            }
+            if (auto max_age_s = morsel.attr("max-age");
+                max_age_s && !max_age_s->empty()) {
+                // Forward only a plain integer; anything else is
+                // an invalid attribute and is ignored (RFC 6265
+                // 5.2.2), never spliced into the header.
+                const std::string& v = *max_age_s;
+                size_t i = (v[0] == '-' || v[0] == '+') ? 1 : 0;
+                bool digits = i < v.size() && v.size() - i <= 18;
+                for (; digits && i < v.size(); ++i)
+                    digits = v[i] >= '0' && v[i] <= '9';
+                if (digits) sc += "; Max-Age=" + v;
             }
             add_set_cookie_header(cookiejar(), autoscope_url, sc);
         };
@@ -579,19 +608,53 @@ void YoutubeDL::load_cookies(const std::string& data, bool autoscope_flag,
 }
 
 void YoutubeDL::apply_header_cookies(const std::string& url) {
-    // Shared authority parser (same host the fetcher will use):
+    // Header cookies are host-only for the download URL's host.
+    // Route them through the same Set-Cookie validation as
+    // load_cookies instead of a direct set_cookie(): applying a
+    // pending header cookie for an http URL must not overwrite
+    // or delete an existing Secure / __Host- cookie for that
+    // host, and an expired pending cookie must not be stored
+    // over a live one. add_set_cookie_header also scopes via
+    // the shared authority parser, so
     // "https://evil.example\@victim.example/" scopes to
-    // evil.example, never victim.example; an unparseable
-    // authority scopes nothing. Header cookies are host-only.
-    UrlAuthority auth = parse_url_authority(url);
-    if (!auth.valid || auth.host.empty()) return;
-    for (auto c : header_cookies_) {
-        c.domain = auth.host;
-        c.host_only = true;
-        c.domain_specified = false;
-        c.domain_initial_dot = false;
-        if (c.path.empty()) c.path = "/";
-        cookiejar().set_cookie(c);
+    // evil.example, never victim.example, and an unparseable
+    // authority scopes nothing.
+    for (const auto& c : header_cookies_) {
+        auto field_ok = [](const std::string& v) {
+            for (unsigned char ch : v)
+                if (ch == ';' || ch < 0x20 || ch == 0x7F) return false;
+            return true;
+        };
+        std::string value = c.value.value_or("");
+        if (c.name.empty() || c.name.find('=') != std::string::npos ||
+            c.name.find(' ') != std::string::npos || !field_ok(c.name) ||
+            !field_ok(value) || !field_ok(c.path)) {
+            report_warning(
+                "Dropping cookie with characters that cannot be "
+                "represented in a Set-Cookie header");
+            continue;
+        }
+        std::string sc = c.name + "=" + value;
+        if (!c.path.empty()) {
+            sc += "; Path=" + c.path;
+        } else if (lower_str(c.name).rfind("__host-", 0) != 0) {
+            // Host-only at Path=/, as before; a __Host- cookie
+            // must carry its own explicit Path=/ (see
+            // load_cookies).
+            sc += "; Path=/";
+        }
+        if (c.secure) sc += "; Secure";
+        if (c.httponly) sc += "; HttpOnly";
+        if (c.expires) {
+            const int64_t kCap = 10LL * 365 * 24 * 3600;
+            const int64_t now_s = (int64_t)std::time(nullptr);
+            int64_t delta;
+            if (*c.expires > now_s + kCap) delta = kCap;
+            else if (*c.expires < now_s - kCap) delta = -kCap;
+            else delta = *c.expires - now_s;
+            sc += "; Max-Age=" + std::to_string(delta);
+        }
+        add_set_cookie_header(cookiejar(), url, sc);
     }
 }
 

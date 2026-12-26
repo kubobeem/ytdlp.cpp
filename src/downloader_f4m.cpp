@@ -501,15 +501,20 @@ std::vector<std::pair<long long, long long>> build_fragments_list(
     return res;
 }
 
-void write_flv_header(OutputSink& stream) {
-    std::vector<uint8_t> header = {'F', 'L', 'V', 0x01, 0x05, 0x00, 0x00, 0x00,
-                                   0x09, 0x00, 0x00, 0x00, 0x00};
-    stream.write(header);
+// Header/metadata as bytes, so the downloader can write them
+// through FragmentFD::append_direct (max_filesize accounting)
+// instead of straight to the destination stream: the metadata
+// tag alone can be up to 16 MiB.
+std::vector<uint8_t> flv_header_bytes() {
+    return {'F', 'L', 'V', 0x01, 0x05, 0x00, 0x00, 0x00,
+            0x09, 0x00, 0x00, 0x00, 0x00};
 }
 
-void write_metadata_tag(OutputSink& stream,
-                        const std::optional<std::vector<uint8_t>>& metadata) {
-    if (!metadata) return;
+void write_flv_header(OutputSink& stream) { stream.write(flv_header_bytes()); }
+
+std::vector<uint8_t> metadata_tag_bytes(
+    const std::optional<std::vector<uint8_t>>& metadata) {
+    if (!metadata) return {};
     if (metadata->size() > 0xFFFFFF)
         throw DownloadError("F4M: metadata tag too large");
     std::vector<uint8_t> tag;
@@ -522,7 +527,13 @@ void write_metadata_tag(OutputSink& stream,
     for (int i = 0; i < 7; ++i) tag.push_back(0);
     tag.insert(tag.end(), metadata->begin(), metadata->end());
     append_u32(tag, 11 + len);
-    stream.write(tag);
+    return tag;
+}
+
+void write_metadata_tag(OutputSink& stream,
+                        const std::optional<std::vector<uint8_t>>& metadata) {
+    std::vector<uint8_t> tag = metadata_tag_bytes(metadata);
+    if (!tag.empty()) stream.write(tag);
 }
 
 namespace {
@@ -703,10 +714,9 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
 
     prepare_frag_download(ctx);
 
-    OutputSink* dest_stream = ctx.dest_stream.get();
-    if (ctx.complete_frags_downloaded_bytes == 0 && dest_stream) {
-        write_flv_header(*dest_stream);
-        if (!live) write_metadata_tag(*dest_stream, metadata);
+    if (ctx.complete_frags_downloaded_bytes == 0 && ctx.dest_stream) {
+        append_direct(ctx, flv_header_bytes());
+        if (!live) append_direct(ctx, metadata_tag_bytes(metadata));
     }
 
     ParsedUrl base_url_parsed = url_parse(base_url);
@@ -754,7 +764,7 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
             } catch (const DataTruncatedError&) {
                 if (test) {
                     // In tests, segments may be truncated; write as is.
-                    if (dest_stream) dest_stream->write(*down_data);
+                    if (ctx.dest_stream) append_direct(ctx, *down_data);
                     break;
                 }
                 throw;

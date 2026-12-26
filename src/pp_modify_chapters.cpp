@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unordered_set>
 
+#include "pp_ffmpeg.hpp"  // looks_like_ffmpeg_playlist, claim_temp_file
 #include "pp_sponsorblock.hpp"
 #include "process_runner.hpp"
 
@@ -182,7 +183,17 @@ std::string ModifyChaptersPP::concat_spec(const std::vector<std::string>& in_fil
                     "Protocol URL not allowed as concat input: " + file);
         }
     };
-    for (const std::string& f : in_files) check_path(f);
+    for (const std::string& f : in_files) {
+        check_path(f);
+        // Content check as in concat_files: an entry that is
+        // itself a playlist/manifest (or a planted non-regular
+        // file) would be opened by a fresh demuxer following its
+        // embedded references.
+        std::string p = f.rfind("file:", 0) == 0 ? f.substr(5) : f;
+        if (unsafe_existing_file(p) || looks_like_ffmpeg_playlist(p))
+            throw std::invalid_argument(
+                "Playlist/manifest or non-regular concat input: " + f);
+    }
     for (const ConcatOpts& opts : concat_opts) {
         for (const auto& [key, value] : opts) {
             if (key != "inpoint" && key != "outpoint" && key != "duration")
@@ -564,8 +575,24 @@ std::string ModifyChaptersPP::remove_chapters(const std::string& filename,
                                               const std::vector<Value>& ranges_to_cut,
                                               const std::vector<ConcatOpts>& concat_opts,
                                               bool force_keyframes_flag) {
+    // The main file is probed for duration before this, but
+    // subtitle files reach the concat demuxer unprobed: a
+    // playlist/manifest disguised as a subtitle (or a planted
+    // symlink/non-regular file) must be refused here, for every
+    // file this is called on.
+    if (unsafe_existing_file(filename) ||
+        looks_like_ffmpeg_playlist(filename)) {
+        throw PostProcessingError(
+            "Refusing to remove chapters from a playlist/manifest "
+            "or non-regular file: " +
+            filename);
+    }
     std::string in_file = filename;
-    std::string out_file = prepend_extension(in_file, "temp");
+    ClaimedTempFile out_tmp = claim_temp_file(in_file, "temp");
+    if (out_tmp.path.empty())
+        throw PostProcessingError("Unable to create a temporary file for: " +
+                                  filename);
+    std::string out_file = out_tmp.path;
     if (force_keyframes_flag) {
         std::vector<double> timestamps;
         timestamps.reserve(ranges_to_cut.size() * 2);
@@ -601,6 +628,18 @@ std::string ModifyChaptersPP::remove_chapters(const std::string& filename,
     }
     if (in_file != filename) {
         delete_downloaded_files({in_file});
+    }
+    // The claimed temp starts empty: if the concat step did not
+    // actually write it, swapping it in would destroy the
+    // original.
+    {
+        std::error_code ec;
+        auto size = std::filesystem::file_size(out_file, ec);
+        if (ec || size == 0 || unsafe_existing_file(out_file)) {
+            std::filesystem::remove(out_file, ec);
+            throw PostProcessingError(
+                "Chapter removal produced no output for: " + filename);
+        }
     }
     return out_file;
 }
@@ -764,7 +803,13 @@ std::pair<std::vector<std::string>, Value> ModifyChaptersPP::run_impl(Value info
         struct stat st {};
         double mtime = 0;
         if (::stat(in_file.c_str(), &st) == 0) mtime = static_cast<double>(st.st_mtime);
-        std::string uncut_file = prepend_extension(in_file, "uncut");
+        ClaimedTempFile uncut_tmp = claim_temp_file(in_file, "uncut");
+        if (uncut_tmp.path.empty()) {
+            rollback();
+            throw PostProcessingError(
+                "Unable to create a temporary file for: " + in_file);
+        }
+        std::string uncut_file = uncut_tmp.path;
         std::error_code ec;
         std::filesystem::rename(in_file, uncut_file, ec);
         if (ec) {

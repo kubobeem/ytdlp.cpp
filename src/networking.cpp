@@ -957,8 +957,13 @@ Request urllib_redirect_request(const Request& req, int code,
     std::string new_method = get_redirect_method(req.method(), code);
     std::optional<std::vector<uint8_t>> new_data = req.data();
     std::vector<std::string> remove_headers = {"Cookie", "Proxy-Authorization"};
-    if (should_strip_sensitive_headers(req.url(), resolved))
-        remove_headers.push_back("Authorization");
+    // Cross-origin (host change, scheme downgrade, port change):
+    // strip every sensitive header by the shared allowlist判定,
+    // not just Authorization -- X-Api-Key / unknown custom auth
+    // headers must not ride the redirect either.  This transport
+    // is unreachable today (_send throws), but the redirect
+    // builder must not be the one place the rule is missing.
+    bool cross_origin = should_strip_sensitive_headers(req.url(), resolved);
     if (new_method != req.method()) {
         new_data = std::nullopt;
         remove_headers.push_back("Content-Length");
@@ -966,7 +971,7 @@ Request urllib_redirect_request(const Request& req, int code,
     }
     HTTPHeaderDict new_headers;
     for (const auto& [k, v] : req.headers().items()) {
-        bool drop = false;
+        bool drop = cross_origin && is_sensitive_http_header_name(k);
         for (const auto& r : remove_headers)
             if (HTTPHeaderDict::title_case(k) == r) drop = true;
         if (!drop) new_headers.set(k, v);

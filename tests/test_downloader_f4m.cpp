@@ -401,5 +401,45 @@ int main() {
         CHECK_EQ(list[1].second, 100000LL);
     }
 
+    {
+        // The FLV header and metadata tag count against
+        // max_filesize: they used to be written straight to the
+        // destination, bypassing append_fragment's accounting
+        // (the metadata tag alone can be up to 16 MiB).
+        std::string dir = tmpdir("maxfs");
+        size_t header_size = flv_header_bytes().size() +
+                             metadata_tag_bytes(to_bytes("META")).size();
+        {
+            FakeOpener opener;
+            opener.bodies["https://x/v.f4m"] =
+                to_bytes(manifest_xml(abst_b64, "video/"));
+            opener.bodies["https://x/base/video/Seg1-Frag1"] =
+                make_mdat("PAYLOAD1");
+            opener.bodies["https://x/base/video/Seg1-Frag2"] =
+                make_mdat("PAYLOAD2");
+            Value params = Value::object(
+                {{"max_filesize", Value((double)(header_size - 1))}});
+            F4mFD fd(YdlHooks(), params, opener.as_opener());
+            CHECK_THROWS(fd.real_download(dir + "/out1.flv",
+                                          base_info("https://x/v.f4m")));
+        }
+        {
+            // Exactly header + both payloads fits.
+            FakeOpener opener;
+            opener.bodies["https://x/v.f4m"] =
+                to_bytes(manifest_xml(abst_b64, "video/"));
+            opener.bodies["https://x/base/video/Seg1-Frag1"] =
+                make_mdat("PAYLOAD1");
+            opener.bodies["https://x/base/video/Seg1-Frag2"] =
+                make_mdat("PAYLOAD2");
+            Value params = Value::object(
+                {{"max_filesize", Value((double)(header_size + 16))}});
+            F4mFD fd(YdlHooks(), params, opener.as_opener());
+            std::string out = dir + "/out2.flv";
+            CHECK(fd.real_download(out, base_info("https://x/v.f4m")));
+            CHECK_EQ(read_file(out).size(), header_size + 16);
+        }
+    }
+
     return test_finish("downloader_f4m");
 }

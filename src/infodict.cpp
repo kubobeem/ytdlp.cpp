@@ -178,7 +178,25 @@ void dump_into(const Value& v, std::string& out) {
 struct Parser {
     const std::string& s;
     size_t i = 0;
+    // Construction budget (see parse_json_budgeted); the plain
+    // parse_json leaves both limits at SIZE_MAX.
+    size_t max_nodes = SIZE_MAX;
+    size_t max_string_bytes = SIZE_MAX;
+    size_t nodes_used = 0;
+    size_t string_bytes_used = 0;
     explicit Parser(const std::string& text) : s(text) {}
+
+    void charge_node() {
+        if (++nodes_used > max_nodes) fail("JSON expands past node budget");
+    }
+    void charge_string(size_t n) {
+        // The decoded string already exists when this runs, but it
+        // is at most the input length; what the budget stops is
+        // retaining unboundedly many of them in the tree.
+        if (n > max_string_bytes - string_bytes_used)
+            fail("JSON expands past string budget");
+        string_bytes_used += n;
+    }
 
     [[noreturn]] void fail(const std::string& msg) {
         throw std::invalid_argument("JSON parse error at " + std::to_string(i) + ": " + msg);
@@ -213,6 +231,7 @@ struct Parser {
             char c = s[i];
             if (c == '"') {
                 ++i;
+                charge_string(out.size());
                 return out;
             }
             if (c == '\\') {
@@ -265,6 +284,7 @@ struct Parser {
     static constexpr int kMaxDepth = 512;
     Value parse_value(int depth = 0) {
         if (depth > kMaxDepth) fail("nesting too deep");
+        charge_node();
         skip_ws();
         if (i >= s.size()) fail("unexpected end");
         char c = s[i];
@@ -402,6 +422,27 @@ Value parse_json(const std::string& text) {
     p.skip_ws();
     if (p.i != text.size()) throw std::invalid_argument("trailing data after JSON value");
     return v;
+}
+
+Value parse_json_budgeted(const std::string& text, size_t max_nodes,
+                          size_t max_string_bytes, size_t* nodes_used,
+                          size_t* string_bytes_used) {
+    Parser p(text);
+    p.max_nodes = max_nodes;
+    p.max_string_bytes = max_string_bytes;
+    try {
+        Value v = p.parse_value();
+        p.skip_ws();
+        if (p.i != text.size())
+            throw std::invalid_argument("trailing data after JSON value");
+        if (nodes_used) *nodes_used = p.nodes_used;
+        if (string_bytes_used) *string_bytes_used = p.string_bytes_used;
+        return v;
+    } catch (...) {
+        if (nodes_used) *nodes_used = p.nodes_used;
+        if (string_bytes_used) *string_bytes_used = p.string_bytes_used;
+        throw;
+    }
 }
 
 std::string json_escape(const std::string& s) {

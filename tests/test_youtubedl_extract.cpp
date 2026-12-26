@@ -1024,6 +1024,78 @@ static void test_load_cookies_unscoped_security() {
         CHECK(h && h->find("OLD") == std::string::npos);
         CHECK(h && h->find("__Host-sess=good") != std::string::npos);
     }
+
+    // Max-Age and HTTP-date Expires are honoured too (they used
+    // to be dropped, turning the cookie into a session cookie):
+    // expired forms are not stored, Max-Age wins over Expires,
+    // and a future expiry is stored with that expiry.
+    {
+        Cap cap2;
+        YoutubeDL y2 = make_ydl(Value::object({}), cap2,
+                                std::make_shared<FakeIE>());
+        const std::string url = "https://example.com/v.mp4";
+        y2.load_cookies("A=1; Path=/; Max-Age=0", false, url);
+        y2.load_cookies("B=1; Path=/; Max-Age=-100", false, url);
+        y2.load_cookies(
+            "C=1; Path=/; Expires=Wed, 01 Jan 2020 00:00:00 GMT",
+            false, url);
+        // Max-Age=0 beats a future Expires; a large Max-Age
+        // beats a past Expires.
+        y2.load_cookies(
+            "D=1; Path=/; Expires=Tue, 01 Jan 2042 00:00:00 GMT; "
+            "Max-Age=0",
+            false, url);
+        y2.load_cookies(
+            "E=1; Path=/; Expires=Wed, 01 Jan 2020 00:00:00 GMT; "
+            "Max-Age=100000000",
+            false, url);
+        y2.load_cookies(
+            "F=1; Path=/; Expires=Tue, 01 Jan 2042 00:00:00 GMT",
+            false, url);
+        // Domain-scoped form goes through the same expiry rules.
+        y2.load_cookies("G=1; Path=/; Domain=example.com; Max-Age=0",
+                        false, url);
+        auto h = y2.cookiejar().get_cookie_header(
+            "https://example.com/", now);
+        CHECK(h && h->find("E=1") != std::string::npos);
+        CHECK(h && h->find("F=1") != std::string::npos);
+        for (const char* absent : {"A=", "B=", "C=", "D=", "G="})
+            CHECK(!h || h->find(absent) == std::string::npos);
+        // The stored expiry is the date given, not a session.
+        bool f_has_expiry = false;
+        for (const auto& c : y2.cookiejar().cookies())
+            if (c.name == "F")
+                f_has_expiry = c.expires.has_value() &&
+                               *c.expires > now + 10LL * 365 * 24 * 3600;
+        CHECK(f_has_expiry);
+        // An expired Max-Age cookie deletes a live one.
+        y2.load_cookies("E=; Path=/; Max-Age=0", false, url);
+        h = y2.cookiejar().get_cookie_header("https://example.com/",
+                                             now);
+        CHECK(!h || h->find("E=") == std::string::npos);
+    }
+
+    // Pending header cookies (autoscope) applied to an http URL
+    // must not overwrite a Secure cookie for that host; applied
+    // to an https URL they scope host-only as before.
+    {
+        Cap cap3;
+        YoutubeDL y3 = make_ydl(Value::object({}), cap3,
+                                std::make_shared<FakeIE>());
+        CHECK(add_set_cookie_header(y3.cookiejar(),
+                                    "https://example.com/",
+                                    "SID=good; Path=/; Secure", now));
+        y3.load_cookies("SID=evil; pref=dark", true);
+        y3.apply_header_cookies("http://example.com/v.mp4");
+        auto h = y3.cookiejar().get_cookie_header(
+            "https://example.com/", now);
+        CHECK(h && h->find("SID=good") != std::string::npos);
+        CHECK(h && h->find("evil") == std::string::npos);
+        // The plain header cookie still landed, host-only.
+        CHECK(h && h->find("pref=dark") != std::string::npos);
+        CHECK(!y3.cookiejar().get_cookie_header(
+            "https://www.example.com/", now));
+    }
 }
 
 static void test_archive() {

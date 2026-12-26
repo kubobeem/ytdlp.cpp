@@ -290,7 +290,11 @@ static void test_jar() {
     CHECK(text.find(".example.com\tTRUE\t/\tFALSE\t0\tsess\tzzz\n") != std::string::npos);
     CHECK(text.find("#HttpOnly_.example.com\tTRUE\t/\tFALSE\t1893456000\tsid\tabc123\n") !=
           std::string::npos);
-    CHECK(text.find("example.com\tFALSE\t/acme\tTRUE\t1893456000\tpref\tdark\n") !=
+    // pref was set as a bare-domain cookie with host_only false
+    // (domain cookie): the include-subdomains flag is saved
+    // from the scope (TRUE), not the leading dot, so the scope
+    // survives a round-trip instead of narrowing to host-only.
+    CHECK(text.find("example.com\tTRUE\t/acme\tTRUE\t1893456000\tpref\tdark\n") !=
           std::string::npos);
     // value-less cookie is written with the name in the value slot
     CHECK(text.find(".example.com\tTRUE\t/\tFALSE\t0\t\tfoo\n") != std::string::npos);
@@ -400,6 +404,68 @@ static void test_jar() {
         CHECK(j.empty());
         CHECK_THROWS(j.load());
         CHECK_THROWS(j.save());
+    }
+
+    // --- identity: host-only and domain forms are one cookie ---
+    {
+        // (name, bare domain, path) identity: setting the
+        // host-only form replaces the domain form and vice
+        // versa, instead of both coexisting and both being sent.
+        YoutubeDLCookieJar j;
+        const int64_t now = 1700000000LL;
+        Cookie domain_cookie = mk_cookie("sid", "domain", ".example.com",
+                                         "/", false, 1893456000LL);
+        j.set_cookie(domain_cookie);
+        Cookie host_only = mk_cookie("sid", "host", "example.com", "/",
+                                     false, 1893456000LL);
+        host_only.host_only = true;
+        j.set_cookie(host_only);
+        CHECK_EQ(j.size(), 1u);
+        CHECK_EQ(j.get_cookie_header("https://example.com/", now),
+                 std::optional<std::string>("sid=host"));
+        CHECK(!j.get_cookie_header("https://www.example.com/", now));
+        // And back: the domain form replaces the host-only one.
+        j.set_cookie(domain_cookie);
+        CHECK_EQ(j.size(), 1u);
+        CHECK_EQ(j.get_cookie_header("https://www.example.com/", now),
+                 std::optional<std::string>("sid=domain"));
+        // remove_cookie matches either form, any case/dot.
+        CHECK(j.remove_cookie("EXAMPLE.com.", "/", "sid"));
+        CHECK(j.empty());
+        CHECK(!j.remove_cookie(".example.com", "/", "sid"));
+        // Mixed producer signals agree on scope: bare domain
+        // with include-subdomains (cookies.txt TRUE) and dotted
+        // domain with FALSE both load as domain cookies, and
+        // saving writes the flag from the scope so a reload
+        // keeps it.
+        YoutubeDLCookieJar j2;
+        j2.load_from_string(
+            std::string(header) +
+            "example.com\tTRUE\t/\tFALSE\t1893456000\tbare\t1\n"
+            ".example.org\tFALSE\t/\tFALSE\t1893456000\tdotted\t2\n"
+            "example.net\tFALSE\t/\tFALSE\t1893456000\thost\t3\n");
+        CHECK_EQ(j2.size(), 3u);
+        CHECK_EQ(j2.get_cookie_header("https://www.example.com/", now),
+                 std::optional<std::string>("bare=1"));
+        CHECK_EQ(j2.get_cookie_header("https://www.example.org/", now),
+                 std::optional<std::string>("dotted=2"));
+        CHECK(!j2.get_cookie_header("https://www.example.net/", now));
+        std::string saved = j2.save_to_string();
+        CHECK(saved.find("example.com\tTRUE\t/\tFALSE\t1893456000\tbare\t1\n") !=
+              std::string::npos);
+        CHECK(saved.find(".example.org\tTRUE\t/\tFALSE\t1893456000\tdotted\t2\n") !=
+              std::string::npos);
+        CHECK(saved.find("example.net\tFALSE\t/\tFALSE\t1893456000\thost\t3\n") !=
+              std::string::npos);
+        // An expired Set-Cookie for the domain form deletes a
+        // stored host-only cookie of the same identity.
+        YoutubeDLCookieJar j3;
+        CHECK(add_set_cookie_header(j3, "https://example.com/",
+                                    "sid=host; Path=/", now));
+        CHECK(add_set_cookie_header(
+            j3, "https://www.example.com/",
+            "sid=; Path=/; Domain=example.com; Max-Age=0", now));
+        CHECK(j3.empty());
     }
 
     // --- merge_cookie_jars ---

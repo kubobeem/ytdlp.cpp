@@ -96,6 +96,24 @@ private:
 // last one wins (like Python's json.loads).
 Value parse_json(const std::string& text);
 
+// parse_json with a construction budget, charged *during* the parse
+// so a hostile document is rejected before it has allocated far
+// more than the budget allows: every value (container or scalar)
+// costs one node, every string (keys included) costs its decoded
+// length in bytes. A small text can describe a huge tree
+// ("[[0],[0],...]" is 4 bytes per two nodes, and each node is a
+// ~100-byte Value plus its container allocation), so callers that
+// parse untrusted embedded JSON should bound it this way instead
+// of validating the finished tree. Exceeding either limit throws
+// std::invalid_argument, like a malformed document. When the
+// out-parameters are given they receive the amounts consumed, so a
+// caller parsing several documents against one shared budget can
+// deduct them (they are set even when the parse throws).
+Value parse_json_budgeted(const std::string& text, size_t max_nodes,
+                          size_t max_string_bytes,
+                          size_t* nodes_used = nullptr,
+                          size_t* string_bytes_used = nullptr);
+
 // Escape a string as a JSON string literal (with quotes).
 std::string json_escape(const std::string& s);
 

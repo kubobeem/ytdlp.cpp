@@ -212,6 +212,12 @@ struct Cookie {
     // host_key without leading dot, cookies.txt include-subdomains
     // FALSE): sent only to the exact host, never subdomains. The
     // liberal Netscape v0 matching otherwise applies.
+    // Identity is (name, bare domain, path) -- the domain with
+    // any leading dot stripped -- so the host-only and domain
+    // forms of one cookie replace each other instead of
+    // coexisting and both being sent. Scope decisions read
+    // host_only plus the bare domain, not the raw stored
+    // domain string or domain_specified.
     bool host_only = false;
     bool is_expired(int64_t now) const {
         return expires.has_value() && *expires <= now;

@@ -29,6 +29,18 @@ bool path_is_symlink(const std::string& path);
 std::optional<std::string> resolve_path_symlinks(const std::string& path);
 std::string make_temp_sibling(const std::string& final_path);
 bool rename_replace(const std::string& tmp, const std::string& final_path);
+// A claimed temp sibling plus the identity of the inode created
+// for it, so a tool's output can be verified to still be that
+// file (not a swapped-in symlink/FIFO/other regular file)
+// before it is renamed over the destination.
+struct ClaimedTemp {
+    std::string path;
+    unsigned long long dev = 0;
+    unsigned long long ino = 0;
+    bool have_id = false;
+};
+ClaimedTemp claim_temp_sibling(const std::string& final_path);
+bool claimed_temp_intact(const ClaimedTemp& tmp);
 std::FILE* open_output_nofollow(const std::string& path);
 void maybe_warn_outdated(const CliOptions& opts, const CliDeps& deps,
                          std::ostream& err);

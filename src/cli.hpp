@@ -86,8 +86,10 @@ struct CliOptions {
     bool skip_download = false;          // --skip-download
     // --max-filesize SIZE (bytes, parsed from e.g. 50k / 44.6M);
     // nullopt = no limit. Wired into the extractor/downloader
-    // params as "max_filesize" and enforced by the CLI download
-    // paths (see cli_run.cpp).
+    // params as "max_filesize" and enforced during the transfer
+    // by the CLI download paths (see cli_run.cpp).  The budget
+    // is per item (yt-dlp semantics): sidecars and both merge
+    // parts of one item share it, playlist items each get it.
     std::optional<std::int64_t> max_filesize;
 };
 
@@ -199,6 +201,32 @@ struct CliDeps {
         const std::string& url,
         const std::map<std::string, std::string>& headers)>
         get_bytes;
+    // Capped variants (--max-filesize): max_bytes is enforced
+    // during the transfer, not measured after it.  Real-HTTP
+    // deps provide all three; fixture deps may leave them empty
+    // and the CLI falls back to the uncapped calls plus its
+    // post-download size check.
+    std::function<std::optional<std::int64_t>(
+        const std::string& url,
+        const std::map<std::string, std::string>& headers,
+        const std::string& path,
+        const std::function<void(std::int64_t, std::int64_t)>& progress,
+        std::int64_t expected_size, std::int64_t max_bytes,
+        bool* max_bytes_exceeded)>
+        download_file_capped;
+    std::function<std::optional<std::int64_t>(
+        const std::string& url,
+        const std::map<std::string, std::string>& headers,
+        const std::function<bool(const char*, size_t)>& sink,
+        const std::function<void(std::int64_t, std::int64_t)>& progress,
+        std::int64_t expected_size, std::int64_t max_bytes,
+        bool* max_bytes_exceeded)>
+        download_stream_capped;
+    std::function<std::optional<std::string>(
+        const std::string& url,
+        const std::map<std::string, std::string>& headers,
+        std::int64_t max_bytes)>
+        get_bytes_capped;
 };
 // Real-HTTP deps (libcurl/curl via http_fetcher). cookie_jar, when
 // given, seeds the session and receives Set-Cookie updates.

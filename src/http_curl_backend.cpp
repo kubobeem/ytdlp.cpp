@@ -252,12 +252,30 @@ struct FileSink {
     std::FILE* fp = nullptr;
     bool failed = false;
     std::atomic<bool>* abort_flag = nullptr;
+    std::int64_t cap = -1;  // max body bytes written by this
+                            // response (-1 = unbounded); counts
+                            // decompressed bytes as delivered by
+                            // libcurl, so a gzip/chunked body is
+                            // stopped at the cap instead of
+                            // filling the disk and being measured
+                            // afterwards
+    std::int64_t written = 0;
+    bool overflow = false;
 };
 size_t write_to_file(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* sink = static_cast<FileSink*>(userdata);
     if (sink->abort_flag && sink->abort_flag->load()) return 0;
     size_t n = size * nmemb;
+    if (sink->cap >= 0 &&
+        sink->written + static_cast<std::int64_t>(n) > sink->cap) {
+        // Write nothing of the excess chunk: the file never
+        // grows past the cap, and returning short aborts the
+        // transfer (the caller discards the partial file).
+        sink->overflow = true;
+        return 0;
+    }
     if (std::fwrite(ptr, 1, n, sink->fp) != n) { sink->failed = true; return 0; }
+    sink->written += static_cast<std::int64_t>(n);
     return n;
 }
 size_t collect_headers(char* ptr, size_t size, size_t nmemb, void* userdata) {
@@ -330,7 +348,7 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     } guard{api};
 
     RawResponse resp;
-    FileSink sink{file_out, false, abort_flag};
+    FileSink sink{file_out, false, abort_flag, body_cap, 0, false};
     StringSink ssink{&resp.body, abort_flag, body_cap, false};
     ProgressCtx pctx{progress, abort_flag};
 
@@ -418,11 +436,11 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     api.easy_getinfo(curl, kInfoEffectiveUrl, &eff);
     resp.status = status;
     resp.final_url = eff ? eff : p.url;
-    resp.body_overflow = ssink.overflow;
+    resp.body_overflow = ssink.overflow || sink.overflow;
     // Overflow is a deliberate abort by the sink, not a network
     // failure: hand the response (status/headers, body dropped)
     // back so redirect/retry/range-ignored handling can decide.
-    if ((rc != 0 && !ssink.overflow) || sink.failed)
+    if ((rc != 0 && !resp.body_overflow) || sink.failed)
         return std::nullopt;
     return resp;
 }

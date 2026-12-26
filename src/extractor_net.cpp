@@ -399,9 +399,39 @@ Value resolve_nuxt_array(const Value& array,
     }
     DevalueRevivers revivers;
     auto indirect = [](const Value& v) { return v; };
-    auto json_reviver = [](const Value& v) -> Value {
+    // EmptyRef/EmptyShallowRef carry embedded JSON text. Parsing it
+    // unbounded let a few MB of "[[0],[0],...]" allocate hundreds
+    // of MB inside the reviver, before devalue's own budget ever
+    // saw the result. Parse against a budget shared by every such
+    // reviver in this payload, at the same limits devalue enforces
+    // on the resolved tree (1M nodes / 64 MiB of strings), so the
+    // embedded documents together cannot outgrow what the outer
+    // payload is allowed to become. Consumption is deducted even
+    // on failure: a rejected parse still allocated its partial
+    // tree.
+    struct JsonBudget {
+        size_t nodes_left = size_t(1) << 20;
+        size_t bytes_left = size_t(64) << 20;
+    };
+    auto json_budget = std::make_shared<JsonBudget>();
+    auto json_reviver = [json_budget](const Value& v) -> Value {
         if (!v.is_string()) throw std::invalid_argument("json reviver needs a string");
-        return parse_json(v.as_string());
+        size_t nodes_used = 0;
+        size_t bytes_used = 0;
+        try {
+            Value parsed = parse_json_budgeted(v.as_string(), json_budget->nodes_left,
+                                               json_budget->bytes_left, &nodes_used,
+                                               &bytes_used);
+            json_budget->nodes_left -= nodes_used;
+            json_budget->bytes_left -= bytes_used;
+            return parsed;
+        } catch (...) {
+            json_budget->nodes_left -=
+                std::min(nodes_used, json_budget->nodes_left);
+            json_budget->bytes_left -=
+                std::min(bytes_used, json_budget->bytes_left);
+            throw;
+        }
     };
     revivers["NuxtError"] = indirect;
     revivers["EmptyShallowRef"] = json_reviver;

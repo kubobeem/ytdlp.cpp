@@ -192,11 +192,13 @@ bool is_single_link_regular(const std::string& path) {
 
 // Random sibling temp name preserving the extension (ffmpeg picks
 // the muxer from it): "out.mp4" -> "out.tmp-<rand>.mp4".
-std::string random_temp_sibling(const std::string& path) {
+std::string random_temp_sibling(const std::string& path,
+                                const std::string& marker = "tmp") {
     static std::atomic<unsigned long long> counter{0};
     std::random_device rd;
-    char buf[48];
-    std::snprintf(buf, sizeof buf, ".tmp-%016llx%llu",
+    char buf[80];
+    std::snprintf(buf, sizeof buf, ".%s-%016llx%016llx%llu", marker.c_str(),
+                  (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   counter.fetch_add(1, std::memory_order_relaxed));
     fs::path p(path);
@@ -229,15 +231,127 @@ struct TempFileGuard {
     void dismiss_all() { paths.clear(); }
 };
 
-unsigned long long next_temp_counter() {
-    static std::atomic<unsigned long long> counter{0};
-    return counter.fetch_add(1, std::memory_order_relaxed);
-}
-
 bool path_lexists(const std::string& path) {
     std::error_code ec;
     auto st = fs::symlink_status(path, ec);
     return !ec && st.type() != fs::file_type::not_found;
+}
+
+ClaimedTempFile claim_temp_file_impl(const std::string& dest_like,
+                                     const std::string& marker) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        std::string cand = random_temp_sibling(dest_like, marker);
+        int created = create_exclusive_file(cand);
+        if (created == 0) continue;  // name taken: fresh random name
+        if (created < 0) return {};
+        ClaimedTempFile tmp;
+        tmp.path = cand;
+#ifndef _WIN32
+        struct stat st {};
+        if (::lstat(cand.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+            st.st_nlink == 1) {
+            tmp.dev = (unsigned long long)st.st_dev;
+            tmp.ino = (unsigned long long)st.st_ino;
+            tmp.have_id = true;
+        } else {
+            std::error_code ec;
+            fs::remove(cand, ec);
+            return {};
+        }
+#endif
+        return tmp;
+    }
+    return {};
+}
+
+bool claimed_temp_intact_impl(const ClaimedTempFile& tmp,
+                              bool require_nonempty) {
+    if (tmp.path.empty() || !is_single_link_regular(tmp.path)) return false;
+#ifndef _WIN32
+    struct stat st {};
+    if (::lstat(tmp.path.c_str(), &st) != 0) return false;
+    if (tmp.have_id &&
+        ((unsigned long long)st.st_dev != tmp.dev ||
+         (unsigned long long)st.st_ino != tmp.ino))
+        return false;
+    if (require_nonempty && st.st_size <= 0) return false;
+#else
+    if (require_nonempty) {
+        std::error_code ec;
+        auto size = fs::file_size(tmp.path, ec);
+        if (ec || size == 0) return false;
+    }
+#endif
+    return true;
+}
+
+bool copy_into_claimed_temp_impl(const std::string& from,
+                                 const ClaimedTempFile& tmp) {
+    if (!claimed_temp_intact_impl(tmp, false)) return false;
+#ifndef _WIN32
+    int in = ::open(from.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return false;
+    int out = ::open(tmp.path.c_str(),
+                     O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    bool ok = out >= 0;
+    struct stat st {};
+    if (ok && (::fstat(in, &st) != 0 || !S_ISREG(st.st_mode))) ok = false;
+    if (ok && (::fstat(out, &st) != 0 || !S_ISREG(st.st_mode) ||
+               st.st_nlink != 1 ||
+               (tmp.have_id &&
+                ((unsigned long long)st.st_dev != tmp.dev ||
+                 (unsigned long long)st.st_ino != tmp.ino)) ||
+               ::ftruncate(out, 0) != 0))
+        ok = false;
+    char buf[65536];
+    while (ok) {
+        ssize_t n = ::read(in, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { ok = false; break; }
+        if (n == 0) break;
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = ::write(out, buf + off, (size_t)(n - off));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = false; break; }
+            off += w;
+        }
+    }
+    ::close(in);
+    if (out >= 0 && ::close(out) != 0) ok = false;
+    return ok;
+#else
+    if (!is_single_link_regular(from)) return false;
+    std::ifstream in(from, std::ios::binary);
+    std::ofstream out(tmp.path, std::ios::binary | std::ios::trunc);
+    if (!in || !out) return false;
+    out << in.rdbuf();
+    out.close();
+    return static_cast<bool>(out);
+#endif
+}
+
+// Claimed random temp path for the postprocessors below, which
+// used to write to the predictable "<name>.temp.<ext>": a planted
+// file there would be overwritten and then deleted, and a user's
+// own file of that name would be destroyed.
+std::string claimed_temp_path(const std::string& dest_like,
+                              const std::string& marker = "temp") {
+    ClaimedTempFile tmp = claim_temp_file_impl(dest_like, marker);
+    if (tmp.path.empty())
+        throw PostProcessingError("Unable to create a temporary file for: " +
+                                  dest_like);
+    return tmp.path;
+}
+
+// A claimed temp starts out empty; if ffmpeg never wrote to it
+// (null muxer, no-op run) it must not be renamed over the
+// original file.
+void require_written_temp(const std::string& path) {
+    std::error_code ec;
+    auto size = fs::file_size(path, ec);
+    if (ec || size == 0 || unsafe_existing_file(path))
+        throw PostProcessingError("Temporary output was not written: " + path);
 }
 
 // os.replace with atomicity: rename(2) first (atomic, same filesystem).
@@ -256,26 +370,24 @@ void replace_file(const std::string& from, const std::string& to) {
     fs::rename(from, to, ec);
     if (!ec) return;
     // Staging file next to the destination: same filesystem, so the
-    // final rename is atomic. copy_file without overwrite_existing
-    // refuses a pre-planted path/symlink; retry with a fresh name.
-    std::string staging;
-    TempFileGuard staging_guard;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        staging = to + ".replace-tmp-" + std::to_string(next_temp_counter());
-        ec.clear();
-        fs::copy_file(from, staging, ec);
-        if (!ec) break;
-        if (!path_lexists(staging)) {
-            throw std::system_error(ec, "os.replace " + from + " -> " + to);
+    // final rename is atomic. The name is random and claimed with
+    // O_EXCL (a counter name could be pre-planted 100 deep to
+    // force failure, or as a symlink to write through); the copy
+    // streams into the claimed inode after verifying both ends.
+    ClaimedTempFile staging_tmp = claim_temp_file_impl(to, "replace-tmp");
+    if (staging_tmp.path.empty() ||
+        !copy_into_claimed_temp_impl(from, staging_tmp) ||
+        !claimed_temp_intact_impl(staging_tmp, false)) {
+        if (!staging_tmp.path.empty()) {
+            std::error_code rec;
+            fs::remove(staging_tmp.path, rec);
         }
-        staging.clear();
-    }
-    if (staging.empty()) {
         throw std::system_error(
-            std::make_error_code(std::errc::file_exists),
-            "os.replace " + from + " -> " + to + ": no free staging name");
+            std::make_error_code(std::errc::io_error),
+            "os.replace " + from + " -> " + to + ": staging copy failed");
     }
-    staging_guard.add(staging);
+    std::string staging = staging_tmp.path;
+    TempFileGuard staging_guard(staging);
     ec.clear();
     fs::rename(staging, to, ec);
     if (ec && path_lexists(to)) {
@@ -283,7 +395,7 @@ void replace_file(const std::string& from, const std::string& to) {
         // move it aside, rename staging in, restore on failure.
         std::string backup;
         for (int attempt = 0; attempt < 100; ++attempt) {
-            std::string cand = to + ".replace-old-" + std::to_string(next_temp_counter());
+            std::string cand = random_temp_sibling(to, "replace-old");
             if (!path_lexists(cand)) {
                 backup = cand;
                 break;
@@ -388,64 +500,298 @@ std::vector<double> ordered_doubles(const std::vector<double>& items) {
     return out;
 }
 
+// XML prolog scan for looks_like_ffmpeg_playlist: skip the XML
+// declaration, processing instructions, comments and DOCTYPE
+// (however much padding they contain) and judge only the root
+// element, case-insensitively. A fixed-size head window or an
+// uppercase "<MPD" search is trivially evaded with a long
+// comment or a lowercase <mpd>, and the DASH demuxer then
+// follows BaseURL/SegmentTemplate references to local files.
+enum class XmlRoot { kNotXml, kPlaylist, kOther, kUndecided };
+
+bool starts_with_ci(const std::string& s, size_t pos, const char* prefix) {
+    size_t n = std::char_traits<char>::length(prefix);
+    if (pos + n > s.size()) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::tolower((unsigned char)s[pos + i]) !=
+            std::tolower((unsigned char)prefix[i]))
+            return false;
+    }
+    return true;
+}
+
+XmlRoot xml_root_kind(const std::string& s, bool eof) {
+    size_t i = 0;
+    auto skip_ws = [&] {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' ||
+                                s[i] == '\r' || s[i] == '\n'))
+            ++i;
+    };
+    skip_ws();
+    if (i >= s.size()) return eof ? XmlRoot::kNotXml : XmlRoot::kUndecided;
+    if (s[i] != '<') return XmlRoot::kNotXml;
+    while (true) {
+        skip_ws();
+        if (i >= s.size()) return XmlRoot::kUndecided;
+        if (s[i] != '<') return XmlRoot::kOther;
+        if (starts_with_ci(s, i, "<?")) {
+            size_t end = s.find("?>", i + 2);
+            if (end == std::string::npos) return XmlRoot::kUndecided;
+            i = end + 2;
+            continue;
+        }
+        if (starts_with_ci(s, i, "<!--")) {
+            size_t end = s.find("-->", i + 4);
+            if (end == std::string::npos) return XmlRoot::kUndecided;
+            i = end + 3;
+            continue;
+        }
+        if (starts_with_ci(s, i, "<!doctype")) {
+            // Scan to the closing '>', respecting quoted strings
+            // and an internal subset in [ ... ] (which may itself
+            // contain '>' and quotes).
+            size_t j = i + 9;
+            int depth = 0;
+            char quote = 0;
+            bool closed = false;
+            for (; j < s.size(); ++j) {
+                char c = s[j];
+                if (quote) {
+                    if (c == quote) quote = 0;
+                } else if (c == '"' || c == '\'') {
+                    quote = c;
+                } else if (c == '[') {
+                    ++depth;
+                } else if (c == ']') {
+                    if (depth > 0) --depth;
+                } else if (c == '>' && depth == 0) {
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) return XmlRoot::kUndecided;
+            i = j + 1;
+            continue;
+        }
+        if (starts_with_ci(s, i, "<!") || starts_with_ci(s, i, "</"))
+            return XmlRoot::kUndecided;
+        // Root element start tag: parse the (possibly prefixed)
+        // name and compare its local part.
+        size_t j = i + 1;
+        while (j < s.size()) {
+            unsigned char c = (unsigned char)s[j];
+            if (std::isalnum(c) || c == '_' || c == '-' || c == '.' ||
+                c == ':')
+                ++j;
+            else
+                break;
+        }
+        if (j == i + 1) return XmlRoot::kOther;
+        if (j >= s.size() && !eof) return XmlRoot::kUndecided;
+        std::string name = lower_str(s.substr(i + 1, j - i - 1));
+        size_t colon = name.rfind(':');
+        if (colon != std::string::npos) name = name.substr(colon + 1);
+        // DASH, Smooth Streaming, F4M, SMIL and ASX roots all
+        // reference other files. TTML/DFXP subtitle roots ("tt",
+        // "dfxp") and everything else stay allowed.
+        if (name == "mpd" || name == "smoothstreamingmedia" ||
+            name == "manifest" || name == "smil" || name == "asx")
+            return XmlRoot::kPlaylist;
+        return XmlRoot::kOther;
+    }
+}
+
 }  // namespace
 
 bool looks_like_ffmpeg_playlist(const std::string& path) {
     std::string p = path.rfind("file:", 0) == 0 ? path.substr(5) : path;
     if (p.empty() || p == "-" || p.rfind("pipe:", 0) == 0) return false;
-    std::error_code ec;
-    if (!fs::is_regular_file(p, ec)) return false;
+    // An existing non-regular path is unsafe input, not "not a
+    // playlist": ffmpeg opening a FIFO blocks, and a device or
+    // directory is never a download. A symlink is judged by its
+    // target here (callers that must not follow planted links at
+    // all check unsafe_existing_file separately).
+#ifndef _WIN32
+    struct stat lst {};
+    if (::lstat(p.c_str(), &lst) != 0) return errno != ENOENT;
+    if (!S_ISREG(lst.st_mode)) {
+        if (!S_ISLNK(lst.st_mode)) return true;
+        struct stat st {};
+        if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode))
+            return true;
+    }
+#else
+    {
+        std::error_code ec;
+        auto status = fs::symlink_status(p, ec);
+        if (status.type() == fs::file_type::not_found) return false;
+        if (ec) return true;
+        if (status.type() == fs::file_type::symlink) {
+            ec.clear();
+            auto target = fs::status(p, ec);
+            if (ec || !fs::is_regular_file(target)) return true;
+        } else if (!fs::is_regular_file(status)) {
+            return true;
+        }
+    }
+#endif
+    // Read the head in chunks. Only an XML-looking file is read
+    // further (up to the prolog cap), so probing ordinary media
+    // stays a single small read.
+    const size_t kPrologCap = 1 << 20;
     std::string head;
+    bool eof = false;
 #ifndef _WIN32
     // O_NONBLOCK: never hang if the path was swapped for a FIFO
     // between the check above and the open.
     int fd = ::open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return false;
+    if (fd < 0) return true;  // existed above, unreadable now
     struct stat st {};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         ::close(fd);
         return true;  // swapped under us: refuse the input
     }
-    char buf[4096];
-    ssize_t n;
-    do {
-        n = ::read(fd, buf, sizeof buf);
-    } while (n < 0 && errno == EINTR);
-    ::close(fd);
-    if (n <= 0) return false;
-    head.assign(buf, (size_t)n);
+    auto read_more = [&](size_t want) {
+        size_t before = head.size();
+        head.resize(before + want);
+        size_t got = 0;
+        while (got < want) {
+            ssize_t n = ::read(fd, &head[before + got], want - got);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { eof = true; break; }
+            got += (size_t)n;
+        }
+        head.resize(before + got);
+    };
 #else
     std::ifstream f(p, std::ios::binary);
-    if (!f) return false;
-    char buf[4096];
-    f.read(buf, sizeof buf);
-    head.assign(buf, (size_t)f.gcount());
-    if (head.empty()) return false;
+    if (!f) return true;
+    auto read_more = [&](size_t want) {
+        size_t before = head.size();
+        head.resize(before + want);
+        f.read(&head[before], (std::streamsize)want);
+        size_t got = (size_t)f.gcount();
+        head.resize(before + got);
+        if (got < want) eof = true;
+    };
 #endif
-    size_t i = 0;
-    if (head.size() >= 3 && (unsigned char)head[0] == 0xEF &&
-        (unsigned char)head[1] == 0xBB && (unsigned char)head[2] == 0xBF)
-        i = 3;  // UTF-8 BOM
-    while (i < head.size() &&
-           (head[i] == ' ' || head[i] == '\t' || head[i] == '\r' ||
-            head[i] == '\n'))
-        ++i;
-    std::string s = head.substr(i);
-    // HLS playlist / ffconcat spec: segment/file references are
-    // followed as local paths under -protocol_whitelist file.
-    if (starts_with(s, "#EXTM3U") || starts_with(s, "#EXT-X-") ||
-        starts_with(s, "ffconcat version"))
-        return true;
-    // SDP session description (network endpoints in m=/c= lines).
-    if (starts_with(s, "v=0") &&
-        (s.size() == 3 || s[3] == '\n' || s[3] == '\r'))
-        return true;
-    // DASH manifest: BaseURL/SegmentTemplate references. Only the
-    // <MPD element counts, so XML subtitles (TTML) stay allowed.
-    if (!s.empty() && s[0] == '<' &&
-        s.find("<MPD") != std::string::npos)
-        return true;
+    read_more(8192);
+    if (head.empty()) {
+#ifndef _WIN32
+        ::close(fd);
+#endif
+        return false;
+    }
+    // Normalize BOM / UTF-16 so the checks below see plain text.
+    // UTF-16 is detected by BOM or by the NUL pattern of "<?".
+    auto normalize = [](const std::string& raw) {
+        size_t i = 0;
+        bool utf16le = false, utf16be = false;
+        if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF &&
+            (unsigned char)raw[1] == 0xFE) {
+            utf16le = true;
+            i = 2;
+        } else if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFE &&
+                   (unsigned char)raw[1] == 0xFF) {
+            utf16be = true;
+            i = 2;
+        } else if (raw.size() >= 4 && raw[0] == '<' && raw[1] == '\0' &&
+                   raw[2] == '?' && raw[3] == '\0') {
+            utf16le = true;
+        } else if (raw.size() >= 4 && raw[0] == '\0' && raw[1] == '<' &&
+                   raw[2] == '\0' && raw[3] == '?') {
+            utf16be = true;
+        }
+        if (utf16le || utf16be) {
+            std::string out;
+            for (size_t k = i; k + 1 < raw.size(); k += 2) {
+                unsigned char lo = (unsigned char)raw[utf16le ? k : k + 1];
+                unsigned char hi = (unsigned char)raw[utf16le ? k + 1 : k];
+                out += hi == 0 ? (char)lo : '?';
+            }
+            return out;
+        }
+        if (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF &&
+            (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF)
+            i = 3;  // UTF-8 BOM
+        return raw.substr(i);
+    };
+    std::string s = normalize(head);
+    size_t first = s.find_first_not_of(" \t\r\n");
+    std::string stripped = first == std::string::npos ? "" : s.substr(first);
+    bool result;
+    if (!stripped.empty() && stripped[0] == '<') {
+        // XML: keep reading until the root element is decided or
+        // the prolog cap is hit. An undecidable prolog (padding
+        // past the cap, or truncated) is refused: no legitimate
+        // media/subtitle file needs a megabyte of prolog.
+        while (true) {
+            XmlRoot kind = xml_root_kind(s, eof);
+            if (kind == XmlRoot::kPlaylist || kind == XmlRoot::kUndecided) {
+                if (kind == XmlRoot::kPlaylist || eof ||
+                    head.size() >= kPrologCap) {
+                    result = true;
+                    break;
+                }
+            } else {
+                result = false;
+                break;
+            }
+            read_more(65536);
+            s = normalize(head);
+        }
+    } else {
+        // HLS playlist / ffconcat spec: segment/file references
+        // are followed as local paths under -protocol_whitelist
+        // file.
+        result = starts_with(stripped, "#EXTM3U") ||
+                 starts_with(stripped, "#EXT-X-") ||
+                 starts_with(stripped, "#EXTINF") ||
+                 starts_with(stripped, "ffconcat version") ||
+                 // SDP session description (network endpoints in
+                 // m=/c= lines).
+                 (starts_with(stripped, "v=0") &&
+                  (stripped.size() == 3 || stripped[3] == '\n' ||
+                   stripped[3] == '\r'));
+    }
+#ifndef _WIN32
+    ::close(fd);
+#endif
+    return result;
+}
+
+bool unsafe_existing_file(const std::string& path) {
+    std::string p = path.rfind("file:", 0) == 0 ? path.substr(5) : path;
+    if (!path_lexists(p)) return false;
+    return !is_single_link_regular(p);
+}
+
+bool ffmpeg_muxer_allowed(const std::string& name) {
+    // Muxers that write exactly the one output file. hls / dash /
+    // segment / image2 / tee / mpjpeg etc. spawn extra files or
+    // outputs at predictable names and are refused.
+    static const char* const kMuxers[] = {
+        "3gp", "aac", "adts", "ass", "asf", "avi", "flac", "flv", "gif",
+        "ipod", "lrc", "matroska", "mov", "mp3", "mp4", "mpeg", "mpegts", "mxf",
+        "nut", "ogg", "opus", "psp", "rm", "srt", "wav", "webm", "webvtt",
+    };
+    for (const char* m : kMuxers)
+        if (name == m) return true;
     return false;
+}
+
+ClaimedTempFile claim_temp_file(const std::string& dest_like,
+                                const std::string& marker) {
+    return claim_temp_file_impl(dest_like, marker);
+}
+
+bool claimed_temp_intact(const ClaimedTempFile& tmp, bool require_nonempty) {
+    return claimed_temp_intact_impl(tmp, require_nonempty);
+}
+
+bool copy_into_claimed_temp(const std::string& from,
+                            const ClaimedTempFile& tmp) {
+    return copy_into_claimed_temp_impl(from, tmp);
 }
 
 const std::map<std::string, std::string>& ext_to_out_formats() {
@@ -980,24 +1326,76 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
     const std::vector<std::pair<std::optional<std::string>, std::vector<std::string>>>& input_path_opts,
     const std::vector<std::pair<std::optional<std::string>, std::vector<std::string>>>& output_path_opts,
     const std::vector<int>& expected_retcodes) {
+    return real_run_ffmpeg_trusted(input_path_opts, output_path_opts,
+                                   expected_retcodes, "");
+}
+
+std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
+    const std::vector<std::pair<std::optional<std::string>, std::vector<std::string>>>& input_path_opts,
+    const std::vector<std::pair<std::optional<std::string>, std::vector<std::string>>>& output_path_opts,
+    const std::vector<int>& expected_retcodes,
+    const std::string& trusted_concat_spec) {
     // Reject playlist/manifest inputs before anything runs: the
     // HLS/concat/DASH demuxers follow embedded references to other
     // local files even under -protocol_whitelist file, so a
     // crafted download (e.g. an .m3u8 naming an absolute segment
     // path) would copy arbitrary local media into the output.
-    // The one legitimate playlist input is our own validated
-    // ffconcat spec, identified by its explicit `-f concat`.
+    // The one legitimate playlist input is the ffconcat spec
+    // concat_files just wrote after validating every entry,
+    // identified by exact path through the trusted entry point;
+    // a caller-supplied "-f concat" waives nothing.
     for (const auto& [path, opts] : input_path_opts) {
         if (!path) continue;
-        bool own_concat_spec = false;
-        for (size_t k = 0; k + 1 < opts.size(); ++k)
-            if (opts[k] == "-f" && opts[k + 1] == "concat")
-                own_concat_spec = true;
-        if (!own_concat_spec && looks_like_ffmpeg_playlist(*path)) {
+        bool trusted_spec = !trusted_concat_spec.empty() &&
+                            *path == trusted_concat_spec;
+        // An explicit input format must not force a reference-
+        // following demuxer (dash/hls/concat/...) onto a file
+        // whose header was disguised. image2 is the one internal
+        // use (thumbnail conversion, with -pattern_type none).
+        for (size_t k = 0; k < opts.size(); ++k) {
+            if (opts[k] != "-f") continue;
+            std::string fmt = k + 1 < opts.size() ? opts[k + 1] : "";
+            if (fmt != "image2" && !(trusted_spec && fmt == "concat")) {
+                throw FFmpegPostProcessorError(
+                    "Refusing explicit input format '" + fmt +
+                    "' for media input: " + *path);
+            }
+        }
+        if (!trusted_spec && looks_like_ffmpeg_playlist(*path)) {
             throw FFmpegPostProcessorError(
                 "Refusing to process a playlist/manifest file as media "
                 "input: " +
                 *path);
+        }
+    }
+    // An explicit output format must be a single-file muxer:
+    // hls/dash/segment/image2/tee would spawn extra files at
+    // predictable names next to the claimed temp output.
+    for (const auto& [path, opts] : output_path_opts) {
+        if (!path) continue;
+        for (size_t k = 0; k < opts.size(); ++k) {
+            if (opts[k] != "-f") continue;
+            std::string fmt = k + 1 < opts.size() ? opts[k + 1] : "";
+            if (!ffmpeg_muxer_allowed(fmt)) {
+                throw FFmpegPostProcessorError(
+                    "Refusing output format '" + fmt + "' for: " + *path);
+            }
+        }
+        // Without -f, ffmpeg picks the muxer from the extension:
+        // a destination ending .m3u8/.mpd would select the
+        // hls/dash muxer and spawn segment files.
+        std::string ext = lower_str(fs::path(*path).extension().string());
+        if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+        static const char* const kBadExts[] = {
+            "m3u8", "mpd", "hls", "dash", "segment", "tee", "image2",
+            "mpjpeg", "ismv", "isma", "f4m", "smil",
+        };
+        for (const char* bad : kBadExts) {
+            if (ext == bad) {
+                throw FFmpegPostProcessorError(
+                    "Refusing playlist output extension '." + ext +
+                    "' for: " + *path);
+            }
         }
     }
     check_version();
@@ -1051,8 +1449,8 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
     // The temp name is claimed with O_EXCL first, so even a
     // guessed name cannot be pre-planted as a symlink/FIFO/
     // hardlink for ffmpeg to write through.
-    // (temp, destination, temp mtime at claim time)
-    std::vector<std::tuple<std::string, std::string, fs::file_time_type>>
+    // (claimed temp, destination, temp mtime at claim time)
+    std::vector<std::tuple<ClaimedTempFile, std::string, fs::file_time_type>>
         temp_outputs;
     TempFileGuard temp_guard;
     i = 0;
@@ -1061,25 +1459,16 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
         if (!path) continue;
         std::optional<std::string> effective = path;
         if (*path != "-" && path->rfind("pipe:", 0) != 0) {
-            std::string tmp;
-            for (int attempt = 0; attempt < 100; ++attempt) {
-                std::string cand = random_temp_sibling(*path);
-                int created = create_exclusive_file(cand);
-                if (created == 1) {
-                    tmp = cand;
-                    break;
-                }
-                if (created < 0) break;
-            }
-            if (tmp.empty()) {
+            ClaimedTempFile tmp = claim_temp_file_impl(*path, "tmp");
+            if (tmp.path.empty()) {
                 throw FFmpegPostProcessorError(
                     "Unable to create a temporary output file for: " + *path);
             }
             std::error_code mec;
-            auto claimed_mtime = fs::last_write_time(tmp, mec);
+            auto claimed_mtime = fs::last_write_time(tmp.path, mec);
+            temp_guard.add(tmp.path);
+            effective = tmp.path;
             temp_outputs.emplace_back(tmp, *path, claimed_mtime);
-            temp_guard.add(tmp);
-            effective = tmp;
         }
         auto a = make_args(effective, opts, "o", i);
         cmd.insert(cmd.end(), a.begin(), a.end());
@@ -1101,13 +1490,15 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
         }
         throw FFmpegPostProcessorError(last);
     }
-    for (const auto& [tmp, dest, claimed_mtime] : temp_outputs) {
+    for (const auto& [claimed, dest, claimed_mtime] : temp_outputs) {
+        const std::string& tmp = claimed.path;
         if (path_lexists(tmp)) {
             // The temp must still be the single-link regular file
-            // we claimed; if it was swapped for a symlink/FIFO/
-            // hardlink during the run, do not rename it over the
-            // destination (the guard removes the planted name).
-            if (!is_single_link_regular(tmp)) {
+            // we claimed (same inode); if it was swapped for a
+            // symlink/FIFO/hardlink or another regular file during
+            // the run, do not rename it over the destination (the
+            // guard removes the planted name).
+            if (!claimed_temp_intact_impl(claimed, false)) {
                 throw FFmpegPostProcessorError(
                     "Temporary output file was replaced during "
                     "processing: " +
@@ -1156,7 +1547,12 @@ std::string FFmpegPostProcessor::force_keyframes(const std::string& filename,
                                                  const std::vector<double>& timestamps) {
     std::vector<double> ts = ordered_doubles(timestamps);
     if (!ts.empty() && ts[0] == 0) ts.erase(ts.begin());
-    std::string keyframe_file = prepend_extension(filename, "keyframes.temp", std::nullopt);
+    ClaimedTempFile keyframe_tmp =
+        claim_temp_file_impl(filename, "keyframes.temp");
+    if (keyframe_tmp.path.empty())
+        throw FFmpegPostProcessorError(
+            "Unable to create a temporary file for: " + filename);
+    std::string keyframe_file = keyframe_tmp.path;
     to_screen("Re-encoding \"" + filename + "\" with appropriate keyframes");
     std::vector<std::string> opts = stream_copy_opts(false, determine_ext(filename).value_or(""));
     std::string kf;
@@ -1168,6 +1564,7 @@ std::string FFmpegPostProcessor::force_keyframes(const std::string& filename,
     opts.push_back(kf);
     TempFileGuard guard(keyframe_file);
     run_ffmpeg(filename, keyframe_file, opts);
+    require_written_temp(keyframe_file);
     guard.dismiss_all();  // caller owns (and deletes) the returned file
     return keyframe_file;
 }
@@ -1182,20 +1579,28 @@ void FFmpegPostProcessor::concat_files(
     cleaned.reserve(in_files.size());
     for (const auto& f : in_files) cleaned.push_back(validate_concat_path(f));
     validate_concat_opts(concat_opts);
-
-    // Unique spec name: never follow a pre-planted symlink at the
-    // predictable out_file + ".concat" path.
-    std::string concat_file;
-    for (int attempt = 0; attempt < 100; ++attempt) {
-        std::string cand = out_file + ".concat";
-        if (attempt) cand += "." + std::to_string(attempt);
-        if (!path_lexists(cand)) {
-            concat_file = cand;
-            break;
+    // Every entry's content is checked, not just its path: the
+    // concat demuxer opens each entry with a fresh demuxer, so a
+    // playlist/manifest disguised as e.g. a subtitle (evil.srt
+    // holding an MPD) would follow its embedded local references.
+    // A planted symlink/hardlink/non-regular entry is refused
+    // for the same reason.
+    for (const auto& f : cleaned) {
+        if (unsafe_existing_file(f) || looks_like_ffmpeg_playlist(f)) {
+            throw PostProcessingError(
+                "Refusing playlist/manifest or non-regular file as "
+                "concat input: " +
+                f);
         }
     }
-    if (concat_file.empty())
+
+    // Claimed random spec name: never follow a pre-planted
+    // symlink at the predictable out_file + ".concat" path, and
+    // a counter name cannot be pre-planted to force failure.
+    ClaimedTempFile spec_tmp = claim_temp_file_impl(out_file + ".concat", "spec");
+    if (spec_tmp.path.empty())
         throw PostProcessingError("Unable to find a free concat spec filename for " + out_file);
+    std::string concat_file = spec_tmp.path;
     TempFileGuard concat_guard(concat_file);
     write_debug("Writing concat spec to " + concat_file);
 
@@ -1231,8 +1636,15 @@ void FFmpegPostProcessor::concat_files(
         }
         bool linked = false;
         for (int attempt = 0; attempt < 100 && !linked; ++attempt) {
+            // Random link name: a counter name could be
+            // pre-planted 100 deep to force the -safe 0 fallback.
+            std::random_device rd;
+            char rand_buf[40];
+            std::snprintf(rand_buf, sizeof rand_buf, "%016llx%016llx",
+                          (unsigned long long)(((uint64_t)rd() << 32) | rd()),
+                          (unsigned long long)(((uint64_t)rd() << 32) | rd()));
             std::string name = "ytdlp-concat-" + std::to_string(i) + "-" +
-                               std::to_string(next_temp_counter()) + safe_ext;
+                               rand_buf + safe_ext;
             fs::path link = concat_dir / name;
             ec.clear();
             fs::create_symlink(abs_target, link, ec);
@@ -1261,10 +1673,10 @@ void FFmpegPostProcessor::concat_files(
     }
     write_text_file(concat_file, spec);
     std::vector<std::string> out_flags = stream_copy_opts(true, determine_ext(out_file).value_or(""));
-    real_run_ffmpeg(
+    real_run_ffmpeg_trusted(
         {{concat_file,
           {"-hide_banner", "-nostdin", "-f", "concat", "-safe", safe_mode ? "1" : "0"}}},
-        {{out_file, out_flags}});
+        {{out_file, out_flags}}, {0}, concat_file);
     delete_downloaded_files({concat_file});
     concat_guard.dismiss_all();
     // link_guard removes the symlinks on scope exit, success or throw.
@@ -1396,10 +1808,19 @@ std::pair<std::vector<std::string>, Value> FFmpegExtractAudioPP::run_impl(Value 
                       *target_format);
             return {{}, info};
         }
-        orig_path = prepend_extension(path, "orig", std::nullopt);
-        temp_path = prepend_extension(path, "temp", std::nullopt);
+        // The skip check below still looks at the historical
+        // ".orig." name, but the files actually written are
+        // claimed random temps.
+        if (nopostoverwrites_ && file_exists(new_path) &&
+            file_exists(prepend_extension(path, "orig", std::nullopt))) {
+            to_screen("Post-process file " + new_path + " exists, skipping");
+            return {{}, info};
+        }
+        orig_path = claimed_temp_path(path, "orig");
+        temp_path = claimed_temp_path(path, "temp");
     }
-    if (nopostoverwrites_ && file_exists(new_path) && file_exists(orig_path)) {
+    if (nopostoverwrites_ && file_exists(new_path) && file_exists(orig_path) &&
+        new_path != path) {
         to_screen("Post-process file " + new_path + " exists, skipping");
         return {{}, info};
     }
@@ -1407,7 +1828,12 @@ std::pair<std::vector<std::string>, Value> FFmpegExtractAudioPP::run_impl(Value 
     TempFileGuard temp_guard;
     // Don't delete a pre-existing destination file on failure.
     if (!(temp_path == new_path && file_exists(temp_path))) temp_guard.add(temp_path);
+    // The claimed ".orig" placeholder must not be left behind on
+    // failure either (on success it holds the original and is
+    // returned for deletion).
+    if (orig_path != path) temp_guard.add(orig_path);
     run_ffmpeg_audio(path, temp_path, acodec, more_opts);
+    require_written_temp(temp_path);
     replace_file(path, orig_path);
     try {
         replace_file(temp_path, new_path);
@@ -1503,7 +1929,7 @@ std::pair<std::vector<std::string>, Value> FFmpegEmbedSubtitlePP::run_impl(Value
         std::string lang = kv.first;
         const Value& sub_info = kv.second;
         std::string fp = sub_info.get_string("filepath");
-        if (!file_exists(fp)) {
+        if (!file_exists(fp) || unsafe_existing_file(fp)) {
             report_warning("Skipping embedding " + lang + " subtitle because the file is missing");
             continue;
         }
@@ -1545,10 +1971,11 @@ std::pair<std::vector<std::string>, Value> FFmpegEmbedSubtitlePP::run_impl(Value
             opts.push_back("title=" + sub_names[i]);
         }
     }
-    std::string temp_filename = prepend_extension(filename, "temp", std::nullopt);
+    std::string temp_filename = claimed_temp_path(filename);
     to_screen("Embedding subtitles in \"" + filename + "\"");
     TempFileGuard temp_guard(temp_filename);
     run_ffmpeg_multiple_files(input_files, temp_filename, opts);
+    require_written_temp(temp_filename);
     replace_file(temp_filename, filename);
     temp_guard.dismiss_all();
     std::vector<std::string> files_to_delete =
@@ -1697,17 +2124,26 @@ std::vector<std::string> FFmpegMetadataPP::metadata_opts(const Value& info) {
 
 std::vector<std::string> FFmpegMetadataPP::infojson_opts(Value& info) {
     std::string infofn = info.get_string("infojson_filename");
+    // An existing infojson is attached verbatim into the output:
+    // a planted symlink/hardlink there would embed a private file.
+    if (!infofn.empty() && file_exists(infofn) &&
+        unsafe_existing_file(infofn))
+        return {};
     if (infofn.empty() || !file_exists(infofn)) {
         if (!(add_infojson_.is_bool() && add_infojson_.as_bool())) return {};
-        if (infofn.empty()) {
+        std::string base = infofn;
+        if (base.empty()) {
             std::string prep = ydl_ ? ydl_->prepare_filename(info, "infojson") : "";
             std::string prep2 = ydl_ ? ydl_->prepare_filename(info, "") : "";
-            infofn = prep + ".temp";
+            base = prep;
             if (prep.empty()) {
-                infofn = replace_extension(prep2, "info.json", info.get_string("ext")) + ".temp";
+                base = replace_extension(prep2, "info.json", info.get_string("ext"));
             }
         }
-        if (ydl_ && !ydl_->ensure_dir_exists(infofn)) return {};
+        if (ydl_ && !ydl_->ensure_dir_exists(base)) return {};
+        // Claimed random temp, not the predictable "<name>.temp"
+        // a planted file could occupy.
+        infofn = claimed_temp_path(base, "temp");
         write_debug("Writing info-json to: " + infofn);
         Value clean = ydl_ ? ydl_->sanitize_info(info, get_param("clean_infojson", Value(true)).as_bool())
                            : info;
@@ -1746,7 +2182,7 @@ std::pair<std::vector<std::string>, Value> FFmpegMetadataPP::run_impl(Value info
     if (add_chapters_) {
         const Value* chapters = info.find("chapters");
         if (chapters && chapters->is_array() && !chapters->as_array().empty()) {
-            metadata_filename = replace_extension(filename, "meta");
+            metadata_filename = claimed_temp_path(replace_extension(filename, "meta"));
             temp_guard.add(metadata_filename);
             auto co = chapter_opts(chapters->as_array(), metadata_filename);
             options.insert(options.end(), co.begin(), co.end());
@@ -1790,7 +2226,7 @@ std::pair<std::vector<std::string>, Value> FFmpegMetadataPP::run_impl(Value info
         to_screen("There isn't any metadata to add");
         return {{}, info};
     }
-    std::string temp_filename = prepend_extension(filename, "temp", std::nullopt);
+    std::string temp_filename = claimed_temp_path(filename);
     to_screen("Adding metadata to \"" + filename + "\"");
     std::vector<std::string> base_opts = options_for(info.get_string("ext"));
     std::vector<std::string> all_opts = base_opts;
@@ -1803,6 +2239,7 @@ std::pair<std::vector<std::string>, Value> FFmpegMetadataPP::run_impl(Value info
     real_run_ffmpeg(in_opts, {{temp_filename, all_opts}});
     delete_downloaded_files(files_to_delete);
     for (const auto& f : files_to_delete) temp_guard.dismiss(f);
+    require_written_temp(temp_filename);
     replace_file(temp_filename, filename);
     temp_guard.dismiss(temp_filename);
     return {{}, info};
@@ -1814,7 +2251,7 @@ FFmpegMergerPP::FFmpegMergerPP(PpYdl* ydl, ProcessRunner runner)
 std::pair<std::vector<std::string>, Value> FFmpegMergerPP::run_impl(Value info) {
     if (!restrict_to(ydl_, info, true, true, false, true)) return {{}, info};
     std::string filename = info.get_string("filepath");
-    std::string temp_filename = prepend_extension(filename, "temp", std::nullopt);
+    std::string temp_filename = claimed_temp_path(filename);
     std::vector<std::string> args = {"-c", "copy"};
     int audio_streams = 0;
     const Value* rfmts = info.find("requested_formats");
@@ -1848,6 +2285,7 @@ std::pair<std::vector<std::string>, Value> FFmpegMergerPP::run_impl(Value info) 
     }
     TempFileGuard temp_guard(temp_filename);
     run_ffmpeg_multiple_files(merge_files, temp_filename, args);
+    require_written_temp(temp_filename);
     replace_file(temp_filename, filename);
     temp_guard.dismiss_all();
     return {merge_files, info};
@@ -1855,10 +2293,11 @@ std::pair<std::vector<std::string>, Value> FFmpegMergerPP::run_impl(Value info) 
 
 void FFmpegFixupPostProcessor::fixup(const std::string& msg, const std::string& filename,
                                      const std::vector<std::string>& options) {
-    std::string temp_filename = prepend_extension(filename, "temp", std::nullopt);
+    std::string temp_filename = claimed_temp_path(filename);
     to_screen(msg + " of \"" + filename + "\"");
     TempFileGuard temp_guard(temp_filename);
     run_ffmpeg(filename, temp_filename, options);
+    require_written_temp(temp_filename);
     replace_file(temp_filename, filename);
     temp_guard.dismiss_all();
 }
@@ -1956,7 +2395,13 @@ FFmpegSubtitlesConvertorPP::FFmpegSubtitlesConvertorPP(PpYdl* ydl, const std::st
 
 std::pair<std::vector<std::string>, Value> FFmpegSubtitlesConvertorPP::run_impl(Value info) {
     const Value* subs = info.find("requested_subtitles");
-    std::string new_ext = format_;
+    std::string new_ext = lower_str(format_);
+    // Only subtitle muxers: anything else (hls, dash, ...) would
+    // be passed as -f and spawn extra files.
+    if (!in_list(new_ext, {"ass", "srt", "vtt", "lrc"})) {
+        to_screen("Unsupported subtitle format: " + format_);
+        return {{}, info};
+    }
     std::string new_format = new_ext == "vtt" ? "webvtt" : new_ext;
     if (!subs || !subs->is_object()) {
         to_screen("There aren't any subtitles to convert");
@@ -1969,7 +2414,7 @@ std::pair<std::vector<std::string>, Value> FFmpegSubtitlesConvertorPP::run_impl(
         std::string lang = kv.first;
         Value& sub = kv.second;
         std::string fp = sub.get_string("filepath");
-        if (!file_exists(fp)) {
+        if (!file_exists(fp) || unsafe_existing_file(fp)) {
             report_warning("Skipping embedding " + lang + " subtitle because the file is missing");
             continue;
         }
@@ -1990,7 +2435,7 @@ std::pair<std::vector<std::string>, Value> FFmpegSubtitlesConvertorPP::run_impl(
             report_warning("You have requested to convert dfxp (TTML) subtitles into another format, "
                            "which results in style information loss");
             std::string srt_data = dfxp2srt(read_text_file(old_file));
-            std::string srt_file = replace_extension(old_file, "srt");
+            std::string srt_file = claimed_temp_path(replace_extension(old_file, "srt"));
             write_text_file(srt_file, srt_data);
             old_file = srt_file;
             sub = Value::object({
@@ -2124,6 +2569,16 @@ std::vector<std::string> FFmpegThumbnailsConvertorPP::options_for(const std::str
 
 std::string FFmpegThumbnailsConvertorPP::convert_thumbnail(const std::string& thumbnail_filename,
                                                            const std::string& target_ext) {
+    // The target extension selects the muxer: only image formats,
+    // never e.g. "hls"/"dash" segment-spawning muxers.
+    static const std::vector<std::string> kImageExts = {
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "tiff", "tif"};
+    if (!in_list(lower_str(target_ext), kImageExts))
+        throw PostProcessingError("Unsupported thumbnail format: " + target_ext);
+    if (unsafe_existing_file(thumbnail_filename))
+        throw PostProcessingError("Refusing to convert a non-regular "
+                                  "thumbnail file: " +
+                                  thumbnail_filename);
     std::string out_filename = replace_extension(thumbnail_filename, target_ext);
     to_screen("Converting thumbnail \"" + thumbnail_filename + "\" to " + target_ext);
     std::string source_ext = ext_of(thumbnail_filename);

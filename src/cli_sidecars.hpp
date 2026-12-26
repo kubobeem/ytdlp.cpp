@@ -14,6 +14,7 @@
 // and the failure is reported instead of silently dropping them.
 #pragma once
 
+#include <cstdint>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -51,10 +52,15 @@ std::string format_thumbnails_table(const Value& info);
 // are kept unless opts.force_overwrites. Conversion options are
 // applied here. Returns 0 on success (warnings for missing
 // languages/thumbnails), 1 when a requested download failed.
+// opts.max_filesize, when set, caps the sidecars cumulatively
+// during their transfers (they are not exempt from the limit);
+// *bytes_written, when given, receives their total size so the
+// caller can charge it against the media download's budget.
 int write_sidecars(const Value& info, const std::string& media_path,
                    const CliOptions& opts, const CliDeps& deps,
                    std::ostream& out, std::ostream& err,
-                   SidecarFiles* files);
+                   SidecarFiles* files,
+                   std::int64_t* bytes_written = nullptr);
 
 // Embed subtitles and/or the thumbnail into `media_path` with
 // ffmpeg (one pass), replacing it in place. No-op (0) when neither

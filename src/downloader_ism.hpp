@@ -31,6 +31,9 @@ namespace ytdlp {
 // codec_private_data (per stream type).  Throws DownloadError for
 // unknown stream types / fourccs (Python: assert False).
 void write_piff_header(OutputSink& stream, const Value& params);
+// Same header as bytes (the downloader writes it through
+// FragmentFD::append_direct for max_filesize accounting).
+std::vector<uint8_t> piff_header_bytes(const Value& params);
 
 // Walk nested boxes: extract_box_data(data, ['moof', 'traf', 'tfhd']).
 // Throws DownloadError on truncation / a box smaller than its header.

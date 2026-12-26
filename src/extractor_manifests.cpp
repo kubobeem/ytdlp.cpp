@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstring>
 #include <set>
+#include <string_view>
 
 #include "extractor_common.hpp"
 #include "iso639_map.hpp"
@@ -617,31 +618,33 @@ struct MsInfo {
 constexpr long long kMaxManifestFragments = 1000000;
 // Byte budget as well as count: 10k fragments with 10 KB URLs are
 // 100 MB of fragment list from a small manifest, and the count cap
-// alone allows ~10 GB. Every fragment is charged
-// max(expanded URL length, 256) against 64 MiB: the 256 floor is
-// the per-entry overhead (fragment object + slots + string), so no
-// fragment is ever free, and the length charged is the URL after
-// template expansion, not the template -- %(Number)32d repeated 16
-// times is a 192-char template that expands to a 512-char URL per
-// fragment, which a template-length charge (or a free-under-256
-// threshold) priced at zero. With the floor, the byte budget binds
-// first at 262144 fragments total across representations, still far
-// above a real VOD manifest (a 3h title at 2s segments is 5400
-// fragments per representation); the count cap stays as a backstop.
+// alone allows ~10 GB. Every fragment is charged its expanded URL
+// length plus a fixed per-entry overhead against 64 MiB. The
+// length charged is the URL after template expansion, not the
+// template -- %(Number)32d repeated 16 times is a 192-char
+// template that expands to a 512-char URL per fragment, which a
+// template-length charge priced at zero. The overhead is added,
+// not floored: a fragment entry is a Value in the list plus its
+// object (two key/value slots) plus the URL string allocation,
+// roughly 500 bytes beyond the URL text itself, and charging
+// max(length, 256) measured out at about twice the budget in
+// real RSS. With the additive charge the byte budget binds first
+// at ~131072 short-URL fragments total across representations,
+// still far above a real VOD manifest (a 3h title at 2s segments
+// is 5400 fragments per representation; 24h at 1s is 86400); the
+// count cap stays as a backstop.
 constexpr long long kMaxManifestFragmentBytes = 64LL << 20;
-constexpr long long kMinFragmentCharge = 256;
+constexpr long long kFragmentOverheadCharge = 512;
 
 struct FragmentBudget {
     long long remaining = kMaxManifestFragments;
     long long remaining_bytes = kMaxManifestFragmentBytes;
     bool warned = false;
     // Take one fragment slot, charged by its expanded URL length
-    // (floored at kMinFragmentCharge); false when exhausted. Call
-    // before expanding/allocating the fragment.
+    // plus per-entry overhead; false when exhausted. Call before
+    // expanding/allocating the fragment.
     bool take(const WarnFn2& warn, long long expanded_url_bytes = 0) {
-        long long charge = expanded_url_bytes > kMinFragmentCharge
-                               ? expanded_url_bytes
-                               : kMinFragmentCharge;
+        long long charge = expanded_url_bytes + kFragmentOverheadCharge;
         if (remaining > 0 && remaining_bytes >= charge) {
             --remaining;
             remaining_bytes -= charge;
@@ -692,19 +695,63 @@ double parse_double_or(const std::string& s, double fallback = 0) {
     }
 }
 
+// Cap on a prepared segment template. Real templates are a few
+// hundred bytes; the cap exists because $RepresentationID$
+// substitution multiplies the representation id by its occurrence
+// count in the template, and that expansion used to happen before
+// any budget saw it: a ~100 KB media template repeating the token
+// ~5500 times with a 100 KB id is a ~200 KB manifest expanding to
+// a 555 MB template (and ~1 GB RSS) before the first fragment was
+// charged. 1 MiB is far above any real template and bounds the
+// pre-charge allocation; fragments built from a template at the
+// cap are still charged per expanded URL by FragmentBudget.
+constexpr size_t kMaxTemplateBytes = size_t(1) << 20;
+
 // $...$ template -> %(...)d form, then apply with integer values.
 // Supports %d with optional zero-pad/width (e.g. %(Number)05d); a '%%'
-// left by the escaping step becomes a literal '%'.
-std::string prepare_template(const std::string& tmpl,
-                             const std::optional<std::string>& rep_id,
-                             const std::vector<std::string>& identifiers) {
-    std::string t = tmpl;
+// left by the escaping step becomes a literal '%'. Returns nullopt
+// when the $RepresentationID$-expanded template would exceed
+// kMaxTemplateBytes; the expanded length is computed before
+// allocating anything.
+std::optional<std::string> prepare_template(
+    const std::string& tmpl, const std::optional<std::string>& rep_id,
+    const std::vector<std::string>& identifiers) {
+    std::string t;
     if (rep_id) {
-        size_t p = 0;
-        while ((p = t.find("$RepresentationID$", p)) != std::string::npos) {
-            t.replace(p, 17, *rep_id);
-            p += rep_id->size();
+        static constexpr std::string_view kToken = "$RepresentationID$";
+        size_t occurrences = 0;
+        for (size_t p = 0; (p = tmpl.find(kToken, p)) != std::string::npos;
+             p += kToken.size())
+            ++occurrences;
+        // Expanded length, checked against the cap before
+        // allocating: each occurrence swaps the token for the id.
+        if (tmpl.size() > kMaxTemplateBytes) return std::nullopt;
+        size_t expanded = tmpl.size();
+        if (rep_id->size() > kToken.size()) {
+            size_t growth = rep_id->size() - kToken.size();
+            if (occurrences > (kMaxTemplateBytes - tmpl.size()) / growth)
+                return std::nullopt;
+            expanded += occurrences * growth;
+        } else {
+            expanded -= occurrences * (kToken.size() - rep_id->size());
         }
+        // Single-pass build (in-place replace is quadratic in the
+        // occurrence count), reserving the exact expanded length.
+        t.reserve(expanded);
+        size_t p = 0;
+        while (true) {
+            size_t hit = tmpl.find(kToken, p);
+            if (hit == std::string::npos) {
+                t.append(tmpl, p, std::string::npos);
+                break;
+            }
+            t.append(tmpl, p, hit - p);
+            t += *rep_id;
+            p = hit + kToken.size();
+        }
+    } else {
+        if (tmpl.size() > kMaxTemplateBytes) return std::nullopt;
+        t = tmpl;
     }
     std::string out;
     bool in_template = false;
@@ -720,14 +767,33 @@ std::string prepare_template(const std::string& tmpl,
     }
     out = re_sub("\\$(" + alt + ")\\$", "%(\\1)d", out);
     out = re_sub("\\$(" + alt + ")%([^$]+)\\$", "%(\\1)\\2", out);
-    size_t p = 0;
-    while ((p = out.find("$$", p)) != std::string::npos) out.replace(p, 2, "$");
+    // "$$" -> "$" until no pair remains, i.e. each run of '$'
+    // collapses to one. Single pass: in-place replace is
+    // quadratic on a template made of nothing but "$$" pairs.
+    if (out.find("$$") != std::string::npos) {
+        std::string collapsed;
+        collapsed.reserve(out.size());
+        for (size_t i = 0; i < out.size();) {
+            collapsed += out[i];
+            if (out[i] == '$') {
+                while (i < out.size() && out[i] == '$') ++i;
+            } else {
+                ++i;
+            }
+        }
+        out = std::move(collapsed);
+    }
     return out;
 }
 
 std::string apply_template(const std::string& tmpl,
                            const std::map<std::string, long long>& vals) {
     std::string out;
+    // The result is close to the template length (identifiers swap
+    // for short digit strings); reserve it, capped so a hostile
+    // template cannot force a huge up-front allocation. Callers
+    // charge the expanded length before calling this.
+    out.reserve(std::min(tmpl.size(), kMaxTemplateBytes));
     for (size_t i = 0; i < tmpl.size();) {
         if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] == '%') {
             out += '%';
@@ -1057,22 +1123,45 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                 MsInfo rep_ms = extract_multisegment_info(*representation, adapt_ms, add_ns);
                 if (rep_ms.initialization) {
                     if (bandwidth) {
-                        std::string tmpl = prepare_template(*rep_ms.initialization,
-                                                            representation_id, {"Bandwidth"});
-                        rep_ms.initialization_url = apply_template(
-                            tmpl, {{"Bandwidth", *bandwidth}});
+                        auto tmpl = prepare_template(*rep_ms.initialization,
+                                                     representation_id, {"Bandwidth"});
+                        if (tmpl) {
+                            rep_ms.initialization_url = apply_template(
+                                *tmpl, {{"Bandwidth", *bandwidth}});
+                        } else if (deps.warn) {
+                            deps.warn("Initialization template expands too "
+                                      "large; ignoring it");
+                        }
                     }
                 }
                 auto location_key = [](const std::string& loc) {
                     return starts_with_http(loc) ? "url" : "path";
                 };
 
+                std::optional<std::string> media_template;
                 if (!rep_ms.has_segment_urls && rep_ms.media) {
-                    std::string media_template =
+                    media_template =
                         prepare_template(*rep_ms.media, representation_id,
                                          {"Number", "Bandwidth", "Time"});
-                    std::string media_key = location_key(media_template);
-                    if (media_template.find("%(Number") != std::string::npos && !rep_ms.s) {
+                    if (!media_template && deps.warn)
+                        deps.warn("Media template expands too large; "
+                                  "ignoring its fragments");
+                }
+                // The initialization fragment is a fragment like any
+                // other: charge it, or a long init URL per
+                // representation bypasses the budget entirely.
+                // Reserve before generating media fragments so they
+                // cannot spend the budget out from under it.
+                bool init_charged = false;
+                if (rep_ms.initialization_url &&
+                    (rep_ms.media || rep_ms.has_segment_urls)) {
+                    init_charged = budget.take(
+                        deps.warn,
+                        (long long)rep_ms.initialization_url->size());
+                }
+                if (media_template) {
+                    std::string media_key = location_key(*media_template);
+                    if (media_template->find("%(Number") != std::string::npos && !rep_ms.s) {
                         std::optional<double> segment_duration;
                         if (!rep_ms.total_number && rep_ms.segment_duration) {
                             // timescale/duration of 0: float_or_none
@@ -1102,9 +1191,9 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                             std::map<std::string, long long> vals{
                                 {"Number", n}, {"Bandwidth", bandwidth.value_or(0)}};
                             if (!budget.take(deps.warn,
-                                             template_expanded_length(media_template, vals)))
+                                             template_expanded_length(*media_template, vals)))
                                 break;
-                            std::string u = apply_template(media_template, vals);
+                            std::string u = apply_template(*media_template, vals);
                             Value frag = Value::object({
                                 {media_key, Value(u)},
                                 {"duration", num_or_null(segment_duration)},
@@ -1123,9 +1212,9 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                                 {"Bandwidth", bandwidth.value_or(0)},
                                 {"Number", segment_number}};
                             if (!budget.take(deps.warn,
-                                             template_expanded_length(media_template, vals)))
+                                             template_expanded_length(*media_template, vals)))
                                 return false;
-                            std::string u = apply_template(media_template, vals);
+                            std::string u = apply_template(*media_template, vals);
                             Value frag = Value::object({
                                 {media_key, Value(u)},
                                 {"duration", segment_d && rep_ms.timescale != 0
@@ -1157,6 +1246,11 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                             }
                         }
                     }
+                } else if (!rep_ms.has_segment_urls && rep_ms.media) {
+                    // Media template rejected above: no fragments,
+                    // like a budget-exhausted list.
+                    rep_ms.fragments.clear();
+                    rep_ms.has_fragments = true;
                 } else if (rep_ms.has_segment_urls && rep_ms.s) {
                     rep_ms.fragments.clear();
                     rep_ms.has_fragments = true;
@@ -1203,8 +1297,9 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         // Python: if not f.get('url'): f['url'] = init url
                         if (f.get_string("url").empty())
                             f.set("url", Value(init_url));
-                        frags.as_array().push_back(Value::object(
-                            {{location_key(init_url), Value(init_url)}}));
+                        if (init_charged)
+                            frags.as_array().push_back(Value::object(
+                                {{location_key(init_url), Value(init_url)}}));
                     }
                     for (const auto& fr : rep_ms.fragments) frags.as_array().push_back(fr);
                     f.set("fragments", frags);
@@ -1427,6 +1522,29 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
             std::string track_url_pattern =
                 re_sub(R"(\{[Bb]itrate\})", std::to_string(*bitrate_v), *url_pattern);
             track_url_pattern = join_url(ism_url, track_url_pattern);
+            if (track_url_pattern.size() > kMaxTemplateBytes) {
+                if (warn)
+                    warn("ISM URL pattern expands too large; "
+                         "ignoring the track");
+                continue;
+            }
+            // {start time}/{start_time} occurrences, counted once:
+            // the per-fragment expanded length and substitution
+            // below used to rescan (and in-place replace through)
+            // the whole pattern for every fragment, which is
+            // quadratic in pattern length x fragment count -- a
+            // pattern repeating the token 10000 times priced out
+            // at ~66 s. The digit string cannot form a new token,
+            // so this count is exact for every fragment.
+            long long start_token_count = 0;
+            for (const char* token : {"{start time}", "{start_time}"}) {
+                size_t p = 0;
+                while ((p = track_url_pattern.find(token, p)) !=
+                       std::string::npos) {
+                    ++start_token_count;
+                    p += 12;
+                }
+            }
 
             std::vector<Value> fragments;
             long long frag_time = 0;
@@ -1450,28 +1568,24 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
                 for (long long i = 0; i < repeat; ++i) {
                     // Charge the expanded URL length (pattern with
                     // {start time}/{start_time} substituted), before
-                    // building it. Both tokens are 12 chars; the
-                    // digit string cannot form a new token, so the
-                    // occurrence count in the pattern is exact.
+                    // building it. Both tokens are 12 chars.
                     std::string time_str = std::to_string(frag_time);
-                    long long expanded = (long long)track_url_pattern.size();
-                    for (const char* token : {"{start time}", "{start_time}"}) {
-                        size_t p = 0;
-                        while ((p = track_url_pattern.find(token, p)) !=
-                               std::string::npos) {
-                            expanded += (long long)time_str.size() - 12;
-                            p += 12;
-                        }
-                    }
+                    long long expanded =
+                        (long long)track_url_pattern.size() +
+                        start_token_count * ((long long)time_str.size() - 12);
                     if (!budget.take(warn, expanded)) break;
-                    // \{start[ _]time\} by hand: re_sub recompiled a
-                    // regex per fragment.
-                    std::string u = track_url_pattern;
-                    for (const char* token : {"{start time}", "{start_time}"}) {
-                        size_t p = 0;
-                        while ((p = u.find(token, p)) != std::string::npos) {
-                            u.replace(p, std::strlen(token), time_str);
-                            p += time_str.size();
+                    // Substitute both tokens in one pass (in-place
+                    // replace per occurrence is quadratic in the
+                    // pattern length).
+                    std::string u;
+                    u.reserve(static_cast<size_t>(expanded));
+                    for (size_t p = 0; p < track_url_pattern.size();) {
+                        if (track_url_pattern.compare(p, 12, "{start time}") == 0 ||
+                            track_url_pattern.compare(p, 12, "{start_time}") == 0) {
+                            u += time_str;
+                            p += 12;
+                        } else {
+                            u += track_url_pattern[p++];
                         }
                     }
                     fragments.push_back(Value::object({

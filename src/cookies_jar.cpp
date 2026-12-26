@@ -229,7 +229,9 @@ std::string bare_domain_str(std::string_view domain) {
 // sections, 10637 rules: 6953 ICANN + 3684 private, including 326
 // wildcard rules and 8 exception rules) from
 // https://publicsuffix.org/list/public_suffix_list.dat
-// (VERSION: 2026-12-23_14-22-00_UTC, retrieved 2026-12-26).
+// (VERSION: 2026-12-23_14-22-00_UTC, retrieved 2026-12-26,
+// SHA256 of the .dat file: 1e517643606d13f3eff2f0b10e76e2617a257784f0737cd1e75e11134b6b52c7).
+// Regenerate with scripts/update_public_suffix_list.py.
 // Non-ASCII rules (459) are stored in punycode (A-label) form,
 // matching the IDNA-encoded request host; a Unicode domain is
 // IDNA-encoded before lookup below. One rule per line
@@ -11249,37 +11251,73 @@ void YoutubeDLCookieJar::set_cookie(const Cookie& c) {
 }
 
 namespace {
+// Cookie identity is (name, domain, path) with the domain in bare
+// form (RFC 6265 5.3): a host-only cookie for example.com and a
+// domain cookie for .example.com are the same cookie, the later
+// one replacing the earlier. Keying the index on the stored
+// domain verbatim let both coexist and both be sent.
 std::string cookie_index_key(const std::string& domain,
                              const std::string& path,
                              const std::string& name) {
+    std::string bare = bare_domain_str(domain);
     std::string key;
-    key.reserve(domain.size() + path.size() + name.size() + 2);
-    key += domain;
+    key.reserve(bare.size() + path.size() + name.size() + 2);
+    key += bare;
     key += '\0';
     key += path;
     key += '\0';
     key += name;
     return key;
 }
+
+// Canonical bare domain: lowercased, leading dots and the trailing
+// root dot stripped (the request host is normalised the same way,
+// so "example.com." could otherwise never match). Empty when the
+// domain is unusable (empty labels, whitespace/controls).
+std::string canonical_bare_domain(const std::string& domain) {
+    std::string bare = to_lower_str(domain);
+    size_t begin = bare.find_first_not_of('.');
+    if (begin == std::string::npos) return "";
+    size_t end = bare.find_last_not_of('.');
+    bare = bare.substr(begin, end - begin + 1);
+    if (bare.find("..") != std::string::npos) return "";
+    for (unsigned char ch : bare)
+        if (ch <= 0x20 || ch == 0x7F) return "";
+    return bare;
+}
 }  // namespace
 
 void YoutubeDLCookieJar::set_cookie(Cookie&& c) {
-    // http.cookiejar.Cookie.__init__ normalises the domain to lowercase.
+    // http.cookiejar.Cookie.__init__ normalises the domain to
+    // lowercase; the trailing root dot is stripped too (the
+    // request host is normalised the same way, so
+    // "example.com." could otherwise never match). The stored
+    // form (leading dot or not, domain_specified) is otherwise
+    // the producer's, as in Python; scope decisions everywhere
+    // read host_only plus the bare domain, never the raw stored
+    // string, so ".example.com" / "example.com" and the
+    // include-subdomains flag cannot disagree about scope.
     c.domain = to_lower_str(std::move(c.domain));
+    while (c.domain.size() > 1 && c.domain.back() == '.')
+        c.domain.pop_back();
+    // At most one leading dot: "..example.com" shares the bare
+    // identity of "example.com" but would never match a host.
+    while (c.domain.size() > 1 && c.domain[0] == '.' &&
+           c.domain[1] == '.')
+        c.domain.erase(0, 1);
+    const std::string bare = canonical_bare_domain(c.domain);
+    if (bare.empty()) return;
     // Never store a cookie that would be sent everywhere or to a
-    // public suffix, whatever path produced it (file load, browser
-    // import, info-dict cookies): empty domain, or a non-host-only
-    // single-label / public-suffix domain, is dropped. A host-only
-    // cookie for the suffix itself (host == domain) is fine.
-    {
-        std::string bare = bare_domain_str(c.domain);
-        if (bare.empty()) return;
-        if (!c.host_only && is_public_suffix_domain(bare)) return;
-        if (has_prefix_ci_early(c.name, "__secure-") && !c.secure) return;
-        if (has_prefix_ci_early(c.name, "__host-") &&
-            (!c.secure || !c.host_only || c.path != "/"))
-            return;
-    }
+    // public suffix, whatever path produced it (file load,
+    // browser import, info-dict cookies): empty domain, or a
+    // non-host-only single-label / public-suffix domain, is
+    // dropped. A host-only cookie for the suffix itself
+    // (host == domain) is fine.
+    if (!c.host_only && is_public_suffix_domain(bare)) return;
+    if (has_prefix_ci_early(c.name, "__secure-") && !c.secure) return;
+    if (has_prefix_ci_early(c.name, "__host-") &&
+        (!c.secure || !c.host_only || c.path != "/"))
+        return;
     if (index_dirty_) {
         index_.clear();
         index_.reserve(cookies_.size() * 2);
@@ -11301,10 +11339,14 @@ void YoutubeDLCookieJar::set_cookie(Cookie&& c) {
 bool YoutubeDLCookieJar::remove_cookie(const std::string& domain,
                                        const std::string& path,
                                        const std::string& name) {
-    std::string d = to_lower_str(domain);
+    // Same bare-domain identity as set_cookie: removing
+    // ".example.com" also removes the host-only "example.com"
+    // form (and vice versa).
+    const std::string bare = canonical_bare_domain(domain);
+    if (bare.empty()) return false;
     for (size_t i = 0; i < cookies_.size(); ++i) {
-        if (cookies_[i].domain == d && cookies_[i].path == path &&
-            cookies_[i].name == name) {
+        if (bare_domain_str(cookies_[i].domain) == bare &&
+            cookies_[i].path == path && cookies_[i].name == name) {
             cookies_.erase(cookies_.begin() + static_cast<long>(i));
             index_dirty_ = true;  // indices after i shifted
             return true;
@@ -11451,8 +11493,13 @@ void YoutubeDLCookieJar::load_from_string(const std::string& content,
         c.name = std::move(name);
         c.value = std::move(value);
         c.domain = std::move(e.domain);
-        c.domain_specified = e.domain_specified;
         c.domain_initial_dot = !c.domain.empty() && c.domain[0] == '.';
+        // Either signal (include-subdomains flag or leading
+        // dot) means a domain cookie; record both so readers of
+        // domain_specified (ffmpeg -cookies) agree with
+        // host_only instead of narrowing ".example.com FALSE"
+        // to host-only.
+        c.domain_specified = e.domain_specified || c.domain_initial_dot;
         c.path = std::move(e.path);
         c.path_specified = false;  // assume path_specified is false
         c.secure = e.secure;
@@ -11522,7 +11569,12 @@ std::string YoutubeDLCookieJar::save_to_string(bool ignore_discard,
         if (cookie.httponly) domain = std::string(kHttponlyPrefix) + domain;
         out += domain;
         out += '\t';
-        out += true_or_false(!cookie.domain.empty() && cookie.domain[0] == '.');
+        // Include-subdomains flag from the scope itself, not
+        // the leading dot: a bare domain cookie ("example.com"
+        // with host_only false) must save as TRUE or a reload
+        // would narrow it to host-only, and a dotted host-only
+        // cookie must save as FALSE.
+        out += true_or_false(!cookie.host_only);
         out += '\t';
         out += cookie.path;
         out += '\t';
@@ -11938,9 +11990,9 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
     }
     c.discard = !c.expires.has_value();
     if (c.is_expired(now)) {
+        // Bare-domain identity: this also drops a host-only
+        // variant stored under the same name/path.
         jar.remove_cookie(c.domain, c.path, c.name);
-        // Also drop a host-only variant stored under the same name/path.
-        if (c.domain != u.host) jar.remove_cookie(u.host, c.path, c.name);
         return true;
     }
     jar.set_cookie(c);

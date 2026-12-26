@@ -841,7 +841,12 @@ std::vector<std::string> iframe_src_values(const std::string& html) {
         size_t tag = html.find(kOpen, pos);
         if (tag == std::string::npos) break;
         size_t gt = html.find('>', tag + kOpen.size());
-        if (gt == std::string::npos) break;
+        // The pattern does not require a closing '>': an
+        // unclosed tag at end of input (<iframe src="a") still
+        // matches, with [^>]+ running to the end of the text.
+        // Breaking here dropped those matches.
+        const size_t tag_end =
+            gt == std::string::npos ? html.size() : gt;
         bool matched = false;
         size_t match_end = 0;
         for (size_t t = find_last_lit_in_range(html, kSrc,
@@ -851,7 +856,7 @@ std::vector<std::string> iframe_src_values(const std::string& html) {
                                         tag + kOpen.size() + 1, t - 1)) {
             if (is_word(html[t - 1])) continue;  // \b before src
             size_t q = t + kSrc.size();
-            if (q >= gt) continue;
+            if (q >= tag_end) continue;
             char quote = html[q];
             if (quote != '"' && quote != '\'') continue;
             size_t begin = q + 1;
@@ -868,6 +873,10 @@ std::vector<std::string> iframe_src_values(const std::string& html) {
         // Unmatched: skip the whole tag (see ld_json_blocks; a
         // nested "<iframe" could only match through the same src=
         // and '>', which would have made this tag match too).
+        // With no '>' at all there is no later tag to skip to:
+        // a nested "<iframe" could only match through a src=
+        // this scan already rejected.
+        if (!matched && gt == std::string::npos) break;
         pos = matched ? match_end : gt + 1;
     }
     return out;

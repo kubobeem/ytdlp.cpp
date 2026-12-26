@@ -53,6 +53,14 @@ struct ProcessOptions {
     // Redirect the child's stderr into its stdout pipe (shell 2>&1);
     // stderr_text stays empty. Requires capture_stdout.
     bool merge_stderr = false;
+    // Polled while the child runs (about every 100 ms); when it
+    // returns true the child is killed (SIGKILL / TerminateProcess)
+    // and the result reports that death.  Used to stop an external
+    // downloader the moment its output file grows past
+    // --max-filesize instead of letting it fill the disk and
+    // measuring afterwards.  Must be cheap and thread-safe: on
+    // Windows it runs on its own thread.
+    std::function<bool()> watchdog;
 };
 
 using ProcessRunner = std::function<ProcessResult(const std::vector<std::string>& cmd,

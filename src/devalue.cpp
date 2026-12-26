@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -161,25 +162,120 @@ struct Frame {
     std::string reviver_name;
     long long reviver_source = 0;
     std::function<Value(const Value&)> reviver;
+    // index is a slot position in an object (see push_object_frames),
+    // not an array offset.
+    bool index_is_slot = false;
 };
 
-void assign(Value& target, const std::variant<long long, std::string>& index, Value v) {
-    if (std::holds_alternative<long long>(index)) {
-        long long i = std::get<long long>(index);
-        target.as_array().at(static_cast<size_t>(i)) = std::move(v);
+void assign(Value& target, const Frame& frame, Value v) {
+    if (std::holds_alternative<long long>(frame.index)) {
+        long long i = std::get<long long>(frame.index);
+        if (frame.index_is_slot) {
+            target.as_object().at(static_cast<size_t>(i)).second = std::move(v);
+        } else {
+            target.as_array().at(static_cast<size_t>(i)) = std::move(v);
+        }
     } else {
-        target.set(std::get<std::string>(index), std::move(v));
+        target.set(std::get<std::string>(frame.index), std::move(v));
     }
 }
 
 // Pointer to the already-resolved child, without copying it (a string
 // child copy is exactly the amplification the budget exists to stop).
-const Value* fetch_ptr(const Value& target,
-                       const std::variant<long long, std::string>& index) {
-    if (std::holds_alternative<long long>(index)) {
-        return &target.as_array().at(static_cast<size_t>(std::get<long long>(index)));
+const Value* fetch_ptr(const Value& target, const Frame& frame) {
+    if (std::holds_alternative<long long>(frame.index)) {
+        long long i = std::get<long long>(frame.index);
+        if (frame.index_is_slot)
+            return &target.as_object().at(static_cast<size_t>(i)).second;
+        return &target.as_array().at(static_cast<size_t>(i));
     }
-    return target.find(std::get<std::string>(index));
+    return target.find(std::get<std::string>(frame.index));
+}
+
+// Queue child-resolution frames for an object under construction.
+// `entries` are the valid (key, source index) pairs in payload
+// order; frames are pushed in that order, so the stack resolves
+// them in reverse, exactly as before.
+//
+// Small objects keep the plain path: assign() finds the key with
+// Value::set's linear scan. That scan is quadratic in the key
+// count (40k keys took ~18 s), so past a small threshold the
+// object is pre-filled with null placeholders and each frame
+// carries its slot position instead of the key. Placeholder order
+// reproduces the old semantics: frames resolve in reverse payload
+// order, so set() appended keys in that order (a duplicated key
+// lands where its last occurrence resolves, i.e. early) and the
+// first occurrence's value, assigned last, wins. Scanning
+// `entries` in reverse and appending first-seen keys yields that
+// same order, and every duplicate frame writes the same slot in
+// the same reverse order, so the same value wins.
+void push_object_frames(Value& result,
+                        const std::vector<std::pair<std::string, long long>>& entries,
+                        std::vector<Frame>& stack) {
+    constexpr size_t kSlotThreshold = 16;
+    if (entries.size() <= kSlotThreshold) {
+        for (const auto& [key, src] : entries)
+            stack.push_back(Frame{result, key, false, src, "", 0, nullptr});
+        return;
+    }
+    std::unordered_map<std::string, size_t> slot_of;
+    slot_of.reserve(entries.size() * 2);
+    for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (slot_of.emplace(it->first, result.as_object().size()).second)
+            result.as_object().emplace_back(it->first, Value());
+    }
+    for (const auto& [key, src] : entries) {
+        Frame frame;
+        frame.target = result;
+        frame.index = static_cast<long long>(slot_of.find(key)->second);
+        frame.index_is_slot = true;
+        frame.source = src;
+        stack.push_back(std::move(frame));
+    }
+}
+
+// Charge what a reviver handed back, before it is retained. The
+// walk is deep: a reviver that parses embedded JSON (EmptyRef)
+// returns a whole tree, and charging only its top-level size let
+// a ~4 MB payload allocate hundreds of MB inside the reviver and
+// keep it for the price of one array. Containers are charged
+// once per identity (they are shared, so a DAG costs what was
+// allocated; the final walk still bounds the expanded form),
+// strings per occurrence (each is its own copy). Returning the
+// resolved child itself (identity revivers) allocated nothing.
+void charge_revived(Budget& budget, const Value& revived, const Value& cur) {
+    bool same_container =
+        (revived.is_array() && cur.is_array() &&
+         &revived.as_array() == &cur.as_array()) ||
+        (revived.is_object() && cur.is_object() &&
+         &revived.as_object() == &cur.as_object());
+    if (same_container) return;
+    budget.charge_nodes(1);  // the root slot
+    std::vector<const Value*> pending{&revived};
+    std::unordered_set<const void*> seen;
+    while (!pending.empty()) {
+        const Value* v = pending.back();
+        pending.pop_back();
+        if (v->is_string()) {
+            budget.charge_bytes(v->as_string().size());
+        } else if (v->is_array()) {
+            if (!seen.insert(static_cast<const void*>(&v->as_array())).second)
+                continue;
+            // Charge the slots before queueing them, so a wide
+            // container cannot inflate `pending` past the budget
+            // on its way to being rejected.
+            budget.charge_nodes(v->as_array().size());
+            for (const Value& e : v->as_array()) pending.push_back(&e);
+        } else if (v->is_object()) {
+            if (!seen.insert(static_cast<const void*>(&v->as_object())).second)
+                continue;
+            budget.charge_nodes(v->as_object().size());
+            for (const auto& kv : v->as_object()) {
+                budget.charge_bytes(kv.first.size());
+                pending.push_back(&kv.second);
+            }
+        }
+    }
 }
 
 // Iteratively clear every container created here that is reachable
@@ -261,38 +357,17 @@ std::pair<Value, std::string> devalue_parse_iter(
             if (frame.is_reviver) {
                 try {
                     static const Value kNull;
-                    const Value* cur = fetch_ptr(frame.target, frame.index);
+                    const Value* cur = fetch_ptr(frame.target, frame);
                     if (!cur) cur = &kNull;
                     Value revived = frame.reviver(*cur);
-                    // Charge what the reviver handed back before it
-                    // is retained: a copied string by its size, a
-                    // fresh container by its slots/keys (shallow;
-                    // the final walk bounds the expanded tree). An
-                    // identity reviver returning the same container
-                    // allocated nothing new.
-                    bool same_container =
-                        (revived.is_array() && cur->is_array() &&
-                         &revived.as_array() == &cur->as_array()) ||
-                        (revived.is_object() && cur->is_object() &&
-                         &revived.as_object() == &cur->as_object());
-                    if (!same_container) {
-                        if (revived.is_string()) {
-                            budget.charge_bytes(revived.as_string().size());
-                        } else if (revived.is_array()) {
-                            budget.charge_nodes(revived.as_array().size());
-                        } else if (revived.is_object()) {
-                            budget.charge_nodes(revived.as_object().size());
-                            for (const auto& kv : revived.as_object())
-                                budget.charge_bytes(kv.first.size());
-                        }
-                    }
-                    assign(frame.target, frame.index, std::move(revived));
+                    charge_revived(budget, revived, *cur);
+                    assign(frame.target, frame, std::move(revived));
                 } catch (const BudgetExceeded&) {
                     throw;
                 } catch (const std::exception& e) {
                     note_error("failed to parse " + std::to_string(frame.reviver_source) +
                                " as '" + short_name(frame.reviver_name) + "': " + e.what());
-                    assign(frame.target, frame.index, Value());
+                    assign(frame.target, frame, Value());
                 }
                 continue;
             }
@@ -306,7 +381,7 @@ std::pair<Value, std::string> devalue_parse_iter(
                 // backing: assigning it copies every byte.
                 if (res_it->second.is_string())
                     budget.charge_bytes(res_it->second.as_string().size());
-                assign(frame.target, frame.index, res_it->second);
+                assign(frame.target, frame, res_it->second);
                 continue;
             }
             if (source < 0) {
@@ -336,6 +411,7 @@ std::pair<Value, std::string> devalue_parse_iter(
                         Frame rev;
                         rev.target = frame.target;
                         rev.index = frame.index;
+                        rev.index_is_slot = frame.index_is_slot;
                         rev.is_reviver = true;
                         rev.reviver_name = type_name;
                         rev.reviver_source = *child;
@@ -344,6 +420,7 @@ std::pair<Value, std::string> devalue_parse_iter(
                         Frame child_frame;
                         child_frame.target = frame.target;
                         child_frame.index = frame.index;
+                        child_frame.index_is_slot = frame.index_is_slot;
                         child_frame.source = *child;
                         stack.push_back(std::move(child_frame));
                         continue;
@@ -403,15 +480,17 @@ std::pair<Value, std::string> devalue_parse_iter(
                         budget.charge_nodes(arr.size() > 1 ? (arr.size() - 1) / 2 : 0);
                         result = Value::object({});
                         created_container = true;
+                        std::vector<std::pair<std::string, long long>> entries;
                         for (size_t off = 1; off + 1 < arr.size(); off += 2) {
                             if (!arr[off].is_string()) { note_error("invalid key in null-object"); continue; }
                             auto v = as_int(arr[off + 1]);
                             if (!v) { note_error("invalid index in null-object"); continue; }
-                            // Key is copied into the frame and again
-                            // into the object entry on assign.
+                            // Key is copied into the entry (and, on
+                            // the small-object path, into the frame).
                             budget.charge_bytes(arr[off].as_string().size() * 2);
-                            stack.push_back(Frame{result, arr[off].as_string(), false, *v, "", 0, nullptr});
+                            entries.emplace_back(arr[off].as_string(), *v);
                         }
+                        push_object_frames(result, entries, stack);
                     } else if (type_name == "ArrayBuffer") {
                         try {
                             if (arr.size() < 2 || !arr[1].is_string())
@@ -577,12 +656,14 @@ std::pair<Value, std::string> devalue_parse_iter(
                 budget.charge_nodes(value.as_object().size());
                 result = Value::object({});
                 created_container = true;
+                std::vector<std::pair<std::string, long long>> entries;
                 for (const auto& [key, child] : value.as_object()) {
                     auto src = as_int(child);
                     if (!src) { note_error("invalid index in object"); continue; }
-                    budget.charge_bytes(key.size() * 2);  // frame copy + entry copy
-                    stack.push_back(Frame{result, key, false, *src, "", 0, nullptr});
+                    budget.charge_bytes(key.size() * 2);  // entry copy + frame/index copy
+                    entries.emplace_back(key, *src);
                 }
+                push_object_frames(result, entries, stack);
             } else {
                 // Plain scalar/string leaf. A string is copied into
                 // the result on every reference (it is not retained
@@ -602,7 +683,7 @@ std::pair<Value, std::string> devalue_parse_iter(
                                               ? static_cast<const void*>(&result.as_array())
                                               : static_cast<const void*>(&result.as_object()));
             }
-            assign(frame.target, frame.index, std::move(result));
+            assign(frame.target, frame, std::move(result));
         }
     } catch (const BudgetExceeded&) {
         dismantle(return_value.as_array().at(0), created_containers);

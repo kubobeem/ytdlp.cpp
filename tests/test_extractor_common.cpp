@@ -548,6 +548,25 @@ int main() {
                  (std::vector<std::string>{"a", "b"}));
         CHECK_EQ(iframe_src_values(R"(<iframe></iframe><iframe src="c">)"),
                  (std::vector<std::string>{"c"}));
+        // The pattern does not require a closing '>': unclosed
+        // tags at end of input still match ([^>]+ runs to the
+        // end of the text), and an unclosed tag without a usable
+        // src ends the scan instead of dropping the matches
+        // already found.
+        CHECK_EQ(iframe_src_values(R"(<iframe src="a")"),
+                 (std::vector<std::string>{"a"}));
+        CHECK_EQ(iframe_src_values(R"(<iframe width="560" src='b')"),
+                 (std::vector<std::string>{"b"}));
+        CHECK_EQ(iframe_src_values(R"(<iframe src="a" src="b")"),
+                 (std::vector<std::string>{"b"}));
+        CHECK_EQ(iframe_src_values(
+                     R"(<iframe src="a"></iframe><iframe src="b")"),
+                 (std::vector<std::string>{"a", "b"}));
+        CHECK(iframe_src_values(R"(<iframe width="560")").empty());
+        CHECK(iframe_src_values(R"(<iframe src=")").empty());
+        CHECK_EQ(iframe_src_values(
+                     R"(<iframe src="a"></iframe><iframe width="1")"),
+                 (std::vector<std::string>{"a"}));
     }
     {
         auto timed = [](auto&& fn) {

@@ -547,7 +547,9 @@ private:
 
 // redirect_request() from _urllib.py's RedirectHandler: builds the
 // follow-up request for a 301/302/303/307/308, stripping Cookie and
-// Proxy-Authorization always, Authorization on cross-origin redirects,
+// Proxy-Authorization always, every sensitive header (shared
+// allowlist判定, is_sensitive_http_header_name) on cross-origin
+// redirects,
 // and the body + Content-* headers when the method changes to GET/HEAD.
 // Relative Locations are resolved; non-http(s) targets throw HTTPError.
 // Proxies and extensions are preserved.

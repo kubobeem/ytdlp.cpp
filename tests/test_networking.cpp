@@ -630,6 +630,53 @@ static void test_urllib_redirect() {
         CHECK(!out.headers().contains("Authorization"));
     }
     {
+        // Cross-origin: the shared allowlist判定 applies, not
+        // just Authorization -- api keys, unknown custom
+        // headers, Origin and X-Forwarded-* are stripped,
+        // known-safe headers survive.
+        HTTPHeaderDict h;
+        h.set("X-Api-Key", "k");
+        h.set("X-Custom-Thing", "c");
+        h.set("Origin", "https://example.com");
+        h.set("X-Forwarded-For", "203.0.113.1");
+        h.set("Sec-Fetch-Token", "t");
+        h.set("User-Agent", "ua");
+        h.set("Referer", "https://example.com/");
+        h.set("Sec-Fetch-Mode", "cors");
+        Request req("https://example.com/a", std::nullopt, h);
+        auto out = urllib_redirect_request(req, 302, {},
+                                           "https://other.com/b");
+        CHECK(!out.headers().contains("X-Api-Key"));
+        CHECK(!out.headers().contains("X-Custom-Thing"));
+        CHECK(!out.headers().contains("Origin"));
+        CHECK(!out.headers().contains("X-Forwarded-For"));
+        CHECK(!out.headers().contains("Sec-Fetch-Token"));
+        CHECK(out.headers().contains("User-Agent"));
+        CHECK(out.headers().contains("Referer"));
+        CHECK(out.headers().contains("Sec-Fetch-Mode"));
+        // Same origin keeps them.
+        auto same = urllib_redirect_request(req, 302, {},
+                                            "https://example.com/b");
+        CHECK(same.headers().contains("X-Api-Key"));
+    }
+    {
+        // Sensitive-header allowlist: exact names only.  The
+        // old Sec-Fetch-/Sec-Ch-Ua prefix rule let credential-
+        // shaped names through as "safe".
+        CHECK(is_sensitive_http_header_name("Sec-Fetch-Token"));
+        CHECK(is_sensitive_http_header_name("Sec-Ch-Ua-Auth"));
+        CHECK(is_sensitive_http_header_name("Origin"));
+        CHECK(is_sensitive_http_header_name("X-Forwarded-Host"));
+        CHECK(is_sensitive_http_header_name("X-Real-IP"));
+        CHECK(is_sensitive_http_header_name("Authorization"));
+        CHECK(!is_sensitive_http_header_name("Sec-Fetch-Dest"));
+        CHECK(!is_sensitive_http_header_name("Sec-Ch-Ua-Platform"));
+        CHECK(!is_sensitive_http_header_name("sec-ch-ua"));
+        CHECK(!is_sensitive_http_header_name("Referer"));
+        CHECK(!is_sensitive_http_header_name("User-Agent"));
+        CHECK(!is_sensitive_http_header_name("Accept-Encoding"));
+    }
+    {
         // 307 keeps POST + body.
         Request req("http://example.com/a", std::vector<uint8_t>{'x'}, HTTPHeaderDict(),
                     {}, {}, std::optional<std::string>("POST"));

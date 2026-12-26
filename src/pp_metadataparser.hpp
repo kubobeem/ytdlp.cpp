@@ -22,6 +22,7 @@
 //    std::regex cannot express.
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -81,6 +82,18 @@ public:
                                      const std::string& text) const;
 
 private:
+    // Allowance shared across the searches of one subn call:
+    // backtracking-VM steps, and a wall-clock deadline for the
+    // std::regex fallback. Without it each search got a fresh
+    // budget and a subn over many positions was unbounded in
+    // total even though every single search was bounded.
+    struct SearchBudget {
+        size_t steps = 0;
+        bool has_deadline = false;
+        std::chrono::steady_clock::time_point deadline{};
+    };
+    bool search_match_from(const std::string& text, size_t start,
+                           RegexMatch& m, SearchBudget* budget) const;
     std::pair<std::string, int> subn_inner(const std::string& replacement,
                                            const std::string& text) const;
     std::string pattern_;

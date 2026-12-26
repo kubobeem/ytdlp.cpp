@@ -90,21 +90,37 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
         report_warning("Skipping embedding the thumbnail because there is no filepath.");
         return {{}, info};
     }
-    std::string temp_filename = prepend_extension(filename, "temp", std::nullopt);
-    {
-        // The temp name is predictable; a planted symlink/FIFO/
-        // device/hardlink there must not be written through by
-        // ffmpeg or AtomicParsley.
-        std::error_code ec;
-        auto st = fs::symlink_status(temp_filename, ec);
-        if (!ec && st.type() != fs::file_type::not_found &&
-            temp_filename != filename &&
-            (st.type() != fs::file_type::regular ||
-             fs::hard_link_count(temp_filename, ec) > 1)) {
-            report_warning("Skipping embedding the thumbnail because the "
-                           "temporary path is not a plain file.");
-            return {{}, info};
+    // Claimed random temp: the predictable ".temp." name could
+    // be pre-planted (symlink/FIFO/hardlink) for ffmpeg or
+    // AtomicParsley to write through, or be a user's own file
+    // that would be overwritten and deleted. Checking the
+    // predictable name first and writing later would still race.
+    ClaimedTempFile temp_tmp = claim_temp_file(filename, "temp");
+    if (temp_tmp.path.empty()) {
+        report_warning("Skipping embedding the thumbnail because a "
+                       "temporary file could not be created.");
+        return {{}, info};
+    }
+    std::string temp_filename = temp_tmp.path;
+    // A failed embed must not leave the temp file behind (it
+    // looks like a finished download to later stages / the user).
+    struct TempCleanup {
+        std::string path;
+        bool keep = false;
+        ~TempCleanup() {
+            if (!keep && !path.empty()) remove_quietly(path);
         }
+    } temp_cleanup{temp_filename};
+    // A planted symlink/hardlink/non-regular media or thumbnail
+    // file must not be read into the output. (The thumbnail is
+    // checked again below once its final path is known.)
+    if (unsafe_existing_file(filename) ||
+        looks_like_ffmpeg_playlist(filename)) {
+        std::error_code ec;
+        fs::remove(temp_filename, ec);
+        report_warning("Skipping embedding the thumbnail because the "
+                       "media file is not a plain file.");
+        return {{}, info};
     }
 
     const Value* thumbs = info.find("thumbnails");
@@ -154,6 +170,14 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
         return {{}, info};
     }
     std::string original_thumbnail = thumbnail_filename;
+    if (unsafe_existing_file(thumbnail_filename) ||
+        looks_like_ffmpeg_playlist(thumbnail_filename)) {
+        std::error_code ec;
+        fs::remove(temp_filename, ec);
+        report_warning("Skipping embedding the thumbnail because the "
+                       "thumbnail file is not a plain file.");
+        return {{}, info};
+    }
 
     // Convert unsupported thumbnail formats (PNG preferred; JPEG is lossy).
     std::string thumbnail_ext = lower_str(file_ext(thumbnail_filename));
@@ -168,15 +192,6 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
 
     std::optional<double> mtime = file_mtime_unix(filename);
     bool success = true;
-    // A failed embed must not leave the .temp file behind (it looks
-    // like a finished download to later stages / the user).
-    struct TempCleanup {
-        std::string path;
-        bool keep = false;
-        ~TempCleanup() {
-            if (!keep && !path.empty()) remove_quietly(path);
-        }
-    } temp_cleanup{temp_filename == filename ? std::string() : temp_filename};
 
     if (ext == "mp3") {
         std::vector<std::string> options = {"-c", "copy", "-map", "0:0", "-map", "1:0",
@@ -184,7 +199,15 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
                                             "-metadata:s:v", "title=Album cover",
                                             "-metadata:s:v", "comment=Cover (front)"};
         to_screen("ffmpeg: Adding thumbnail to \"" + filename + "\"");
-        run_ffmpeg_multiple_files({filename, thumbnail_filename}, temp_filename, options);
+        // -pattern_type none: a thumbnail named img%03d.jpg must
+        // not make the image2 demuxer read the whole sequence.
+        real_run_ffmpeg({{filename, {}},
+                         {thumbnail_filename,
+                          thumbnail_ext == "gif"
+                              ? std::vector<std::string>{}
+                              : std::vector<std::string>{"-f", "image2",
+                                                         "-pattern_type", "none"}}},
+                        {{temp_filename, options}});
     } else if (ext == "mkv" || ext == "mka") {
         std::vector<std::string> options = stream_copy_opts();
         std::string mimetype = "image/" + (thumbnail_ext == "jpg" ? "jpeg" : thumbnail_ext);
@@ -230,7 +253,11 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
                 }
                 to_screen("atomicparsley: Adding thumbnail to \"" + filename + "\"");
                 if (!run_atomicparsley(*atomicparsley, thumbnail_filename, filename,
-                                       temp_filename)) {
+                                       temp_filename) ||
+                    // AtomicParsley writes directly to the claimed
+                    // temp: it must still be our inode, with
+                    // content, not a swapped-in planted file.
+                    !claimed_temp_intact(temp_tmp, true)) {
                     success = false;
                 }
             }
@@ -252,7 +279,13 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
                 options.push_back("-disposition:" + std::to_string(new_stream));
                 options.push_back("attached_pic");
                 to_screen("ffmpeg: Adding thumbnail to \"" + filename + "\"");
-                run_ffmpeg_multiple_files({filename, thumbnail_filename}, temp_filename, options);
+                real_run_ffmpeg({{filename, {}},
+                                 {thumbnail_filename,
+                                  thumbnail_ext == "gif"
+                                      ? std::vector<std::string>{}
+                                      : std::vector<std::string>{"-f", "image2",
+                                                         "-pattern_type", "none"}}},
+                                {{temp_filename, options}});
             } catch (const PostProcessingError& err) {
                 success = false;
                 throw EmbedThumbnailPPError(std::string("Unable to embed using ffprobe & ffmpeg; ") +
@@ -270,6 +303,12 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
     }
 
     if (success && temp_filename != filename) {
+        std::error_code ec;
+        auto size = fs::file_size(temp_filename, ec);
+        if (ec || size == 0 || unsafe_existing_file(temp_filename)) {
+            throw EmbedThumbnailPPError(
+                "Embedding the thumbnail produced no output");
+        }
         replace_file(temp_filename, filename);
         temp_cleanup.keep = true;  // renamed away; nothing to clean
     }

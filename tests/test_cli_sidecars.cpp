@@ -239,6 +239,28 @@ int main() {
         CHECK(files.thumbnails[1].find(".1.webp") != std::string::npos);
     }
 
+    // ---- --max-filesize caps sidecars cumulatively ----
+    {
+        // Fixture downloads report 9 bytes each: a 10-byte
+        // limit admits the subtitle, then the thumbnail no
+        // longer fits the remaining budget and is discarded.
+        CliOptions opts;
+        opts.write_subs = true;
+        opts.write_thumbnail = true;
+        opts.force_overwrites = true;
+        opts.max_filesize = 10;
+        std::ostringstream out, err;
+        SidecarFiles files;
+        std::int64_t written = -1;
+        int rc = write_sidecars(info, media, opts, fixture_deps(), out, err,
+                                &files, &written);
+        CHECK_EQ(rc, 1);
+        CHECK_EQ(written, 9);
+        CHECK_EQ(files.subtitles.size(), 1u);
+        CHECK(files.thumbnails.empty());
+        CHECK(!fs::exists(dir / "Sample [vid1].webp"));
+    }
+
     // ---- non-HTTP sidecar URLs are refused ----
     {
         Value evil = sample_info();
@@ -436,6 +458,31 @@ int main() {
                  1);
         CHECK_EQ(read_file(victim), "keep-me");
         CHECK(tfiles.thumbnail.empty());
+
+        // Existing sidecars are reused without download, so a
+        // planted symlink at the sidecar path must be refused
+        // rather than read into a conversion/embed.
+        std::string secret = (dir / "secret.txt").string();
+        { std::ofstream fp(secret); fp << "secret"; }
+        CliOptions ropts;
+        ropts.write_subs = true;
+        fs::create_symlink(secret, (dir / "reuse.en.vtt").string(), ec);
+        CHECK(!ec);
+        SidecarFiles rfiles;
+        CHECK_EQ(write_sidecars(info, (dir / "reuse.mp4").string(), ropts,
+                                fixture_deps(), out, err, &rfiles),
+                 1);
+        CHECK(rfiles.subtitles.empty());
+        CliOptions tropts;
+        tropts.write_thumbnail = true;
+        fs::create_symlink(secret, (dir / "treuse.webp").string(), ec);
+        CHECK(!ec);
+        SidecarFiles trfiles;
+        CHECK_EQ(write_sidecars(info, (dir / "treuse.mp4").string(), tropts,
+                                fixture_deps(), out, err, &trfiles),
+                 1);
+        CHECK(trfiles.thumbnail.empty());
+        CHECK_EQ(read_file(secret), "secret");
     }
 
     // ---- security: -protocol_whitelist file on every -i ----
@@ -459,7 +506,7 @@ int main() {
         auto count_whitelist = [&]() {
             std::string text = read_file(log);
             size_t n = 0, pos = 0;
-            while ((pos = text.find("-protocol_whitelist file -i", pos)) !=
+            while ((pos = text.find("-protocol_whitelist file", pos)) !=
                    std::string::npos) {
                 ++n;
                 pos += 10;
@@ -506,6 +553,9 @@ int main() {
         CHECK_EQ(read_file(media2), "converted");
         CHECK_EQ(read_file(victim), "keep-me");
         CHECK_EQ(count_whitelist(), 3u);
+        // Thumbnail input is a single image, not a sequence.
+        CHECK(read_file(log).find("-pattern_type none -i") !=
+              std::string::npos);
 
         setenv("PATH", saved_path.c_str(), 1);
     }

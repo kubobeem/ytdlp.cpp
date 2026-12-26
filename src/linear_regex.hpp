@@ -21,18 +21,20 @@
 //
 // Deliberately unsupported by compile() (returns nullopt):
 // backreferences (\1, \k<..>), repeats of nullable bodies,
-// lookaround, possessive quantifiers, and anything else outside
-// the subset. compile_backtracking() accepts backreferences,
-// repeats of nullable bodies, and possessive quantifiers over a
-// single character class (a++, [^x]*+, .{2,3}+ -- compiled to one
-// maximal-run instruction, so no backtracking into the run), and
-// runs them on an explicit-stack backtracking VM with a hard
-// step budget, so nested quantifiers plus a backreference
+// lookaround, possessive quantifiers, atomic groups, and
+// anything else outside the subset. compile_backtracking()
+// accepts backreferences, repeats of nullable bodies, atomic
+// groups ((?>...)), and possessive quantifiers (a++, [^x]*+,
+// (ab)++, .{2,3}+ -- a possessive repeat over a single character
+// class compiles to one maximal-run instruction, any other
+// possessive repeat is wrapped in an atomic group), and runs
+// them on an explicit-stack backtracking VM with a hard step
+// budget, so nested quantifiers plus a backreference
 // (((a+)+)b\1 on a run of a's) stop after a bounded number of
 // steps and report no match instead of hanging exponentially or
 // recursing per character on the C++ stack. Only patterns both
-// compilers reject (lookaround, possessive quantifiers, unknown
-// escapes) still reach std::regex in the caller.
+// compilers reject (lookaround, unknown escapes) still reach
+// std::regex in the caller.
 //
 // Byte semantics match the current std::regex ECMAScript setup:
 // '.' excludes \n and \r, ^/$ anchor at the very start/end of the
@@ -91,20 +93,41 @@ public:
     static std::optional<LinearRegex> compile_backtracking(
         const std::string& pattern, bool icase);
     bool backtracking() const { return backtrack_; }
-    // Total VM steps one search/fullmatch/match_at call may take
-    // on the backtracking VM before giving up (no match).
+    // VM steps one search/fullmatch/match_at call may take on
+    // the backtracking VM before giving up (no match). The floor
+    // bounds small-input exponential patterns; above it the
+    // budget grows with the input, because a legitimate match
+    // over a long run (a++b over 9M a's, ^(a+)\1b over two 5M
+    // runs) legitimately takes a few steps per character and a
+    // fixed cap rejected it. 16 steps/character is well above
+    // what a non-backtracking path spends, so an exponential
+    // pattern still stops after O(input) work.
     static constexpr size_t kBacktrackStepBudget = 8000000;
+    static size_t step_budget(size_t input_size) {
+        size_t scaled = input_size > (size_t(1) << 26)
+                            ? (size_t(1) << 30)
+                            : input_size * 16;
+        if (scaled > (size_t(1) << 30)) scaled = size_t(1) << 30;
+        return scaled > kBacktrackStepBudget ? scaled
+                                             : kBacktrackStepBudget;
+    }
 
     // Leftmost-first search starting at byte offset `start`
     // (anchors and \b still see the whole text, like Python's
     // re.search with pos). Fills `m` and returns true on a match.
-    bool search(const std::string& text, size_t start, RegexMatch& m) const;
+    // budget, when given, is a step allowance shared across
+    // calls (subn): the call deducts the steps it used and
+    // stops when the allowance is exhausted.
+    bool search(const std::string& text, size_t start, RegexMatch& m,
+                size_t* budget = nullptr) const;
     // Anchored at `start`, must consume through the end of text
     // (Python re.fullmatch / std::regex_match).
-    bool fullmatch(const std::string& text, size_t start, RegexMatch& m) const;
+    bool fullmatch(const std::string& text, size_t start, RegexMatch& m,
+                   size_t* budget = nullptr) const;
     // Anchored at `start`, may end anywhere (std::regex_search
     // with match_continuous).
-    bool match_at(const std::string& text, size_t start, RegexMatch& m) const;
+    bool match_at(const std::string& text, size_t start, RegexMatch& m,
+                  size_t* budget = nullptr) const;
 
     size_t group_count() const { return groups_; }
 
@@ -112,7 +135,7 @@ public:
     // linear_regex.cpp can build programs).
     struct Inst {
         enum Op { kChar, kSplit, kJmp, kSave, kAssert, kMatch, kBackref,
-                  kPossessiveChar } op;
+                  kPossessiveChar, kAtomicBegin, kAtomicEnd } op;
         std::bitset<256> cls;  // kChar: accepted bytes
         int x = -1;            // kSplit/kJmp: target; kSave: slot;
                                // kBackref: capture group (1-based)
@@ -141,7 +164,7 @@ public:
     bool run(const std::string& text, size_t start, Mode mode,
              RegexMatch& m) const;
     bool run_backtrack(const std::string& text, size_t start, Mode mode,
-                       RegexMatch& m) const;
+                       RegexMatch& m, size_t* budget) const;
 };
 
 }  // namespace ytdlp
