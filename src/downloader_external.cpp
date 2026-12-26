@@ -270,6 +270,18 @@ bool ExternalFD::can_download(const Value& info_dict) const {
 bool ExternalFD::real_download(const std::string& filename, const Value& info_dict) {
     report_destination(filename);
     std::string tmpfilename = temp_name(filename);
+    // The external tool writes tmpfilename directly (curl -o,
+    // ffmpeg -y, ...): a pre-planted symlink at that predictable
+    // .part name would truncate its target. Refuse instead.
+    {
+        std::error_code ec;
+        if (tmpfilename != "-" &&
+            fs::is_symlink(fs::symlink_status(tmpfilename, ec))) {
+            report_error("refusing to download through symlink: " +
+                         tmpfilename);
+            return false;
+        }
+    }
     for (std::string* f : {&cookies_tempfile_, &session_tempfile_}) {
         if (!f->empty()) try_remove(*f);
         f->clear();
@@ -1000,8 +1012,8 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             args += {"-re"};
         }
 
-        if (param_bool("enable_file_urls", false) && url.rfind("file:", 0) == 0) {
-            args += {"-protocol_whitelist", "file,crypto,data,http,https,tcp,tls"};
+        bool file_url = url.rfind("file:", 0) == 0;
+        if (param_bool("enable_file_urls", false) && file_url) {
             // file:/// or file://localhost/ -> file:/ (POSIX).
             if (url.rfind("file:///", 0) == 0) {
                 url = "file:/" + url.substr(8);
@@ -1016,6 +1028,28 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         std::vector<std::string> conf =
             configuration_args({"_i" + std::to_string(i + 1), "_i"});
         args.insert(args.end(), conf.begin(), conf.end());
+        // Protocol whitelist from the URL scheme (not the
+        // metadata "protocol" field), placed after any
+        // metadata-supplied ffmpeg_args so those cannot widen
+        // it: an HLS/DASH manifest must not make ffmpeg open
+        // file:/concat:/etc. references, and a file: URL is
+        // refused unless enable_file_urls was set.
+        std::string whitelist;
+        if (url == "-" || url.rfind("pipe:", 0) == 0) {
+            whitelist = "pipe";
+        } else if (file_url && param_bool("enable_file_urls", false)) {
+            whitelist = "file,crypto,data,http,https,tcp,tls";
+        } else if (url.rfind("rtmp", 0) == 0) {
+            whitelist = "rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,tcp,tls";
+        } else if (url.rfind("ftp://", 0) == 0 ||
+                   url.rfind("ftps://", 0) == 0) {
+            whitelist = "ftp,tcp,tls";
+        } else {
+            // http/https (and anything else, which then fails
+            // closed instead of reaching a local-file protocol).
+            whitelist = "http,https,tcp,tls,crypto";
+        }
+        args += {"-protocol_whitelist", whitelist};
         args += {"-i", url};
     }
 

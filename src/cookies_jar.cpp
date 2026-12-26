@@ -22,8 +22,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -33,6 +35,12 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 #endif
 
 namespace ytdlp {
@@ -753,30 +761,44 @@ void YoutubeDLCookieJar::save(std::optional<std::string> filename,
         throw std::runtime_error("you must supply a filename");
     }
     std::string content = save_to_string(ignore_discard, ignore_expires);
-    // Write to a temp file in the same directory and rename over the
-    // target: a crash or write error mid-save must not truncate the
-    // existing cookie file, and the result is created 0600 (cookie
-    // values are credentials) regardless of umask or the permissions
-    // of any file it replaces.
+    // Refuse a symlink destination outright: session cookies must
+    // not land in (or replace) whatever a planted link names.
+    {
+        std::error_code ec;
+        if (std::filesystem::is_symlink(
+                std::filesystem::symlink_status(fname, ec)))
+            throw std::runtime_error(
+                "refusing to write cookie file through symlink: " + fname);
+    }
+    // Write to a temp file in the same directory and rename over
+    // the target: a crash or write error mid-save must not
+    // truncate the existing cookie file, the result is created
+    // 0600 (cookie values are credentials) regardless of umask or
+    // the permissions of any file it replaces, and a symlink
+    // planted at the temp name is never written through
+    // (O_CREAT|O_EXCL|O_NOFOLLOW; a stale temp is unlinked and
+    // creation retried, which removes the link itself).
     std::string tmp = fname + ".tmp";
 #if !defined(_WIN32)
     tmp += "." + std::to_string((long long)::getpid());
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int fd = -1;
+    for (int attempt = 0; attempt < 4 && fd < 0; ++attempt) {
+        fd = ::open(tmp.c_str(),
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    0600);
+        if (fd < 0 && errno == EEXIST) ::unlink(tmp.c_str());
+    }
     if (fd < 0)
         throw std::runtime_error("could not open cookie file for writing: " +
-                                 fname);
-    // In case a stale temp file with wider permissions existed.
-    ::fchmod(fd, 0600);
-    bool ok = true;
+                                 fname + ": " + std::strerror(errno));
+    bool ok = ::fchmod(fd, 0600) == 0;
     size_t written = 0;
-    while (written < content.size()) {
+    while (ok && written < content.size()) {
         ssize_t n = ::write(fd, content.data() + written,
                             content.size() - written);
-        if (n <= 0) {
-            ok = false;
-            break;
-        }
-        written += static_cast<size_t>(n);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) ok = false;
+        else written += static_cast<size_t>(n);
     }
     if (ok && ::fsync(fd) != 0) ok = false;
     if (::close(fd) != 0) ok = false;

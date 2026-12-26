@@ -456,6 +456,25 @@ int main() {
         CHECK(statuses[0].get_string("status") == "finished");
         CHECK(statuses[0].get_number("downloaded_bytes", 0) == 11);
     }
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Pre-planted symlink at the .part name: refused, the
+        // external tool never runs, target untouched.
+        std::string dir = tmpdir("part_symlink");
+        std::string file = dir + "/v.mp4";
+        std::string victim = dir + "/victim.txt";
+        write_file(victim, "keep-me");
+        std::error_code ec;
+        fs::create_symlink(victim, file + ".part", ec);
+        CHECK(!ec);
+        FakeRunner fake;
+        CurlFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        bool ok = fd.real_download(file, base_info("https://example.com/v.mp4"));
+        CHECK(!ok);
+        CHECK_EQ(read_file(victim), "keep-me");
+        CHECK(fs::is_symlink(file + ".part"));
+    }
+#endif
     {
         // Fragments path: fake creates Frag files, they are reassembled.
         std::string dir = tmpdir("frags");
@@ -492,6 +511,10 @@ int main() {
                  }));
         auto args = fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
         CHECK_EQ(args[0], "ffmpeg");
+        // https inputs: no file/concat protocols for manifests
+        // to smuggle in.
+        CHECK(has_pair(args, "-protocol_whitelist",
+                       "http,https,tcp,tls,crypto"));
         CHECK(has_arg(args, "-y"));
         CHECK(has_arg(args, "-hide_banner"));
         CHECK(has_arg(args, "-c"));
@@ -517,6 +540,28 @@ int main() {
         rtmp.set("url", Value("rtmp://example.com/live"));
         auto args2 = fd2.ffmpeg_args("/tmp/out.flv", rtmp, ffpp);
         CHECK(has_pair(args2, "-f", "flv"));
+        CHECK(has_pair(args2, "-protocol_whitelist",
+                       "rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,tcp,tls"));
+        // file: URL without enable_file_urls fails closed (no
+        // file protocol in the whitelist), and metadata
+        // ffmpeg_args cannot widen the whitelist (ours is last).
+        Value file_info = base_info("file:///etc/passwd", "http");
+        file_info.set("downloader_options",
+                      Value::object({{"ffmpeg_args",
+                                      Value::array({Value(
+                                          "-protocol_whitelist"),
+                                          Value("file")})}}));
+        auto args3 = fd2.ffmpeg_args("/tmp/out.mp4", file_info, ffpp);
+        // The whitelist governing the input is the one right
+        // before -i (metadata ffmpeg_args are also echoed on the
+        // output side, upstream-style, where they cannot affect
+        // input protocols).
+        size_t input_at = 0;
+        for (size_t i = 0; i < args3.size(); ++i)
+            if (args3[i] == "-i") input_at = i;
+        CHECK(input_at >= 2);
+        CHECK_EQ(args3[input_at - 2], "-protocol_whitelist");
+        CHECK_EQ(args3[input_at - 1], "http,https,tcp,tls,crypto");
     }
     {
         // FFmpegFD with cookies: -cookies argv exposure is warned

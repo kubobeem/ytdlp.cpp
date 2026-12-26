@@ -107,10 +107,11 @@ struct FakeRunner {
                 return r;
             }
             if (has_arg(argv, "-i")) {
-                // ffmpeg -i probe (get_audio_codec fallback): exactly
-                // [ffmpeg, -i, path].  Longer argv are conversion runs
-                // and fall through to output-file creation below.
-                if (argv.size() == 3) {
+                // ffmpeg -i probe (get_audio_codec fallback):
+                // [ffmpeg, -protocol_whitelist, file, -i, path].
+                // Longer argv are conversion runs and fall through
+                // to output-file creation below.
+                if (argv.size() == 5) {
                     r.returncode = ffmpeg_i_rc;
                     r.stderr_text = ffmpeg_i_stderr;
                     return r;
@@ -285,6 +286,10 @@ int main() {
         FakeRunner fake;
         FFmpegPostProcessor pp(&ydl, fake.as_runner());
         CHECK_EQ(pp.get_audio_codec("/tmp/x.mp4").value_or(""), "aac");
+        bool wl = false;
+        for (const auto& c : fake.calls)
+            if (has_pair(c, "-protocol_whitelist", "file")) wl = true;
+        CHECK(wl);
     }
     {
         // get_stream_number: stream 0 has tags.mimetype application/json.
@@ -311,10 +316,13 @@ int main() {
         std::string out = pp.force_keyframes(file, {0, 5, 5, 10});
         CHECK_EQ(out, dir + "/v.keyframes.temp.mp4");
         bool found = false;
+        bool wl = false;
         for (const auto& c : fake.calls) {
             if (has_pair(c, "-force_key_frames", "5.000000,10.000000")) found = true;
+            if (has_pair(c, "-protocol_whitelist", "file")) wl = true;
         }
         CHECK(found);
+        CHECK(wl);  // local-file inputs only
         CHECK_EQ(read_file(out), "fake-output");
     }
     {

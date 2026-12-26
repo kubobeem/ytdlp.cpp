@@ -19,6 +19,9 @@
 #include <sys/file.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
 #if defined(__linux__)
 #include <sys/prctl.h>
 #endif
@@ -1386,6 +1389,9 @@ LockedFile::LockedFile(const std::string& filename, const std::string& mode, boo
     bool readable = mode.find_first_of("r+") != std::string::npos;
     int flags = O_CLOEXEC;
     if (writable) flags |= O_CREAT;
+    // Never write through a pre-planted symlink at a predictable
+    // download/.part name; reads may still follow links.
+    if (writable) flags |= O_NOFOLLOW;
     if (mode.find('a') != std::string::npos) flags |= O_APPEND;
     if (writable && readable) flags |= O_RDWR;
     else if (writable) flags |= O_WRONLY;
@@ -1422,6 +1428,7 @@ LockedFile LockedFile::open_without_lock(const std::string& filename, const std:
     bool readable = mode.find_first_of("r+") != std::string::npos;
     int flags = O_CLOEXEC;
     if (writable) flags |= O_CREAT;
+    if (writable) flags |= O_NOFOLLOW;
     if (mode.find('a') != std::string::npos) flags |= O_APPEND;
     if (mode.find('w') != std::string::npos) flags |= O_TRUNC;
     if (writable && readable) flags |= O_RDWR;

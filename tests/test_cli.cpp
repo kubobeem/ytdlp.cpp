@@ -164,6 +164,14 @@ int main() {
         CHECK_EQ(sanitize_filename_component(".."), "_");
         CHECK_EQ(sanitize_filename_component("CON"), "_CON");
         CHECK_EQ(sanitize_filename_component("con.txt"), "_con.txt");
+        CHECK_EQ(sanitize_filename_component("CONIN$"), "_CONIN$");
+        CHECK_EQ(sanitize_filename_component("conout$.txt"), "_conout$.txt");
+        CHECK_EQ(sanitize_filename_component("CON .txt"), "_CON .txt");
+        // NTFS alternate data stream + control bytes.
+        CHECK_EQ(sanitize_filename_component("file.txt:evil"),
+                 "file.txt_evil");
+        CHECK_EQ(sanitize_filename_component(std::string("a\x01\x1f\x7f" "b")),
+                 "a___b");
         // Metadata separators are neutralized at expansion time:
         // a hostile title cannot create directory structure.
         Value evil = Value::object(
@@ -735,8 +743,10 @@ int main() {
     }
     {
 #if !defined(_WIN32) && !defined(__CYGWIN__)
-        // Pre-planted symlink at the HLS output path: refused via
-        // O_NOFOLLOW, target untouched.
+        // Pre-planted symlink at the HLS output path (inside the
+        // output directory): the download goes to a temp sibling
+        // and is renamed over the link, so the target is untouched
+        // and the link itself is replaced, never written through.
         std::string victim = (tmp / "hls-victim.ts").string();
         { std::ofstream fp(victim); fp << "original"; }
         std::string link = (tmp / "hls-link.ts").string();
@@ -749,9 +759,10 @@ int main() {
         int rc = run_cli({"--force-overwrites", "-o", link,
                           "https://example.com/stream.m3u8"},
                          fixture_deps(), out, err);
-        CHECK_EQ(rc, 1);
+        CHECK_EQ(rc, 0);
         CHECK_EQ(read_file(victim), "original");
-        CHECK(fs::is_symlink(link));
+        CHECK(!fs::is_symlink(link));
+        CHECK_EQ(read_file(link), "SEG1SEG2");
 #endif
     }
     {
@@ -766,6 +777,202 @@ int main() {
         CHECK(err.str().find("escapes") != std::string::npos);
         CHECK(!fs::exists(tmp.parent_path() / "evil.mp4"));
     }
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Pre-planted symlinks must never be written through:
+        // final path, dangling final/dir links (containment),
+        // merge part names and -x conversion target (temp+rename).
+        fs::path dl = tmp / "symlink-dl";
+        fs::path outside = tmp / "symlink-outside";
+        fs::create_directories(dl);
+        fs::create_directories(outside);
+        auto write = [](const fs::path& p, const std::string& s) {
+            std::ofstream fp(p, std::ios::binary);
+            fp << s;
+        };
+        std::error_code ec;
+        // Final symlink to a file inside the download dir:
+        // skipped without --force-overwrites, replaced (not
+        // followed) with it.
+        write(dl / "victim.txt", "keep-me");
+        fs::create_symlink(dl / "victim.txt", dl / "out.mp4", ec);
+        CHECK(!ec);
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"-o", (dl / "out.%(ext)s").string(),
+                              "https://example.com/video.mp4"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(read_file((dl / "victim.txt").string()), "keep-me");
+            CHECK(fs::is_symlink(dl / "out.mp4"));
+        }
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"--force-overwrites", "-o",
+                              (dl / "out.%(ext)s").string(),
+                              "https://example.com/video.mp4"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(read_file((dl / "victim.txt").string()), "keep-me");
+            CHECK(!fs::is_symlink(dl / "out.mp4"));
+            CHECK_EQ(read_file((dl / "out.mp4").string()), "FAKEMP4DATA");
+        }
+        // Final symlink escaping the template directory, and a
+        // dangling one: refused, target never created/truncated.
+        write(outside / "victim.txt", "keep-me");
+        fs::create_symlink(outside / "victim.txt", dl / "esc.mp4", ec);
+        CHECK(!ec);
+        fs::create_symlink(outside / "newfile.txt", dl / "dangle.mp4", ec);
+        CHECK(!ec);
+        for (const char* name : {"esc", "dangle"}) {
+            std::ostringstream out, err;
+            int rc = run_cli({"--force-overwrites", "-o",
+                              (dl / (std::string(name) + ".%(ext)s")).string(),
+                              "https://example.com/video.mp4"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 1);
+        }
+        CHECK_EQ(read_file((outside / "victim.txt").string()), "keep-me");
+        CHECK(!fs::exists(outside / "newfile.txt"));
+        // Dangling directory symlink: no outside directory created.
+        fs::create_directory_symlink(outside / "newdir", dl / "sub", ec);
+        CHECK(!ec);
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"-o", (dl / "sub" / "x.%(ext)s").string(),
+                              "https://example.com/video.mp4"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 1);
+            CHECK(!fs::exists(outside / "newdir"));
+        }
+        // Failed --force-overwrites keeps the previous file.
+        write(dl / "keep.mp4", "old-content");
+        {
+            CliDeps deps = fixture_deps();
+            deps.download_file = [](const std::string&,
+                                    const std::map<std::string,
+                                                   std::string>&,
+                                    const std::string&,
+                                    const std::function<void(
+                                        std::int64_t, std::int64_t)>&) {
+                return std::optional<std::int64_t>(std::nullopt);
+            };
+            std::ostringstream out, err;
+            int rc = run_cli({"--force-overwrites", "-o",
+                              (dl / "keep.%(ext)s").string(),
+                              "https://example.com/video.mp4"},
+                             deps, out, err);
+            CHECK_EQ(rc, 1);
+            CHECK_EQ(read_file((dl / "keep.mp4").string()), "old-content");
+        }
+        // Merge part names + final path pre-planted as symlinks
+        // to outside files: downloads go to random temp names,
+        // mux/fallback renames over the final link.
+        {
+            CliDeps deps = fixture_deps();
+            auto base_fetch = deps.fetch;
+            deps.fetch = [base_fetch](const FetchRequest& req)
+                -> std::optional<FetchResult> {
+                if (req.url == "https://example.com/merge.html")
+                    return FetchResult{
+                        "<html><body><video>"
+                        "<source src=\"https://cdn.example.com/v.mp4\" "
+                        "type=\"video/mp4\">"
+                        "<source src=\"https://cdn.example.com/a.m4a\" "
+                        "type=\"audio/mp4\">"
+                        "</video></body></html>",
+                        req.url};
+                return base_fetch(req);
+            };
+            write(outside / "part-victim.txt", "keep-me");
+            write(outside / "final-victim.txt", "keep-me");
+            fs::create_symlink(outside / "part-victim.txt",
+                               dl / "merged.mp4.part-video.mp4", ec);
+            CHECK(!ec);
+            fs::create_symlink(outside / "part-victim.txt",
+                               dl / "merged.mp4.part-audio.m4a", ec);
+            CHECK(!ec);
+            fs::create_symlink(dl / "victim.txt", dl / "merged.mp4", ec);
+            CHECK(!ec);
+            std::ostringstream out, err;
+            int rc = run_cli({"--force-overwrites", "-f",
+                              "bestvideo+bestaudio", "-o",
+                              (dl / "merged.%(ext)s").string(),
+                              "https://example.com/merge.html"},
+                             deps, out, err);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(read_file((outside / "part-victim.txt").string()),
+                     "keep-me");
+            CHECK_EQ(read_file((outside / "final-victim.txt").string()),
+                     "keep-me");
+            CHECK_EQ(read_file((dl / "victim.txt").string()), "keep-me");
+            CHECK(fs::is_symlink(dl / "merged.mp4.part-video.mp4"));
+            CHECK(!fs::is_symlink(dl / "merged.mp4"));
+            CHECK(fs::file_size(dl / "merged.mp4") > 0);
+        }
+        // -x conversion target pre-planted as a symlink to an
+        // outside file: replaced, not truncated through.
+        bool have_ffmpeg =
+            std::system("ffmpeg -version >/dev/null 2>&1") == 0;
+        if (have_ffmpeg) {
+            CliDeps deps = fixture_deps();
+            deps.download_stream = nullptr;
+            deps.download_file = [](const std::string&,
+                                    const std::map<std::string,
+                                                   std::string>&,
+                                    const std::string& path,
+                                    const std::function<void(
+                                        std::int64_t, std::int64_t)>&) {
+                // 0.25s of 44.1kHz stereo s16 silence as WAV.
+                std::string wav;
+                auto put32 = [&](std::uint32_t v) {
+                    for (int i = 0; i < 4; ++i)
+                        wav += static_cast<char>((v >> (8 * i)) & 0xff);
+                };
+                auto put16 = [&](std::uint16_t v) {
+                    wav += static_cast<char>(v & 0xff);
+                    wav += static_cast<char>((v >> 8) & 0xff);
+                };
+                std::uint32_t data = 44100 / 4 * 4;
+                wav += "RIFF"; put32(36 + data); wav += "WAVEfmt ";
+                put32(16); put16(1); put16(2); put32(44100);
+                put32(44100 * 4); put16(4); put16(16);
+                wav += "data"; put32(data);
+                wav.append(data, '\0');
+                std::ofstream fp(path, std::ios::binary);
+                fp << wav;
+                return std::optional<std::int64_t>(
+                    static_cast<std::int64_t>(wav.size()));
+            };
+            write(outside / "audio-victim.txt", "keep-me");
+            fs::create_symlink(outside / "audio-victim.txt",
+                               dl / "song.mp3", ec);
+            CHECK(!ec);
+            std::ostringstream out, err;
+            int rc = run_cli({"-x", "--audio-format", "mp3", "-o",
+                              (dl / "song.%(ext)s").string(),
+                              "https://example.com/video.mp4"},
+                             deps, out, err);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(read_file((outside / "audio-victim.txt").string()),
+                     "keep-me");
+            CHECK(!fs::is_symlink(dl / "song.mp3"));
+            CHECK(fs::file_size(dl / "song.mp3") > 0);
+        }
+        // Library writer: download_file refuses a symlink path
+        // outright (no network needed to prove it).
+        {
+            HttpSession session;
+            auto result = session.download_file(
+                "https://example.com/video.mp4", {},
+                (dl / "esc.mp4").string(), nullptr, -1);
+            CHECK(!result);
+            CHECK_EQ(read_file((outside / "victim.txt").string()),
+                     "keep-me");
+            CHECK(fs::is_symlink(dl / "esc.mp4"));
+        }
+    }
+#endif
     {
         std::ostringstream out, err;
         int rc = run_cli({"-f", "no-such-format",
@@ -1011,6 +1218,36 @@ int main() {
         CHECK(jar.has_value() && (*jar)->empty());
         save_cli_cookies(o, *jar);
         CHECK(fs::exists(o.cookies_file));
+#if defined(__unix__) || defined(__APPLE__)
+        // New cookie file is 0600; an existing loose file is
+        // tightened on save; a symlink is never written through.
+        auto mode_of = [](const std::string& p) {
+            return fs::status(p).permissions() & fs::perms::mask;
+        };
+        CHECK(mode_of(o.cookies_file) ==
+              (fs::perms::owner_read | fs::perms::owner_write));
+        fs::permissions(o.cookies_file,
+                        fs::perms::owner_all | fs::perms::group_read |
+                            fs::perms::others_read,
+                        fs::perm_options::replace);
+        save_cli_cookies(o, *jar);
+        CHECK(mode_of(o.cookies_file) ==
+              (fs::perms::owner_read | fs::perms::owner_write));
+        fs::path victim = tmp / "cookie-victim.txt";
+        { std::ofstream fp(victim); fp << "keep-me"; }
+        fs::path link = tmp / "cookie-link.txt";
+        std::error_code ec;
+        fs::create_symlink(victim, link, ec);
+        CHECK(!ec);
+        CliOptions o2;
+        o2.cookies_file = link.string();
+        bool threw_link = false;
+        try { save_cli_cookies(o2, *jar); } catch (const std::exception&) {
+            threw_link = true;
+        }
+        CHECK(threw_link);
+        CHECK_EQ(read_file(victim.string()), "keep-me");
+#endif
         // Neither option: no jar.
         CHECK(!load_cli_cookies(CliOptions{}).has_value());
         // Bad browser / bad file: explicit errors.

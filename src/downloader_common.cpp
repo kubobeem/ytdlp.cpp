@@ -356,7 +356,8 @@ std::optional<long long> FileDownloader::try_utime(
     ts[0].tv_nsec = 0;
     ts[1].tv_sec = (time_t)*filetime;
     ts[1].tv_nsec = 0;
-    ::utimensat(AT_FDCWD, filename.c_str(), ts, 0);  // best effort, like suppress(Exception)
+    // AT_SYMLINK_NOFOLLOW: never stamp a symlink target's times.
+    ::utimensat(AT_FDCWD, filename.c_str(), ts, AT_SYMLINK_NOFOLLOW);
     return filetime;
 }
 

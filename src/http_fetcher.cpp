@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <utility>
 #include <vector>
 
@@ -2677,6 +2678,17 @@ std::optional<std::int64_t> HttpSession::download_file(
     const std::map<std::string, std::string>& headers,
     const std::string& path, const DownloadProgress& progress,
     std::int64_t expected_size) {
+    // Never write through a symlink at the destination: the
+    // fopen("wb")/chunk-reopen paths below would truncate the
+    // link target, which may be outside the download directory.
+    // Callers that want overwrite semantics write a temp file
+    // and rename it over the link instead (see cli.cpp).
+    {
+        std::error_code ec;
+        if (std::filesystem::is_symlink(
+                std::filesystem::symlink_status(path, ec)))
+            return std::nullopt;
+    }
     FetchRequest req;
     req.url = url;
     req.headers = headers;

@@ -738,6 +738,29 @@ static void test_setproctitle_locked_file() {
         CHECK(lf1.locked());
         CHECK(lf2.locked());
     }
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Write modes never follow a pre-planted symlink
+        // (predictable .part names); reads still may.
+        std::string victim = (base / "victim.txt").string();
+        { std::ofstream fp(victim); fp << "keep-me"; }
+        std::string link = (base / "link.part").string();
+        std::error_code ec;
+        fs::create_symlink(victim, link, ec);
+        CHECK(!ec);
+        CHECK_THROWS(LockedFile(link, "w"));
+        CHECK_THROWS(LockedFile(link, "a"));
+        CHECK_THROWS(LockedFile::open_without_lock(link, "wb"));
+        CHECK_THROWS(sanitize_open(link, "wb"));
+        std::ifstream in(victim);
+        std::string content((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+        CHECK_EQ(content, "keep-me");
+        LockedFile lf(link, "r");
+        auto data = lf.read_all();
+        CHECK_EQ(std::string(data.begin(), data.end()), "keep-me");
+    }
+#endif
     fs::remove_all(base);
 }
 

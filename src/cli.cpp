@@ -14,9 +14,11 @@
 #include <chrono>
 #include <ctime>
 #include <csignal>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -40,6 +42,15 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
 #endif
 
 #include "extractor_base.hpp"
@@ -114,6 +125,167 @@ std::string human_duration(double sec) {
     else
         std::snprintf(buf, sizeof(buf), "%lld:%02lld", s / 60, s % 60);
     return buf;
+}
+
+// ---- symlink-safe output files ----
+// A predictable output name can be pre-planted as a symlink to a
+// file elsewhere; opening it for writing (ofstream, fopen("wb"),
+// ffmpeg -y) truncates the target. Downloads and ffmpeg output
+// therefore go to an unpredictably named sibling temp file
+// created with O_CREAT|O_EXCL|O_NOFOLLOW, then rename()d over
+// the destination: rename replaces the destination itself (a
+// symlink is unlinked, never followed), and a failed download
+// leaves any previous destination untouched.
+
+bool path_lexists(const std::string& path) {
+    std::error_code ec;
+    auto st = std::filesystem::symlink_status(path, ec);
+    return !ec && st.type() != std::filesystem::file_type::not_found;
+}
+bool path_is_symlink(const std::string& path) {
+    std::error_code ec;
+    return std::filesystem::is_symlink(
+        std::filesystem::symlink_status(path, ec));
+}
+
+// Absolute path with every symlink component resolved, including
+// a dangling final symlink (weakly_canonical/exists() miss that:
+// exists() is false for a dangling link, yet opening the path
+// creates the target). Components that do not exist yet are kept
+// lexically. nullopt on a symlink loop / unreadable link.
+std::optional<std::string> resolve_path_symlinks(const std::string& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path abs = fs::absolute(fs::path(path), ec);
+    if (ec) return std::nullopt;
+    fs::path resolved = abs.root_path();
+    std::deque<std::string> pending;
+    for (const auto& c : abs.relative_path())
+        if (!c.empty() && c != ".") pending.push_back(c.string());
+    int links = 0;
+    while (!pending.empty()) {
+        std::string comp = pending.front();
+        pending.pop_front();
+        if (comp == ".") continue;
+        if (comp == "..") {
+            if (resolved.has_parent_path() &&
+                resolved != resolved.root_path())
+                resolved = resolved.parent_path();
+            continue;
+        }
+        fs::path candidate = resolved / comp;
+        auto st = fs::symlink_status(candidate, ec);
+        if (!ec && st.type() == fs::file_type::symlink) {
+            if (++links > 40) return std::nullopt;
+            fs::path target = fs::read_symlink(candidate, ec);
+            if (ec) return std::nullopt;
+            std::deque<std::string> spliced;
+            for (const auto& c : target.relative_path())
+                if (!c.empty()) spliced.push_back(c.string());
+            if (target.is_absolute()) resolved = target.root_path();
+            // Relative target: resolved is already the link's
+            // parent directory.
+            spliced.insert(spliced.end(), pending.begin(), pending.end());
+            pending = std::move(spliced);
+            continue;
+        }
+        resolved = candidate;
+    }
+    std::string out = resolved.string();
+    for (char& c : out)
+        if (c == '\\') c = '/';
+    return out;
+}
+
+// Create an empty, unpredictably named temp file next to
+// final_path (same directory, same extension so ffmpeg still
+// picks the right muxer). Returns its path, or "" on failure.
+std::string make_temp_sibling(const std::string& final_path) {
+    namespace fs = std::filesystem;
+    fs::path p(final_path);
+    std::string stem = p.stem().string();
+    if (stem.empty()) stem = "video";
+    std::string ext = p.extension().string();
+    std::random_device rd;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        char suffix[24];
+        std::snprintf(suffix, sizeof(suffix), "%016llx",
+                      static_cast<unsigned long long>(
+                          (static_cast<std::uint64_t>(rd()) << 32) ^ rd() ^
+                          static_cast<std::uint64_t>(
+                              std::chrono::steady_clock::now()
+                                  .time_since_epoch()
+                                  .count())));
+        fs::path cand = p.parent_path() /
+                        (stem + ".tmp-" + suffix + ext);
+        std::string cand_str = cand.string();
+#if defined(__unix__) || defined(__APPLE__)
+        int fd = ::open(cand_str.c_str(),
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                        0666);
+        if (fd >= 0) {
+            ::close(fd);
+            return cand_str;
+        }
+        if (errno != EEXIST) return "";
+#elif defined(_WIN32)
+        int fd = ::_open(cand_str.c_str(),
+                         _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                         _S_IREAD | _S_IWRITE);
+        if (fd >= 0) {
+            ::_close(fd);
+            return cand_str;
+        }
+        if (errno != EEXIST) return "";
+#else
+        if (!path_lexists(cand_str)) {
+            std::ofstream out(cand, std::ios::binary | std::ios::trunc);
+            if (out) return cand_str;
+            return "";
+        }
+#endif
+    }
+    return "";
+}
+
+// rename() over the destination. POSIX rename atomically
+// replaces a file or symlink itself; some Windows runtimes
+// refuse to replace, so there (only) an existing regular file /
+// symlink is unlinked first -- still never writing through it.
+bool rename_replace(const std::string& tmp, const std::string& final_path) {
+    std::error_code ec;
+    std::filesystem::rename(tmp, final_path, ec);
+    if (!ec) return true;
+#if defined(_WIN32)
+    auto st = std::filesystem::symlink_status(final_path, ec);
+    if (!ec && (st.type() == std::filesystem::file_type::symlink ||
+                st.type() == std::filesystem::file_type::regular)) {
+        std::filesystem::remove(final_path, ec);
+        if (!ec) {
+            std::filesystem::rename(tmp, final_path, ec);
+            return !ec;
+        }
+    }
+#endif
+    return false;
+}
+
+// Open for writing without following a final-component symlink.
+// The file may already exist as a regular file (our own temp);
+// a symlink there fails instead of truncating its target.
+std::FILE* open_output_nofollow(const std::string& path) {
+#if defined(__unix__) || defined(__APPLE__)
+    int fd = ::open(path.c_str(),
+                    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                    0666);
+    if (fd < 0) return nullptr;
+    std::FILE* fp = ::fdopen(fd, "wb");
+    if (!fp) ::close(fd);
+    return fp;
+#else
+    if (path_is_symlink(path)) return nullptr;
+    return std::fopen(path.c_str(), "wb");
+#endif
 }
 
 }  // namespace
@@ -234,10 +406,14 @@ void maybe_warn_outdated(const CliOptions& opts, const CliDeps& deps,
         std::filesystem::path cp(cache_path);
         if (cp.has_parent_path())
             std::filesystem::create_directories(cp.parent_path(), ec);
-        if (std::ofstream out{cache_path, std::ios::trunc}; out) {
-            out << now << "\n"
-                << (latest ? latest->version : "") << "\n"
-                << (latest ? latest->url : "") << "\n";
+        // No-follow: a pre-planted symlink at the cache path must
+        // not redirect this write onto another file.
+        if (std::FILE* out = open_output_nofollow(cache_path)) {
+            std::fprintf(out, "%lld\n%s\n%s\n",
+                         static_cast<long long>(now),
+                         latest ? latest->version.c_str() : "",
+                         latest ? latest->url.c_str() : "");
+            std::fclose(out);
         }
     }
     if (latest && compare_versions(latest->version, cli_version()) > 0) {
@@ -393,14 +569,22 @@ std::string sanitize_filename_component(const std::string& s) {
     out = out.substr(b);
     if (out == "." || out == "..") return "_";
     // Windows reserved device names (with or without extension).
+    // ':' above already breaks NTFS alternate-data-stream syntax
+    // ("file.txt:evil" -> "file.txt_evil") and control bytes are
+    // replaced; CONIN$/CONOUT$ are the console devices. Win32
+    // strips trailing spaces/dots from the stem, so "CON .txt"
+    // names the device too.
     {
         std::string stem = lower(out.substr(0, out.find('.')));
+        while (!stem.empty() && (stem.back() == ' ' || stem.back() == '.'))
+            stem.pop_back();
         static const char* reserved[] = {"con", "prn", "aux", "nul",
-                                         "com1", "com2", "com3", "com4",
-                                         "com5", "com6", "com7", "com8",
-                                         "com9", "lpt1", "lpt2", "lpt3",
-                                         "lpt4", "lpt5", "lpt6", "lpt7",
-                                         "lpt8", "lpt9"};
+                                         "conin$", "conout$", "clock$",
+                                         "com0", "com1", "com2", "com3",
+                                         "com4", "com5", "com6", "com7",
+                                         "com8", "com9", "lpt0", "lpt1",
+                                         "lpt2", "lpt3", "lpt4", "lpt5",
+                                         "lpt6", "lpt7", "lpt8", "lpt9"};
         for (const char* r : reserved)
             if (stem == r) { out = "_" + out; break; }
     }
@@ -614,15 +798,16 @@ std::string output_path_for(const std::string& tmpl, const Value& info,
 // ("." for "%(title)s.%(ext)s", "/tmp/x" for
 // "/tmp/x/%(title)s/...", ".." for "../%(id)s"). This catches
 // escapes the component rebuild cannot see, notably a metadata
-// component naming a pre-existing symlink to elsewhere.
-// weakly_canonical resolves symlinks in the existing prefix.
-// The check-to-open window is closed at the final component by
-// opening outputs with O_NOFOLLOW (open_output_no_follow below
-// and http_fetcher's download opens), and ffmpeg outputs are
-// refused when the target is a symlink. Residual: an intermediate
-// directory component swapped for a symlink after this check is
-// still followed by name-based opens, and ffmpeg re-opens its
-// output by name, so that swap race remains for ffmpeg outputs.
+// component naming a pre-existing symlink to elsewhere --
+// including a *dangling* symlink, which weakly_canonical +
+// exists() used to wave through (the write then created the
+// outside target, and create_directories created outside
+// directories). resolve_path_symlinks follows dangling links
+// lexically, so both sides are compared fully resolved; a
+// symlink loop fails closed. (Residual TOCTOU if an attacker
+// swaps a component for a symlink between this check and the
+// temp-file creation; the temp+rename write path still never
+// follows a final-component symlink.)
 bool output_path_contained(const std::string& tmpl, const std::string& path) {
     size_t dyn = tmpl.find("%(");
     std::string literal = dyn == std::string::npos ? tmpl : tmpl.substr(0, dyn);
@@ -631,43 +816,19 @@ bool output_path_contained(const std::string& tmpl, const std::string& path) {
     std::string base = slash == std::string::npos ? "." : literal.substr(0, slash);
     if (base.empty()) base = "/";  // template "/%(title)s..."
     if (is_drive_component(base)) base += "/";
-    std::error_code ec;
-    auto base_abs = std::filesystem::weakly_canonical(
-        std::filesystem::absolute(base, ec), ec);
-    if (ec) return true;  // cannot resolve: component checks already ran
-    auto path_abs = std::filesystem::weakly_canonical(
-        std::filesystem::absolute(path, ec), ec);
-    if (ec) return true;
-    std::string b = base_abs.string(), p = path_abs.string();
-    for (char& c : b) if (c == '\\') c = '/';  // Windows separators
-    for (char& c : p) if (c == '\\') c = '/';
+    auto base_abs = resolve_path_symlinks(base);
+    auto path_abs = resolve_path_symlinks(path);
+    if (!base_abs || !path_abs) return false;
+    std::string b = *base_abs, p = *path_abs;
+#if defined(_WIN32)
+    b = lower(b);
+    p = lower(p);
+#endif
     if (b.size() > 1 && b.back() == '/') b.pop_back();
     return p == b || (p.size() > b.size() && p.compare(0, b.size(), b) == 0 &&
                       p[b.size()] == '/');
 }
 
-// Open an output file for writing without following a symlink at
-// the final component (ELOOP instead of truncating the target).
-// Existing regular files are truncated. Windows fallback: fopen
-// follows reparse points, so the window remains there.
-std::FILE* open_output_no_follow(const std::string& path) {
-#if defined(__unix__) || defined(__APPLE__)
-#ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
-#endif
-    int fd = ::open(path.c_str(),
-                    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0666);
-    if (fd < 0) return nullptr;
-    std::FILE* fp = ::fdopen(fd, "wb");
-    if (!fp) ::close(fd);
-    return fp;
-#else
-    return std::fopen(path.c_str(), "wb");
-#endif
-}
-struct FileCloser {
-    void operator()(std::FILE* f) const { std::fclose(f); }
-};
 bool is_symlink_path(const std::string& path) {
     std::error_code ec;
     return std::filesystem::is_symlink(
@@ -1248,12 +1409,14 @@ std::optional<std::int64_t> download_hls(
         if (!key || key->size() != 16)
             return fail("failed to fetch HLS AES-128 key");
     }
-    std::unique_ptr<std::FILE, FileCloser> fp(open_output_no_follow(path));
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> fp(
+        open_output_nofollow(path), &std::fclose);
     if (!fp) return fail("cannot open output file: " + path);
     std::int64_t total = 0;
     auto write = [&](const std::string& data) {
-        bool ok = std::fwrite(data.data(), 1, data.size(), fp.get()) ==
-                  data.size();
+        bool ok = data.empty() ||
+                  std::fwrite(data.data(), 1, data.size(), fp.get()) ==
+                      data.size();
         total += static_cast<std::int64_t>(data.size());
         return ok;
     };
@@ -1441,8 +1604,8 @@ std::optional<std::int64_t> download_format_to(
         bytes = download_hls(url, headers, path, deps, err, &dl_error);
     } else if (fragments && fragments->is_array() &&
                !fragments->as_array().empty()) {
-        std::unique_ptr<std::FILE, FileCloser> fp(
-            open_output_no_follow(path));
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> fp(
+            open_output_nofollow(path), &std::fclose);
         if (!fp) dl_error = "cannot open output file: " + path;
         std::int64_t total = 0;
         size_t n = fragments->as_array().size();
@@ -1456,8 +1619,9 @@ std::optional<std::int64_t> download_format_to(
                            std::to_string(i + 1) + "/" + std::to_string(n);
                 break;
             }
-            if (std::fwrite(data->data(), 1, data->size(), fp.get()) !=
-                data->size()) {
+            if (!data->empty() &&
+                std::fwrite(data->data(), 1, data->size(), fp.get()) !=
+                    data->size()) {
                 dl_error = "failed writing to " + path;
                 break;
             }
@@ -1576,33 +1740,42 @@ bool mux_with_ffmpeg(const std::string& video_path,
                      const std::string& audio_path,
                      const std::string& out_path) {
 #if defined(__unix__) || defined(__APPLE__)
-    // ffmpeg re-opens the output by name and would follow a
-    // pre-planted symlink; refuse instead of truncating its target.
-    if (is_symlink_path(out_path)) return false;
+    // ffmpeg -y truncates whatever out_path names, following a
+    // pre-planted symlink; write to a temp sibling and rename.
+    // Inputs are local files only: -protocol_whitelist file stops
+    // a crafted container/playlist from making ffmpeg fetch
+    // http:/concat:/etc. references embedded in metadata.
+    std::string tmp_path = make_temp_sibling(out_path);
+    if (tmp_path.empty()) return false;
     for (int attempt = 0; attempt < 2; ++attempt) {
         // Build argv before fork: the child must not allocate.
         std::vector<std::string> args = {
             "ffmpeg", "-y", "-loglevel", "error",
+            "-protocol_whitelist", "file",
             "-i", ffmpeg_local_path(video_path),
+            "-protocol_whitelist", "file",
             "-i", ffmpeg_local_path(audio_path),
             "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "copy",
             "-c:a", attempt == 0 ? "copy" : "aac",
-            ffmpeg_local_path(out_path)};
+            ffmpeg_local_path(tmp_path)};
         std::vector<char*> argv;
         for (auto& a : args) argv.push_back(a.data());
         argv.push_back(nullptr);
         pid_t pid = fork();
-        if (pid < 0) return false;
+        if (pid < 0) break;
         if (pid == 0) {
             child_before_exec();
             execvp("ffmpeg", argv.data());
             _exit(127);
         }
         int rc = wait_child(pid);
-        if (rc == 0 && ffmpeg_output_ok(out_path)) return true;
-        remove_partial_output(out_path);
+        if (rc == 0 && ffmpeg_output_ok(tmp_path) &&
+            rename_replace(tmp_path, out_path))
+            return true;
     }
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
     return false;
 #else
     (void)video_path; (void)audio_path; (void)out_path;
@@ -1645,26 +1818,37 @@ std::string convert_audio_with_ffmpeg(const std::string& in_path,
     if (!valid_audio_format(format) || format == "best") return "";
     std::string out_path = audio_out_path(in_path, format);
     if (out_path == in_path) return out_path;
-    if (is_symlink_path(out_path)) return "";  // see mux_with_ffmpeg
+    // Temp sibling + rename: a symlink pre-planted at the derived
+    // conversion path is replaced, never truncated through.
+    std::string tmp_path = make_temp_sibling(out_path);
+    if (tmp_path.empty()) return "";
     std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
+                                     "-protocol_whitelist", "file",
                                      "-i", ffmpeg_local_path(in_path),
                                      "-vn"};
     auto codec = audio_codec_args(format);
     args.insert(args.end(), codec.begin(), codec.end());
-    args.push_back(ffmpeg_local_path(out_path));
+    args.push_back(ffmpeg_local_path(tmp_path));
     std::vector<char*> argv;
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
     pid_t pid = fork();
-    if (pid < 0) return "";
+    if (pid < 0) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return "";
+    }
     if (pid == 0) {
         child_before_exec();
         execvp("ffmpeg", argv.data());
         _exit(127);
     }
     int rc = wait_child(pid);
-    if (rc == 0 && ffmpeg_output_ok(out_path)) return out_path;
-    remove_partial_output(out_path);
+    if (rc == 0 && ffmpeg_output_ok(tmp_path) &&
+        rename_replace(tmp_path, out_path))
+        return out_path;
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
     return "";
 #else
     (void)in_path; (void)format;
@@ -1695,18 +1879,26 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
         return "";
     std::string out_path = audio_out_path(path, format);
     if (out_path == path) return "";
-    if (is_symlink_path(out_path)) return "";  // see mux_with_ffmpeg
+    std::string tmp_path = make_temp_sibling(out_path);
+    if (tmp_path.empty()) return "";
     // Build argv before fork: the child must not allocate.
-    std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel",
-                                     "error", "-i", "pipe:0", "-vn"};
+    // Whitelist pipe only: the streamed container must not make
+    // ffmpeg open file/http references from its metadata.
+    std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
+                                     "-protocol_whitelist", "pipe",
+                                     "-i", "pipe:0", "-vn"};
     auto codec = audio_codec_args(format);
     args.insert(args.end(), codec.begin(), codec.end());
-    args.push_back(ffmpeg_local_path(out_path));
+    args.push_back(ffmpeg_local_path(tmp_path));
     std::vector<char*> argv;
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
     int pipefd[2];
-    if (pipe(pipefd) != 0) return "";
+    if (pipe(pipefd) != 0) {
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        return "";
+    }
     // Neither end may leak into other children we spawn later.
     for (int fd : pipefd) {
         int flags = fcntl(fd, F_GETFD);
@@ -1720,6 +1912,8 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
     if (pid < 0) {
         close(pipefd[0]);
         close(pipefd[1]);
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
         return "";
     }
     if (pid == 0) {
@@ -1772,14 +1966,18 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
         // blocked on stdin, whatever the downloader throws.
         close(pipefd[1]);
         (void)wait_child(pid);
-        remove_partial_output(out_path);
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
         throw;
     }
     err << "\n";
     close(pipefd[1]);
     int rc = wait_child(pid);
-    if (bytes && rc == 0 && ffmpeg_output_ok(out_path)) return out_path;
-    remove_partial_output(out_path);
+    if (bytes && rc == 0 && ffmpeg_output_ok(tmp_path) &&
+        rename_replace(tmp_path, out_path))
+        return out_path;
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
     return "";
 #else
     (void)info; (void)fmt; (void)path; (void)format; (void)deps;
@@ -1909,10 +2107,13 @@ int process_video(const Value& info_in, const std::string& extractor,
     std::filesystem::path fpath(path);
     if (fpath.has_parent_path())
         std::filesystem::create_directories(fpath.parent_path(), ec);
-    if (std::filesystem::exists(fpath) && !opts.force_overwrites) {
+    // symlink_status, not exists(): a dangling symlink at the
+    // destination counts as present (exists() said no, and the
+    // download then created the link's outside target).
+    if (path_lexists(path) && !opts.force_overwrites) {
         out << "[download] " << path
             << " has already been downloaded (use --force-overwrites)\n";
-        if (opts.extract_audio) {
+        if (opts.extract_audio && !path_is_symlink(path)) {
             std::string want = lower(opts.audio_format);
             if (!want.empty() && want != "best" &&
                 want != lower(fstr(fmt, "ext"))) {
@@ -1947,12 +2148,27 @@ int process_video(const Value& info_in, const std::string& extractor,
                 }
             }
         }
+        // Download to a temp sibling, rename over the destination:
+        // a pre-planted symlink at path is replaced, not followed,
+        // and a failed --force-overwrites keeps the old file.
+        std::string tmp_path = make_temp_sibling(path);
+        if (tmp_path.empty()) {
+            err << "ERROR: cannot create temporary file next to " << path
+                << "\n";
+            return 1;
+        }
         std::string dl_error;
-        auto bytes = download_format_to(info, selected[0], path, deps, err,
-                                        &dl_error);
+        auto bytes = download_format_to(info, selected[0], tmp_path, deps,
+                                        err, &dl_error);
         if (!bytes) {
-            remove_partial_output(fpath.string());
+            std::filesystem::remove(tmp_path, ec);
             err << "ERROR: " << dl_error << "\n";
+            return 1;
+        }
+        if (!rename_replace(tmp_path, path)) {
+            std::filesystem::remove(tmp_path, ec);
+            err << "ERROR: could not move download into place: " << path
+                << "\n";
             return 1;
         }
         out << "[download] 100% of " << human_bytes(static_cast<double>(*bytes))
@@ -1985,8 +2201,20 @@ int process_video(const Value& info_in, const std::string& extractor,
         std::string e = sanitize_ext(fstr(f, "ext"));
         return e.empty() ? std::string("bin") : e;
     };
-    std::string video_part = path + ".part-video." + part_ext(selected[0]);
-    std::string audio_part = path + ".part-audio." + part_ext(selected[1]);
+    // Unpredictable temp names (created O_EXCL): the old fixed
+    // "<path>.part-video.<ext>" could be pre-planted as a symlink
+    // and the download truncated its target.
+    std::string video_part = make_temp_sibling(
+        path + ".part-video." + part_ext(selected[0]));
+    std::string audio_part = make_temp_sibling(
+        path + ".part-audio." + part_ext(selected[1]));
+    if (video_part.empty() || audio_part.empty()) {
+        if (!video_part.empty()) std::filesystem::remove(video_part, ec);
+        if (!audio_part.empty()) std::filesystem::remove(audio_part, ec);
+        err << "ERROR: cannot create temporary file next to " << path
+            << "\n";
+        return 1;
+    }
     std::string dl_error, dl_error2;
     std::optional<std::int64_t> vbytes, abytes;
     {
@@ -2027,9 +2255,8 @@ int process_video(const Value& info_in, const std::string& extractor,
                 : "is ffmpeg installed?")
         << "); "
            "keeping video-only file\n";
-    remove_partial_output(audio_part);
-    std::filesystem::rename(video_part, fpath, ec);
-    if (ec) {
+    std::filesystem::remove(audio_part, ec);
+    if (!rename_replace(video_part, path)) {
         err << "ERROR: could not move " << video_part << " to " << path
             << "\n";
         return 1;
