@@ -9,6 +9,7 @@
 // std::runtime_error / std::invalid_argument. Progress-bar output is omitted
 // (the C++ Logger has no progress bar); logging calls are kept.
 #include "cookies.hpp"
+#include "safe_parse.hpp"
 #include "http_fetcher.hpp"  // executable_dir()
 
 #include <algorithm>
@@ -196,7 +197,7 @@ std::optional<int64_t> json_int_field(const std::string& obj, const std::string&
     while (j < obj.size() && obj[j] >= '0' && obj[j] <= '9') ++j;
     if (j == i) return std::nullopt;
     try {
-        return std::stoll(obj.substr(i, j - i));
+        return safe_stoll(obj.substr(i, j - i));
     } catch (...) {
         return std::nullopt;
     }
@@ -245,7 +246,7 @@ std::optional<int64_t> value_as_int(const SqliteDb::Value& v) {
     }
     if (v.type == SqliteDb::Value::Type::Text || v.type == SqliteDb::Value::Type::Blob) {
         try {
-            return std::stoll(v.s);
+            return safe_stoll(v.s);
         } catch (...) {
             return std::nullopt;
         }

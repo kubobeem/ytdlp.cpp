@@ -918,5 +918,30 @@ int main() {
         CHECK(out.find("chapters")->as_array().size() == 1);
     }
 
+    // --- hardening: type checks / bad pattern ---
+    {
+        ModifyChaptersPP pp(nullptr);
+        Value bad = Value::object({{"start_time", Value("soon")},
+                                   {"end_time", Value(10)},
+                                   {"title", Value("x")}});
+        CHECK_THROWS(pp.mark_chapters_to_remove({bad}, {}));
+        Value backwards = chapter(10, 5, "backwards");
+        CHECK_THROWS(pp.mark_chapters_to_remove({backwards}, {}));
+        Value not_object = Value("nope");
+        CHECK_THROWS(pp.remove_marked_arrange_sponsors({not_object}));
+    }
+    {
+        // Invalid remove-chapters regex fails at construction with a
+        // PostProcessingError, not a raw std::regex_error.
+        bool threw_pp = false;
+        try {
+            ModifyChaptersPP pp(nullptr, {"(["});
+        } catch (const PostProcessingError&) {
+            threw_pp = true;
+        } catch (...) {
+        }
+        CHECK(threw_pp);
+    }
+
     return test_finish("modify_chapters");
 }

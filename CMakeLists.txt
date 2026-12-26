@@ -2,6 +2,15 @@ cmake_minimum_required(VERSION 3.16)
 project(yt_dlp_cpp VERSION 0.1.2 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Warnings on by default (not -Werror: the generated extractor ports
+# still carry benign warnings, and a new compiler must not break the
+# release build). CI surfaces them in the log.
+if(MSVC)
+  add_compile_options(/W3)
+else()
+  add_compile_options(-Wall -Wextra)
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()

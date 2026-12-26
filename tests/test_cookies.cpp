@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+namespace fs = std::filesystem;
 #include <map>
 #include <set>
 #include <type_traits>
@@ -886,5 +888,106 @@ int main() {
     test_jar();
     test_lenient();
     test_sqlite_extraction();
+    // --- hardening: injection, caps, atomic save ---
+    {
+        // A value containing a tab/newline cannot be represented in
+        // Netscape format; it must be skipped on save, not injected
+        // as extra fields/lines.
+        YoutubeDLCookieJar jar;
+        Cookie evil;
+        evil.name = "n";
+        evil.value = std::string("v\t.evil.com\tTRUE\t/\tFALSE\t0\tx\ty");
+        evil.domain = ".example.com";
+        evil.path = "/";
+        evil.expires = 1893456000;
+        jar.set_cookie(evil);
+        Cookie good;
+        good.name = "g";
+        good.value = std::string("ok");
+        good.domain = ".example.com";
+        good.path = "/";
+        good.expires = 1893456000;
+        jar.set_cookie(good);
+        std::string saved = jar.save_to_string(true, true);
+        CHECK(saved.find("evil.com") == std::string::npos);
+        CHECK(saved.find("\tg\tok\n") != std::string::npos);
+        // Header injection via ';' / CRLF is dropped too.
+        Cookie semi;
+        semi.name = "s";
+        semi.value = std::string("a; injected=1");
+        semi.domain = ".example.com";
+        semi.path = "/";
+        semi.expires = 1893456000;
+        jar.set_cookie(semi);
+        auto header = jar.get_cookie_header("https://www.example.com/",
+                                            1700000000);
+        CHECK(header.has_value());
+        CHECK(header->find("injected") == std::string::npos);
+    }
+    {
+        // Control characters inside a loaded field reject the entry.
+        YoutubeDLCookieJar jar;
+        jar.load_from_string(
+            ".example.com\tTRUE\t/\tFALSE\t1893456000\tbad\tv\rX\n"
+            ".example.com\tTRUE\t/\tFALSE\t1893456000\tgood\tok\n",
+            true, true);
+        CHECK_EQ(jar.cookies().size(), (size_t)1);
+        CHECK_EQ(jar.cookies()[0].name, std::string("good"));
+    }
+    {
+        // Oversized input is rejected, not loaded.
+        YoutubeDLCookieJar jar;
+        std::string huge(17u << 20, 'a');
+        CHECK_THROWS(jar.load_from_string(huge, true, true));
+    }
+    {
+        // Set-Cookie with a hostile Max-Age clamps instead of
+        // overflowing; CRLF in the value is rejected.
+        YoutubeDLCookieJar jar;
+        CHECK(add_set_cookie_header(
+            jar, "https://example.com/",
+            "a=b; Max-Age=9223372036854775807; Path=/", 1700000000));
+        CHECK_EQ(jar.cookies().size(), (size_t)1);
+        CHECK(jar.cookies()[0].expires.has_value());
+        CHECK(*jar.cookies()[0].expires > 1700000000);
+        CHECK(*jar.cookies()[0].expires < 1700000000 + 11LL * 365 * 24 * 3600);
+        YoutubeDLCookieJar jar2;
+        CHECK(!add_set_cookie_header(jar2, "https://example.com/",
+                                     "a=b\r\nSet-Cookie: x=y", 1700000000) ||
+              jar2.cookies().empty() ||
+              jar2.cookies()[0].value.value_or("") == "b");
+    }
+#if !defined(_WIN32)
+    {
+        // Atomic save: result is 0600 even if the replaced file was
+        // world-readable, and no temp file is left behind.
+        std::string dir = "/tmp/ytdlp_test_cookies_atomic";
+        fs::create_directories(dir);
+        std::string path = dir + "/cookies.txt";
+        { std::ofstream f(path); f << "old"; }
+        fs::permissions(path, fs::perms::all);
+        YoutubeDLCookieJar jar;
+        Cookie c;
+        c.name = "n";
+        c.value = std::string("v");
+        c.domain = ".example.com";
+        c.path = "/";
+        c.expires = 1893456000;
+        jar.set_cookie(c);
+        jar.save(path, true, true);
+        auto perms = fs::status(path).permissions();
+        CHECK((perms & fs::perms::group_all) == fs::perms::none);
+        CHECK((perms & fs::perms::others_all) == fs::perms::none);
+        bool tmp_left = false;
+        for (const auto& e : fs::directory_iterator(dir))
+            if (e.path().filename().string().find(".tmp") !=
+                std::string::npos)
+                tmp_left = true;
+        CHECK(!tmp_left);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+#endif
+
     return test_finish("cookies");
 }

@@ -74,6 +74,7 @@ static int b64_val(char c) {
 }
 Bytes base64_decode_bytes(const std::string& s) {
     Bytes out;
+    out.reserve(s.size() / 4 * 3 + 3);
     int acc = 0, nbits = 0;
     for (char c : s) {
         if (c == '=') break;
@@ -89,6 +90,7 @@ std::string base64_decode_str(const std::string& s) { return bytes_to_string(bas
 std::string base64_encode_bytes(const Bytes& b) {
     static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string out;
+    out.reserve((b.size() + 2) / 3 * 4);
     for (size_t i = 0; i < b.size(); i += 3) {
         int n = (int)std::min<size_t>(3, b.size() - i);
         uint32_t v = (uint32_t)b[i] << 16;
@@ -337,17 +339,26 @@ std::optional<std::string> parse_json_string(const std::string& text, size_t pos
 
 static std::optional<std::string> json_string_value(const std::string& text,
                                                     const std::string& key) {
+    // Frames link to their parent by index instead of each carrying a
+    // copy of the whole key path (that made deeply nested JSON
+    // O(depth^2) in time and memory). The path is reconstructed only
+    // when the wanted key is actually found.
     struct Frame {
         char type;                              // '{' or '['
-        std::vector<std::string> path;          // object keys leading here
+        int parent;                             // index into `frames`, -1 root
+        std::optional<std::string> via_key;     // key in parent leading here
         std::optional<std::string> pending_key; // key whose value comes next
     };
+    constexpr size_t kMaxDepth = 512;
+    constexpr size_t kMaxTextBytes = 16u << 20;
+    if (text.size() > kMaxTextBytes) return std::nullopt;
     auto skip_ws = [&](size_t i) {
         while (i < text.size() && std::isspace((unsigned char)text[i])) ++i;
         return i;
     };
 
-    std::vector<Frame> stack;
+    std::vector<Frame> frames;   // all frames ever pushed (for paths)
+    std::vector<int> stack;      // indices of currently open frames
     std::optional<std::string> fallback;  // top-level "encrypted_key"
     size_t i = 0;
     while (i < text.size()) {
@@ -357,22 +368,26 @@ static std::optional<std::string> json_string_value(const std::string& text,
             continue;
         }
         if (c == '{' || c == '[') {
-            Frame frame{c, {}, std::nullopt};
+            if (stack.size() >= kMaxDepth) return std::nullopt;
+            Frame frame{c, stack.empty() ? -1 : stack.back(), std::nullopt,
+                        std::nullopt};
             if (!stack.empty()) {
-                frame.path = stack.back().path;
-                if (stack.back().type == '{' && stack.back().pending_key)
-                    frame.path.push_back(*stack.back().pending_key);
-                stack.back().pending_key.reset();
+                Frame& parent = frames[stack.back()];
+                if (parent.type == '{' && parent.pending_key)
+                    frame.via_key = *parent.pending_key;
+                parent.pending_key.reset();
             }
-            stack.push_back(std::move(frame));
+            frames.push_back(std::move(frame));
+            stack.push_back((int)frames.size() - 1);
             ++i;
             continue;
         }
         if (c == '}' || c == ']') {
-            if (stack.empty() || stack.back().type != (c == '}' ? '{' : '['))
+            if (stack.empty() ||
+                frames[stack.back()].type != (c == '}' ? '{' : '['))
                 return std::nullopt;  // mismatched brackets: malformed JSON
             stack.pop_back();
-            if (!stack.empty()) stack.back().pending_key.reset();
+            if (!stack.empty()) frames[stack.back()].pending_key.reset();
             ++i;
             continue;
         }
@@ -382,25 +397,34 @@ static std::optional<std::string> json_string_value(const std::string& text,
             if (!value) return std::nullopt;  // unterminated / invalid string
             size_t after = skip_ws(end);
             bool is_key = after < text.size() && text[after] == ':' &&
-                          !stack.empty() && stack.back().type == '{';
+                          !stack.empty() && frames[stack.back()].type == '{';
             if (is_key) {
-                stack.back().pending_key = *value;
+                frames[stack.back()].pending_key = *value;
                 i = after + 1;  // consume through ':'
                 continue;
             }
             // A string value: adopt it only as the value of the wanted key.
-            if (!stack.empty() && stack.back().type == '{' &&
-                stack.back().pending_key && *stack.back().pending_key == key) {
-                const auto& path = stack.back().path;
+            if (!stack.empty() && frames[stack.back()].type == '{' &&
+                frames[stack.back()].pending_key &&
+                *frames[stack.back()].pending_key == key) {
                 if (key == "encrypted_key") {
-                    if (path == std::vector<std::string>{"os_crypt"}) return value;
+                    // Path of the containing object: via_key chain.
+                    std::vector<std::string> path;
+                    for (int f = stack.back(); f >= 0;
+                         f = frames[f].parent) {
+                        if (frames[f].via_key)
+                            path.push_back(*frames[f].via_key);
+                    }
+                    std::reverse(path.begin(), path.end());
+                    if (path == std::vector<std::string>{"os_crypt"})
+                        return value;
                     if (path.empty() && !fallback) fallback = value;
                     // Any other nesting level is a different object's key.
                 } else {
                     return value;
                 }
             }
-            if (!stack.empty()) stack.back().pending_key.reset();
+            if (!stack.empty()) frames[stack.back()].pending_key.reset();
             i = end;
             continue;
         }
@@ -411,7 +435,7 @@ static std::optional<std::string> json_string_value(const std::string& text,
                text[i] != ',' && text[i] != '}' && text[i] != ']')
             ++i;
         if (i == start) return std::nullopt;  // unexpected character
-        if (!stack.empty()) stack.back().pending_key.reset();
+        if (!stack.empty()) frames[stack.back()].pending_key.reset();
     }
     if (!stack.empty()) return std::nullopt;  // truncated document
     return fallback;
@@ -422,9 +446,19 @@ std::optional<Bytes> get_windows_v10_key_encrypted(const std::string& browser_ro
     auto newest = newest_file(find_files(browser_root, "Local State", logger));
     if (!newest) { logger.error("could not find local state file"); return std::nullopt; }
     logger.debug("Found local state file at \"" + *newest + "\"");
-    std::ifstream f(*newest);
+    std::ifstream f(*newest, std::ios::binary | std::ios::ate);
     if (!f) { logger.error("could not find local state file"); return std::nullopt; }
-    std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::streamoff size = f.tellg();
+    if (size < 0 || size > (16 << 20)) {
+        logger.error("local state file too large");
+        return std::nullopt;
+    }
+    std::string data(static_cast<size_t>(size), '\0');
+    f.seekg(0);
+    if (size > 0 && !f.read(data.data(), size)) {
+        logger.error("could not read local state file");
+        return std::nullopt;
+    }
     auto b64 = json_string_value(data, "encrypted_key");
     if (!b64) { logger.error("no encrypted key in Local State"); return std::nullopt; }
     Bytes encrypted;
@@ -761,11 +795,28 @@ std::vector<std::string> find_files(const std::string& root, const std::string& 
     std::vector<std::string> out;
     std::error_code ec;
     if (!fs::exists(root, ec)) return out;
-    for (auto it = fs::recursive_directory_iterator(root, ec);
+    // skip_permission_denied: one unreadable profile subdir must not
+    // abort the whole search. Depth/result caps keep a pathological
+    // tree (symlink loops are not followed by default) bounded.
+    constexpr size_t kMaxResults = 10000;
+    constexpr int kMaxDepth = 32;
+    for (auto it = fs::recursive_directory_iterator(
+             root, fs::directory_options::skip_permission_denied, ec);
          it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (ec) break;
-        if (!it->is_regular_file(ec)) continue;
-        if (it->path().filename() == filename) out.push_back(it->path().string());
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        if (it.depth() > kMaxDepth) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        std::error_code ec2;
+        if (!it->is_regular_file(ec2)) continue;
+        if (it->path().filename() == filename) {
+            out.push_back(it->path().string());
+            if (out.size() >= kMaxResults) break;
+        }
     }
     return out;
 }

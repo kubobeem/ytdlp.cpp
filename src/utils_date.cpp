@@ -1,4 +1,5 @@
 #include "utils_date.hpp"
+#include "safe_parse.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -111,15 +112,15 @@ bool try_strptime(const std::string& s, const std::string& fmt, DateTime& out) {
     for (size_t g = 0; g < kinds.size(); ++g) {
         std::string v = m[g + 1].str();
         switch (kinds[g]) {
-            case 'Y': dt.year = std::stoi(v); break;
-            case 'y': { int yy = std::stoi(v); dt.year = yy < 69 ? 2000 + yy : 1900 + yy; break; }
-            case 'm': dt.month = std::stoi(v); break;
-            case 'd': dt.day = std::stoi(v); break;
-            case 'H': dt.hour = std::stoi(v); break;
-            case 'M': dt.minute = std::stoi(v); break;
-            case 'S': dt.second = std::stoi(v); break;
-            case 'I': dt.hour = std::stoi(v); break;
-            case 'f': { while (v.size() < 6) v += '0'; dt.microsecond = std::stoi(v); break; }
+            case 'Y': dt.year = safe_stoi(v); break;
+            case 'y': { int yy = safe_stoi(v); dt.year = yy < 69 ? 2000 + yy : 1900 + yy; break; }
+            case 'm': dt.month = safe_stoi(v); break;
+            case 'd': dt.day = safe_stoi(v); break;
+            case 'H': dt.hour = safe_stoi(v); break;
+            case 'M': dt.minute = safe_stoi(v); break;
+            case 'S': dt.second = safe_stoi(v); break;
+            case 'I': dt.hour = safe_stoi(v); break;
+            case 'f': { while (v.size() < 6) v += '0'; dt.microsecond = safe_stoi(v); break; }
             case 'B': case 'b': {
                 auto it = month_map().find(lower_str(v));
                 if (it == month_map().end()) return false;
@@ -153,13 +154,13 @@ std::optional<DateTime> parse_rfc2822(const std::string& s) {
     auto it = month_map().find(lower_str(m[month_first ? 1 : 2].str()));
     if (it == month_map().end()) return std::nullopt;
     DateTime dt;
-    dt.day = std::stoi(m[month_first ? 2 : 1].str());
+    dt.day = safe_stoi(m[month_first ? 2 : 1].str());
     dt.month = it->second;
-    dt.year = std::stoi(m[3].str());
+    dt.year = safe_stoi(m[3].str());
     if (dt.year < 100) dt.year += dt.year < 69 ? 2000 : 1900;
-    dt.hour = std::stoi(m[4].str());
-    dt.minute = std::stoi(m[5].str());
-    dt.second = m[6].matched ? std::stoi(m[6].str()) : 0;
+    dt.hour = safe_stoi(m[4].str());
+    dt.minute = safe_stoi(m[5].str());
+    dt.second = m[6].matched ? safe_stoi(m[6].str()) : 0;
     if (dt.day < 1 || dt.day > days_in_month(dt.year, dt.month) || dt.hour > 23) return std::nullopt;
     return dt;
 }
@@ -173,7 +174,7 @@ std::optional<long long> tz_token_offset(const std::string& tok) {
     auto it = names.find(up);
     if (it != names.end()) return (long long)it->second * 3600;
     if (tok.size() == 5 && (tok[0] == '+' || tok[0] == '-')) {
-        int hh = std::stoi(tok.substr(1, 2)), mm = std::stoi(tok.substr(3, 2));
+        int hh = safe_stoi(tok.substr(1, 2)), mm = safe_stoi(tok.substr(3, 2));
         long long off = hh * 3600 + mm * 60;
         return tok[0] == '-' ? -off : off;
     }
@@ -203,7 +204,7 @@ TimezoneResult extract_timezone(const std::string& date_str, bool has_default, l
     std::smatch m;
     if (std::regex_match(date_str, m, num_re)) {
         int sign = m[2].str() == "+" ? 1 : -1;
-        long long off = sign * (std::stoi(m[3].str()) * 3600 + std::stoi(m[4].str()) * 60);
+        long long off = sign * (safe_stoi(m[3].str()) * 3600 + safe_stoi(m[4].str()) * 60);
         return {off, trim_str(m[1].str()), true};
     }
     // Named tz at end: preceded by digit/space, or ".Z"
@@ -418,7 +419,7 @@ DateTime datetime_from_str(const std::string& date_str, const std::string& preci
             std::smatch om;
             if (std::regex_match(off, om, off_re)) {
                 int sign = om[1].str() == "-" ? -1 : 1;
-                long long n = std::stoll(om[2].str());
+                long long n = safe_stoll(om[2].str());
                 std::string unit = om[3].str();
                 if (unit == "month") dt = datetime_add_months(dt, (int)(sign * n));
                 else if (unit == "year") dt = datetime_add_months(dt, (int)(sign * n * 12));

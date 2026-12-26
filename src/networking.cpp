@@ -1,5 +1,6 @@
 // See networking.hpp for the porting notes.
 #include "networking.hpp"
+#include "safe_parse.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1089,7 +1090,7 @@ static std::vector<int> version_tuple(const std::string& v) {
     while (pos <= v.size()) {
         size_t dot = v.find('.', pos);
         std::string part = v.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
-        try { out.push_back(std::stoi(part)); } catch (...) { out.push_back(0); }
+        try { out.push_back(safe_stoi(part)); } catch (...) { out.push_back(0); }
         if (dot == std::string::npos) break;
         pos = dot + 1;
     }

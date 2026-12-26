@@ -1,4 +1,5 @@
 #include "utils_str.hpp"
+#include "safe_parse.hpp"
 #include "infodict.hpp"
 #include <algorithm>
 #include <cctype>
@@ -168,7 +169,7 @@ std::vector<int> version_tuple(const std::string& v, bool lenient) {
     while (std::getline(ss, part, '.')) {
         try {
             size_t used = 0;
-            int n = std::stoi(part, &used);
+            int n = safe_stoi(part, &used);
             if (used != part.size() && !lenient) { /* Python int() fails */ }
             out.push_back(n);
         } catch (...) {
@@ -387,7 +388,7 @@ std::optional<std::string> decode_packed_codes(const std::string& code) {
     std::smatch m;
     if (!std::regex_search(code, m, re)) return std::nullopt;
     std::string p = m[1].str();
-    int a = std::stoi(m[2].str()), c = std::stoi(m[3].str());
+    int a = safe_stoi(m[2].str()), c = safe_stoi(m[3].str());
     std::string k = m[4].str();
     std::vector<std::string> parts;
     size_t pos = 0;
@@ -439,7 +440,7 @@ std::string js_to_json(const std::string& code_in, const std::map<std::string, s
     auto parse_clamped = [](const std::string& digits, int base) -> long long {
         if (digits.empty()) return 0;
         try {
-            return std::stoll(digits, nullptr, base);
+            return safe_stoll(digits, nullptr, base);
         } catch (const std::out_of_range&) {
             return std::numeric_limits<long long>::max();
         } catch (const std::invalid_argument&) {

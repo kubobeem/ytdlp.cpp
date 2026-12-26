@@ -5,9 +5,12 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <limits>
+#include <memory>
 #include <thread>
 
-#include "cookies.hpp"  // base64_decode_bytes
+#include "cookies.hpp"  // base64_decode_bytes, is_valid_utf8
+#include "safe_parse.hpp"
 #include "utils_errors.hpp"
 #include "utils_html.hpp"  // fix_xml_ampersands
 #include "utils_url.hpp"
@@ -35,46 +38,50 @@ void append_u32(std::vector<uint8_t>& out, uint32_t v) {
 // ---- Minimal namespace-aware XML tree (ElementTree subset) ----
 std::string decode_entities_local(const std::string& s) {
     std::string out;
+    out.reserve(s.size());
     for (size_t i = 0; i < s.size();) {
-        if (s[i] == '&') {
-            size_t semi = s.find(';', i);
-            if (semi == std::string::npos) {
-                out += s[i++];
-                continue;
-            }
-            std::string ent = s.substr(i + 1, semi - i - 1);
-            if (ent == "amp") out += '&';
-            else if (ent == "lt") out += '<';
-            else if (ent == "gt") out += '>';
-            else if (ent == "quot") out += '"';
-            else if (ent == "apos") out += '\'';
-            else if (!ent.empty() && ent[0] == '#') {
-                long code = 0;
-                try {
-                    code = std::stol(ent[1] == 'x' ? ent.substr(2) : ent.substr(1),
-                                     nullptr, ent[1] == 'x' ? 16 : 10);
-                } catch (...) {
-                    code = 0;
-                }
-                if (code > 0 && code < 0x80) out += (char)code;
-                else if (code >= 0x80) {
-                    // minimal UTF-8 encode for the common range
-                    if (code < 0x800) {
-                        out += (char)(0xC0 | (code >> 6));
-                        out += (char)(0x80 | (code & 0x3F));
-                    } else {
-                        out += (char)(0xE0 | (code >> 12));
-                        out += (char)(0x80 | ((code >> 6) & 0x3F));
-                        out += (char)(0x80 | (code & 0x3F));
-                    }
-                }
-            } else {
-                out += s.substr(i, semi - i + 1);
-            }
-            i = semi + 1;
-        } else {
+        if (s[i] != '&') { out += s[i++]; continue; }
+        // Entities are short; a far-away ';' is not an entity end.
+        size_t semi = s.find(';', i);
+        if (semi == std::string::npos || semi - i > 32) {
             out += s[i++];
+            continue;
         }
+        std::string_view ent(s.data() + i + 1, semi - i - 1);
+        if (ent == "amp") out += '&';
+        else if (ent == "lt") out += '<';
+        else if (ent == "gt") out += '>';
+        else if (ent == "quot") out += '"';
+        else if (ent == "apos") out += '\'';
+        else if (!ent.empty() && ent[0] == '#') {
+            bool hex = ent.size() > 1 && (ent[1] == 'x' || ent[1] == 'X');
+            auto code_v = hex ? parse_ll(ent.substr(2), 16)
+                              : parse_ll(ent.substr(1));
+            long long code = code_v.value_or(-1);
+            if (code <= 0 || code > 0x10FFFF ||
+                (code >= 0xD800 && code <= 0xDFFF)) {
+                // Invalid code point: keep the entity literal rather
+                // than emitting invalid UTF-8.
+                out.append(s, i, semi - i + 1);
+            } else if (code < 0x80) {
+                out += (char)code;
+            } else if (code < 0x800) {
+                out += (char)(0xC0 | (code >> 6));
+                out += (char)(0x80 | (code & 0x3F));
+            } else if (code < 0x10000) {
+                out += (char)(0xE0 | (code >> 12));
+                out += (char)(0x80 | ((code >> 6) & 0x3F));
+                out += (char)(0x80 | (code & 0x3F));
+            } else {
+                out += (char)(0xF0 | (code >> 18));
+                out += (char)(0x80 | ((code >> 12) & 0x3F));
+                out += (char)(0x80 | ((code >> 6) & 0x3F));
+                out += (char)(0x80 | (code & 0x3F));
+            }
+        } else {
+            out.append(s, i, semi - i + 1);
+        }
+        i = semi + 1;
     }
     return out;
 }
@@ -152,14 +159,28 @@ struct XmlParser {
         return {it == scope.end() ? "" : it->second, name.substr(colon + 1)};
     }
 
-    XmlElement parse_element(std::map<std::string, std::string> scope) {
+    XmlElement parse_element(
+        std::shared_ptr<const std::map<std::string, std::string>> scope,
+        int depth = 0) {
+        // Deeply nested manifests would otherwise overflow the stack
+        // through this recursion (and XmlElement destruction).
+        if (depth > 256) fail("element nesting too deep");
         // s[pos] == '<'
         ++pos;
         std::string qname = parse_name();
         XmlElement el;
-        std::tie(el.ns, el.local) = resolve_name(qname, scope);
+        std::tie(el.ns, el.local) = resolve_name(qname, *scope);
         // Attributes (xmlns declarations update the scope for children).
-        std::map<std::string, std::string> child_scope = scope;
+        // The scope map is shared until an xmlns declaration forces a
+        // copy, instead of copying it for every element.
+        auto child_scope = scope;
+        auto mutable_child_scope = [&]() -> std::map<std::string, std::string>& {
+            if (child_scope == scope)
+                child_scope = std::make_shared<std::map<std::string, std::string>>(
+                    *scope);
+            return const_cast<std::map<std::string, std::string>&>(
+                *child_scope);
+        };
         bool self_closing = false;
         while (true) {
             while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) ++pos;
@@ -186,13 +207,13 @@ struct XmlParser {
             std::string aval = decode_entities_local(s.substr(start, end - start));
             pos = end + 1;
             if (aname == "xmlns") {
-                child_scope[""] = aval;
+                mutable_child_scope()[""] = std::move(aval);
             } else if (aname.rfind("xmlns:", 0) == 0) {
-                child_scope[aname.substr(6)] = aval;
+                mutable_child_scope()[aname.substr(6)] = std::move(aval);
             } else {
                 size_t colon = aname.find(':');
                 std::string local = colon == std::string::npos ? aname : aname.substr(colon + 1);
-                el.attrib[local] = aval;
+                el.attrib[local] = std::move(aval);
             }
         }
         if (self_closing) return el;
@@ -222,7 +243,7 @@ struct XmlParser {
                 continue;
             }
             if (s[pos] == '<') {
-                el.children.push_back(parse_element(child_scope));
+                el.children.push_back(parse_element(child_scope, depth + 1));
                 continue;
             }
             size_t lt = s.find('<', pos);
@@ -237,7 +258,8 @@ XmlElement parse_xml_document(const std::string& text) {
     XmlParser p(text);
     p.skip_misc();
     if (p.pos >= text.size() || text[p.pos] != '<') p.fail("no root element");
-    return p.parse_element({});
+    return p.parse_element(
+        std::make_shared<const std::map<std::string, std::string>>());
 }
 
 // xpath_text(doc, path): text of the first matching child (1.0 or 2.0 ns).
@@ -253,35 +275,49 @@ std::optional<std::string> xpath_text_local(const XmlElement& doc, const std::st
 
 // ---- FlvReader ----
 std::vector<uint8_t> FlvReader::read_bytes(size_t n) {
-    if (pos_ + n > data_.size()) {
+    // pos_ <= data_.size() is an invariant; compare against the
+    // remaining length so pos_ + n cannot overflow.
+    if (n > data_.size() - pos_) {
         throw DataTruncatedError("FlvReader error: need " + std::to_string(n) +
                                  " bytes while only " + std::to_string(data_.size() - pos_) +
                                  " bytes got");
     }
-    std::vector<uint8_t> out(data_.begin() + (long)pos_, data_.begin() + (long)(pos_ + n));
+    std::vector<uint8_t> out(data_.begin() + (long)pos_,
+                             data_.begin() + (long)(pos_ + n));
     pos_ += n;
     return out;
 }
 
 uint64_t FlvReader::read_unsigned_long_long() {
-    auto b = read_bytes(8);
-    return be64(b.data());
+    if (data_.size() - pos_ < 8) read_bytes(8);  // throws with context
+    uint64_t v = be64(data_.data() + pos_);
+    pos_ += 8;
+    return v;
 }
 uint32_t FlvReader::read_unsigned_int() {
-    auto b = read_bytes(4);
-    return be32(b.data());
+    if (data_.size() - pos_ < 4) read_bytes(4);  // throws with context
+    uint32_t v = be32(data_.data() + pos_);
+    pos_ += 4;
+    return v;
 }
 uint8_t FlvReader::read_unsigned_char() {
-    auto b = read_bytes(1);
-    return b[0];
+    if (pos_ >= data_.size()) read_bytes(1);  // throws with context
+    return data_[pos_++];
 }
 std::vector<uint8_t> FlvReader::read_string() {
-    std::vector<uint8_t> res;
-    while (true) {
-        auto c = read_bytes(1);
-        if (c[0] == 0) break;
-        res.push_back(c[0]);
+    // NUL-terminated: one memchr scan + one copy, instead of a
+    // read_bytes(1) allocation per byte.
+    const uint8_t* begin = data_.data() + pos_;
+    size_t remaining = data_.size() - pos_;
+    const void* hit = std::memchr(begin, 0, remaining);
+    if (!hit) {
+        pos_ = data_.size();
+        throw DataTruncatedError(
+            "FlvReader error: unterminated string");
     }
+    size_t len = static_cast<const uint8_t*>(hit) - begin;
+    std::vector<uint8_t> res(begin, begin + len);
+    pos_ += len + 1;
     return res;
 }
 
@@ -299,11 +335,17 @@ std::tuple<uint64_t, std::string, std::vector<uint8_t>> FlvReader::read_box_info
         // size 0: box extends to end of file (Python: read(-8) reads all).
         box_data = read_bytes(data_.size() - pos_);
     } else if (real_size >= header_end) {
-        box_data = read_bytes((size_t)(real_size - header_end));
+        uint64_t payload = real_size - header_end;
+        if (payload > (uint64_t)(std::numeric_limits<size_t>::max)())
+            throw DataTruncatedError("FlvReader error: box too large");
+        box_data = read_bytes((size_t)payload);
     } else {
-        box_data = read_bytes(0);
+        // 2..header_end-1: smaller than its own header. The old code
+        // silently returned empty data, which made the mdat scan loop
+        // walk garbage; treat it as the truncation it is.
+        throw DataTruncatedError("FlvReader error: box smaller than header");
     }
-    return {real_size, box_type, box_data};
+    return {real_size, std::move(box_type), std::move(box_data)};
 }
 
 FlvReader::AsrtInfo FlvReader::read_asrt() {
@@ -313,6 +355,9 @@ FlvReader::AsrtInfo FlvReader::read_asrt() {
     for (uint8_t i = 0; i < quality_entry_count; ++i) read_string();
     uint32_t segment_run_count = read_unsigned_int();
     AsrtInfo out;
+    // Each entry needs 8 bytes; don't reserve past what can exist.
+    out.segment_run.reserve(
+        std::min<size_t>(segment_run_count, (data_.size() - pos_) / 8 + 1));
     for (uint32_t i = 0; i < segment_run_count; ++i) {
         uint32_t first_segment = read_unsigned_int();
         uint32_t fragments_per_segment = read_unsigned_int();
@@ -329,6 +374,8 @@ FlvReader::AfrtInfo FlvReader::read_afrt() {
     for (uint8_t i = 0; i < quality_entry_count; ++i) read_string();
     uint32_t fragments_count = read_unsigned_int();
     AfrtInfo out;
+    out.fragments.reserve(
+        std::min<size_t>(fragments_count, (data_.size() - pos_) / 16 + 1));
     for (uint32_t i = 0; i < fragments_count; ++i) {
         AfrtFragment f;
         f.first = read_unsigned_int();
@@ -389,19 +436,54 @@ std::vector<std::pair<long long, long long>> build_fragments_list(
         boot_info.fragments[0].fragments.empty()) {
         throw DownloadError("F4M: bootstrap info has no fragments");
     }
-    std::vector<std::pair<long long, long long>> res;
     const auto& segment_run_table = boot_info.segments[0];
     const auto& fragment_run_entry_table = boot_info.fragments[0].fragments;
-    long long fragments_counter = fragment_run_entry_table[0].first;
-    for (const auto& [segment, fragments_count_in] : segment_run_table.segment_run) {
+    // A hostile bootstrap can claim billions of fragments; cap the
+    // total (and check the counter addition) before allocating.
+    constexpr long long kMaxFragments = 10000000;
+    auto run_count = [&](uint32_t fragments_count_in) -> long long {
         uint32_t fragments_count = fragments_count_in;
         // Live HDS streams may report 0xFFFFFFFF fragments; cap it.
-        if (fragments_count == 4294967295u && boot_info.live) fragments_count = 2;
-        for (uint32_t i = 0; i < fragments_count; ++i) {
-            res.emplace_back(segment, fragments_counter++);
-        }
+        if (fragments_count == 4294967295u && boot_info.live)
+            fragments_count = 2;
+        return fragments_count;
+    };
+    long long total = 0;
+    for (const auto& [segment, fragments_count_in] : segment_run_table.segment_run) {
+        (void)segment;
+        total += run_count(fragments_count_in);
+        if (total > kMaxFragments)
+            throw DownloadError("F4M: bootstrap claims too many fragments");
     }
-    if (boot_info.live && res.size() > 2) res = {res[res.size() - 2], res[res.size() - 1]};
+    long long fragments_counter = fragment_run_entry_table[0].first;
+    if (fragments_counter > (std::numeric_limits<long long>::max)() - total)
+        throw DownloadError("F4M: fragment counter overflow");
+    std::vector<std::pair<long long, long long>> res;
+    if (boot_info.live && total > 2) {
+        // Live streams only keep the last 2 fragments; walk the run
+        // table arithmetically instead of materialising all of them.
+        long long skip = total - 2;
+        for (const auto& [segment, fragments_count_in] :
+             segment_run_table.segment_run) {
+            long long count = run_count(fragments_count_in);
+            if (skip >= count) {
+                skip -= count;
+                fragments_counter += count;
+                continue;
+            }
+            for (long long i = skip; i < count; ++i)
+                res.emplace_back(segment, fragments_counter + i);
+            fragments_counter += count;
+            skip = 0;
+        }
+        return res;
+    }
+    res.reserve((size_t)total);
+    for (const auto& [segment, fragments_count_in] : segment_run_table.segment_run) {
+        long long count = run_count(fragments_count_in);
+        for (long long i = 0; i < count; ++i)
+            res.emplace_back(segment, fragments_counter++);
+    }
     return res;
 }
 
@@ -414,7 +496,10 @@ void write_flv_header(OutputSink& stream) {
 void write_metadata_tag(OutputSink& stream,
                         const std::optional<std::vector<uint8_t>>& metadata) {
     if (!metadata) return;
+    if (metadata->size() > 0xFFFFFF)
+        throw DownloadError("F4M: metadata tag too large");
     std::vector<uint8_t> tag;
+    tag.reserve(15 + metadata->size());
     tag.push_back(0x12);  // SCRIPT_TAG
     uint32_t len = (uint32_t)metadata->size();
     tag.push_back((uint8_t)(len >> 16));
@@ -440,6 +525,7 @@ std::string trim_local2(const std::string& s) {
 
 std::string strip_ws_local(const std::string& s) {
     std::string out;
+    out.reserve(s.size());
     for (char c : s) {
         if (!std::isspace((unsigned char)c)) out += c;
     }
@@ -503,6 +589,10 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
     auto urlh = urlopen_request(prepare_url(info_dict, man_url));
     man_url = urlh->url();
     std::vector<uint8_t> raw = urlh->read();
+    if (raw.size() > (32u << 20))
+        throw DownloadError("F4M: manifest too large");
+    if (!is_valid_utf8(raw))
+        throw DownloadError("F4M: manifest is not valid UTF-8");
     std::string manifest = trim_local2(fix_xml_ampersands(std::string(raw.begin(), raw.end())));
 
     XmlElement doc = parse_xml_document(manifest);
@@ -515,13 +605,8 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
     for (const XmlElement* m : media_list) {
         long long bitrate = -1;
         auto it = m->attrib.find("bitrate");
-        if (it != m->attrib.end()) {
-            try {
-                bitrate = std::stoll(it->second);
-            } catch (...) {
-                bitrate = -1;
-            }
-        }
+        if (it != m->attrib.end())
+            bitrate = parse_ll(it->second).value_or(-1);
         formats.emplace_back(bitrate, m);
     }
     const XmlElement* media = nullptr;
@@ -650,8 +735,8 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
             std::vector<uint8_t> box_data;
             try {
                 auto [_sz, bt, bd] = reader.read_box_info();
-                box_type = bt;
-                box_data = bd;
+                box_type = std::move(bt);
+                box_data = std::move(bd);
             } catch (const DataTruncatedError&) {
                 if (test) {
                     // In tests, segments may be truncated; write as is.

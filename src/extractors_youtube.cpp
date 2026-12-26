@@ -51,6 +51,7 @@
 #include <utility>
 #include <vector>
 
+#include "safe_parse.hpp"
 #include "utils_errors.hpp"
 #include "youtube_base.hpp"
 #include "youtube_video.hpp"
@@ -77,21 +78,24 @@ std::optional<double> dig_num(const Value& v,
     const Value* p = dig(v, ks);
     if (!p) return std::nullopt;
     if (p->is_number()) return p->as_number();
-    if (p->is_string() && !p->as_string().empty()) {
-        try {
-            return std::stod(p->as_string());
-        } catch (...) {
-            return std::nullopt;
-        }
-    }
+    if (p->is_string() && !p->as_string().empty())
+        return parse_double(p->as_string());
     return std::nullopt;
 }
-std::string lower(std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower((unsigned char)c));
-    return s;
-}
-bool contains_ci(const std::string& hay, const std::string& needle) {
-    return lower(hay).find(lower(needle)) != std::string::npos;
+// ASCII case-insensitive substring search, no allocations (the old
+// version lowercased copies of both strings on every call).
+bool contains_ci(std::string_view hay, std::string_view needle) {
+    if (needle.empty()) return true;
+    if (needle.size() > hay.size()) return false;
+    auto fold = [](char c) {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+        size_t j = 0;
+        while (j < needle.size() && fold(hay[i + j]) == fold(needle[j])) ++j;
+        if (j == needle.size()) return true;
+    }
+    return false;
 }
 
 // ISO-8601 "2009-10-25T06:57:33-07:00" / "2009-10-25" -> epoch seconds.
@@ -230,6 +234,7 @@ Value youtube_info_from_player_response(const Value& pr,
     // ---- formats (https via the shared processor; cipher/n formats
     // are dropped there, see header) ----
     std::vector<Value> streams;
+    streams.reserve(64);
     for (const char* key : {"formats", "adaptiveFormats"}) {
         if (const Value* arr = dig(pr, {"streamingData", key});
             arr && arr->is_array())
@@ -245,9 +250,14 @@ Value youtube_info_from_player_response(const Value& pr,
         streams, client_name, std::nullopt, duration, policy,
         /*is_premium_subscriber=*/false,
         /*player_token_provided=*/false, YoutubeFormatCallbacks{});
-    for (auto& f : formats)
-        f.set("http_headers",
-              Value::object({{"User-Agent", Value(user_agent)}}));
+    // One shared headers object for all formats (Value objects are
+    // shared_ptr-backed; nothing mutates a format's http_headers in
+    // place downstream, they are only read / replaced wholesale).
+    {
+        Value headers =
+            Value::object({{"User-Agent", Value(user_agent)}});
+        for (auto& f : formats) f.set("http_headers", headers);
+    }
     if (duration) {
         for (auto& f : youtube_extract_storyboard({pr}, *duration))
             formats.push_back(std::move(f));
@@ -301,14 +311,21 @@ Value youtube_info_from_player_response(const Value& pr,
         info.set("channel", Value(*author));
     }
     if (auto cid = dig_str(details, {"channelId"})) {
-        info.set("channel_id", Value(*cid));
-        std::string channel_url = "https://www.youtube.com/channel/" + *cid;
-        info.set("uploader_url", Value(channel_url));
-        info.set("channel_url", Value(channel_url));
+        // Only a well-formed UCID may become channel_id / a channel
+        // URL; anything else is site-controlled text that could
+        // smuggle path segments into the URL.
+        if (auto ucid = youtube_ucid_or_none(*cid)) {
+            info.set("channel_id", Value(*ucid));
+            std::string channel_url =
+                "https://www.youtube.com/channel/" + *ucid;
+            info.set("uploader_url", Value(channel_url));
+            info.set("channel_url", Value(channel_url));
+        }
     }
     if (const Value* thumbs = dig(details, {"thumbnail", "thumbnails"});
         thumbs && thumbs->is_array()) {
         Value::Array out;
+        out.reserve(thumbs->as_array().size());
         for (const Value& t : thumbs->as_array()) {
             auto url = dig_str(t, {"url"});
             if (!url) continue;
@@ -346,6 +363,7 @@ Value youtube_info_from_player_response(const Value& pr,
         info.set("availability", Value("private"));
 
     Value::Array fmt_arr;
+    fmt_arr.reserve(formats.size());
     for (auto& f : formats) fmt_arr.push_back(std::move(f));
     info.set("formats", Value(std::move(fmt_arr)));
     if (!subtitles.as_object().empty()) info.set("subtitles", subtitles);
@@ -367,9 +385,20 @@ public:
         // Simplified upstream _VALID_URL (see header). No lookahead:
         // PyRegex/std::regex cannot express it, so suitable() below
         // excludes embed/live_stream and embed/videoseries.
-        return R"RE((?:https?://|//)?(?:(?:[\w-]+\.)?(?:youtube(?:-nocookie|kids)?\.com)/(?:.*?\#/)?(?:(?:v|embed|e|shorts|live)/|(?:(?:watch|movie)(?:_popup)?(?:\.php)?/?)?(?:\?|#!?)(?:[^#]*[&;])?v=)|youtu\.be/)(?P<id>[0-9A-Za-z_-]{11}))RE";
+        // Anchored at ^, scheme restricted to http/https (or
+        // protocol-relative / bare host, as upstream), the fragment
+        // prefix may not contain '?' (so a query string cannot fake
+        // a #/watch path), and the 11-char id must be followed by a
+        // non-id character or end-of-string (a 12+ char id is a
+        // different id, not a prefix match).
+        return R"RE(^(?:https?://|//)?(?:(?:[\w-]+\.)?(?:youtube(?:-nocookie|kids)?\.com)/(?:[^?#]*\#/)?(?:(?:v|embed|e|shorts|live)/|(?:(?:watch|movie)(?:_popup)?(?:\.php)?/?)?(?:\?|#!?)(?:[^#]*[&;])?v=)|youtu\.be/)(?P<id>[0-9A-Za-z_-]{11})(?:[^0-9A-Za-z_-]|$))RE";
     }
     bool suitable(const std::string& url) const override {
+        // Whitespace/control characters never appear in a real URL
+        // and are a classic smuggling vector (e.g. an embedded
+        // newline splitting the request line downstream).
+        for (unsigned char c : url)
+            if (c <= 0x20 || c == 0x7F) return false;
         if (url.find("/embed/live_stream") != std::string::npos ||
             url.find("/embed/videoseries") != std::string::npos)
             return false;

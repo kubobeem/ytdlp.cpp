@@ -7,8 +7,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <queue>
+#include <regex>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <unordered_set>
 
 #include "pp_sponsorblock.hpp"
 
@@ -22,15 +24,53 @@ double ch_end(const Value& c) { return c.get_number("end_time"); }
 bool ch_has(const Value& c, const std::string& k) { return c.find(k) != nullptr; }
 bool ch_remove(const Value& c) { return ch_has(c, "remove"); }
 
+// Chapters come from extractor info dicts (site data). A non-object
+// entry or a non-numeric/NaN start/end used to flow into the heap
+// ordering and ffmpeg concat spec as garbage; reject it up front.
+// (Value::as_array() on a non-array is a null deref, so every
+// _categories access below is type-checked too.)
+void validate_chapters(const std::vector<Value>& chapters, const char* what) {
+    for (size_t i = 0; i < chapters.size(); ++i) {
+        const Value& c = chapters[i];
+        if (!c.is_object())
+            throw PostProcessingError(std::string(what) + " chapter " +
+                                      std::to_string(i) + " is not an object");
+        const Value* start = c.find("start_time");
+        const Value* end = c.find("end_time");
+        if (!start || !start->is_number() || !std::isfinite(start->as_number()) ||
+            !end || !end->is_number() || !std::isfinite(end->as_number()))
+            throw PostProcessingError(std::string(what) + " chapter " +
+                                      std::to_string(i) +
+                                      " has no numeric start/end time");
+        if (end->as_number() < start->as_number())
+            throw PostProcessingError(std::string(what) + " chapter " +
+                                      std::to_string(i) +
+                                      " ends before it starts");
+        if (const Value* cats = c.find("_categories");
+            cats && !cats->is_array())
+            throw PostProcessingError(std::string(what) + " chapter " +
+                                      std::to_string(i) +
+                                      " has non-array _categories");
+    }
+}
+
 std::string fmt6(double v) {
     char buf[64];
     std::snprintf(buf, sizeof buf, "%.6f", v);
     return buf;
 }
 
-// orderedSet of strings (dedup, order kept).
+// orderedSet of strings (dedup, order kept), O(N) via a hash set of
+// views into `items` (the generic ordered_set is O(N^2)).
 std::vector<std::string> ordered_strings(const std::vector<std::string>& items) {
-    return ordered_set(items);
+    std::vector<std::string> out;
+    out.reserve(items.size());
+    std::unordered_set<std::string_view> seen;
+    seen.reserve(items.size() * 2);
+    for (const auto& item : items) {
+        if (seen.insert(item).second) out.push_back(item);
+    }
+    return out;
 }
 
 }  // namespace
@@ -45,8 +85,17 @@ ModifyChaptersPP::ModifyChaptersPP(PpYdl* ydl, std::vector<std::string> remove_c
       sponsorblock_chapter_title_(std::move(sponsorblock_chapter_title)),
       force_keyframes_(force_keyframes),
       runner_(std::move(runner)) {
+    remove_chapters_patterns_.reserve(remove_chapters_patterns.size());
     for (const auto& p : remove_chapters_patterns) {
-        remove_chapters_patterns_.emplace_back(p);
+        try {
+            remove_chapters_patterns_.emplace_back(p);
+        } catch (const std::regex_error& e) {
+            throw PostProcessingError(
+                "Invalid --remove-chapters pattern: " + std::string(e.what()));
+        } catch (const std::invalid_argument& e) {
+            throw PostProcessingError(
+                "Invalid --remove-chapters pattern: " + std::string(e.what()));
+        }
     }
     // NON_SKIPPABLE_CATEGORIES keys are excluded from removal.
     for (const auto& s : remove_sponsor_segments) {
@@ -175,6 +224,8 @@ std::vector<ConcatOpts> ModifyChaptersPP::make_concat_opts(
 
 std::pair<std::vector<Value>, std::vector<Value>> ModifyChaptersPP::mark_chapters_to_remove(
     std::vector<Value> chapters, std::vector<Value> sponsor_chapters) {
+    validate_chapters(chapters, "chapter");
+    validate_chapters(sponsor_chapters, "sponsor");
     if (!remove_chapters_patterns_.empty()) {
         bool warn_no_chapter = true;
         if (chapters.empty()) {
@@ -232,8 +283,10 @@ std::pair<std::vector<Value>, std::vector<Value>> ModifyChaptersPP::mark_chapter
 
 std::pair<std::vector<Value>, std::vector<Value>>
 ModifyChaptersPP::remove_marked_arrange_sponsors(std::vector<Value> chapters) {
+    validate_chapters(chapters, "chapter");
     std::vector<Value> cuts;
     std::vector<Value> new_chapters;
+    new_chapters.reserve(chapters.size());
 
     auto append_cut = [&](Value& c) -> size_t {
         // c must have 'remove'.
@@ -249,9 +302,12 @@ ModifyChaptersPP::remove_marked_arrange_sponsors(std::vector<Value> chapters) {
     std::function<double(Value&)> excess_duration = [&](Value& c) {
         double excess = 0;
         const Value* cut_idx_v = c.find("cut_idx");
-        size_t cut_idx = cut_idx_v && cut_idx_v->is_number()
-                             ? static_cast<size_t>(cut_idx_v->as_number())
-                             : cuts.size();
+        size_t cut_idx = cuts.size();
+        if (cut_idx_v && cut_idx_v->is_number() &&
+            std::isfinite(cut_idx_v->as_number()) &&
+            cut_idx_v->as_number() >= 0 &&
+            cut_idx_v->as_number() < (double)cuts.size())
+            cut_idx = static_cast<size_t>(cut_idx_v->as_number());
         c.erase("cut_idx");
         while (cut_idx < cuts.size()) {
             const Value& cut = cuts[cut_idx];
@@ -287,7 +343,8 @@ ModifyChaptersPP::remove_marked_arrange_sponsors(std::vector<Value> chapters) {
     };
     std::priority_queue<HeapItem, std::vector<HeapItem>, Greater> pq;
     for (size_t i = 0; i < chapters.size(); ++i) {
-        pq.push(HeapItem{ch_start(chapters[i]), i, chapters[i]});
+        double start = ch_start(chapters[i]);
+        pq.push(HeapItem{start, i, std::move(chapters[i])});
     }
     if (pq.empty()) return {remove_tiny_rename_sponsors(std::move(new_chapters)), cuts};
 
@@ -335,8 +392,9 @@ ModifyChaptersPP::remove_marked_arrange_sponsors(std::vector<Value> chapters) {
                 std::vector<Value> cur_cats;
                 std::vector<Value> after_cats;
                 const Value* cats = cur_chapter.find("_categories");
-                if (cats) {
+                if (cats && cats->is_array()) {
                     for (const auto& cat : cats->as_array()) {
+                        if (!cat.is_array()) continue;
                         const Value::Array& t = cat.as_array();
                         if (t.size() >= 3 && t[1].as_number() < ch_start(c)) cur_cats.push_back(cat);
                         if (t.size() >= 3 && t[2].as_number() > ch_end(c)) after_cats.push_back(cat);
@@ -387,8 +445,10 @@ ModifyChaptersPP::remove_marked_arrange_sponsors(std::vector<Value> chapters) {
                 Value merged = Value::array({});
                 const Value* a = cur_chapter.find("_categories");
                 const Value* b = c.find("_categories");
-                if (a) for (const auto& x : a->as_array()) merged.as_array().push_back(x);
-                if (b) for (const auto& x : b->as_array()) merged.as_array().push_back(x);
+                if (a && a->is_array())
+                    for (const auto& x : a->as_array()) merged.as_array().push_back(x);
+                if (b && b->is_array())
+                    for (const auto& x : b->as_array()) merged.as_array().push_back(x);
                 c.set("_categories", std::move(merged));
             }
             if (ch_has(cur_chapter, "cut_idx")) {
@@ -436,8 +496,10 @@ std::vector<Value> ModifyChaptersPP::remove_tiny_rename_sponsors(std::vector<Val
         c.erase("_was_cut");
         const Value* cats_v = c.find("_categories");
         std::vector<Value> cats;
-        if (cats_v) {
+        if (cats_v && cats_v->is_array()) {
             cats = cats_v->as_array();
+            c.erase("_categories");
+        } else if (cats_v) {
             c.erase("_categories");
         }
         if (!cats.empty()) {
@@ -445,18 +507,24 @@ std::vector<Value> ModifyChaptersPP::remove_tiny_rename_sponsors(std::vector<Val
             const Value* smallest = &cats[0];
             double smallest_len = 0;
             for (const auto& cat : cats) {
+                if (!cat.is_array()) continue;
                 const Value::Array& t = cat.as_array();
-                double len = t.size() >= 3 ? t[2].as_number() - t[1].as_number() : 0;
+                double len = t.size() >= 3 && t[1].is_number() && t[2].is_number()
+                                 ? t[2].as_number() - t[1].as_number()
+                                 : 0;
                 if (&cat == &cats[0] || len < smallest_len) {
                     smallest = &cat;
                     smallest_len = len;
                 }
             }
-            const Value::Array& t = smallest->as_array();
+            static const Value::Array kEmpty;
+            const Value::Array& t =
+                smallest->is_array() ? smallest->as_array() : kEmpty;
             std::string category = t.size() > 0 && t[0].is_string() ? t[0].as_string() : "";
             std::string category_name = t.size() > 3 && t[3].is_string() ? t[3].as_string() : "";
             std::vector<std::string> cat_list, name_list;
             for (const auto& cat : cats) {
+                if (!cat.is_array()) continue;
                 const Value::Array& ct = cat.as_array();
                 if (ct.size() > 0 && ct[0].is_string()) cat_list.push_back(ct[0].as_string());
                 if (ct.size() > 3 && ct[3].is_string()) name_list.push_back(ct[3].as_string());
@@ -495,29 +563,37 @@ std::string ModifyChaptersPP::remove_chapters(const std::string& filename,
     std::string out_file = prepend_extension(in_file, "temp");
     if (force_keyframes_flag) {
         std::vector<double> timestamps;
+        timestamps.reserve(ranges_to_cut.size() * 2);
         for (const auto& c : ranges_to_cut) {
             timestamps.push_back(ch_start(c));
             timestamps.push_back(ch_end(c));
         }
-        timestamps = [&] {
-            std::vector<double> out;
-            for (double t : timestamps) {
-                bool seen = false;
-                for (double u : out) {
-                    if (u == t) seen = true;
-                }
-                if (!seen) out.push_back(t);
-            }
-            return out;
-        }();
-        if (!timestamps.empty() && timestamps[0] == 0) timestamps.erase(timestamps.begin());
+        // sort+unique (was an O(N^2) ordered dedup; ffmpeg wants
+        // sorted keyframe timestamps anyway).
+        std::sort(timestamps.begin(), timestamps.end());
+        timestamps.erase(
+            std::unique(timestamps.begin(), timestamps.end()),
+            timestamps.end());
+        timestamps.erase(
+            std::remove(timestamps.begin(), timestamps.end(), 0.0),
+            timestamps.end());
         if (runner_.force_keyframes) {
             in_file = runner_.force_keyframes(in_file, timestamps);
         }
     }
     to_screen("Removing chapters from " + filename);
     std::vector<std::string> in_files(concat_opts.size(), in_file);
-    if (runner_.concat_files) runner_.concat_files(in_files, out_file, concat_opts);
+    try {
+        if (runner_.concat_files)
+            runner_.concat_files(in_files, out_file, concat_opts);
+    } catch (...) {
+        // Don't leave a partial temp output (or the keyframed temp
+        // input) behind on failure; the original file is untouched.
+        std::error_code ec;
+        std::filesystem::remove(out_file, ec);
+        if (in_file != filename) delete_downloaded_files({in_file});
+        throw;
+    }
     if (in_file != filename) {
         delete_downloaded_files({in_file});
     }
@@ -609,8 +685,10 @@ std::pair<std::vector<std::string>, Value> ModifyChaptersPP::run_impl(Value info
         }));
     }
 
-    std::vector<Value> all = chapters;
-    for (auto& s : sponsor_chapters) all.push_back(s);
+    std::vector<Value> all;
+    all.reserve(chapters.size() + sponsor_chapters.size());
+    for (auto& c : chapters) all.push_back(std::move(c));
+    for (auto& s : sponsor_chapters) all.push_back(std::move(s));
     auto [new_chapters, cuts] = remove_marked_arrange_sponsors(std::move(all));
     info.set("chapters", Value(std::move(new_chapters)));
     if (cuts.empty()) return {{}, std::move(info)};
@@ -641,7 +719,7 @@ std::pair<std::vector<std::string>, Value> ModifyChaptersPP::run_impl(Value info
     std::string dbg;
     for (const auto& c : concat_opts) {
         if (!dbg.empty()) dbg += ", ";
-        dbg += std::to_string(c.count("inpoint") ? std::stod(c.at("inpoint")) : 0.0);
+        dbg += c.count("inpoint") ? c.at("inpoint") : "0.000000";
         dbg += "-";
         dbg += c.count("outpoint") ? c.at("outpoint") : "inf";
     }
@@ -656,13 +734,49 @@ std::pair<std::vector<std::string>, Value> ModifyChaptersPP::run_impl(Value info
     }
 
     std::vector<std::string> files_to_remove;
+    // Swap each original with its cut version. If any rename fails
+    // (missing temp output, cross-device, permissions), roll back
+    // every file already swapped so the user is never left with a
+    // mix of cut video and uncut subtitles, or with the original
+    // stranded under the .uncut name.
+    struct Swapped {
+        std::string in_file;
+        std::string out_file;
+        std::string uncut_file;
+    };
+    std::vector<Swapped> swapped;
+    auto rollback = [&]() {
+        for (auto it = swapped.rbegin(); it != swapped.rend(); ++it) {
+            std::error_code ec;
+            // Current in_file is the cut version; move it back to
+            // the temp name, then restore the original.
+            std::filesystem::rename(it->in_file, it->out_file, ec);
+            ec.clear();
+            std::filesystem::rename(it->uncut_file, it->in_file, ec);
+        }
+    };
     for (const auto& [in_file, out_file] : in_out) {
         struct stat st {};
         double mtime = 0;
         if (::stat(in_file.c_str(), &st) == 0) mtime = static_cast<double>(st.st_mtime);
         std::string uncut_file = prepend_extension(in_file, "uncut");
-        std::filesystem::rename(in_file, uncut_file);
-        std::filesystem::rename(out_file, in_file);
+        std::error_code ec;
+        std::filesystem::rename(in_file, uncut_file, ec);
+        if (ec) {
+            rollback();
+            throw PostProcessingError("Cannot rename " + in_file + " to " +
+                                      uncut_file + ": " + ec.message());
+        }
+        std::filesystem::rename(out_file, in_file, ec);
+        if (ec) {
+            // Restore this file's original before rolling back the rest.
+            std::error_code ec2;
+            std::filesystem::rename(uncut_file, in_file, ec2);
+            rollback();
+            throw PostProcessingError("Cannot rename " + out_file + " to " +
+                                      in_file + ": " + ec.message());
+        }
+        swapped.push_back({in_file, out_file, uncut_file});
         try_utime(in_file, mtime, mtime);
         files_to_remove.push_back(uncut_file);
     }

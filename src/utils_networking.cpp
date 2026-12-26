@@ -1,6 +1,7 @@
 // Port of yt_dlp/utils/networking.py (303 lines). See the header for
 // the deliberate differences from Python.
 #include "utils_networking.hpp"
+#include "safe_parse.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -357,7 +358,11 @@ std::pair<std::string, std::optional<int>> split_hostname_port(const std::string
             if (close + 1 < hostport.size() && hostport[close + 1] == ':') {
                 std::string ps = hostport.substr(close + 2);
                 if (!ps.empty()) {
-                    port = std::stoi(ps);  // may throw; Python raises ValueError too
+                    auto pv = parse_int(ps);
+                    if (!pv || *pv < 0 || *pv > 65535)
+                        throw std::invalid_argument(
+                            "Port out of range 0-65535");
+                    port = *pv;
                 }
             }
         }
@@ -370,7 +375,10 @@ std::pair<std::string, std::optional<int>> split_hostname_port(const std::string
                 if (!std::isdigit(static_cast<unsigned char>(c))) all_digits = false;
             }
             if (all_digits) {
-                port = std::stoi(ps);
+                auto pv = parse_int(ps);
+                if (!pv || *pv > 65535)
+                    throw std::invalid_argument("Port out of range 0-65535");
+                port = *pv;
                 hostname = hostport.substr(0, colon);
             } else if (ps.empty()) {
                 hostname = hostport.substr(0, colon);

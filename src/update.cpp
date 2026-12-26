@@ -1,5 +1,6 @@
 // Port of yt_dlp/update.py. See update.hpp for the deliberate differences.
 #include "update.hpp"
+#include "safe_parse.hpp"
 
 #include "process_runner.hpp"
 
@@ -343,7 +344,7 @@ std::vector<long long> version_tuple(const std::string& v) {
         size_t used = 0;
         long long value = 0;
         try {
-            value = std::stoll(part, &used);
+            value = safe_stoll(part, &used);
         } catch (...) {
             throw std::invalid_argument("invalid version part in '" + v + "'");
         }

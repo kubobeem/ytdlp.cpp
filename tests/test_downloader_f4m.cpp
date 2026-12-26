@@ -363,5 +363,43 @@ int main() {
         CHECK(content.find("XY") != std::string::npos);
     }
 
+    // --- hardening: reader bounds / fragment caps ---
+    {
+        // Unterminated string and box smaller than header throw
+        // DataTruncatedError instead of looping / reading garbage.
+        FlvReader r1(std::vector<uint8_t>{'a', 'b', 'c'});
+        CHECK_THROWS(r1.read_string());
+        std::vector<uint8_t> small;
+        put_u32(small, 4);
+        small.insert(small.end(), {'m', 'd', 'a', 't'});
+        FlvReader r2(small);
+        CHECK_THROWS(r2.read_box_info());
+        // read_string round-trip.
+        FlvReader r3(std::vector<uint8_t>{'h', 'i', 0, 'x'});
+        auto str = r3.read_string();
+        CHECK_EQ(str.size(), (size_t)2);
+        CHECK_EQ((int)r3.read_unsigned_char(), (int)'x');
+    }
+    {
+        // Bootstrap claiming an absurd fragment count is rejected
+        // before allocating.
+        FlvReader::BootInfo boot;
+        FlvReader::AsrtInfo asrt;
+        asrt.segment_run.emplace_back(1, 4000000000u);
+        boot.segments.push_back(asrt);
+        FlvReader::AfrtInfo afrt;
+        FlvReader::AfrtFragment frag;
+        frag.first = 1;
+        afrt.fragments.push_back(frag);
+        boot.fragments.push_back(afrt);
+        CHECK_THROWS(build_fragments_list(boot));
+        // Live: only the last 2 fragments materialise.
+        boot.live = true;
+        boot.segments[0].segment_run[0].second = 100000;
+        auto list = build_fragments_list(boot);
+        CHECK_EQ(list.size(), (size_t)2);
+        CHECK_EQ(list[1].second, 100000LL);
+    }
+
     return test_finish("downloader_f4m");
 }

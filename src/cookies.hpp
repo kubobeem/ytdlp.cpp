@@ -10,6 +10,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "aes.hpp"
@@ -224,6 +225,7 @@ public:
     explicit YoutubeDLCookieJar(std::optional<std::string> filename = std::nullopt)
         : filename_(std::move(filename)) {}
     void set_cookie(const Cookie& c);
+    void set_cookie(Cookie&& c);
     // Remove one cookie (domain compared lowercased). True if removed.
     bool remove_cookie(const std::string& domain, const std::string& path,
                        const std::string& name);
@@ -252,6 +254,11 @@ public:
 
 private:
     std::vector<Cookie> cookies_;
+    // (domain, path, name) -> index into cookies_, so set_cookie is
+    // O(1) instead of a linear scan (loading a 2k-cookie file was
+    // O(N^2)). Rebuilt lazily after remove_cookie shifts indices.
+    std::unordered_map<std::string, size_t> index_;
+    bool index_dirty_ = false;
     std::optional<std::string> filename_;
 };
 class CookieLoadError : public std::runtime_error {

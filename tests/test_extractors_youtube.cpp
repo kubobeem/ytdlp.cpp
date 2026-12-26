@@ -235,5 +235,26 @@ int main() {
         CHECK_EQ(calls, 2);
     }
 
+    // --- hardening: valid_url anchoring / id boundary / scheme ---
+    CHECK_EQ(key_of("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+             std::string("Youtube"));
+    CHECK_EQ(key_of("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1s"),
+             std::string("Youtube"));
+    CHECK_EQ(key_of("https://youtu.be/dQw4w9WgXcQ?si=xyz"),
+             std::string("Youtube"));
+    // 12-char id is not a prefix match for an 11-char id.
+    CHECK(key_of("https://www.youtube.com/watch?v=dQw4w9WgXcQZ") !=
+          "Youtube");
+    // Non-http(s) scheme and host-spoofing shapes do not match.
+    CHECK(key_of("javascript://www.youtube.com/watch?v=dQw4w9WgXcQ") !=
+          "Youtube");
+    CHECK(key_of("https://www.youtube.com.evil.com/watch?v=dQw4w9WgXcQ") !=
+          "Youtube");
+    CHECK(key_of("https://evil-youtube.com/watch?v=dQw4w9WgXcQ") !=
+          "Youtube");
+    // Whitespace/control smuggling.
+    CHECK(key_of("https://www.youtube.com/watch?v=dQw4w9WgXcQ\n") !=
+          "Youtube");
+
     return test_finish("test_extractors_youtube");
 }

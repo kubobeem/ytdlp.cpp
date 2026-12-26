@@ -24,8 +24,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <string_view>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace ytdlp {
 
@@ -36,7 +43,30 @@ const char* YoutubeDLCookieJar::kHttponlyPrefix = "#HttpOnly_";
 
 namespace {
 
-bool is_space_tab(char c) { return c == ' ' || c == '\t'; }
+// A cookies.txt file is small; anything past these caps is treated as
+// hostile/corrupt instead of being loaded into memory wholesale.
+constexpr size_t kMaxCookieFileBytes = 16u << 20;   // 16 MiB
+constexpr size_t kMaxCookieEntries = 200000;
+constexpr size_t kMaxCookieFieldBytes = 64u << 10;  // per field
+
+// Fields written to a Netscape file (or a Cookie header) must not
+// contain the delimiters of either format: tab/newline would inject
+// extra fields/lines into cookies.txt, ';'/CR/LF would inject extra
+// cookies/headers. Control characters are never legitimate here.
+bool field_has_forbidden_char(std::string_view v, bool header) {
+    for (unsigned char c : v) {
+        if (c < 0x20 || c == 0x7F) return true;
+        if (header && c == ';') return true;
+    }
+    return false;
+}
+
+std::string_view trim_ws_view(std::string_view s) {
+    size_t b = 0, e = s.size();
+    while (b < e && std::isspace((unsigned char)s[b])) ++b;
+    while (e > b && std::isspace((unsigned char)s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
 
 std::string trim_ws(const std::string& s) {
     size_t b = 0, e = s.size();
@@ -50,12 +80,12 @@ std::string to_lower_str(std::string s) {
     return s;
 }
 
-bool ends_with(const std::string& s, const std::string& suffix) {
+bool ends_with(std::string_view s, std::string_view suffix) {
     return s.size() >= suffix.size() &&
            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-bool starts_with(const std::string& s, const std::string& prefix) {
+bool starts_with(std::string_view s, std::string_view prefix) {
     return s.size() >= prefix.size() &&
            s.compare(0, prefix.size(), prefix) == 0;
 }
@@ -75,29 +105,12 @@ std::vector<std::string> split_char(const std::string& s, char sep) {
     return out;
 }
 
-std::vector<std::string> split_lines(const std::string& content) {
-    std::vector<std::string> out;
-    size_t start = 0;
-    for (;;) {
-        size_t p = content.find('\n', start);
-        if (p == std::string::npos) {
-            if (start < content.size()) out.push_back(content.substr(start));
-            break;
-        }
-        std::string line = content.substr(start, p - start);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        out.push_back(line);
-        start = p + 1;
-    }
-    return out;
-}
-
 const char* kJsonHintError =
     "Cookies file must be Netscape formatted, not JSON. See  "
     "https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp";
 
 // [0-9]+(?:\.[0-9]+)? fullmatch
-bool is_expires_number(const std::string& s) {
+bool is_expires_number(std::string_view s) {
     if (s.empty()) return false;
     size_t i = 0;
     while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
@@ -110,11 +123,25 @@ bool is_expires_number(const std::string& s) {
     return i == s.size() && i > frac;
 }
 
-// int(float(s)); throws CookieLoadError on overflow/non-finite.
-int64_t parse_expires(const std::string& s) {
-    double d = std::strtod(s.c_str(), nullptr);
-    if (!std::isfinite(d)) throw CookieLoadError("invalid expires at " + s);
-    if (d > 9.0e18 || d < -9.0e18) throw CookieLoadError("invalid expires at " + s);
+// int(float(s)) for a string already validated by is_expires_number;
+// throws CookieLoadError on overflow. The value itself is never put
+// in the message (it is file content, like the cookie value).
+int64_t parse_expires(std::string_view s) {
+    double d = 0;
+    size_t i = 0;
+    while (i < s.size() && std::isdigit((unsigned char)s[i])) {
+        d = d * 10 + (s[i] - '0');
+        if (d > 9.0e18) throw CookieLoadError("invalid expires value");
+        ++i;
+    }
+    if (i < s.size() && s[i] == '.') {
+        double scale = 0.1;
+        for (++i; i < s.size(); ++i) {
+            d += (s[i] - '0') * scale;
+            scale *= 0.1;
+        }
+    }
+    if (!std::isfinite(d)) throw CookieLoadError("invalid expires value");
     return (int64_t)d;
 }
 
@@ -179,22 +206,35 @@ std::string effective_request_host(const std::string& req_host) {
     return req_host;
 }
 
-// "." + domain unless the domain already starts with a dot (or is empty,
-// in which case CPython's `if domain and ...` leaves it empty).
-std::string dot_domain(const std::string& domain) {
-    if (!domain.empty() && domain[0] != '.') return "." + domain;
-    return domain;
+// ends_with("." + host, dot_domain(domain)) without allocating:
+// dot_domain(domain) is "." + domain unless domain already starts
+// with a dot (or is empty, in which case CPython's `if domain and
+// ...` leaves it empty, and every host ends with "").
+bool host_matches_domain(std::string_view host, std::string_view domain) {
+    if (domain.empty()) return true;
+    if (domain[0] == '.') {
+        // "." + host ends with domain  <=>  host ends with domain[1:]
+        // and the char before that (or the implicit dot) is a dot.
+        std::string_view bare = domain.substr(1);
+        if (!ends_with(host, bare)) return false;
+        return host.size() == bare.size() ||
+               host[host.size() - bare.size() - 1] == '.';
+    }
+    // "." + host ends with "." + domain: same check with bare=domain.
+    if (!ends_with(host, domain)) return false;
+    return host.size() == domain.size() ||
+           host[host.size() - domain.size() - 1] == '.';
 }
 
 bool domain_return_ok(const std::string& domain, const std::string& req_host,
                       const std::string& erhn) {
-    std::string dd = dot_domain(domain);
-    return ends_with("." + req_host, dd) || ends_with("." + erhn, dd);
+    return host_matches_domain(req_host, domain) ||
+           host_matches_domain(erhn, domain);
 }
 
 // Version 0 (Netscape) domain check from return_ok_domain().
 bool return_ok_domain_v0(const std::string& domain, const std::string& erhn) {
-    return ends_with("." + erhn, dot_domain(domain));
+    return host_matches_domain(erhn, domain);
 }
 
 bool path_return_ok(const std::string& path, const std::string& req_path) {
@@ -410,7 +450,7 @@ std::optional<LenientMatch> try_match_lenient(const std::string& s, size_t pos) 
 // \x -> x for any other x.
 std::string value_decode(const std::string& val) {
     if (val.size() < 2 || val.front() != '"' || val.back() != '"') return val;
-    std::string inner = val.substr(1, val.size() - 2);
+    std::string_view inner(val.data() + 1, val.size() - 2);
     std::string out;
     out.reserve(inner.size());
     for (size_t i = 0; i < inner.size();) {
@@ -441,16 +481,43 @@ std::string value_decode(const std::string& val) {
 
 void YoutubeDLCookieJar::set_cookie(const Cookie& c) {
     Cookie copy = c;
+    set_cookie(std::move(copy));
+}
+
+namespace {
+std::string cookie_index_key(const std::string& domain,
+                             const std::string& path,
+                             const std::string& name) {
+    std::string key;
+    key.reserve(domain.size() + path.size() + name.size() + 2);
+    key += domain;
+    key += '\0';
+    key += path;
+    key += '\0';
+    key += name;
+    return key;
+}
+}  // namespace
+
+void YoutubeDLCookieJar::set_cookie(Cookie&& c) {
     // http.cookiejar.Cookie.__init__ normalises the domain to lowercase.
-    copy.domain = to_lower_str(copy.domain);
-    for (auto& existing : cookies_) {
-        if (existing.domain == copy.domain && existing.path == copy.path &&
-            existing.name == copy.name) {
-            existing = copy;
-            return;
-        }
+    c.domain = to_lower_str(std::move(c.domain));
+    if (index_dirty_) {
+        index_.clear();
+        index_.reserve(cookies_.size() * 2);
+        for (size_t i = 0; i < cookies_.size(); ++i)
+            index_[cookie_index_key(cookies_[i].domain, cookies_[i].path,
+                                    cookies_[i].name)] = i;
+        index_dirty_ = false;
     }
-    cookies_.push_back(std::move(copy));
+    std::string key = cookie_index_key(c.domain, c.path, c.name);
+    auto it = index_.find(key);
+    if (it != index_.end()) {
+        cookies_[it->second] = std::move(c);
+        return;
+    }
+    index_.emplace(std::move(key), cookies_.size());
+    cookies_.push_back(std::move(c));
 }
 
 bool YoutubeDLCookieJar::remove_cookie(const std::string& domain,
@@ -461,13 +528,18 @@ bool YoutubeDLCookieJar::remove_cookie(const std::string& domain,
         if (cookies_[i].domain == d && cookies_[i].path == path &&
             cookies_[i].name == name) {
             cookies_.erase(cookies_.begin() + static_cast<long>(i));
+            index_dirty_ = true;  // indices after i shifted
             return true;
         }
     }
     return false;
 }
 
-void YoutubeDLCookieJar::clear() { cookies_.clear(); }
+void YoutubeDLCookieJar::clear() {
+    cookies_.clear();
+    index_.clear();
+    index_dirty_ = false;
+}
 
 void YoutubeDLCookieJar::load(std::optional<std::string> filename,
                               bool ignore_discard, bool ignore_expires) {
@@ -479,16 +551,23 @@ void YoutubeDLCookieJar::load(std::optional<std::string> filename,
     } else {
         throw std::runtime_error("you must supply a filename");
     }
-    std::ifstream f(fname, std::ios::binary);
+    std::ifstream f(fname, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("could not open cookie file: " + fname);
-    std::string content((std::istreambuf_iterator<char>(f)),
-                        std::istreambuf_iterator<char>());
+    std::streamoff size = f.tellg();
+    if (size < 0 || static_cast<size_t>(size) > kMaxCookieFileBytes)
+        throw std::runtime_error("cookie file too large: " + fname);
+    std::string content(static_cast<size_t>(size), '\0');
+    f.seekg(0);
+    if (size > 0 && !f.read(content.data(), size))
+        throw std::runtime_error("could not read cookie file: " + fname);
     load_from_string(content, ignore_discard, ignore_expires);
 }
 
 void YoutubeDLCookieJar::load_from_string(const std::string& content,
                                           bool ignore_discard,
                                           bool ignore_expires) {
+    if (content.size() > kMaxCookieFileBytes)
+        throw std::runtime_error("cookie file too large");
     if (!is_valid_utf8(content))
         throw std::runtime_error("cookie file is not valid UTF-8");
     const int64_t now = (int64_t)std::time(nullptr);
@@ -496,50 +575,93 @@ void YoutubeDLCookieJar::load_from_string(const std::string& content,
     // Phase 1: yt-dlp's prepare_line() pre-pass. Validates every line and
     // collects the entries; a JSON-hint LoadError aborts before any cookie
     // is added, exactly like Python (the pre-pass runs before _really_load).
+    // Lines/fields are string_views into `content` (zero-copy); strings
+    // are only materialised for entries that pass validation.
     std::vector<NetscapeEntry> entries;
-    for (const std::string& raw_line : split_lines(content)) {
-        std::string line = raw_line;
+    entries.reserve(std::min<size_t>(content.size() / 64 + 1, 4096));
+    size_t line_no = 0;
+    size_t pos = 0;
+    while (pos <= content.size()) {
+        size_t nl = content.find('\n', pos);
+        std::string_view raw_line =
+            nl == std::string::npos
+                ? std::string_view(content).substr(pos)
+                : std::string_view(content).substr(pos, nl - pos);
+        pos = nl == std::string::npos ? content.size() + 1 : nl + 1;
+        ++line_no;
+        if (!raw_line.empty() && raw_line.back() == '\r')
+            raw_line.remove_suffix(1);
+        std::string_view line = raw_line;
         bool httponly = false;
         if (starts_with(line, kHttponlyPrefix)) {
-            line = line.substr(std::string(kHttponlyPrefix).size());
+            line.remove_prefix(std::string_view(kHttponlyPrefix).size());
             httponly = true;
         }
         // comments and empty lines are fine
         if (!line.empty() && line[0] == '#') continue;
-        if (trim_ws(line).empty()) continue;
+        if (trim_ws_view(line).empty()) continue;
         try {
-            std::vector<std::string> fields = split_char(line, '\t');
-            if (fields.size() != 7)
+            if (entries.size() >= kMaxCookieEntries)
+                throw CookieLoadError("too many cookie entries");
+            // Split on tabs into exactly 7 fields, without allocating.
+            std::string_view fields[7];
+            size_t nfields = 0;
+            size_t fstart = 0;
+            for (;;) {
+                size_t tab = line.find('\t', fstart);
+                if (nfields < 7)
+                    fields[nfields] =
+                        tab == std::string_view::npos
+                            ? line.substr(fstart)
+                            : line.substr(fstart, tab - fstart);
+                ++nfields;
+                if (tab == std::string_view::npos) break;
+                fstart = tab + 1;
+            }
+            if (nfields != 7)
                 throw CookieLoadError("invalid length " +
-                                      std::to_string(fields.size()));
+                                      std::to_string(nfields));
+            for (const auto& f : fields) {
+                if (f.size() > kMaxCookieFieldBytes)
+                    throw CookieLoadError("cookie field too large");
+                // A stray CR/control char inside a field means the
+                // file was not really tab-separated Netscape format
+                // (or was crafted to smuggle extra lines back out on
+                // save); reject the entry.
+                if (field_has_forbidden_char(f, false))
+                    throw CookieLoadError("control character in cookie field");
+            }
             if (!fields[4].empty() && !is_expires_number(fields[4]))
-                throw CookieLoadError("invalid expires at " + fields[4]);
+                throw CookieLoadError("invalid expires value");
             NetscapeEntry e;
-            e.domain = fields[0];
+            e.domain = std::string(fields[0]);
             e.domain_specified = (fields[1] == "TRUE");
-            e.path = fields[2];
+            e.path = std::string(fields[2]);
             e.secure = (fields[3] == "TRUE");
             if (!fields[4].empty()) e.expires = parse_expires(fields[4]);
-            e.name = fields[5];
-            e.value = fields[6];
+            e.name = std::string(fields[5]);
+            e.value = std::string(fields[6]);
             e.httponly = httponly;
             entries.push_back(std::move(e));
         } catch (const CookieLoadError& err) {
-            std::string stripped = trim_ws(raw_line);
+            std::string_view stripped = trim_ws_view(raw_line);
             if (!stripped.empty() &&
                 (stripped[0] == '[' || stripped[0] == '{' || stripped[0] == '"'))
                 throw CookieLoadError(kJsonHintError);
+            // Never echo the line itself: it contains the cookie value.
             std::fprintf(stderr,
-                         "WARNING: skipping cookie file entry due to %s: '%s'\n",
-                         err.what(), raw_line.c_str());
+                         "WARNING: skipping cookie file entry at line %zu "
+                         "due to %s\n",
+                         line_no, err.what());
             continue;
         }
     }
 
     // Phase 2: CPython MozillaCookieJar._really_load().
+    cookies_.reserve(cookies_.size() + entries.size());
     for (auto& e : entries) {
-        std::string name = e.name;
-        std::optional<std::string> value = e.value;
+        std::string name = std::move(e.name);
+        std::optional<std::string> value = std::move(e.value);
         if (name.empty()) {
             // cookies.txt regards 'Set-Cookie: foo' as a cookie with no
             // name, whereas http.cookiejar regards it as a cookie with
@@ -548,12 +670,12 @@ void YoutubeDLCookieJar::load_from_string(const std::string& content,
             value = std::nullopt;
         }
         Cookie c;
-        c.name = name;
-        c.value = value;
-        c.domain = e.domain;
+        c.name = std::move(name);
+        c.value = std::move(value);
+        c.domain = std::move(e.domain);
         c.domain_specified = e.domain_specified;
-        c.domain_initial_dot = !e.domain.empty() && e.domain[0] == '.';
-        c.path = e.path;
+        c.domain_initial_dot = !c.domain.empty() && c.domain[0] == '.';
+        c.path = std::move(e.path);
         c.path_specified = false;  // assume path_specified is false
         c.secure = e.secure;
         c.expires = e.expires;
@@ -562,7 +684,7 @@ void YoutubeDLCookieJar::load_from_string(const std::string& content,
         c.host_only = !e.domain_specified && !c.domain_initial_dot;
         if (!ignore_discard && c.discard) continue;
         if (!ignore_expires && c.is_expired(now)) continue;
-        set_cookie(c);
+        set_cookie(std::move(c));
     }
 
     // Session cookies are denoted by either `expires` set to an empty
@@ -585,6 +707,7 @@ std::string YoutubeDLCookieJar::save_to_string(bool ignore_discard,
     }
     const int64_t now = (int64_t)std::time(nullptr);
     std::string out(kHeader);
+    out.reserve(out.size() + cookies_.size() * 96);
     for (const auto& cookie : cookies_) {
         if ((!ignore_discard && cookie.discard) ||
             (!ignore_expires && cookie.is_expired(now)))
@@ -599,6 +722,23 @@ std::string YoutubeDLCookieJar::save_to_string(bool ignore_discard,
             // no value.
             name = "";
             value = cookie.name;
+        }
+        // A field containing tab/CR/LF/control would inject extra
+        // fields or whole extra cookie lines into the file; such a
+        // cookie cannot be represented in Netscape format, so skip
+        // it (without echoing its value anywhere).
+        if (field_has_forbidden_char(cookie.domain, false) ||
+            field_has_forbidden_char(cookie.path, false) ||
+            field_has_forbidden_char(name, false) ||
+            field_has_forbidden_char(value, false) ||
+            cookie.domain.size() > kMaxCookieFieldBytes ||
+            cookie.path.size() > kMaxCookieFieldBytes ||
+            name.size() > kMaxCookieFieldBytes ||
+            value.size() > kMaxCookieFieldBytes) {
+            std::fprintf(stderr,
+                         "WARNING: skipping cookie that cannot be "
+                         "represented in Netscape format\n");
+            continue;
         }
         std::string domain = cookie.domain;
         if (cookie.httponly) domain = std::string(kHttponlyPrefix) + domain;
@@ -631,9 +771,60 @@ void YoutubeDLCookieJar::save(std::optional<std::string> filename,
         throw std::runtime_error("you must supply a filename");
     }
     std::string content = save_to_string(ignore_discard, ignore_expires);
-    std::ofstream f(fname, std::ios::binary | std::ios::trunc);
-    if (!f) throw std::runtime_error("could not open cookie file for writing: " + fname);
-    f << content;
+    // Write to a temp file in the same directory and rename over the
+    // target: a crash or write error mid-save must not truncate the
+    // existing cookie file, and the result is created 0600 (cookie
+    // values are credentials) regardless of umask or the permissions
+    // of any file it replaces.
+    std::string tmp = fname + ".tmp";
+#if !defined(_WIN32)
+    tmp += "." + std::to_string((long long)::getpid());
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        throw std::runtime_error("could not open cookie file for writing: " +
+                                 fname);
+    // In case a stale temp file with wider permissions existed.
+    ::fchmod(fd, 0600);
+    bool ok = true;
+    size_t written = 0;
+    while (written < content.size()) {
+        ssize_t n = ::write(fd, content.data() + written,
+                            content.size() - written);
+        if (n <= 0) {
+            ok = false;
+            break;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+    if (!ok) {
+        ::unlink(tmp.c_str());
+        throw std::runtime_error("could not write cookie file: " + fname);
+    }
+#else
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f)
+            throw std::runtime_error(
+                "could not open cookie file for writing: " + fname);
+        f << content;
+        f.flush();
+        if (!f) {
+            f.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            throw std::runtime_error("could not write cookie file: " + fname);
+        }
+    }
+#endif
+    std::error_code ec;
+    std::filesystem::rename(tmp, fname, ec);
+    if (ec) {
+        std::error_code ec2;
+        std::filesystem::remove(tmp, ec2);
+        throw std::runtime_error("could not replace cookie file: " + fname);
+    }
 }
 
 std::vector<Cookie> YoutubeDLCookieJar::get_cookies_for_url(
@@ -651,8 +842,8 @@ std::vector<Cookie> YoutubeDLCookieJar::get_cookies_for_url(
         // Host-only cookies must not leak to subdomains (RFC 6265),
         // unlike the liberal Netscape v0 domain check above.
         if (cookie.host_only) {
-            std::string bare = cookie.domain;
-            if (!bare.empty() && bare[0] == '.') bare.erase(0, 1);
+            std::string_view bare = cookie.domain;
+            if (!bare.empty() && bare[0] == '.') bare.remove_prefix(1);
             if (u.host != bare) continue;
         }
         if (!path_return_ok(cookie.path, u.path)) continue;
@@ -674,14 +865,26 @@ std::optional<std::string> YoutubeDLCookieJar::get_cookie_header(
     std::vector<Cookie> cookies = get_cookies_for_url(url, now_seconds);
     if (cookies.empty()) return std::nullopt;
     std::string header;
-    for (size_t i = 0; i < cookies.size(); ++i) {
-        if (i) header += "; ";
-        header += cookies[i].name;
-        if (cookies[i].value.has_value()) {
+    size_t reserve = 0;
+    for (const auto& c : cookies)
+        reserve += c.name.size() + (c.value ? c.value->size() + 1 : 0) + 2;
+    header.reserve(reserve);
+    bool first = true;
+    for (const auto& c : cookies) {
+        // ';'/CR/LF in a name or value would inject extra cookies or
+        // headers; never emit such a cookie.
+        if (field_has_forbidden_char(c.name, true) ||
+            (c.value && field_has_forbidden_char(*c.value, true)))
+            continue;
+        if (!first) header += "; ";
+        first = false;
+        header += c.name;
+        if (c.value.has_value()) {
             header += '=';
-            header += *cookies[i].value;
+            header += *c.value;
         }
     }
+    if (header.empty()) return std::nullopt;
     return header;
 }
 
@@ -736,7 +939,10 @@ std::optional<int64_t> parse_cookie_date(const std::string& s) {
         else if (day < 0) day = v;
         else if (year < 0) year = v;
     }
-    if (day < 1 || day > 31 || year < 0) return std::nullopt;
+    if (day < 1 || day > 31 || year < 0 || year > 9999) return std::nullopt;
+    if (hour < 0 || hour > 23 || minute < 0 || minute > 59 ||
+        second < 0 || second > 60)
+        return std::nullopt;
     if (year < 70) year += 2000;
     else if (year < 100) year += 1900;
     // Days from civil (Howard Hinnant's algorithm).
@@ -763,6 +969,7 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
                            int64_t now_seconds) {
     const int64_t now =
         now_seconds < 0 ? (int64_t)std::time(nullptr) : now_seconds;
+    if (set_cookie.size() > kMaxCookieFieldBytes) return false;
     ParsedUrl u = parse_url(url);
     if (u.host.empty()) return false;
     std::vector<std::string> parts = split_char(set_cookie, ';');
@@ -770,13 +977,16 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
     std::string pair = trim_ws(parts[0]);
     size_t eq = pair.find('=');
     std::string name = trim_ws(pair.substr(0, eq));
-    if (name.empty()) return false;
+    if (name.empty() || field_has_forbidden_char(name, true) ||
+        name.find('=') != std::string::npos)
+        return false;
     Cookie c;
     c.name = name;
     if (eq != std::string::npos) {
         std::string value = trim_ws(pair.substr(eq + 1));
         if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
             value = value.substr(1, value.size() - 2);
+        if (field_has_forbidden_char(value, true)) return false;
         c.value = value;
     }
     c.domain = u.host;
@@ -796,6 +1006,7 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
         std::string val =
             aeq == std::string::npos ? "" : trim_ws(attr.substr(aeq + 1));
         if (key == "domain" && !val.empty()) {
+            if (field_has_forbidden_char(val, true)) return false;
             std::string domain = to_lower_str(val);
             if (!domain.empty() && domain[0] == '.') domain.erase(0, 1);
             // A server may only set cookies for its own domain suffix.
@@ -806,7 +1017,8 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
             c.domain_specified = true;
             c.domain_initial_dot = true;
             c.host_only = false;
-        } else if (key == "path" && !val.empty() && val[0] == '/') {
+        } else if (key == "path" && !val.empty() && val[0] == '/' &&
+                   !field_has_forbidden_char(val, true)) {
             c.path = val;
             c.path_specified = true;
         } else if (key == "expires" && !val.empty()) {
@@ -821,7 +1033,13 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
             c.httponly = true;
         }
     }
-    if (max_age) c.expires = now + *max_age;  // Max-Age wins over Expires
+    if (max_age) {
+        // Clamp instead of overflowing now + max_age (a hostile
+        // Max-Age near INT64_MAX would wrap into the past/future).
+        const int64_t kTenYears = 10LL * 365 * 24 * 3600;
+        int64_t clamped = std::max(-kTenYears, std::min(kTenYears, *max_age));
+        c.expires = now + clamped;  // Max-Age wins over Expires
+    }
     c.discard = !c.expires.has_value();
     if (c.is_expired(now)) {
         jar.remove_cookie(c.domain, c.path, c.name);
@@ -837,6 +1055,7 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
 
 std::map<std::string, Morsel> parse_lenient_simple_cookie(const std::string& data) {
     std::map<std::string, Morsel> result;
+    if (data.size() > (1u << 20)) return result;  // header-size cap
     std::optional<std::string> cur;  // key of the current morsel, if any
     const size_t n = data.size();
     size_t pos = 0;

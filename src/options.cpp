@@ -1,5 +1,6 @@
 // options.cpp -- see options.hpp.
 #include "options.hpp"
+#include "safe_parse.hpp"
 #include "options_table.hpp"
 
 #include <algorithm>
@@ -1766,7 +1767,7 @@ int OptionParser::terminal_width() const {
     const char* cols = std::getenv("COLUMNS");
     if (cols) {
         try {
-            int w = std::stoi(cols);
+            int w = safe_stoi(cols);
             if (w > 0) return w;
         } catch (...) {
         }

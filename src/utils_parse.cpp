@@ -1,4 +1,5 @@
 #include "utils_parse.hpp"
+#include "safe_parse.hpp"
 #include <memory>
 #include "utils_date.hpp"
 #include "utils_str.hpp"
@@ -8,6 +9,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <climits>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -36,20 +38,19 @@ bool py_int(const Value& v, int base, long long& out) {
     if (v.is_bool()) { out = v.as_bool() ? 1 : 0; return true; }
     if (v.is_number()) {
         double d = v.as_number();
-        if (!std::isfinite(d)) return false;
+        if (!std::isfinite(d) || d < -9.223372036854776e18 ||
+            d >= 9.223372036854776e18)
+            return false;
         out = (long long)d;
         return true;
     }
     if (v.is_string()) {
         std::string s = trim_str(v.as_string());
         if (s.empty()) return false;
-        try {
-            size_t used = 0;
-            long long n = std::stoll(s, &used, base == 0 ? 10 : base);
-            if (used != s.size()) return false;
-            out = n;
-            return true;
-        } catch (...) { return false; }
+        auto n = parse_ll(s, base == 0 ? 10 : base);
+        if (!n) return false;
+        out = *n;
+        return true;
     }
     return false;
 }
@@ -57,17 +58,17 @@ bool py_float(const Value& v, double& out) {
     if (v.is_bool()) { out = v.as_bool() ? 1 : 0; return true; }
     if (v.is_number()) { out = v.as_number(); return true; }
     if (v.is_string()) {
-        try {
-            size_t used = 0;
-            out = std::stod(trim_str(v.as_string()), &used);
-            return used == trim_str(v.as_string()).size();
-        } catch (...) { return false; }
+        auto d = parse_double(trim_str(v.as_string()));
+        if (!d) return false;
+        out = *d;
+        return true;
     }
     return false;
 }
 std::string b64url_encode(const std::vector<uint8_t>& data) {
     static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     std::string out;
+    out.reserve((data.size() + 2) / 3 * 4);
     for (size_t i = 0; i < data.size(); i += 3) {
         int rem = (int)(data.size() - i);
         uint32_t v = data[i] << 16 | (rem > 1 ? data[i + 1] << 8 : 0) | (rem > 2 ? data[i + 2] : 0);
@@ -82,6 +83,7 @@ std::vector<uint8_t> b64url_decode(const std::string& s) {
     std::string t = s;
     while (t.size() % 4) t += '=';
     std::vector<uint8_t> out;
+    out.reserve(t.size() / 4 * 3);
     auto val = [](char c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;
@@ -90,7 +92,7 @@ std::vector<uint8_t> b64url_decode(const std::string& s) {
         if (c == '_' || c == '/') return 63;
         return -1;
     };
-    for (size_t i = 0; i + 3 < t.size() + 1 && i + 1 < t.size(); i += 4) {
+    for (size_t i = 0; i + 4 <= t.size(); i += 4) {
         int a = val(t[i]), b = val(t[i + 1]), c2 = t[i + 2] == '=' ? 0 : val(t[i + 2]), d = t[i + 3] == '=' ? 0 : val(t[i + 3]);
         if (a < 0 || b < 0 || c2 < 0 || d < 0) break;
         uint32_t v = (a << 18) | (b << 12) | (c2 << 6) | d;
@@ -109,7 +111,10 @@ std::optional<long long> int_or_none(const Value& v, double scale, std::optional
     long long n;
     if (!py_int(v, base, n)) return def;
     // Python: int(v) * invscale // scale (floor division on ints)
-    long long scaled = n * (long long)invscale;
+    __int128 scaled128 = (__int128)n * (long long)invscale;
+    if (scaled128 > (__int128)LLONG_MAX || scaled128 < (__int128)LLONG_MIN)
+        return def;
+    long long scaled = (long long)scaled128;
     long long sc = (long long)scale;
     if (sc == 0) return def;
     long long q = scaled / sc;
@@ -155,14 +160,24 @@ std::optional<std::string> url_or_none(const std::string& url) {
     return u;
 }
 std::optional<long long> str_to_int(const std::string& s) {
-    std::string t = std::regex_replace(s, std::regex(R"([,\.\+])"), "");
+    // Linear equivalent of re.sub(r'[,\.\+]', '', s).
+    std::string t;
+    t.reserve(s.size());
+    for (char c : s)
+        if (c != ',' && c != '.' && c != '+') t += c;
     Value v(t);
     long long n;
     if (!py_int(v, 0, n)) return std::nullopt;
     return n;
 }
 std::optional<long long> str_to_int(const Value& v) {
-    if (v.is_number()) return (long long)v.as_number();
+    if (v.is_number()) {
+        double d = v.as_number();
+        if (!std::isfinite(d) || d < -9.223372036854776e18 ||
+            d >= 9.223372036854776e18)
+            return std::nullopt;
+        return (long long)d;
+    }
     if (v.is_string()) return str_to_int(v.as_string());
     return std::nullopt;
 }
@@ -219,12 +234,12 @@ std::optional<double> parse_duration(const std::string& s_in) {
                     if (core.size() > 1 && core.back().size() > 2) core_ok = false;
                     if (core_ok) {
                         colon_ok = true;
-                        secs = std::stod(core.back());
-                        if (!ms_str.empty()) ms = std::stod("0" + ms_str);
+                        secs = parse_double(core.back());
+                        if (!ms_str.empty()) ms = parse_double("0" + ms_str);
                         std::vector<std::string> before(core.begin(), core.end() - 1);
-                        if (before.size() == 3) { days = std::stod(before[0]); hours = std::stod(before[1]); mins = std::stod(before[2]); }
-                        else if (before.size() == 2) { hours = std::stod(before[0]); mins = std::stod(before[1]); }
-                        else if (before.size() == 1) { mins = std::stod(before[0]); }
+                        if (before.size() == 3) { days = parse_double(before[0]); hours = parse_double(before[1]); mins = parse_double(before[2]); }
+                        else if (before.size() == 2) { hours = parse_double(before[0]); mins = parse_double(before[1]); }
+                        else if (before.size() == 1) { mins = parse_double(before[0]); }
                     }
                 }
             }
@@ -238,22 +253,23 @@ std::optional<double> parse_duration(const std::string& s_in) {
         std::smatch im;
         if (std::regex_match(s, im, iso_re) &&
             (im[1].matched || im[2].matched || im[3].matched || im[4].matched)) {
-            if (im[1].matched) days = std::stod(im[1].str());
-            if (im[2].matched) hours = std::stod(im[2].str());
-            if (im[3].matched) mins = std::stod(im[3].str());
-            if (im[4].matched) { secs = std::stod(im[4].str()); if (im[5].matched) ms = std::stod("0" + im[5].str()); }
+            if (im[1].matched) days = parse_double(im[1].str());
+            if (im[2].matched) hours = parse_double(im[2].str());
+            if (im[3].matched) mins = parse_double(im[3].str());
+            if (im[4].matched) { secs = parse_double(im[4].str()); if (im[5].matched) ms = parse_double("0" + im[5].str()); }
         } else {
             static const std::regex hm_re(R"(^([0-9.]+)\s*(?:hours?|mins?\.?|minutes?)\s*Z?$)", std::regex_constants::icase);
             std::smatch hm;
             if (std::regex_match(s, hm, hm_re)) {
                 std::string low = lower_str(s);
-                if (low.find("hour") != std::string::npos) hours = std::stod(hm[1].str());
-                else mins = std::stod(hm[1].str());
+                if (low.find("hour") != std::string::npos) hours = parse_double(hm[1].str());
+                else mins = parse_double(hm[1].str());
             } else return std::nullopt;
         }
     }
     double total = (days.value_or(0) * 86400) + (hours.value_or(0) * 3600) + (mins.value_or(0) * 60) +
                    secs.value_or(0) + ms.value_or(0);
+    if (!std::isfinite(total)) return std::nullopt;
     return total;
 }
 std::optional<double> parse_duration(const Value& v) {
@@ -263,29 +279,76 @@ std::optional<double> parse_duration(const Value& v) {
 
 std::optional<long long> lookup_unit_table(const std::map<std::string, double>& unit_table,
                                            const std::string& s, bool strict) {
-    std::string num_re = strict ? R"(\d+(?:\.\d+)?)" : R"(\d+(?:[,.]\d+)?)";
-    std::string units_re;
-    for (auto& kv : unit_table) {
-        if (!units_re.empty()) units_re += "|";
-        for (char c : kv.first) {
-            if (std::string(".^$|()[]{}*+?\\").find(c) != std::string::npos) units_re += '\\';
-            units_re += c;
+    // Linear equivalent of the former dynamically-built regex
+    // ^(\d+(?:[,.]\d+)?)\s*(unit1|unit2|...)\b($ if strict).
+    // Building+compiling that regex on every call dominated
+    // parse_filesize/parse_count; the scan below is O(n + units).
+    size_t i = 0;
+    while (i < s.size() && std::isdigit((unsigned char)s[i])) ++i;
+    if (i == 0) return std::nullopt;
+    size_t num_end = i;
+    if (i < s.size() && (s[i] == '.' || (!strict && s[i] == ','))) {
+        size_t j = i + 1;
+        while (j < s.size() && std::isdigit((unsigned char)s[j])) ++j;
+        if (j > i + 1) num_end = j;
+    }
+    std::string num_s(s.substr(0, num_end));
+    std::replace(num_s.begin(), num_s.end(), ',', '.');
+    auto num = parse_double(num_s);
+    if (!num) return std::nullopt;
+    auto is_word = [](char c) {
+        return std::isalnum((unsigned char)c) || c == '_';
+    };
+    // Try longest units first (regex alternation + \b backtracking
+    // effectively prefers a longer unit that satisfies the boundary).
+    std::vector<const std::pair<const std::string, double>*> units;
+    units.reserve(unit_table.size());
+    for (const auto& kv : unit_table) units.push_back(&kv);
+    std::sort(units.begin(), units.end(),
+              [](const auto* a, const auto* b) {
+                  return a->first.size() > b->first.size();
+              });
+    size_t ws_end = num_end;
+    while (ws_end < s.size() && std::isspace((unsigned char)s[ws_end]))
+        ++ws_end;
+    for (const auto* kv : units) {
+        const std::string& unit = kv->first;
+        // \s* may give back whitespace; only the full skip and the
+        // no-skip positions can satisfy \b + ($|boundary) in practice
+        // for these tables, but try every split to stay exact.
+        for (size_t pos = ws_end;; --pos) {
+            if (s.compare(pos, unit.size(), unit) == 0) {
+                size_t after = pos + unit.size();
+                // The regex's \b sits after the unit: between the
+                // unit's last char (or, for the empty unit, the char
+                // before the position) and the following char.
+                bool right_word = after < s.size() && is_word(s[after]);
+                bool boundary =
+                    unit.empty()
+                        ? (pos > 0 && is_word(s[pos - 1])) != right_word
+                        : is_word(unit.back()) != right_word;
+                if (boundary && (!strict || after == s.size())) {
+                    double v = *num * kv->second;
+                    if (!std::isfinite(v) || v > 9.223372036854776e18 ||
+                        v < -9.223372036854776e18)
+                        return std::nullopt;
+                    return (long long)std::llround(v);
+                }
+            }
+            if (pos == num_end) break;
         }
     }
-    std::string pat = strict ? "^(" + num_re + ")\\s*(" + units_re + ")\\b$" : "^(" + num_re + ")\\s*(" + units_re + ")\\b";
-    std::regex re(pat);
-    std::smatch m;
-    if (!std::regex_search(s, m, re)) return std::nullopt;
-    std::string num_s = m[1].str();
-    std::replace(num_s.begin(), num_s.end(), ',', '.');
-    double mult = unit_table.at(m[2].str());
-    return (long long)std::llround(std::stod(num_s) * mult);
+    return std::nullopt;
 }
 std::optional<long long> parse_bytes(const std::string& s) {
-    std::map<std::string, double> table;
-    const char* units = "KMGTPEZY";
-    table[""] = 1;
-    for (int i = 0; units[i]; ++i) table[std::string(1, units[i])] = std::pow(1024.0, i + 1);
+    static const std::map<std::string, double> table = [] {
+        std::map<std::string, double> t;
+        const char* units = "KMGTPEZY";
+        t[""] = 1;
+        for (int i = 0; units[i]; ++i)
+            t[std::string(1, units[i])] = std::pow(1024.0, i + 1);
+        return t;
+    }();
     return lookup_unit_table(table, upper_str(s), true);
 }
 std::optional<long long> parse_filesize(const std::string& s) {
@@ -312,16 +375,36 @@ std::optional<long long> parse_filesize(const std::string& s) {
 }
 std::optional<long long> parse_count(const std::string& s) {
     if (s.empty()) return std::nullopt;
-    std::string t = std::regex_replace(s, std::regex(R"(^[^\d]+\s)"), "");
+    // Linear equivalents of re.sub(r'^[^\d]+\s', '', s) and
+    // re.fullmatch(r'[\d,.]+', t).
+    std::string t = s;
+    {
+        size_t i = 0;
+        while (i < t.size() && !std::isdigit((unsigned char)t[i])) ++i;
+        size_t last_space = std::string::npos;
+        for (size_t k = 0; k < i; ++k)
+            if (std::isspace((unsigned char)t[k])) last_space = k;
+        if (last_space != std::string::npos) t = t.substr(last_space + 1);
+    }
     t = trim_str(t);
-    if (std::regex_match(t, std::regex(R"(^[\d,.]+$)"))) return str_to_int(t);
+    if (!t.empty() &&
+        std::all_of(t.begin(), t.end(), [](char c) {
+            return std::isdigit((unsigned char)c) || c == ',' || c == '.';
+        }))
+        return str_to_int(t);
     static const std::map<std::string, double> table = {
         {"k", 1000}, {"K", 1000}, {"m", 1000000}, {"M", 1000000},
         {"kk", 1000000}, {"KK", 1000000}, {"b", 1000000000}, {"B", 1000000000},
     };
     if (auto r = lookup_unit_table(table, t)) return r;
-    std::smatch m;
-    if (std::regex_search(t, m, std::regex(R"(^([\d,.]+)(?:$|\s))"))) return str_to_int(m[1].str());
+    {
+        size_t i = 0;
+        while (i < t.size() &&
+               (std::isdigit((unsigned char)t[i]) || t[i] == ',' || t[i] == '.'))
+            ++i;
+        if (i > 0 && (i == t.size() || std::isspace((unsigned char)t[i])))
+            return str_to_int(t.substr(0, i));
+    }
     return std::nullopt;
 }
 
@@ -332,8 +415,8 @@ std::map<std::string, long long> parse_resolution(const std::string& s, bool len
     if (lenient) {
         static const std::regex re(R"((\d+)\s*(?:[xX,]|\xC3\x97)\s*(\d+))");
         if (std::regex_search(s, m, re)) {
-            out["width"] = std::stoll(m[1].str());
-            out["height"] = std::stoll(m[2].str());
+            out["width"] = safe_stoll(m[1].str());
+            out["height"] = safe_stoll(m[2].str());
             return out;
         }
     } else {
@@ -345,8 +428,8 @@ std::map<std::string, long long> parse_resolution(const std::string& s, bool len
             size_t start = (size_t)mm.position(), end = start + mm.length();
             if (start > 0 && (std::isalnum((unsigned char)s[start - 1]))) continue;
             if (end < s.size() && (std::isalnum((unsigned char)s[end]))) continue;
-            out["width"] = std::stoll(mm[1].str());
-            out["height"] = std::stoll(mm[2].str());
+            out["width"] = safe_stoll(mm[1].str());
+            out["height"] = safe_stoll(mm[2].str());
             return out;
         }
     }
@@ -358,14 +441,14 @@ std::map<std::string, long long> parse_resolution(const std::string& s, bool len
             size_t start = (size_t)mm.position(), end = start + mm.length();
             if (start > 0 && std::isalnum((unsigned char)s[start - 1])) continue;
             if (end < s.size() && std::isalnum((unsigned char)s[end])) continue;
-            out["height"] = std::stoll(mm[1].str());
-            if (parse_fps && mm[2].matched) out["fps"] = std::stoll(mm[2].str());
+            out["height"] = safe_stoll(mm[1].str());
+            if (parse_fps && mm[2].matched) out["fps"] = safe_stoll(mm[2].str());
             return out;
         }
         static const std::regex kre(R"(\b([48])[kK](\d{2,3})?\b)");
         if (std::regex_search(s, m, kre)) {
-            out["height"] = std::stoll(m[1].str()) * 540;
-            if (parse_fps && m[2].matched) out["fps"] = std::stoll(m[2].str());
+            out["height"] = safe_stoll(m[1].str()) * 540;
+            if (parse_fps && m[2].matched) out["fps"] = safe_stoll(m[2].str());
             return out;
         }
     }
@@ -375,7 +458,7 @@ std::map<std::string, long long> parse_resolution(const std::string& s, bool len
             // (?<!\d) emulated: preceding char must not be a digit
             size_t start = (size_t)m.position();
             if (start == 0 || !std::isdigit((unsigned char)s[start - 1])) {
-                out["width"] = std::stoll(m[1].str());
+                out["width"] = safe_stoll(m[1].str());
                 return out;
             }
         }
@@ -384,13 +467,14 @@ std::map<std::string, long long> parse_resolution(const std::string& s, bool len
 }
 
 std::optional<long long> parse_bitrate(const std::string& s) {
+    static const std::regex re(R"(\b(\d+)\s*kbps)");
     std::smatch m;
-    if (std::regex_search(s, m, std::regex(R"(\b(\d+)\s*kbps)"))) return std::stoll(m[1].str());
+    if (std::regex_search(s, m, re)) return safe_stoll(m[1].str());
     return std::nullopt;
 }
 
 std::optional<int> parse_age_limit(const Value& v) {
-    if (v.is_number() && v.is_number()) {
+    if (v.is_number()) {
         double d = v.as_number();
         if (d == std::trunc(d)) {
             long long n = (long long)d;
@@ -401,7 +485,8 @@ std::optional<int> parse_age_limit(const Value& v) {
     if (!v.is_string()) return std::nullopt;
     std::string s = v.as_string();
     std::smatch m;
-    if (std::regex_match(s, m, std::regex(R"(^(\d{1,2})\+?$)"))) return std::stoi(m[1].str());
+    static const std::regex age_re(R"(^(\d{1,2})\+?$)");
+    if (std::regex_match(s, m, age_re)) return safe_stoi(m[1].str());
     static const std::map<std::string, int> US_RATINGS = {
         {"G", 0}, {"PG", 10}, {"PG-13", 13}, {"R", 17}, {"NC-17", 18}, {"TV-G", 0},
         {"TV-Y", 0}, {"TV-Y7", 7}, {"TV-PG", 10}, {"TV-14", 14}, {"TV-MA", 17},
@@ -458,11 +543,19 @@ std::string format_bytes(double bytes) {
 std::optional<double> parse_dfxp_time_expr(const std::string& time_expr) {
     if (time_expr.empty()) return std::nullopt;
     std::smatch m;
-    if (std::regex_match(time_expr, m, std::regex(R"(^(\d+(?:\.\d+)?)s?$)"))) return std::stod(m[1].str());
-    if (std::regex_match(time_expr, m, std::regex(R"(^(\d+):(\d\d):(\d\d(?:(?:\.|:)\d+)?)$)"))) {
+    static const std::regex sec_re(R"(^(\d+(?:\.\d+)?)s?$)");
+    static const std::regex hms_re(R"(^(\d+):(\d\d):(\d\d(?:(?:\.|:)\d+)?)$)");
+    if (std::regex_match(time_expr, m, sec_re)) return parse_double(m[1].str());
+    if (std::regex_match(time_expr, m, hms_re)) {
         std::string sec = m[3].str();
         std::replace(sec.begin(), sec.end(), ':', '.');
-        return 3600 * std::stod(m[1].str()) + 60 * std::stod(m[2].str()) + std::stod(sec);
+        auto h = parse_double(m[1].str());
+        auto mi = parse_double(m[2].str());
+        auto se = parse_double(sec);
+        if (!h || !mi || !se) return std::nullopt;
+        double total = 3600 * *h + 60 * *mi + *se;
+        if (!std::isfinite(total) || total > 1e12) return std::nullopt;
+        return total;
     }
     return std::nullopt;
 }
@@ -482,7 +575,15 @@ std::string ass_subtitles_timecode(double seconds) {
 std::vector<double> frange(double start, std::optional<double> stop, double step) {
     std::vector<double> out;
     if (!stop) { stop = start; start = 0; }
-    for (double v = start; v < *stop; v += step) out.push_back(v);
+    if (!std::isfinite(start) || !std::isfinite(*stop) ||
+        !std::isfinite(step) || step <= 0)
+        return out;
+    double count = (*stop - start) / step;
+    if (count > 0 && count < 1e7) out.reserve((size_t)count + 1);
+    for (double v = start; v < *stop; v += step) {
+        out.push_back(v);
+        if (out.size() >= 10000000) break;  // runaway guard
+    }
     return out;
 }
 
@@ -586,14 +687,20 @@ std::string xml_decode_entities(const std::string& s) {
         else if (ent == "quot") out += '"';
         else if (ent == "apos") out += '\'';
         else if (ent.size() > 1 && ent[0] == '#') {
-            try {
-                int cp = ent[1] == 'x' || ent[1] == 'X' ? std::stoi(ent.substr(2), nullptr, 16)
-                                                         : std::stoi(ent.substr(1));
-                if (cp < 0x80) out += (char)cp;
+            {
+                auto cpv = ent[1] == 'x' || ent[1] == 'X'
+                               ? parse_ll(ent.substr(2), 16)
+                               : parse_ll(ent.substr(1));
+                long long cp = cpv.value_or(-1);
+                if (cp < 0 || cp > 0x10FFFF ||
+                    (cp >= 0xD800 && cp <= 0xDFFF)) {
+                    // Invalid code point: keep the entity literal.
+                    out += '&'; out += ent; out += ';';
+                } else if (cp < 0x80) out += (char)cp;
                 else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 63)); }
                 else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
                 else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 63)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
-            } catch (...) {}
+            }
         } else { out += '&'; out += ent; out += ';'; }
         i = semi + 1;
     }

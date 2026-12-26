@@ -1,9 +1,12 @@
 // Port of yt_dlp/downloader/ism.py (IsmFD).
 #include "downloader_ism.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <ctime>
+#include <limits>
 
 #include "utils_errors.hpp"
 #include "utils_misc.hpp"  // RetryManager
@@ -12,7 +15,6 @@ namespace ytdlp {
 namespace {
 
 // ---- big-endian writers (struct.Struct equivalents) ----
-void put_u8(std::vector<uint8_t>& out, uint8_t v) { out.push_back(v); }
 void put_u16(std::vector<uint8_t>& out, uint16_t v) {
     out.push_back((uint8_t)(v >> 8));
     out.push_back((uint8_t)v);
@@ -34,22 +36,46 @@ void put_u1616(std::vector<uint8_t>& out, uint16_t v) {
     out.push_back(0);
     out.push_back(0);
 }
-// '>bx' / '>Bx': one (signed/unsigned) byte followed by a pad byte.
+// '>bx': one signed byte followed by a pad byte.
 void put_s88(std::vector<uint8_t>& out, int8_t v) {
     out.push_back((uint8_t)v);
     out.push_back(0);
 }
-void put_u88(std::vector<uint8_t>& out, uint8_t v) {
-    out.push_back(v);
-    out.push_back(0);
-}
 
 std::vector<uint8_t> make_box(const std::string& type, const std::vector<uint8_t>& payload) {
+    if (payload.size() > (std::numeric_limits<uint32_t>::max)() - 8)
+        throw DownloadError("ISM: box payload too large");
     std::vector<uint8_t> out;
+    out.reserve(8 + payload.size());
     put_u32(out, (uint32_t)(8 + payload.size()));
     out.insert(out.end(), type.begin(), type.end());
     out.insert(out.end(), payload.begin(), payload.end());
     return out;
+}
+
+// Manifest numbers arrive as doubles; casting a negative, NaN or
+// >2^32 value straight to uint32_t/uint16_t is UB or silent
+// truncation. Clamp into range instead.
+uint32_t clamp_u32(double v) {
+    if (!std::isfinite(v) || v <= 0) return 0;
+    if (v >= 4294967295.0) return (std::numeric_limits<uint32_t>::max)();
+    return (uint32_t)v;
+}
+uint64_t clamp_u64(double v) {
+    if (!std::isfinite(v) || v <= 0) return 0;
+    if (v >= 18446744073709551615.0)
+        return (std::numeric_limits<uint64_t>::max)();
+    return (uint64_t)v;
+}
+uint16_t clamp_u16(double v) {
+    if (!std::isfinite(v) || v <= 0) return 0;
+    if (v >= 65535.0) return (std::numeric_limits<uint16_t>::max)();
+    return (uint16_t)v;
+}
+uint16_t checked_u16_size(size_t n, const char* what) {
+    if (n > 65535)
+        throw DownloadError(std::string("ISM: ") + what + " too large");
+    return (uint16_t)n;
 }
 
 std::vector<uint8_t> make_full_box(const std::string& type, uint8_t version, uint32_t flags,
@@ -69,6 +95,8 @@ uint32_t be32(const uint8_t* p) {
 
 std::vector<uint8_t> unhexlify_local(const std::string& hex) {
     if (hex.size() % 2 != 0) throw DownloadError("ISM: odd-length codec_private_data");
+    if (hex.size() > (16u << 20))
+        throw DownloadError("ISM: codec_private_data too large");
     auto nibble = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -76,65 +104,82 @@ std::vector<uint8_t> unhexlify_local(const std::string& hex) {
         throw DownloadError("ISM: non-hex character in codec_private_data");
     };
     std::vector<uint8_t> out;
+    out.reserve(hex.size() / 2);
     for (size_t i = 0; i < hex.size(); i += 2) {
         out.push_back((uint8_t)(nibble(hex[i]) * 16 + nibble(hex[i + 1])));
     }
     return out;
 }
 
-// Split bytes on a 4-byte marker (bytes.split(marker)).
-std::vector<std::vector<uint8_t>> split_bytes(const std::vector<uint8_t>& data,
-                                              const std::vector<uint8_t>& marker) {
-    std::vector<std::vector<uint8_t>> parts;
-    size_t start = 0;
-    while (true) {
-        size_t pos = std::string::npos;
-        for (size_t i = start; i + marker.size() <= data.size(); ++i) {
-            if (std::memcmp(data.data() + i, marker.data(), marker.size()) == 0) {
-                pos = i;
-                break;
-            }
+// Offsets of a 4-byte marker in `data` (bytes.split(marker) without
+// copying every part; callers slice only the parts they need).
+std::vector<size_t> marker_offsets(const std::vector<uint8_t>& data,
+                                   const uint8_t marker[4]) {
+    std::vector<size_t> offsets;
+    if (data.size() < 4) return offsets;
+    for (size_t i = 0; i + 4 <= data.size();) {
+        const void* hit =
+            std::memchr(data.data() + i, marker[0], data.size() - i - 3);
+        if (!hit) break;
+        size_t pos = static_cast<const uint8_t*>(hit) - data.data();
+        if (std::memcmp(data.data() + pos, marker, 4) == 0) {
+            offsets.push_back(pos);
+            i = pos + 4;
+        } else {
+            i = pos + 1;
         }
-        if (pos == std::string::npos) {
-            parts.emplace_back(data.begin() + (long)start, data.end());
-            break;
-        }
-        parts.emplace_back(data.begin() + (long)start, data.begin() + (long)pos);
-        start = pos + marker.size();
     }
-    return parts;
+    return offsets;
+}
+
+}  // namespace
+
+namespace {
+
+// Walk boxes in data[begin, end) looking for box_sequence[idx],
+// recursing into it by offset only (no copy of each nesting level).
+std::vector<uint8_t> extract_box_data_at(const std::vector<uint8_t>& data,
+                                         size_t begin, size_t end,
+                                         const std::vector<std::string>& seq,
+                                         size_t idx) {
+    size_t pos = begin;
+    while (true) {
+        if (end - pos < 8) throw DownloadError("ISM: truncated box header");
+        uint32_t box_size = be32(data.data() + pos);
+        if (box_size < 8) throw DownloadError("ISM: box smaller than its header");
+        // Overflow-safe bounds check (pos + box_size can wrap size_t
+        // on 32-bit, and box_size is attacker-controlled).
+        if (box_size > end - pos) throw DownloadError("ISM: truncated box data");
+        bool match = seq[idx].size() == 4 &&
+                     std::memcmp(data.data() + pos + 4, seq[idx].data(), 4) == 0;
+        if (match) {
+            if (idx + 1 == seq.size())
+                return std::vector<uint8_t>(data.begin() + (long)pos + 8,
+                                            data.begin() + (long)(pos + box_size));
+            return extract_box_data_at(data, pos + 8, pos + box_size, seq,
+                                       idx + 1);
+        }
+        pos += box_size;
+    }
 }
 
 }  // namespace
 
 std::vector<uint8_t> extract_box_data(const std::vector<uint8_t>& data,
                                       const std::vector<std::string>& box_sequence) {
-    size_t pos = 0;
-    while (true) {
-        if (pos + 8 > data.size()) throw DownloadError("ISM: truncated box header");
-        uint32_t box_size = be32(data.data() + pos);
-        std::string box_type(data.begin() + (long)pos + 4, data.begin() + (long)pos + 8);
-        if (box_size < 8) throw DownloadError("ISM: box smaller than its header");
-        if (box_type == box_sequence[0]) {
-            if (pos + box_size > data.size()) throw DownloadError("ISM: truncated box data");
-            std::vector<uint8_t> box_data(data.begin() + (long)pos + 8,
-                                          data.begin() + (long)pos + box_size);
-            if (box_sequence.size() == 1) return box_data;
-            std::vector<std::string> rest(box_sequence.begin() + 1, box_sequence.end());
-            return extract_box_data(box_data, rest);
-        }
-        pos += box_size;
-    }
+    if (box_sequence.empty())
+        throw DownloadError("ISM: empty box sequence");
+    return extract_box_data_at(data, 0, data.size(), box_sequence, 0);
 }
 
 void write_piff_header(OutputSink& stream, const Value& params) {
-    uint32_t track_id = (uint32_t)params.get_number("track_id", 0);
+    uint32_t track_id = clamp_u32(params.get_number("track_id", 0));
     std::string fourcc = params.get_string("fourcc");
-    uint64_t duration = (uint64_t)params.get_number("duration", 0);
-    uint32_t timescale = (uint32_t)params.get_number("timescale", 10000000);
+    uint64_t duration = clamp_u64(params.get_number("duration", 0));
+    uint32_t timescale = clamp_u32(params.get_number("timescale", 10000000));
     std::string language = params.get_string("language", "und");
-    uint32_t height = (uint32_t)params.get_number("height", 0);
-    uint32_t width = (uint32_t)params.get_number("width", 0);
+    uint32_t height = clamp_u32(params.get_number("height", 0));
+    uint32_t width = clamp_u32(params.get_number("width", 0));
     std::string stream_type = params.get_string("stream_type");
     uint64_t creation_time = (uint64_t)std::time(nullptr);
     uint64_t modification_time = creation_time;
@@ -185,8 +230,8 @@ void write_piff_header(OutputSink& stream, const Value& params) {
     put_s88(tkhd_payload, stream_type == "audio" ? 1 : 0);  // volume
     put_u16(tkhd_payload, 0);                              // reserved
     tkhd_payload.insert(tkhd_payload.end(), unity_matrix.begin(), unity_matrix.end());
-    put_u1616(tkhd_payload, (uint16_t)width);
-    put_u1616(tkhd_payload, (uint16_t)height);
+    put_u1616(tkhd_payload, clamp_u16(width));
+    put_u1616(tkhd_payload, clamp_u16(height));
     std::vector<uint8_t> trak_payload =
         make_full_box("tkhd", 1, 0x1 | 0x2 | 0x4, tkhd_payload);
 
@@ -198,8 +243,14 @@ void write_piff_header(OutputSink& stream, const Value& params) {
     put_u64(mdhd_payload, duration);
     uint16_t lang = 0;
     if (language.size() >= 3) {
-        lang = (uint16_t)(((language[0] - 0x60) << 10) | ((language[1] - 0x60) << 5) |
-                          (language[2] - 0x60));
+        // Each field is 5 bits; clamp so non a-z input cannot bleed
+        // into neighbouring fields.
+        auto field = [](char c) {
+            int v = (unsigned char)c - 0x60;
+            return std::max(0, std::min(31, v));
+        };
+        lang = (uint16_t)((field(language[0]) << 10) |
+                          (field(language[1]) << 5) | field(language[2]));
     }
     put_u16(mdhd_payload, lang);
     put_u16(mdhd_payload, 0);  // pre defined
@@ -264,11 +315,13 @@ void write_piff_header(OutputSink& stream, const Value& params) {
     if (stream_type == "audio") {
         put_u32(sample_entry_payload, 0);
         put_u32(sample_entry_payload, 0);  // reserved
-        put_u16(sample_entry_payload, (uint16_t)params.get_number("channels", 2));
-        put_u16(sample_entry_payload, (uint16_t)params.get_number("bits_per_sample", 16));
+        put_u16(sample_entry_payload, clamp_u16(params.get_number("channels", 2)));
+        put_u16(sample_entry_payload,
+                clamp_u16(params.get_number("bits_per_sample", 16)));
         put_u16(sample_entry_payload, 0);  // pre defined
         put_u16(sample_entry_payload, 0);  // reserved
-        put_u1616(sample_entry_payload, (uint16_t)params.get_number("sampling_rate", 0));
+        put_u1616(sample_entry_payload,
+                  clamp_u16(params.get_number("sampling_rate", 0)));
         if (fourcc == "AACL") {
             sample_entry_box = make_box("mp4a", sample_entry_payload);
         } else if (fourcc == "EC-3") {
@@ -280,8 +333,8 @@ void write_piff_header(OutputSink& stream, const Value& params) {
         put_u16(sample_entry_payload, 0);  // pre defined
         put_u16(sample_entry_payload, 0);  // reserved
         for (int i = 0; i < 3; ++i) put_u32(sample_entry_payload, 0);  // pre defined
-        put_u16(sample_entry_payload, (uint16_t)width);
-        put_u16(sample_entry_payload, (uint16_t)height);
+        put_u16(sample_entry_payload, clamp_u16(width));
+        put_u16(sample_entry_payload, clamp_u16(height));
         put_u1616(sample_entry_payload, 0x48);  // horiz resolution 72 dpi
         put_u1616(sample_entry_payload, 0x48);  // vert resolution 72 dpi
         put_u32(sample_entry_payload, 0);       // reserved
@@ -291,22 +344,42 @@ void write_piff_header(OutputSink& stream, const Value& params) {
         put_s16(sample_entry_payload, -1);                              // pre defined
         if (fourcc == "H264" || fourcc == "AVC1") {
             std::vector<uint8_t> cpd = unhexlify_local(params.get_string("codec_private_data"));
-            std::vector<uint8_t> marker = {0, 0, 0, 1};
-            auto parts = split_bytes(cpd, marker);
-            if (parts.size() < 3) throw DownloadError("ISM: bad codec_private_data");
-            const auto& sps = parts[1];
-            const auto& pps = parts[2];
+            static const uint8_t marker[4] = {0, 0, 0, 1};
+            auto offsets = marker_offsets(cpd, marker);
+            if (offsets.size() < 2) throw DownloadError("ISM: bad codec_private_data");
+            // parts[1] = SPS between marker 0 and 1, parts[2] = PPS
+            // after marker 1 (up to a third marker, if present).
+            size_t sps_begin = offsets[0] + 4, sps_end = offsets[1];
+            size_t pps_begin = offsets[1] + 4;
+            size_t pps_end = offsets.size() > 2 ? offsets[2] : cpd.size();
+            if (sps_end - sps_begin < 4)
+                throw DownloadError("ISM: SPS too short in codec_private_data");
+            if (pps_end == pps_begin)
+                throw DownloadError("ISM: empty PPS in codec_private_data");
             std::vector<uint8_t> avcc_payload;
+            avcc_payload.reserve(11 + (sps_end - sps_begin) +
+                                 (pps_end - pps_begin));
             avcc_payload.push_back(1);  // configuration version
-            avcc_payload.insert(avcc_payload.end(), sps.begin() + 1, sps.begin() + 4);
-            uint8_t nal_len = (uint8_t)params.get_number("nal_unit_length_field", 4);
+            avcc_payload.insert(avcc_payload.end(),
+                                cpd.begin() + (long)sps_begin + 1,
+                                cpd.begin() + (long)sps_begin + 4);
+            double nal_len_d = params.get_number("nal_unit_length_field", 4);
+            if (!std::isfinite(nal_len_d) || nal_len_d < 1 || nal_len_d > 4)
+                throw DownloadError("ISM: bad nal_unit_length_field");
+            uint8_t nal_len = (uint8_t)nal_len_d;
             avcc_payload.push_back((uint8_t)(0xfc | (nal_len - 1)));
             avcc_payload.push_back(1);  // number of sps
-            put_u16(avcc_payload, (uint16_t)sps.size());
-            avcc_payload.insert(avcc_payload.end(), sps.begin(), sps.end());
+            put_u16(avcc_payload,
+                    checked_u16_size(sps_end - sps_begin, "SPS"));
+            avcc_payload.insert(avcc_payload.end(),
+                                cpd.begin() + (long)sps_begin,
+                                cpd.begin() + (long)sps_end);
             avcc_payload.push_back(1);  // number of pps
-            put_u16(avcc_payload, (uint16_t)pps.size());
-            avcc_payload.insert(avcc_payload.end(), pps.begin(), pps.end());
+            put_u16(avcc_payload,
+                    checked_u16_size(pps_end - pps_begin, "PPS"));
+            avcc_payload.insert(avcc_payload.end(),
+                                cpd.begin() + (long)pps_begin,
+                                cpd.begin() + (long)pps_end);
             auto avcc_box = make_box("avcC", avcc_payload);
             sample_entry_payload.insert(sample_entry_payload.end(), avcc_box.begin(),
                                         avcc_box.end());
@@ -374,16 +447,14 @@ bool IsmFD::real_download(const std::string& filename, const Value& info_dict) {
     if (!fragments_v || !fragments_v->is_array()) {
         throw DownloadError("IsmFD: no fragments in info dict");
     }
-    std::vector<Value> segments;
     bool test = param_bool("test", false);
-    for (size_t i = 0; i < fragments_v->as_array().size(); ++i) {
-        if (test && i > 0) break;
-        segments.push_back(fragments_v->as_array()[i]);
-    }
+    const Value::Array& segments = fragments_v->as_array();
+    size_t segment_count =
+        test && !segments.empty() ? 1 : segments.size();
 
     FragCtx ctx;
     ctx.filename = filename;
-    ctx.total_frags = (long long)segments.size();
+    ctx.total_frags = (long long)segment_count;
 
     prepare_and_start_frag_download(ctx, info);
 
@@ -391,7 +462,8 @@ bool IsmFD::real_download(const std::string& filename, const Value& info_dict) {
     bool skip_unavailable = param_bool("skip_unavailable_fragments", true);
 
     long long frag_index = 0;
-    for (const auto& segment : segments) {
+    for (size_t seg_i = 0; seg_i < segment_count; ++seg_i) {
+        const Value& segment = segments[seg_i];
         ++frag_index;
         if (frag_index <= ctx.fragment_index) continue;
 

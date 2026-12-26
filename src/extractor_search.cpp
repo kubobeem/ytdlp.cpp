@@ -1,4 +1,5 @@
 #include "extractor_search.hpp"
+#include "safe_parse.hpp"
 
 #include <cmath>
 
@@ -31,7 +32,11 @@ Value SearchInfoExtractor::real_extract(const std::string& url, ExtractContext& 
         long long n = std::isinf(mx) ? -1 : static_cast<long long>(mx);
         return get_n_results(query, n, ctx);
     }
-    long long n = std::stoll(prefix);
+    auto n_parsed = parse_ll(prefix);
+    if (!n_parsed)
+        throw ExtractorError("invalid download number for query \"" + query +
+                             "\"");
+    long long n = *n_parsed;
     if (n <= 0) {
         throw ExtractorError("invalid download number " + std::to_string(n) +
                              " for query \"" + query + "\"");

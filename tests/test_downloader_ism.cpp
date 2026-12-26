@@ -286,5 +286,28 @@ int main() {
         CHECK(!fd.real_download(dir + "/out.mp4", info));
     }
 
+    // --- hardening: box bounds / truncation ---
+    {
+        // Empty sequence, truncated header, oversized box claim.
+        CHECK_THROWS(extract_box_data({}, {"moof"}));
+        CHECK_THROWS(extract_box_data({0, 0, 0}, {"moof"}));
+        std::vector<uint8_t> big = {0xFF, 0xFF, 0xFF, 0xFF,
+                                    'm', 'o', 'o', 'f', 1, 2};
+        CHECK_THROWS(extract_box_data(big, {"moof"}));
+        // Box smaller than its header.
+        std::vector<uint8_t> small = {0, 0, 0, 4, 'm', 'o', 'o', 'f'};
+        CHECK_THROWS(extract_box_data(small, {"moof"}));
+        // Nested extraction still works.
+        std::vector<uint8_t> inner = {0, 0, 0, 12, 't', 'f', 'h', 'd',
+                                      0, 0, 0, 7};
+        std::vector<uint8_t> outer;
+        put_u32(outer, (uint32_t)(8 + inner.size()));
+        outer.insert(outer.end(), {'m', 'o', 'o', 'f'});
+        outer.insert(outer.end(), inner.begin(), inner.end());
+        auto got = extract_box_data(outer, {"moof", "tfhd"});
+        CHECK_EQ(got.size(), (size_t)4);
+        CHECK_EQ((int)got[3], 7);
+    }
+
     return test_finish("downloader_ism");
 }

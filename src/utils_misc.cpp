@@ -1,4 +1,5 @@
 #include "utils_misc.hpp"
+#include "safe_parse.hpp"
 #include "traversal.hpp"
 #include "utils_errors.hpp"
 #include "utils_parse.hpp"
@@ -732,7 +733,7 @@ std::optional<double> numeric_comparison_value(const std::string& s) {
         size_t a = t.find_first_not_of(" \t\r\n"), b = t.find_last_not_of(" \t\r\n");
         t = a == std::string::npos ? "" : t.substr(a, b - a + 1);
         size_t used = 0;
-        long long n = std::stoll(t, &used, 10);
+        long long n = safe_stoll(t, &used, 10);
         if (used == t.size()) return (double)n;
     } catch (...) {}
     if (auto r = parse_filesize(s)) return (double)*r;
@@ -861,9 +862,9 @@ parse_http_range(const std::string& range) {
     static const std::regex re(R"(bytes[ =](\d+)-(\d+)?(?:/(\d+))?)");
     std::smatch m;
     if (!std::regex_search(range, m, re)) return {std::nullopt, std::nullopt, std::nullopt};
-    std::optional<long long> start = std::stoll(m[1].str());
-    std::optional<long long> end = m[2].matched ? std::optional<long long>(std::stoll(m[2].str())) : std::nullopt;
-    std::optional<long long> total = m[3].matched ? std::optional<long long>(std::stoll(m[3].str())) : std::nullopt;
+    std::optional<long long> start = safe_stoll(m[1].str());
+    std::optional<long long> end = m[2].matched ? std::optional<long long>(safe_stoll(m[2].str())) : std::nullopt;
+    std::optional<long long> total = m[3].matched ? std::optional<long long>(safe_stoll(m[3].str())) : std::nullopt;
     return {start, end, total};
 }
 

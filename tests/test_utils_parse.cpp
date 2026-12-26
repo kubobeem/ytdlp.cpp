@@ -311,5 +311,22 @@ int main() {
     CHECK_EQ(encode_base_n(255, 16), "ff");
     CHECK_EQ(decode_base_n("ff", 16), 255LL);
 
+    // --- hardening: overflow / hostile input must not throw ---
+    CHECK(!parse_duration(std::string("99999999999999999999999999:00")).has_value() ||
+          parse_duration(std::string("99999999999999999999999999:00")).value() > 0);
+    CHECK(!parse_count("999999999999999999999999999k").has_value());
+    CHECK(!parse_filesize("999999999999999999999999999YB").has_value());
+    CHECK_EQ(parse_filesize("1.5MiB").value_or(-1), 1572864LL);
+    CHECK_EQ(parse_filesize("2KB").value_or(-1), 2000LL);
+    CHECK_EQ(parse_count("1.5k").value_or(-1), 1500LL);
+    CHECK_EQ(parse_count("views: 1,234").value_or(-1), 1234LL);
+    CHECK_EQ(parse_bitrate("320 kbps").value_or(-1), 320LL);
+    CHECK(parse_resolution("99999999999999999999x1080")["width"] > 0);
+    CHECK(!parse_dfxp_time_expr("99999999999999999999999999:00:00").has_value());
+    CHECK_EQ(parse_age_limit(Value(18)).value_or(-1), 18);
+    CHECK(frange(0, 10, 0).empty());
+    CHECK(frange(0, 10, -1).empty());
+    CHECK_EQ(str_to_int(std::string("1,234.5")).value_or(-1), 12345LL);
+
     return test_finish("utils_parse");
 }
