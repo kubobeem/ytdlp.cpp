@@ -1229,7 +1229,7 @@ int main() {
 
     // ---- update check ----
     {
-        CHECK_EQ(cli_version(), "0.1.2");
+        CHECK_EQ(cli_version(), "0.1.3");
         CHECK(compare_versions("0.1.1", "0.1.1") == 0);
         CHECK(compare_versions("v0.1.1", "0.1.1") == 0);
         CHECK(compare_versions("0.1.2", "0.1.1") > 0);

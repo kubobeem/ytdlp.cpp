@@ -4,7 +4,12 @@ Notable changes to ytdlp.cpp, newest first. The section for a version
 becomes the GitHub Release notes when its tag is pushed, so add a
 `## vX.Y.Z` section here before tagging a release.
 
-## Unreleased
+## v0.1.3 - 2026-12-26
+
+YouTube formats that used to be dropped are back, subtitles and
+thumbnails work, and Windows can finally run ffmpeg itself. The
+rest is hardening: a linear-time regex engine, sanitizer CI, and
+another pass over the v0.1.2 leftovers.
 
 ### Added
 
@@ -37,6 +42,21 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   solved by running a filtered player harness in deno with no
   permissions granted (skipped when deno is unavailable;
   `YTDLP_CPP_NO_YT_SIG=1` disables).
+
+### Changed
+
+- Extractor patterns run on a linear-time (Pike VM) regex engine
+  instead of `std::regex`, so hostile pages cannot trigger
+  catastrophic backtracking or stack overflows. Webpage-wide
+  shapes use hand-written linear scans.
+- Extractor dispatch is indexed by host, so resolving a URL no
+  longer walks every registered extractor.
+- Release builds use LTO and are stripped.
+- CI runs ASan+UBSan over the full test suite and TSan over the
+  threaded tests, including fuzz-style parser tests.
+- Internals split up for maintainability (`cli.cpp` and
+  `http_fetcher.cpp` are now several focused files; the generic
+  extractor got site-named files). No behaviour change intended.
 
 ### Fixed
 
@@ -114,6 +134,20 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   final component is protected, intermediate ones are not.
   Windows symlink behaviour is exercised in CI with native
   symlinks; junction handling is not separately verified.
+
+### Known limitations
+
+- No PO token support: formats that require one are still
+  dropped.
+- Login is cookie-only (`--cookies` / `--cookies-from-browser`);
+  username/password, netrc and OAuth are refused explicitly.
+- Without deno installed, current YouTube players cannot be
+  solved and only the traditional formats are listed (30 instead
+  of 37 on the reference video). With deno, signature/`n`
+  solving brings back the cipher and HLS formats.
+- Merging, audio extraction and subtitle/thumbnail conversion
+  need ffmpeg installed.
+- Some sites behave differently from upstream yt-dlp.
 
 ## v0.1.2 - 2026-12-25
 

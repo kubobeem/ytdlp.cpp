@@ -319,7 +319,7 @@ std::string cli_version() {
 #ifdef YTDLP_CPP_VERSION
     return YTDLP_CPP_VERSION;
 #else
-    return "0.1.2";
+    return "0.1.3";
 #endif
 }
 
