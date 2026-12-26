@@ -109,7 +109,13 @@ struct Parser {
     }
 
     // Parse one element starting at '<'. Returns false on malformed input.
+    // Depth cap: parse_element and the XmlNode destructor recurse per
+    // nesting level (and each level copies the namespace stack), so
+    // unbounded nesting in an untrusted manifest would overflow the
+    // stack / blow up quadratically. 512 is far above real manifests.
+    static constexpr size_t kMaxDepth = 512;
     bool parse_element(XmlNode& out) {
+        if (ns_stack.size() > kMaxDepth) return false;
         if (eof() || s[pos] != '<') return false;
         ++pos;  // '<'
         size_t name_beg = pos;

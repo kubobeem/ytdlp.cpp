@@ -31,6 +31,88 @@ jobs:
           name: ytdlp-cpp-linux-x86_64
           path: build/ytdlp-cpp
 
+  # Sanitizers: ASan+UBSan run the full ctest suite (incl. the
+  # fuzz-style parser tests); TSan is limited to the tests that
+  # actually spawn threads / exercise concurrent download paths,
+  # because a second full build+suite would roughly double this
+  # job's wall time for no extra race coverage (the rest of the
+  # suite is single-threaded). The two configurations run as
+  # parallel matrix jobs so neither waits for the other.
+  sanitizers:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: asan-ubsan
+            flags: -fsanitize=address,undefined -fno-sanitize-recover=all
+            # Empty = build everything, run the whole suite.
+            targets: ""
+            test_regex: ""
+          - name: tsan
+            flags: -fsanitize=thread
+            targets: >-
+              test_socks test_progress test_minicurses
+              test_downloader_fragment test_downloader_http
+              test_downloader_hls test_cli test_cookies
+            test_regex: >-
+              ^(socks|progress|minicurses|downloader_fragment|downloader_http|downloader_hls|cli|cookies)$
+    name: sanitizers (${{ matrix.name }})
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # UBSan: abort (don't just log) on the first finding, with a
+      # stack trace. ASan leak detection stays at its default (on).
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      ASAN_OPTIONS: abort_on_error=1
+      TSAN_OPTIONS: halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libcurl4-openssl-dev ffmpeg ccache
+
+      - uses: actions/cache/restore@v4
+        id: ccache-restore
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-sanitizers-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-sanitizers-${{ matrix.name }}-
+
+      - name: Configure
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_FLAGS="${{ matrix.flags }} -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.flags }}"
+
+      - name: Build
+        run: |
+          if [ -n "${{ matrix.targets }}" ]; then
+            cmake --build build -j"$(nproc)" --target ${{ matrix.targets }}
+          else
+            cmake --build build -j"$(nproc)"
+          fi
+
+      - name: ccache stats
+        if: always()
+        run: ccache -s
+
+      - uses: actions/cache/save@v4
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-sanitizers-${{ matrix.name }}-${{ github.sha }}
+
+      - name: Test
+        run: |
+          if [ -n "${{ matrix.test_regex }}" ]; then
+            ctest --test-dir build --output-on-failure -j"$(nproc)" -R "${{ matrix.test_regex }}"
+          else
+            ctest --test-dir build --output-on-failure -j"$(nproc)"
+          fi
+
   windows:
     runs-on: windows-latest
     env:

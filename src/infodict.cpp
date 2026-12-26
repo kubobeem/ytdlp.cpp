@@ -257,7 +257,14 @@ struct Parser {
         }
         fail("unterminated string");
     }
-    Value parse_value() {
+    // Depth cap: parse_value, Value::dump and the Value destructor
+    // are all recursive, so unbounded nesting in untrusted JSON
+    // (e.g. 100k '[') would overflow the C++ stack. 512 is far
+    // above real info dicts / manifests (Python's json.loads gives
+    // up far earlier, at its recursion limit).
+    static constexpr int kMaxDepth = 512;
+    Value parse_value(int depth = 0) {
+        if (depth > kMaxDepth) fail("nesting too deep");
         skip_ws();
         if (i >= s.size()) fail("unexpected end");
         char c = s[i];
@@ -281,7 +288,7 @@ struct Parser {
                 skip_ws();
                 if (i >= s.size() || s[i] != ':') fail("expected ':'");
                 ++i;
-                Value v = parse_value();
+                Value v = parse_value(depth + 1);
                 if (!indexed && obj.size() >= 16) {
                     index.reserve(obj.size() * 2);
                     for (size_t k = 0; k < obj.size(); ++k) index.emplace(obj[k].first, k);
@@ -327,7 +334,7 @@ struct Parser {
                 return Value(std::move(arr));
             }
             while (true) {
-                arr.push_back(parse_value());
+                arr.push_back(parse_value(depth + 1));
                 skip_ws();
                 if (i < s.size() && s[i] == ',') {
                     ++i;
