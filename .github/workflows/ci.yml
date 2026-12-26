@@ -31,8 +31,12 @@ jobs:
           key: ccache-linux-${{ github.ref_name }}-${{ github.sha }}
           restore-keys: ccache-linux-${{ github.ref_name }}-
 
+      # Shared library (like windows): with a static lib, each of
+      # the ~150 test binaries links the whole section-split
+      # library and the job ran 30-60 min; one shared LTO link
+      # plus thin test links keeps it in single-digit minutes.
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build
         run: cmake --build build -j"$(nproc)"
