@@ -614,6 +614,27 @@ int main() {
             CHECK(!result);
             CHECK(!fs::exists(path));
         }
+        {
+            // Pre-planted symlink at the output path is refused
+            // (O_NOFOLLOW), not followed/truncated, and the link
+            // itself is left in place.
+            fs::create_directories(tmp);
+            std::string victim = (tmp / "victim.bin").string();
+            { std::ofstream fp(victim); fp << "original"; }
+            std::string path = (tmp / "link.bin").string();
+            std::error_code ec;
+            fs::remove(path, ec);
+            ec.clear();
+            fs::create_symlink(victim, path, ec);
+            CHECK(!ec);
+            HttpSession session;
+            auto result =
+                session.download_file(base + "/small", {}, path, nullptr,
+                                      1 << 20);
+            CHECK(!result);
+            CHECK_EQ(read_file(victim), "original");
+            CHECK(fs::is_symlink(path));
+        }
         unsetenv("YTDLP_CPP_CHUNK_SIZE");
         unsetenv("YTDLP_CPP_PARALLEL");
         unsetenv("YTDLP_CPP_HEDGE_MS");
@@ -711,6 +732,27 @@ int main() {
                 CHECK_EQ(read_file(e.path().string()), "SEG1SEG2");
             }
         CHECK(found);
+    }
+    {
+#if !defined(_WIN32) && !defined(__CYGWIN__)
+        // Pre-planted symlink at the HLS output path: refused via
+        // O_NOFOLLOW, target untouched.
+        std::string victim = (tmp / "hls-victim.ts").string();
+        { std::ofstream fp(victim); fp << "original"; }
+        std::string link = (tmp / "hls-link.ts").string();
+        std::error_code ec;
+        fs::remove(link, ec);
+        ec.clear();
+        fs::create_symlink(victim, link, ec);
+        CHECK(!ec);
+        std::ostringstream out, err;
+        int rc = run_cli({"--force-overwrites", "-o", link,
+                          "https://example.com/stream.m3u8"},
+                         fixture_deps(), out, err);
+        CHECK_EQ(rc, 1);
+        CHECK_EQ(read_file(victim), "original");
+        CHECK(fs::is_symlink(link));
+#endif
     }
     {
         // Final-path containment: a template whose expanded path

@@ -1,13 +1,18 @@
 // Port of yt_dlp/socks.py
 #include "socks.hpp"
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <memory>
+#include <mutex>
 #include <netdb.h>
 #include <poll.h>
+#include <thread>
 #include <system_error>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -50,6 +55,70 @@ struct AddrInfoGuard {
     addrinfo* p = nullptr;
     ~AddrInfoGuard() { if (p) freeaddrinfo(p); }
 };
+
+// getaddrinfo() has no deadline API, so a hung resolver used to
+// ignore the connect timeout entirely. With a deadline, run it on
+// a detached thread and wait only until the deadline; on timeout
+// the thread is abandoned (it frees its own result when the
+// resolver eventually answers). Abandoned threads are capped so a
+// dead resolver cannot accumulate unbounded threads: past the cap
+// resolution fails fast with EAI_AGAIN. Without a deadline the
+// call stays direct (no thread overhead on the common path).
+// Returns {gai_rc, result}; gai_rc == EAI_AGAIN with timed_out set
+// when the deadline passed. Caller owns result (freeaddrinfo).
+struct GaiResult {
+    int rc = EAI_NONAME;
+    addrinfo* res = nullptr;
+    bool timed_out = false;
+};
+GaiResult getaddrinfo_deadline(
+    const std::string& host, const std::optional<std::string>& service,
+    const addrinfo& hints,
+    const std::optional<std::chrono::steady_clock::time_point>& deadline) {
+    if (!deadline) {
+        GaiResult out;
+        out.rc = getaddrinfo(host.c_str(), service ? service->c_str() : nullptr,
+                             &hints, &out.res);
+        return out;
+    }
+    if (std::chrono::steady_clock::now() >= *deadline)
+        return {EAI_AGAIN, nullptr, true};
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        bool abandoned = false;
+        int rc = EAI_NONAME;
+        addrinfo* res = nullptr;
+    };
+    static std::atomic<int> abandoned_count{0};
+    constexpr int kMaxAbandoned = 8;
+    if (abandoned_count.load() >= kMaxAbandoned)
+        return {EAI_AGAIN, nullptr, true};  // resolver presumed hung
+    auto state = std::make_shared<State>();
+    std::thread([state, host, service, hints] {
+        addrinfo* res = nullptr;
+        int rc = getaddrinfo(host.c_str(), service ? service->c_str() : nullptr,
+                             &hints, &res);
+        std::lock_guard<std::mutex> lock(state->mu);
+        if (state->abandoned) {
+            if (res) freeaddrinfo(res);
+            abandoned_count.fetch_sub(1);
+        } else {
+            state->rc = rc;
+            state->res = res;
+        }
+        state->done = true;
+        state->cv.notify_all();
+    }).detach();
+    std::unique_lock<std::mutex> lock(state->mu);
+    if (!state->cv.wait_until(lock, *deadline, [&] { return state->done; })) {
+        state->abandoned = true;
+        abandoned_count.fetch_add(1);
+        return {EAI_AGAIN, nullptr, true};
+    }
+    return {state->rc, state->res, false};
+}
 
 }  // namespace
 
@@ -175,9 +244,12 @@ int SocksSocket::raw_connect(const std::string& host, int port) {
     addrinfo hints{}; hints.ai_socktype = SOCK_STREAM; hints.ai_family = AF_UNSPEC;
     AddrInfoGuard res;
     std::string port_s = std::to_string(port);
-    // Note: getaddrinfo itself has no deadline API; the deadline is
-    // re-checked right after it returns (below, via refresh/poll).
-    if (getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res.p) != 0 || !res.p)
+    // Resolution is bounded by the connect deadline (see
+    // getaddrinfo_deadline); a hung resolver reports ETIMEDOUT.
+    GaiResult gai = getaddrinfo_deadline(host, port_s, hints, deadline_);
+    res.p = gai.res;
+    if (gai.timed_out) return ETIMEDOUT;
+    if (gai.rc != 0 || !res.p)
         return ECONNREFUSED;
     int last_err = ECONNREFUSED;
     for (addrinfo* ai = res.p; ai; ai = ai->ai_next) {
@@ -244,7 +316,10 @@ SocksSocket::Resolved SocksSocket::resolve_address(const std::string& dest,
     addrinfo hints{}; hints.ai_socktype = SOCK_STREAM;
     hints.ai_family = family_hint ? family_hint : AF_UNSPEC;
     AddrInfoGuard res;
-    if (getaddrinfo(dest.c_str(), nullptr, &hints, &res.p) != 0 || !res.p)
+    GaiResult gai = getaddrinfo_deadline(dest, std::nullopt, hints, deadline_);
+    res.p = gai.res;
+    if (gai.timed_out) throw TimeoutError("timed out");
+    if (gai.rc != 0 || !res.p)
         throw std::system_error(EAI_NONAME, std::generic_category(), "getaddrinfo failed for " + dest);
     Resolved r;
     if (res.p->ai_family == AF_INET) {

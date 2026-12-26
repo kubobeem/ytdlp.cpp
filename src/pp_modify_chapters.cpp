@@ -2,10 +2,12 @@
 #include "pp_modify_chapters.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <queue>
+#include <stdexcept>
 #include <sys/stat.h>
 
 #include "pp_sponsorblock.hpp"
@@ -92,6 +94,57 @@ std::string ModifyChaptersPP::ffmpeg_filename_argument(const std::string& file) 
 
 std::string ModifyChaptersPP::concat_spec(const std::vector<std::string>& in_files,
                                           const std::vector<ConcatOpts>& concat_opts) {
+    // The ffconcat spec is line-based and option values are written
+    // raw, so validate like FFmpegPostProcessor::concat_files does:
+    // a control character in a path, a protocol URL, an unknown
+    // directive or a non-numeric inpoint/outpoint/duration would
+    // otherwise inject extra spec lines (e.g. a crafted filename
+    // adding `file 'http://...'`). make_concat_opts only ever
+    // produces '%.6f' values; anything else is a caller bug or an
+    // attack, and is rejected instead of silently dropped/written.
+    auto check_path = [](const std::string& file) {
+        std::string p = file;
+        if (p.rfind("file:", 0) == 0) p = p.substr(5);
+        if (p.empty())
+            throw std::invalid_argument("Empty concat input path");
+        for (unsigned char c : p) {
+            if (c < 0x20 || c == 0x7f)
+                throw std::invalid_argument(
+                    "Control character in concat input path");
+        }
+        // Scheme check: "http:...", "concat:...", ... A single
+        // letter is a Windows drive ("C:\..."), not a scheme.
+        size_t colon = p.find(':');
+        size_t slash = p.find_first_of("/\\");
+        if (colon != std::string::npos && colon > 1 &&
+            (slash == std::string::npos || colon < slash)) {
+            bool scheme = std::isalpha(static_cast<unsigned char>(p[0])) != 0;
+            for (size_t i = 1; scheme && i < colon; ++i) {
+                unsigned char c = static_cast<unsigned char>(p[i]);
+                scheme = std::isalnum(c) || c == '+' || c == '-' || c == '.';
+            }
+            if (scheme)
+                throw std::invalid_argument(
+                    "Protocol URL not allowed as concat input: " + file);
+        }
+    };
+    for (const std::string& f : in_files) check_path(f);
+    for (const ConcatOpts& opts : concat_opts) {
+        for (const auto& [key, value] : opts) {
+            if (key != "inpoint" && key != "outpoint" && key != "duration")
+                throw std::invalid_argument("Unknown concat directive: " + key);
+            bool ok = !value.empty();
+            bool dot = false, digit = false;
+            for (char c : value) {
+                if (c >= '0' && c <= '9') digit = true;
+                else if (c == '.' && !dot) dot = true;
+                else ok = false;
+            }
+            if (!ok || !digit)
+                throw std::invalid_argument("Invalid concat " + key +
+                                            " value: " + value);
+        }
+    }
     std::string out = "ffconcat version 1.0\n";
     for (size_t i = 0; i < in_files.size(); ++i) {
         out += "file " + quote_for_ffmpeg(ffmpeg_filename_argument(in_files[i])) + "\n";

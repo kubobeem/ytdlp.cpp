@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -472,6 +473,121 @@ void write_json_file_atomic(const std::string& content, const std::string& fn) {
     }
 }
 
+#if !defined(_WIN32)
+// fd-relative recursive deletion for Cache::remove(): every step
+// is openat()/unlinkat() relative to an already-open directory
+// fd, with O_NOFOLLOW on each directory open, so swapping a path
+// component for a symlink after the safety checks cannot redirect
+// the deletion outside the validated tree (the old remove_all()
+// re-walked the path by name). A symlink entry is unlinked itself,
+// never followed. Returns false with errno in *err_out on failure;
+// ENOENT means the entry vanished concurrently (not an error for
+// the caller at the root).
+bool remove_tree_at(int parent_fd, const std::string& name, int depth, int* err_out) {
+    if (depth > 512) {
+        *err_out = ENAMETOOLONG;
+        return false;
+    }
+    int fd = ::openat(parent_fd, name.c_str(),
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (depth > 0 && (errno == ELOOP || errno == ENOTDIR)) {
+            // Symlink or plain file: unlink the entry itself. The
+            // root (depth 0) was validated as a real directory, so
+            // a symlink/file there means it was swapped after the
+            // check: refuse instead of deleting anything.
+            if (::unlinkat(parent_fd, name.c_str(), 0) == 0) return true;
+        }
+        *err_out = errno;
+        return false;
+    }
+    DIR* dir = ::fdopendir(fd);
+    if (!dir) {
+        *err_out = errno;
+        ::close(fd);
+        return false;
+    }
+    int dir_fd = ::dirfd(dir);
+    std::vector<std::string> entries;
+    errno = 0;
+    while (dirent* e = ::readdir(dir)) {
+        std::string n = e->d_name;
+        if (n != "." && n != "..") entries.push_back(n);
+    }
+    if (errno != 0) {
+        *err_out = errno;
+        ::closedir(dir);
+        return false;
+    }
+    for (const std::string& entry : entries) {
+        struct stat st {};
+        if (::fstatat(dir_fd, entry.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;  // vanished concurrently
+            *err_out = errno;
+            ::closedir(dir);
+            return false;
+        }
+        bool ok;
+        if (S_ISDIR(st.st_mode)) {
+            ok = remove_tree_at(dir_fd, entry, depth + 1, err_out);
+        } else if (::unlinkat(dir_fd, entry.c_str(), 0) == 0) {
+            ok = true;
+        } else if (errno == EISDIR) {
+            // Swapped for a directory after fstatat: recurse (the
+            // O_NOFOLLOW open inside still refuses a symlink).
+            ok = remove_tree_at(dir_fd, entry, depth + 1, err_out);
+        } else if (errno == ENOENT) {
+            ok = true;
+        } else {
+            *err_out = errno;
+            ok = false;
+        }
+        if (!ok) {
+            ::closedir(dir);
+            return false;
+        }
+    }
+    ::closedir(dir);
+    if (::unlinkat(parent_fd, name.c_str(), AT_REMOVEDIR) != 0) {
+        if (errno == ENOENT) return true;
+        *err_out = errno;
+        return false;
+    }
+    return true;
+}
+
+// Remove the validated absolute cache dir by walking its
+// components fd-by-fd from "/" (each openat O_NOFOLLOW: the path
+// is weakly_canonical, so no legitimate component is a symlink,
+// and a swapped-in symlink fails with ELOOP instead of being
+// followed). Returns 1 when removed, 0 when it did not exist,
+// -1 with errno in *err_out on failure.
+int remove_cache_tree(const std::vector<std::string>& comps, int* err_out) {
+    int fd = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        *err_out = errno;
+        return -1;
+    }
+    for (size_t i = 0; i + 1 < comps.size(); ++i) {
+        int next = ::openat(fd, comps[i].c_str(),
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int e = errno;
+        ::close(fd);
+        if (next < 0) {
+            if (e == ENOENT) return 0;
+            *err_out = e;
+            return -1;
+        }
+        fd = next;
+    }
+    bool ok = remove_tree_at(fd, comps.back(), 0, err_out);
+    ::close(fd);
+    if (ok) return 1;
+    if (*err_out == ENOENT) return 0;
+    return -1;
+}
+#endif  // !_WIN32
+
 }  // namespace
 
 std::string expand_path(const std::string& s) {
@@ -635,9 +751,12 @@ void Cache::remove() {
     //    "/home/user/tmp_backup" no longer qualifies);
     //  - an existing root that is a symlink or not a directory is
     //    refused rather than followed/deleted.
-    // Residual risk: TOCTOU between this check and remove_all if an
-    // attacker can swap components of the path concurrently; closing
-    // that needs fd-relative deletion (openat/unlinkat), not done here.
+    // Deletion itself is fd-relative (openat/unlinkat with
+    // O_NOFOLLOW per component, see remove_cache_tree), so a
+    // component swapped for a symlink between the check and the
+    // deletion fails instead of redirecting it. Windows fallback:
+    // no openat/unlinkat, so remove_all() by name is used there
+    // and that TOCTOU window remains (documented, not hidden).
     namespace fs = std::filesystem;
     std::error_code ec;
     // Refuse a symlinked root before canonicalisation resolves it to
@@ -698,11 +817,23 @@ void Cache::remove() {
     auto st = fs::symlink_status(abs, ec);
     if (!ec && fs::exists(st) && !fs::is_directory(st)) refuse();  // symlink/file/etc.
     cb_.to_screen("Removing cache dir " + cachedir + " .");
+#if defined(_WIN32)
+    // Windows fallback (see above): delete by name.
     if (fs::exists(abs, ec)) {
         cb_.to_screen(".");
         fs::remove_all(abs, ec);
         if (ec) throw std::runtime_error("cannot remove " + cachedir + ": " + ec.message());
     }
+#else
+    if (fs::exists(abs, ec)) {
+        cb_.to_screen(".");
+        int err = 0;
+        if (remove_cache_tree(comps, &err) < 0) {
+            throw std::runtime_error("cannot remove " + cachedir + ": " +
+                                     std::strerror(err));
+        }
+    }
+#endif
     cb_.to_screen(".");
 }
 

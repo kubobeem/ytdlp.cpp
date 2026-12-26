@@ -344,5 +344,27 @@ int main() {
       CHECK_THROWS(jsi.extract_object("a b")); }
     // oversize source rejected up front
     CHECK_THROWS(JSInterpreter(std::string(17u << 20, ' ')));
+    // Deeply nested values destruct iteratively, not recursively:
+    // 200k-deep array/object chains (built by wrapping, like a JS
+    // loop doing a=[a]) used to overflow the stack in ~JSValue.
+    {
+        JSValue v = num(1);
+        for (int i = 0; i < 200000; ++i) v = JSValue::array({std::move(v)});
+        CHECK(v.is_array());
+    }  // destruction here must not crash
+    {
+        JSValue v = num(1);
+        for (int i = 0; i < 200000; ++i)
+            v = JSValue::object({{"k", std::move(v)}});
+        CHECK(v.is_object());
+    }
+    {
+        // Shared subtree: dismantled once, when the last copy goes.
+        JSValue inner = num(1);
+        for (int i = 0; i < 50000; ++i) inner = JSValue::array({std::move(inner)});
+        JSValue v = JSValue::array({inner, inner});
+        inner = JSValue::undefined();
+        CHECK(v.is_array() && v.length() == 2);
+    }
     return test_finish("jsinterp");
 }

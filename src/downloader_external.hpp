@@ -12,6 +12,11 @@
 //  - FFmpegFD piped input ('-' / 'pipe:' URLs, on_process_started):
 //    ProcessRunner cannot stream stdin, so the process runs with
 //    empty stdin.  Non-piped downloads are unaffected.
+//  - Credential argv exposure: curl (stdin/file), wget/aria2c
+//    (cookies file) and httpie (0600 --session-read-only file for
+//    sensitive headers) keep cookies out of argv. axel and ffmpeg
+//    offer no such channel, so their cookies/sensitive headers
+//    still go in argv and a one-time warning says so.
 
 #pragma once
 
@@ -125,6 +130,16 @@ protected:
     void debug_cmd(const std::vector<std::string>& cmd) const;
     std::optional<std::string> cookie_header(const std::string& url) const;
     std::vector<Cookie> cookies_for_url(const std::string& url) const;
+    // Write sensitive headers (Cookie/Authorization/...) to a
+    // 0600 HTTPie session temp file and return its path, so they
+    // never appear in argv (visible to other local users via ps /
+    // /proc/<pid>/cmdline). Removed with the cookies temp file.
+    std::string write_httpie_session(
+        const std::vector<std::pair<std::string, std::string>>& headers);
+    // axel and ffmpeg have no cookie/header file or stdin channel:
+    // credentials can only go in argv. Warn once per instance so
+    // the exposure is explicit instead of silent.
+    void warn_argv_credentials(const std::string& tool) const;
 
     ProcessRunner runner_;
     std::shared_ptr<YoutubeDLCookieJar> cookiejar_;
@@ -132,6 +147,8 @@ protected:
     mutable std::string exe_path_;  // set by available()
     bool capture_stderr_ = true;
     std::string cookies_tempfile_;
+    std::string session_tempfile_;
+    mutable bool argv_credential_warned_ = false;
 };
 
 class CurlFD : public ExternalFD {

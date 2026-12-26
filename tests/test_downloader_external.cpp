@@ -305,22 +305,65 @@ int main() {
         CHECK_EQ(cmd.back(), "https://example.com/v.mp4");
     }
     {
-        // HttpieFD make_cmd.
+        // HttpieFD make_cmd: the Cookie header goes in a 0600
+        // session file, never in argv; plain headers stay items.
         FakeRunner fake;
         auto jar = jar_with_cookie();
         HttpieFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner(), jar);
         Value info = base_info("https://example.com/v.mp4");
-        info.set("http_headers", Value::object({{"X-A", Value("1")}}));
+        info.set("http_headers", Value::object({{"X-A", Value("1")},
+                                                {"Authorization", Value("Bearer t")}}));
         auto cmd = fd.make_cmd("/tmp/out.mp4", info);
         CHECK_EQ(cmd[0], "http");
         CHECK(has_arg(cmd, "--download"));
         CHECK(has_pair(cmd, "--output", "/tmp/out.mp4"));
         CHECK(has_arg(cmd, "X-A:1"));
-        CHECK(has_arg(cmd, "Cookie:session=abc"));
+        CHECK(!has_arg(cmd, "Cookie:session=abc"));
+        for (const std::string& a : cmd) {
+            CHECK(a.find("session=abc") == std::string::npos);
+            CHECK(a.find("Bearer t") == std::string::npos);
+        }
+        std::string session_file;
+        for (const std::string& a : cmd)
+            if (a.rfind("--session-read-only=", 0) == 0)
+                session_file = a.substr(20);
+        CHECK(!session_file.empty());
+        CHECK(fs::exists(session_file));
+#if !defined(_WIN32) && !defined(__CYGWIN__)
+        auto perms = fs::status(session_file).permissions();
+        CHECK((perms & (fs::perms::group_all | fs::perms::others_all)) ==
+              fs::perms::none);
+#endif
+        std::string session_json = read_file(session_file);
+        CHECK(session_json.find("session=abc") != std::string::npos);
+        CHECK(session_json.find("Bearer t") != std::string::npos);
         // '--' guards the URL against option parsing.
         CHECK(has_pair(cmd, "--", "https://example.com/v.mp4"));
         auto cmd2 = fd.make_cmd("/tmp/out.mp4", base_info("-evil"));
         CHECK(has_pair(cmd2, "--", "-evil"));
+    }
+    {
+        // axel has no cookie-file channel: argv exposure is warned
+        // about once, and only when credentials are actually sent.
+        FakeRunner fake;
+        YdlHooks hooks;
+        std::string warnings;
+        hooks.report_warning = [&](const std::string& m) { warnings += m + "\n"; };
+        AxelFD fd(hooks, Value::object({}), nullptr, fake.as_runner(),
+                  jar_with_cookie());
+        Value info = base_info("https://example.com/v.mp4");
+        (void)fd.make_cmd("/tmp/out.mp4", info);
+        (void)fd.make_cmd("/tmp/out.mp4", info);
+        CHECK(warnings.find("axel") != std::string::npos);
+        CHECK(warnings.find("command line") != std::string::npos);
+        CHECK(warnings.find("session=abc") == std::string::npos);
+        CHECK_EQ(std::count(warnings.begin(), warnings.end(), '\n'), 1);
+        std::string warnings2;
+        YdlHooks hooks2;
+        hooks2.report_warning = [&](const std::string& m) { warnings2 += m; };
+        AxelFD plain(hooks2, Value::object({}), nullptr, fake.as_runner());
+        (void)plain.make_cmd("/tmp/out.mp4", info);
+        CHECK(warnings2.empty());
     }
     {
         // CRLF injection in header name/value is rejected everywhere.
@@ -474,6 +517,23 @@ int main() {
         rtmp.set("url", Value("rtmp://example.com/live"));
         auto args2 = fd2.ffmpeg_args("/tmp/out.flv", rtmp, ffpp);
         CHECK(has_pair(args2, "-f", "flv"));
+    }
+    {
+        // FFmpegFD with cookies: -cookies argv exposure is warned
+        // about (ffmpeg has no cookie-file channel).
+        FakeRunner fake;
+        YdlHooks hooks;
+        std::string warnings;
+        hooks.report_warning = [&](const std::string& m) { warnings += m + "\n"; };
+        FFmpegFD fd(hooks, Value::object({}), nullptr, fake.as_runner(),
+                    jar_with_cookie());
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        Value info = base_info("https://example.com/v.m3u8", "m3u8");
+        auto args = fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+        CHECK(has_arg(args, "-cookies"));
+        CHECK(warnings.find("ffmpeg") != std::string::npos);
+        CHECK(warnings.find("session=abc") == std::string::npos);
     }
     {
         // FFmpegFD can_merge_formats.

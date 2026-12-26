@@ -1,5 +1,5 @@
 PackageIdentifier: kubobeem.ytdlp.cpp
-PackageVersion: 0.1.1
+PackageVersion: 0.1.2
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -7,11 +7,11 @@ NestedInstallerFiles:
     PortableCommandAlias: ytdlp-cpp
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/kubobeem/ytdlp.cpp/releases/download/v0.1.1/ytdlp-cpp-v0.1.1-windows-x86_64.zip
-    # sha256 of the published v0.1.1 zip (verified against the
-    # GitHub API asset digest and a fresh download). Bump
+    InstallerUrl: https://github.com/kubobeem/ytdlp.cpp/releases/download/v0.1.2/ytdlp-cpp-v0.1.2-windows-x86_64.zip
+    # sha256 of the published v0.1.2 zip (from SHA256SUMS on
+    # the v0.1.2 release). Bump
     # PackageVersion/InstallerUrl/InstallerSha256 together after
     # each release; see SHA256SUMS on the release page.
-    InstallerSha256: 83180D41397C7B31C346EDF48D9C207DC18701785D7F7C0A15E793B2D8D3299A
+    InstallerSha256: 7D62A62FB5BB3DFC04FF7C4683DE5B93145FB2273E300A35E581B69540088C70
 ManifestType: installer
 ManifestVersion: 1.6.0

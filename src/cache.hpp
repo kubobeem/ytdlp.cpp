@@ -27,7 +27,9 @@
 // random name and open()-mode permissions (no umask() call); remove()
 // validates the normalised path (refuses "/", system dirs, $HOME and
 // its ancestors, a bare ".cache", and a symlinked/non-directory
-// root); JSON nesting is capped and oversized version components take
+// root) and deletes fd-relative (openat/unlinkat, O_NOFOLLOW per
+// component; Windows falls back to remove_all by name); JSON
+// nesting is capped and oversized version components take
 // the corrupt-cache warning path instead of escaping load().
 #pragma once
 

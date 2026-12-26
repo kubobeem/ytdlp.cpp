@@ -307,5 +307,18 @@ int main() { std::signal(SIGPIPE, SIG_IGN);
       double elapsed = std::chrono::duration<double>(
           std::chrono::steady_clock::now() - t0).count();
       CHECK(threw); CHECK(elapsed < 1.5); CHECK(!s.is_open()); }
+    // getaddrinfo is bounded by the deadline too: an (effectively)
+    // already-expired deadline reports ETIMEDOUT instead of
+    // resolving, and a generous deadline resolves normally
+    // (connection refused on a closed port, not a timeout).
+    { SocksSocket s; s.settimeout(0.000001);
+      auto t0 = std::chrono::steady_clock::now();
+      CHECK_EQ(s.connect_ex("localhost", 40000), ETIMEDOUT);
+      double elapsed = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - t0).count();
+      CHECK(elapsed < 1.0); CHECK(!s.is_open()); }
+    { SocksSocket s; s.settimeout(5);
+      int rc = s.connect_ex("localhost", 1);
+      CHECK(rc != 0); CHECK(rc != ETIMEDOUT); }
     return test_finish("socks");
 }

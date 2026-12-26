@@ -147,10 +147,10 @@ std::string trim_local(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
-// tempfile.NamedTemporaryFile(suffix='.cookies', delete=False), but
-// hardened: unpredictable name, O_EXCL (no symlink pre-planting) and
-// mode 0600 regardless of umask -- the file holds session cookies.
-std::string make_temp_cookies_file() {
+// tempfile.NamedTemporaryFile(delete=False), but hardened:
+// unpredictable name, O_EXCL (no symlink pre-planting) and mode
+// 0600 regardless of umask -- the file holds session cookies.
+std::string make_temp_private_file(const std::string& file_suffix) {
     fs::path dir = fs::temp_directory_path();
     std::random_device rd;
     for (int i = 0; i < 100; ++i) {
@@ -158,7 +158,7 @@ std::string make_temp_cookies_file() {
         std::snprintf(suffix, sizeof suffix, "%016llx%016llx",
                       (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                       (unsigned long long)(((uint64_t)rd() << 32) | rd()));
-        fs::path p = dir / ("ytdlp_cookies_" + std::string(suffix) + ".cookies");
+        fs::path p = dir / ("ytdlp_cookies_" + std::string(suffix) + file_suffix);
 #ifndef _WIN32
         int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (fd >= 0) {
@@ -181,6 +181,7 @@ std::string make_temp_cookies_file() {
     }
     throw std::runtime_error("cannot create temporary cookies file");
 }
+std::string make_temp_cookies_file() { return make_temp_private_file(".cookies"); }
 
 Fragment fragment_from_value(const Value& v, long long frag_index) {
     Fragment f;
@@ -206,9 +207,11 @@ ExternalFD::ExternalFD(YdlHooks hooks, Value params, UrlOpener urlopen, ProcessR
 ExternalFD::~ExternalFD() {
     // RAII: never leave a session-cookie temp file behind, even when
     // make_cmd was called without real_download or an exception flew.
-    if (!cookies_tempfile_.empty()) {
-        std::error_code ec;
-        fs::remove(cookies_tempfile_, ec);
+    for (const std::string& f : {cookies_tempfile_, session_tempfile_}) {
+        if (!f.empty()) {
+            std::error_code ec;
+            fs::remove(f, ec);
+        }
     }
 }
 
@@ -261,22 +264,25 @@ bool ExternalFD::can_download(const Value& info_dict) const {
 bool ExternalFD::real_download(const std::string& filename, const Value& info_dict) {
     report_destination(filename);
     std::string tmpfilename = temp_name(filename);
-    cookies_tempfile_.clear();
+    for (std::string* f : {&cookies_tempfile_, &session_tempfile_}) {
+        if (!f->empty()) try_remove(*f);
+        f->clear();
+    }
 
     auto start = std::chrono::steady_clock::now();
     int retval;
     try {
         retval = call_downloader(tmpfilename, info_dict);
     } catch (...) {
-        if (!cookies_tempfile_.empty()) {
-            try_remove(cookies_tempfile_);
-            cookies_tempfile_.clear();
+        for (std::string* f : {&cookies_tempfile_, &session_tempfile_}) {
+            if (!f->empty()) try_remove(*f);
+            f->clear();
         }
         throw;
     }
-    if (!cookies_tempfile_.empty()) {
-        try_remove(cookies_tempfile_);
-        cookies_tempfile_.clear();
+    for (std::string* f : {&cookies_tempfile_, &session_tempfile_}) {
+        if (!f->empty()) try_remove(*f);
+        f->clear();
     }
 
     if (retval == 0) {
@@ -477,6 +483,44 @@ std::vector<Cookie> ExternalFD::cookies_for_url(const std::string& url) const {
     return cookiejar_->get_cookies_for_url(url);
 }
 
+std::string ExternalFD::write_httpie_session(
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+    if (session_tempfile_.empty())
+        session_tempfile_ = make_temp_private_file(".session.json");
+    Value::Object hdrs;
+    for (const auto& [name, value] : headers) {
+        check_header_value(value);
+        hdrs.emplace_back(name, Value(value));
+    }
+    // Anonymous-session JSON: HTTPie loads "headers" from the file
+    // given to --session-read-only=<path>. The Cookie header rides
+    // as a plain header, exactly as it did in argv before.
+    Value session = Value::object({
+        {"headers", Value(std::move(hdrs))},
+        {"cookies", Value::object({})},
+    });
+    std::ofstream out(session_tempfile_, std::ios::binary | std::ios::trunc);
+    if (!out) throw DownloadError("cannot write temporary httpie session file");
+    out << session.dump();
+    out.close();
+    if (!out) throw DownloadError("cannot write temporary httpie session file");
+    std::error_code ec;
+    fs::permissions(session_tempfile_,
+                    fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace, ec);
+    return session_tempfile_;
+}
+
+void ExternalFD::warn_argv_credentials(const std::string& tool) const {
+    if (argv_credential_warned_) return;
+    argv_credential_warned_ = true;
+    report_warning(tool +
+                   " has no cookie/header file option, so cookies and "
+                   "sensitive headers are passed in its command line, "
+                   "visible to other local users; use curl/wget/aria2c "
+                   "or the native downloader to avoid this");
+}
+
 // ---- CurlFD ----
 
 const std::tuple<int, int> CurlFD::kMinVersionForStdinCookies = {7, 59};
@@ -584,16 +628,21 @@ ProcessResult CurlFD::call_process(const std::vector<std::string>& cmd, const Va
 std::vector<std::string> AxelFD::make_cmd(const std::string& tmpfilename,
                                           const Value& info_dict) {
     std::vector<std::string> cmd = {exe(), "-o", tmpfilename};
+    bool argv_credentials = false;
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
+            argv_credentials |= sensitive_header_name(kv.first);
             cmd += {"-H", header_arg(kv.first, kv.second)};
         }
     }
     std::optional<std::string> ch = cookie_header(info_dict.get_string("url"));
     if (ch) {
+        argv_credentials = true;
         cmd += {"-H", header_arg_str("Cookie", *ch), "--max-redirect=0"};
     }
+    // axel only takes headers via -H argv (no file/stdin channel).
+    if (argv_credentials) warn_argv_credentials("axel");
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
     cmd += {"--", info_dict.get_string("url")};
@@ -689,20 +738,34 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
 
 std::vector<std::string> HttpieFD::make_cmd(const std::string& tmpfilename,
                                             const Value& info_dict) {
-    // '--' so a URL starting with '-' is never parsed as an option;
-    // header items after it stay positional for httpie.
-    std::vector<std::string> cmd = {exe(), "--download", "--output", tmpfilename, "--",
-                                    info_dict.get_string("url")};
+    // Sensitive headers (Cookie/Authorization/...) go in a 0600
+    // session file (--session-read-only=<path>), never in argv.
+    // Non-sensitive headers stay as request items.
+    std::vector<std::pair<std::string, std::string>> sensitive;
+    std::vector<std::string> items;
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
-            cmd.push_back(header_arg(kv.first, kv.second, ":"));
+            std::string arg = header_arg(kv.first, kv.second, ":");
+            if (sensitive_header_name(kv.first)) {
+                sensitive.emplace_back(kv.first, header_value_str(kv.second));
+            } else {
+                items.push_back(arg);
+            }
         }
     }
     std::optional<std::string> ch = cookie_header(info_dict.get_string("url"));
     if (ch) {
-        cmd.push_back(header_arg_str("Cookie", *ch, ":"));
+        (void)header_arg_str("Cookie", *ch, ":");  // CR/LF validation
+        sensitive.emplace_back("Cookie", *ch);
     }
+    std::vector<std::string> cmd = {exe(), "--download", "--output", tmpfilename};
+    if (!sensitive.empty())
+        cmd.push_back("--session-read-only=" + write_httpie_session(sensitive));
+    // '--' so a URL starting with '-' is never parsed as an option;
+    // header items after it stay positional for httpie.
+    cmd += {"--", info_dict.get_string("url")};
+    cmd.insert(cmd.end(), items.begin(), items.end());
     return cmd;
 }
 
@@ -827,6 +890,7 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         selected_formats = {info_dict};
     }
 
+    bool argv_credentials = false;
     for (size_t i = 0; i < selected_formats.size(); ++i) {
         const Value& fmt = selected_formats[i];
         std::string url = fmt.get_string("url");
@@ -834,6 +898,7 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         if (is_http) {
             std::vector<Cookie> cookies = cookies_for_url(url);
             if (!cookies.empty()) {
+                argv_credentials = true;
                 std::string cookie_str;
                 for (const auto& c : cookies) {
                     cookie_str += strip_crlf(c.name) + "=" + strip_crlf(c.value.value_or("")) +
@@ -848,6 +913,7 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         if (http_headers && http_headers->is_object() && is_http) {
             std::string headers_str;
             for (const auto& kv : http_headers->as_object()) {
+                argv_credentials |= sensitive_header_name(kv.first);
                 headers_str += header_arg(kv.first, kv.second) + "\r\n";
             }
             args += {"-headers", headers_str};
@@ -915,6 +981,9 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         }
     }
 
+    // ffmpeg only takes -cookies/-headers as argv options (no
+    // file/stdin channel for them).
+    if (argv_credentials) warn_argv_credentials("ffmpeg");
     if (param_bool("test", false)) {
         args += {"-fs", std::to_string(kTestFileSize)};
     }

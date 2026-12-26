@@ -778,6 +778,22 @@ int main() {
         CHECK_EQ(ModifyChaptersPP::concat_spec({"test", "test"}, opts), expected);
     }
 
+    // concat_spec rejects spec injection: control chars / protocol
+    // URLs in paths, unknown directives, non-numeric option values.
+    CHECK_THROWS(ModifyChaptersPP::concat_spec({"a.mp4\nfile 'http://evil/x'"}, {}));
+    CHECK_THROWS(ModifyChaptersPP::concat_spec({"http://evil/x.mp4"}, {}));
+    CHECK_THROWS(ModifyChaptersPP::concat_spec({"concat:etc/passwd"}, {}));
+    CHECK_THROWS(ModifyChaptersPP::concat_spec({""}, {}));
+    CHECK_THROWS(ModifyChaptersPP::concat_spec(
+        {"a.mp4"}, {ConcatOpts{{"inpoint", "1\nfile '/etc/passwd'"}}}));
+    CHECK_THROWS(ModifyChaptersPP::concat_spec(
+        {"a.mp4"}, {ConcatOpts{{"file", "/etc/passwd"}}}));
+    CHECK_THROWS(ModifyChaptersPP::concat_spec(
+        {"a.mp4"}, {ConcatOpts{{"duration", "-1"}}}));
+    // Windows drive paths and quoted names still work.
+    CHECK(ModifyChaptersPP::concat_spec({"C:\\videos\\a b.mp4"}, {})
+              .find("file 'file:C:\\videos\\a b.mp4'") != std::string::npos);
+
     // ---- _quote_for_ffmpeg ----
     CHECK_EQ(ModifyChaptersPP::quote_for_ffmpeg("special ' ''characters'''galore"),
              "'special '\\'' '\\'\\''characters'\\'\\'\\''galore'");

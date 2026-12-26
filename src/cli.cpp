@@ -616,8 +616,13 @@ std::string output_path_for(const std::string& tmpl, const Value& info,
 // escapes the component rebuild cannot see, notably a metadata
 // component naming a pre-existing symlink to elsewhere.
 // weakly_canonical resolves symlinks in the existing prefix.
-// (Residual TOCTOU if an attacker swaps a component for a
-// symlink between this check and open(); not defended here.)
+// The check-to-open window is closed at the final component by
+// opening outputs with O_NOFOLLOW (open_output_no_follow below
+// and http_fetcher's download opens), and ffmpeg outputs are
+// refused when the target is a symlink. Residual: an intermediate
+// directory component swapped for a symlink after this check is
+// still followed by name-based opens, and ffmpeg re-opens its
+// output by name, so that swap race remains for ffmpeg outputs.
 bool output_path_contained(const std::string& tmpl, const std::string& path) {
     size_t dyn = tmpl.find("%(");
     std::string literal = dyn == std::string::npos ? tmpl : tmpl.substr(0, dyn);
@@ -639,6 +644,41 @@ bool output_path_contained(const std::string& tmpl, const std::string& path) {
     if (b.size() > 1 && b.back() == '/') b.pop_back();
     return p == b || (p.size() > b.size() && p.compare(0, b.size(), b) == 0 &&
                       p[b.size()] == '/');
+}
+
+// Open an output file for writing without following a symlink at
+// the final component (ELOOP instead of truncating the target).
+// Existing regular files are truncated. Windows fallback: fopen
+// follows reparse points, so the window remains there.
+std::FILE* open_output_no_follow(const std::string& path) {
+#if defined(__unix__) || defined(__APPLE__)
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+    int fd = ::open(path.c_str(),
+                    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0666);
+    if (fd < 0) return nullptr;
+    std::FILE* fp = ::fdopen(fd, "wb");
+    if (!fp) ::close(fd);
+    return fp;
+#else
+    return std::fopen(path.c_str(), "wb");
+#endif
+}
+struct FileCloser {
+    void operator()(std::FILE* f) const { std::fclose(f); }
+};
+bool is_symlink_path(const std::string& path) {
+    std::error_code ec;
+    return std::filesystem::is_symlink(
+        std::filesystem::symlink_status(path, ec));
+}
+// Remove a partial output file, but never a symlink (a refused
+// pre-planted symlink must be left exactly as found).
+void remove_partial_output(const std::string& path) {
+    if (is_symlink_path(path)) return;
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
 }
 }  // namespace
 
@@ -1208,13 +1248,14 @@ std::optional<std::int64_t> download_hls(
         if (!key || key->size() != 16)
             return fail("failed to fetch HLS AES-128 key");
     }
-    std::ofstream fp(path, std::ios::binary | std::ios::trunc);
+    std::unique_ptr<std::FILE, FileCloser> fp(open_output_no_follow(path));
     if (!fp) return fail("cannot open output file: " + path);
     std::int64_t total = 0;
     auto write = [&](const std::string& data) {
-        fp.write(data.data(), static_cast<std::streamsize>(data.size()));
+        bool ok = std::fwrite(data.data(), 1, data.size(), fp.get()) ==
+                  data.size();
         total += static_cast<std::int64_t>(data.size());
-        return fp.good();
+        return ok;
     };
     if (pl.init_url) {
         auto init = deps.get_bytes(*pl.init_url, headers);
@@ -1251,8 +1292,8 @@ std::optional<std::int64_t> download_hls(
             << ")   " << std::flush;
     }
     err << "\n";
-    fp.close();
-    if (!fp) return fail("failed writing to " + path);
+    if (std::fclose(fp.release()) != 0)
+        return fail("failed writing to " + path);
     return total;
 }
 
@@ -1400,7 +1441,8 @@ std::optional<std::int64_t> download_format_to(
         bytes = download_hls(url, headers, path, deps, err, &dl_error);
     } else if (fragments && fragments->is_array() &&
                !fragments->as_array().empty()) {
-        std::ofstream fp(path, std::ios::binary | std::ios::trunc);
+        std::unique_ptr<std::FILE, FileCloser> fp(
+            open_output_no_follow(path));
         if (!fp) dl_error = "cannot open output file: " + path;
         std::int64_t total = 0;
         size_t n = fragments->as_array().size();
@@ -1414,15 +1456,19 @@ std::optional<std::int64_t> download_format_to(
                            std::to_string(i + 1) + "/" + std::to_string(n);
                 break;
             }
-            fp.write(data->data(), static_cast<std::streamsize>(data->size()));
+            if (std::fwrite(data->data(), 1, data->size(), fp.get()) !=
+                data->size()) {
+                dl_error = "failed writing to " + path;
+                break;
+            }
             total += static_cast<std::int64_t>(data->size());
             err << "\r[download] fragment " << (i + 1) << "/" << n << "   "
                 << std::flush;
         }
         if (fp && dl_error.empty()) {
             err << "\n";
-            fp.close();
-            if (fp) bytes = total;
+            if (std::fclose(fp.release()) == 0) bytes = total;
+            else dl_error = "failed writing to " + path;
         }
     } else if (protocol == "https" || protocol == "http" ||
                protocol.empty()) {
@@ -1530,6 +1576,9 @@ bool mux_with_ffmpeg(const std::string& video_path,
                      const std::string& audio_path,
                      const std::string& out_path) {
 #if defined(__unix__) || defined(__APPLE__)
+    // ffmpeg re-opens the output by name and would follow a
+    // pre-planted symlink; refuse instead of truncating its target.
+    if (is_symlink_path(out_path)) return false;
     for (int attempt = 0; attempt < 2; ++attempt) {
         // Build argv before fork: the child must not allocate.
         std::vector<std::string> args = {
@@ -1552,8 +1601,7 @@ bool mux_with_ffmpeg(const std::string& video_path,
         }
         int rc = wait_child(pid);
         if (rc == 0 && ffmpeg_output_ok(out_path)) return true;
-        std::error_code ec;
-        std::filesystem::remove(out_path, ec);
+        remove_partial_output(out_path);
     }
     return false;
 #else
@@ -1597,6 +1645,7 @@ std::string convert_audio_with_ffmpeg(const std::string& in_path,
     if (!valid_audio_format(format) || format == "best") return "";
     std::string out_path = audio_out_path(in_path, format);
     if (out_path == in_path) return out_path;
+    if (is_symlink_path(out_path)) return "";  // see mux_with_ffmpeg
     std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel", "error",
                                      "-i", ffmpeg_local_path(in_path),
                                      "-vn"};
@@ -1615,8 +1664,7 @@ std::string convert_audio_with_ffmpeg(const std::string& in_path,
     }
     int rc = wait_child(pid);
     if (rc == 0 && ffmpeg_output_ok(out_path)) return out_path;
-    std::error_code ec;
-    std::filesystem::remove(out_path, ec);
+    remove_partial_output(out_path);
     return "";
 #else
     (void)in_path; (void)format;
@@ -1647,6 +1695,7 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
         return "";
     std::string out_path = audio_out_path(path, format);
     if (out_path == path) return "";
+    if (is_symlink_path(out_path)) return "";  // see mux_with_ffmpeg
     // Build argv before fork: the child must not allocate.
     std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel",
                                      "error", "-i", "pipe:0", "-vn"};
@@ -1723,16 +1772,14 @@ std::string download_and_convert_audio(const Value& info, const Value& fmt,
         // blocked on stdin, whatever the downloader throws.
         close(pipefd[1]);
         (void)wait_child(pid);
-        std::error_code ec;
-        std::filesystem::remove(out_path, ec);
+        remove_partial_output(out_path);
         throw;
     }
     err << "\n";
     close(pipefd[1]);
     int rc = wait_child(pid);
     if (bytes && rc == 0 && ffmpeg_output_ok(out_path)) return out_path;
-    std::error_code ec;
-    std::filesystem::remove(out_path, ec);
+    remove_partial_output(out_path);
     return "";
 #else
     (void)info; (void)fmt; (void)path; (void)format; (void)deps;
@@ -1904,7 +1951,7 @@ int process_video(const Value& info_in, const std::string& extractor,
         auto bytes = download_format_to(info, selected[0], path, deps, err,
                                         &dl_error);
         if (!bytes) {
-            std::filesystem::remove(fpath, ec);
+            remove_partial_output(fpath.string());
             err << "ERROR: " << dl_error << "\n";
             return 1;
         }
@@ -1925,7 +1972,7 @@ int process_video(const Value& info_in, const std::string& extractor,
                         << ")\n";
                     return 1;
                 }
-                std::filesystem::remove(fpath, ec);
+                remove_partial_output(fpath.string());
                 out << "[ExtractAudio] " << converted << "\n";
             }
         }
@@ -1958,15 +2005,15 @@ int process_video(const Value& info_in, const std::string& extractor,
         if (dl_error.empty()) dl_error = dl_error2;
     }
     if (!vbytes || !abytes) {
-        std::filesystem::remove(video_part, ec);
-        std::filesystem::remove(audio_part, ec);
+        remove_partial_output(video_part);
+        remove_partial_output(audio_part);
         err << "ERROR: " << dl_error << "\n";
         return 1;
     }
     err << "[Merger] Merging formats into \"" << path << "\"\n";
     if (mux_with_ffmpeg(video_part, audio_part, path)) {
-        std::filesystem::remove(video_part, ec);
-        std::filesystem::remove(audio_part, ec);
+        remove_partial_output(video_part);
+        remove_partial_output(audio_part);
         auto size = std::filesystem::file_size(fpath, ec);
         out << "[download] 100% of "
             << human_bytes(static_cast<double>(size)) << " in " << path
@@ -1980,7 +2027,7 @@ int process_video(const Value& info_in, const std::string& extractor,
                 : "is ffmpeg installed?")
         << "); "
            "keeping video-only file\n";
-    std::filesystem::remove(audio_part, ec);
+    remove_partial_output(audio_part);
     std::filesystem::rename(video_part, fpath, ec);
     if (ec) {
         err << "ERROR: could not move " << video_part << " to " << path

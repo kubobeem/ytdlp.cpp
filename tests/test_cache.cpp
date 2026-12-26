@@ -344,6 +344,35 @@ int main() {
             c.remove();
         }
         CHECK(!file_exists(good));
+#if !defined(_WIN32) && !defined(__CYGWIN__)
+        // fd-relative deletion: symlinks inside the tree (to a
+        // file and to a directory outside it) are unlinked, their
+        // targets survive; nested real dirs are removed.
+        std::string tree = tmp + "/tree-cache";
+        std::string outside = tmp + "/outside";
+        CHECK(::mkdir(tree.c_str(), 0755) == 0);
+        CHECK(::mkdir((tree + "/sub").c_str(), 0755) == 0);
+        CHECK(::mkdir(outside.c_str(), 0755) == 0);
+        CHECK(write_file(tree + "/sub/x.json", "{}"));
+        CHECK(write_file(outside + "/keep.txt", "keep"));
+        CHECK(::symlink((outside + "/keep.txt").c_str(),
+                        (tree + "/file-link").c_str()) == 0);
+        CHECK(::symlink(outside.c_str(), (tree + "/dir-link").c_str()) == 0);
+        CHECK(::symlink("/etc", (tree + "/sub/etc-link").c_str()) == 0);
+        {
+            TestCb t;
+            Cache c(CacheConfig{tree, true}, t.cb);
+            c.remove();
+        }
+        CHECK(!file_exists(tree));
+        CHECK_EQ(read_file(outside + "/keep.txt"), "keep");
+        // Removing a cache dir that does not exist is a no-op.
+        {
+            TestCb t;
+            Cache c(CacheConfig{tmp + "/missing-cache", true}, t.cb);
+            c.remove();
+        }
+#endif
     }
 
     int rc = ::system(("rm -rf " + tmp).c_str());

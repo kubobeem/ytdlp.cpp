@@ -36,6 +36,15 @@ struct JSValue {
     std::string tag_;  // for TypeTag: "String" / "Math" / "Array"
 
     JSValue() = default;
+    JSValue(const JSValue&) = default;
+    JSValue(JSValue&&) = default;
+    JSValue& operator=(const JSValue&) = default;
+    JSValue& operator=(JSValue&&) = default;
+    // Iterative dismantling of uniquely-owned nested containers:
+    // a value built by wrapping in a loop (a = [a] x N) is N deep,
+    // and the implicit shared_ptr/vector destructor chain recursed
+    // N frames and overflowed the stack. Defined in jsinterp.cpp.
+    ~JSValue();
     static JSValue undefined() { return JSValue(); }
     static JSValue null() { JSValue v; v.type = Type::Null; return v; }
     static JSValue boolean(bool b) { JSValue v; v.type = Type::Bool; v.bool_ = b; return v; }

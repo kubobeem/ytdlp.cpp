@@ -189,6 +189,46 @@ bool file_readable(const std::string& path) {
     return true;
 }
 
+// Open a download output file without following a symlink at the
+// final component: the output path was containment-checked by the
+// caller, and O_NOFOLLOW closes the check-to-open TOCTOU window
+// where a pre-planted/swapped symlink would redirect the download
+// (truncating the target). An existing regular file is truncated
+// (force-overwrites semantics); a symlink fails with ELOOP.
+// read_write=true is the "r+b" form (no create/truncate) used to
+// patch chunks into the already-created file. Windows fallback:
+// _wfopen follows reparse points, so that window remains there.
+std::FILE* open_output_file(const std::string& path, bool read_write) {
+#if defined(_WIN32)
+    return _wfopen(utf8_to_wide(path).c_str(), read_write ? L"r+b" : L"wb");
+#elif defined(YTDLP_POSIX)
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+    int flags = (read_write ? O_RDWR : (O_WRONLY | O_CREAT | O_TRUNC)) |
+                O_NOFOLLOW | O_CLOEXEC;
+    int fd = ::open(path.c_str(), flags, 0666);
+    if (fd < 0) return nullptr;
+    std::FILE* fp = ::fdopen(fd, read_write ? "r+b" : "wb");
+    if (!fp) ::close(fd);
+    return fp;
+#else
+    return std::fopen(path.c_str(), read_write ? "r+b" : "wb");
+#endif
+}
+
+// Remove a failed download's partial file, but never a symlink:
+// if the output path was a pre-planted symlink the download was
+// refused before writing, and deleting the link itself would
+// still be an attacker-visible side effect on a path we do not own.
+void remove_partial_output(const std::string& path) {
+#if defined(YTDLP_POSIX) && !defined(_WIN32)
+    struct stat st {};
+    if (::lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) return;
+#endif
+    std::remove(path.c_str());
+}
+
 // Directory containing the running executable ("" when unknown).
 // The Windows zip ships ca-bundle.crt next to the exe and the
 // MSYS2 libcurl in it only knows its build-time default
@@ -1082,7 +1122,7 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         std::FILE* out = file_out;
         bool close_out = false;
         if (!out && !body_path.empty()) {
-            out = std::fopen(body_path.c_str(), "wb");
+            out = open_output_file(body_path, false);
             close_out = out != nullptr;
         }
         if (out) {
@@ -2291,7 +2331,7 @@ struct ChunkedDownload {
         auto worker_impl = [&]() {
             std::FILE* cfp = nullptr;
             if (!path.empty()) {
-                cfp = std::fopen(path.c_str(), "r+b");
+                cfp = open_output_file(path, true);
                 if (!cfp) {
                     failed = true;
                     request_cancel();  // wakes cv + hedge races
@@ -2409,7 +2449,7 @@ struct ChunkedDownload {
     // Plain single GET (Range ignored / chunking disabled).
     std::optional<std::int64_t> plain_get() {
         if (!path.empty()) {
-            std::FILE* fp = std::fopen(path.c_str(), "wb");
+            std::FILE* fp = open_output_file(path, false);
             if (!fp) return std::nullopt;
             auto resp = raw_fetch(p, opts, fp, path, progress, jar.get());
             std::fclose(fp);
@@ -2500,7 +2540,7 @@ struct ChunkedDownload {
         parallel = plan.parallel;
         if (sink) assembler.emplace(chunk, expected_size);
         if (!path.empty()) {
-            std::FILE* fp = std::fopen(path.c_str(), "wb");
+            std::FILE* fp = open_output_file(path, false);
             if (!fp) return std::nullopt;
             if (expected_size > 0 &&
                 ftruncate(fileno(fp), static_cast<off_t>(expected_size)) != 0) {
@@ -2531,7 +2571,7 @@ struct ChunkedDownload {
                        !wrote_beyond_zero.load()) {
                 // Whole file landed at offset 0 untouched by
                 // sibling chunks; just drop the pre-sized tail.
-                if (std::FILE* fp = std::fopen(path.c_str(), "r+b")) {
+                if (std::FILE* fp = open_output_file(path, true)) {
                     int rc = ftruncate(
                         fileno(fp),
                         static_cast<off_t>(whole_file_bytes.load()));
@@ -2582,7 +2622,7 @@ struct ChunkedDownload {
             }
             return total;
         }
-        if (std::FILE* fp = std::fopen(path.c_str(), "r+b")) {
+        if (std::FILE* fp = open_output_file(path, true)) {
             int rc = ftruncate(fileno(fp), static_cast<off_t>(total));
             std::fclose(fp);
             if (rc != 0) return std::nullopt;
@@ -2620,7 +2660,7 @@ std::optional<std::int64_t> HttpSession::download_file(
     dl.progress = progress;
     dl.expected_size = expected_size;
     auto size = dl.run();
-    if (!size) std::remove(path.c_str());
+    if (!size) remove_partial_output(path);
     return size;
 }
 

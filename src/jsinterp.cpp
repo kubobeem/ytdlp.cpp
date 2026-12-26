@@ -11,6 +11,44 @@
 #include <regex>
 
 namespace ytdlp {
+
+JSValue::~JSValue() {
+    // Fast path: scalars and shared/empty containers destruct
+    // normally. Only a uniquely-owned non-empty container can head
+    // a deep destructor chain.
+    bool arr_unique = arr_ && arr_.use_count() == 1 && !arr_->empty();
+    bool obj_unique = obj_ && obj_.use_count() == 1 && !obj_->empty();
+    if (!arr_unique && !obj_unique) return;
+    // Reused per-thread worklist (leaked on purpose: a JSValue may
+    // be destroyed during thread-local teardown, after a plain
+    // thread_local vector would already be gone). Nested
+    // destructors only push their children; the outermost call
+    // drains the list, so depth never becomes stack frames.
+    thread_local std::vector<JSValue>* stack = new std::vector<JSValue>();
+    thread_local int dismantling = 0;
+    if (arr_unique) {
+        for (auto& e : *arr_) stack->push_back(std::move(e));
+        arr_->clear();  // moved-from elements: shallow
+    }
+    if (obj_unique) {
+        for (auto& kv : *obj_) stack->push_back(std::move(kv.second));
+        obj_->clear();
+    }
+    if (dismantling > 0) return;  // outer loop drains
+    dismantling = 1;
+    while (!stack->empty()) {
+        JSValue v = std::move(stack->back());
+        stack->pop_back();
+        // v's destructor (end of iteration) pushes its own
+        // uniquely-owned children onto the stack instead of
+        // recursing. A child still shared with a not-yet-drained
+        // sibling is left alone here and dismantled when its last
+        // copy is drained; reference cycles keep use_count > 1 and
+        // leak, exactly as before.
+    }
+    dismantling = 0;
+}
+
 namespace {
 
 // Caps for untrusted JS / regex inputs (generous vs. real player code).
