@@ -75,7 +75,7 @@ static int b64_val(char c) {
 Bytes base64_decode_bytes(const std::string& s) {
     Bytes out;
     out.reserve(s.size() / 4 * 3 + 3);
-    int acc = 0, nbits = 0;
+    unsigned acc = 0; int nbits = 0;  // unsigned: signed << overflowed (UBSan); only low bits are read
     for (char c : s) {
         if (c == '=') break;
         if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
