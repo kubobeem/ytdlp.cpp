@@ -783,6 +783,12 @@ std::optional<std::string> pattern_host_part(const std::string& pat) {
 std::optional<std::vector<std::string>> extractor_host_keys(const std::string& pat) {
     if (pat.empty()) return std::vector<std::string>{};  // never matches
     if (has_top_level_pipe(pat)) return std::nullopt;
+    // Alternation branches with their own scheme
+    // ((?:https?://api\.x\.com/...|https?://x\.com/...)) hide
+    // every branch but the first from the host-part scan below.
+    if (pat.find("://", pat.find("://") + 3) != std::string::npos) {
+        return std::nullopt;
+    }
     auto host = pattern_host_part(pat);
     if (!host) return std::nullopt;
     const std::string& h = *host;
@@ -900,10 +906,31 @@ std::optional<std::vector<std::string>> extractor_host_keys(const std::string& p
         bool before_ok = sp.start == 0;
         if (!before_ok) {
             char b = h[sp.start - 1];
-            before_ok = b == '(' || b == '|' || b == ')' || b == ':' || b == '>' ||
-                        (sp.start >= 2 && h[sp.start - 2] == '\\' && b == '.') ||
-                        ((b == '?' || b == '*' || b == '+') && sp.start >= 2 &&
-                         h[sp.start - 2] == ')');
+            if (sp.start >= 2 && h[sp.start - 2] == '\\' && b == '.') {
+                before_ok = true;  // subdomain suffix: www\.example\.com
+            } else if (b == ')' || ((b == '?' || b == '*' || b == '+') &&
+                                    sp.start >= 2 && h[sp.start - 2] == ')')) {
+                // After a prefix group only when the group ends in
+                // an escaped dot: (?:www\.)?youtube\.com is a
+                // label boundary, polsat(?:box)?go\.pl is not
+                // (the host is polsatgo.pl, not *.go.pl).
+                size_t close = (b == ')') ? sp.start - 1 : sp.start - 2;
+                before_ok = close >= 2 && h[close - 2] == '\\' && h[close - 1] == '.';
+            } else if (b == '(' || b == '|' || b == ':' || b == '>') {
+                // At a group/alternation edge, but only when the
+                // group itself is not glued to a label prefix:
+                // bili(?:bili\.tv|intl\.com) must not index
+                // bili.tv for host bilibili.tv.
+                size_t group_start = std::string::npos;
+                for (const auto& g : groups) {
+                    if (g.start < sp.start && sp.end <= g.end &&
+                        (group_start == std::string::npos || g.start > group_start)) {
+                        group_start = g.start;
+                    }
+                }
+                before_ok = group_start == std::string::npos || group_start == 0 ||
+                            !is_label_char(h[group_start - 1]);
+            }
         }
         if (!before_ok) return std::nullopt;
         // And it must end at a host boundary: end, '/', ')', '|',
@@ -911,7 +938,14 @@ std::optional<std::vector<std::string>> extractor_host_keys(const std::string& p
         // not with more host characters.
         if (sp.end < h.size()) {
             char a = h[sp.end];
-            bool after_ok = a == '/' || a == ')' || a == '|' || a == '$';
+            bool after_ok = a == '/' || a == '|' || a == '$';
+            if (a == ')') {
+                // (?:content\.jwplatform|cdn\.jwplayer)\.com:
+                // the span is a prefix of the host, not a suffix.
+                after_ok = !(sp.end + 2 < h.size() && h[sp.end + 1] == '\\' &&
+                             h[sp.end + 2] == '.') &&
+                           !(sp.end + 1 < h.size() && is_label_char(h[sp.end + 1]));
+            }
             if (!after_ok && h.compare(sp.end, 3, "(?:") == 0 &&
                 sp.end + 3 < h.size()) {
                 char inner = h[sp.end + 3];

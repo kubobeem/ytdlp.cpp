@@ -86,6 +86,18 @@ int main() {
         CHECK(never && never->empty());
         CHECK_EQ(extractor_url_host("https://user@WWW.YouTube.com:443/watch").value_or(""),
                  "www.youtube.com");
+        // Glued prefixes / multi-branch schemes must not index a
+        // domain that is not a label suffix of the real host.
+        CHECK(!extractor_host_keys(
+            R"(https?://(?:www\.)?polsat(?:box)?go\.pl/.+)"));
+        CHECK(!extractor_host_keys(
+            R"(https?://video(?:\.word)?press\.com/embed/)"));
+        CHECK(!extractor_host_keys(
+            R"(https?://(?:www\.)?bili(?:bili\.tv|intl\.com)/)"));
+        CHECK(!extractor_host_keys(
+            R"((?:https?://(?:content\.jwplatform|cdn\.jwplayer)\.com/|jwplatform:))"));
+        CHECK(!extractor_host_keys(
+            R"((?:https?://api\.spreaker\.com/episode|https?://spreaker\.com/episode))"));
         CHECK(!extractor_url_host("ytsearch:lofi"));
         CHECK(!extractor_url_host("https://exa_mple.com/"));
     }
@@ -110,6 +122,13 @@ int main() {
             "https://href.li/?https://example.com/v",
             "ytsearch:lofi beats",
             "https://www.nicovideo.jp/watch/sm9",
+            "https://polsatgo.pl/wideo/5024045/4121",
+            "https://videopress.com/embed/kUJmAcSf",
+            "http://content.jwplatform.com/players/nPripu9l-ALJ3XQCI.js",
+            "https://www.spreaker.com/episode/title--60269615",
+            "https://www.bilibili.tv/en/play/34613/999002",
+            "https://www.jiosaavn.com/album/96/buIOjYZDrNA_",
+            "https://www.svtplay.se/video/abc123?modalId=vid1",
         };
         for (const char* url : urls) {
             auto cand = index.candidates(url, ies.size());
