@@ -223,6 +223,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Check out the tag so the publish step can read CHANGELOG.md.
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: assets
@@ -235,6 +238,25 @@ jobs:
           ls -la assets
           (cd assets && sha256sum -- ytdlp-cpp-* > SHA256SUMS && sha256sum -c SHA256SUMS)
           cat assets/SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" --generate-notes
+          # Release notes come from the CHANGELOG.md section for this
+          # tag ("## vX.Y.Z" up to the next "## " heading). If there is
+          # no such section, fall back to GitHub's generated notes.
+          notes=""
+          if [ -f CHANGELOG.md ]; then
+            notes=$(awk -v tag="$GITHUB_REF_NAME" '
+              /^## / { if (found) exit; if ($2 == tag) { found=1; next } }
+              found { print }
+            ' CHANGELOG.md)
+          fi
+          if printf '%s' "$notes" | grep -q '[^[:space:]]'; then
+            printf '%s\n' "$notes" > release-notes.md
+            cat release-notes.md
+            gh release create "$GITHUB_REF_NAME" assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+          else
+            echo "::warning::No CHANGELOG.md section for $GITHUB_REF_NAME; using generated notes."
+            gh release create "$GITHUB_REF_NAME" assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" --generate-notes
+          fi
