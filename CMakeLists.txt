@@ -37,10 +37,11 @@ if(YTDLP_CPP_LTO)
   # parts of each TU nothing references). Packaging strips symbols.
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-ffunction-sections -fdata-sections -ffat-lto-objects)
-    add_link_options(-Wl,--gc-sections)
+    # --gc-sections is applied to the shipped targets below only:
+    # as a global link option it made each of the ~150 test links
+    # section-GC the whole library (CI linux build 10 -> 30+ min).
   elseif(MSVC)
     add_compile_options(/Gy)
-    add_link_options(/OPT:REF /OPT:ICF)
   endif()
 endif()
 
@@ -231,6 +232,15 @@ target_link_libraries(ytdlp-cpp PRIVATE ytdlp_cpp)
 if(YTDLP_CPP_LTO AND YTDLP_CPP_IPO_SUPPORTED)
   set_target_properties(ytdlp-cpp ytdlp_cpp PROPERTIES
     INTERPROCEDURAL_OPTIMIZATION TRUE)
+endif()
+if(YTDLP_CPP_LTO)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_link_options(ytdlp-cpp PRIVATE -Wl,--gc-sections)
+    target_link_options(ytdlp_cpp PRIVATE -Wl,--gc-sections)
+  elseif(MSVC)
+    target_link_options(ytdlp-cpp PRIVATE /OPT:REF /OPT:ICF)
+    target_link_options(ytdlp_cpp PRIVATE /OPT:REF /OPT:ICF)
+  endif()
 endif()
 
 enable_testing()
