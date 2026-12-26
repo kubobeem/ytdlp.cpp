@@ -238,9 +238,9 @@ jobs:
         run: |
           set +e
           mkdir -p win-smoke
-          /mingw64/bin/g++ -std=c++17 -O2 -static -pthread -Wall -Wextra -Isrc \
+          /mingw64/bin/g++ -v -std=c++17 -O2 -static -pthread -Wall -Wextra -Isrc \
             tests/windows_ffmpeg_smoke.cpp src/process_runner.cpp \
-            -o win-smoke/windows_ffmpeg_smoke.exe > win-smoke-build.log 2>&1; rc=$?; cat win-smoke-build.log; tail -n 40 win-smoke-build.log | while IFS= read -r line; do echo "::error::build: ${line//%/%25}"; done; ls -la /mingw64/bin/g++* win-smoke/ 2>&1 | while IFS= read -r line; do echo "::error::ls: ${line//%/%25}"; done; [ $rc -eq 0 ]
+            -o win-smoke/windows_ffmpeg_smoke.exe > win-smoke-build.log 2>&1; rc=$?; cat win-smoke-build.log; echo "::error::compile-rc=$rc"; tail -n 40 win-smoke-build.log | while IFS= read -r line; do echo "::error::build: ${line//%/%25}"; done; ls -la /mingw64/bin/g++* win-smoke/ 2>&1 | while IFS= read -r line; do echo "::error::ls: ${line//%/%25}"; done; [ $rc -eq 0 ]
           cp win-smoke/windows_ffmpeg_smoke.exe win-smoke/ffmpeg.exe
           cat > win-smoke-exedir.bat <<'BAT'
           @echo off
