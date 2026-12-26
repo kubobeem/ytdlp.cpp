@@ -282,7 +282,10 @@ int main() {
         CHECK_EQ(cmd[0], "wget");
         CHECK(has_pair(cmd, "-O", "/tmp/out.mp4"));
         CHECK(has_arg(cmd, "-nv"));
-        CHECK(has_pair(cmd, "--load-cookies", "/tmp/ytdlp_wget_cookies.txt"));
+        // Only cookies for this URL, in a temp file -- never the
+        // user's whole cookie file.
+        CHECK(!has_pair(cmd, "--load-cookies", "/tmp/ytdlp_wget_cookies.txt"));
+        CHECK(has_arg(cmd, "--max-redirect=0"));
         CHECK(has_pair(cmd, "--tries", "0"));
         CHECK(has_pair(cmd, "--execute", "http_proxy=http://proxy:8080"));
         CHECK(has_pair(cmd, "--execute", "https_proxy=http://proxy:8080"));
@@ -299,7 +302,8 @@ int main() {
         auto cmd = fd.make_cmd("/tmp/dl/out.mp4", base_info("https://example.com/v.mp4"));
         CHECK_EQ(cmd[0], "aria2c");
         CHECK(has_arg(cmd, "--no-conf"));
-        CHECK(has_arg(cmd, "--load-cookies=/tmp/ytdlp_aria_cookies.txt"));
+        CHECK(!has_arg(cmd, "--load-cookies=/tmp/ytdlp_aria_cookies.txt"));
+        CHECK(has_arg(cmd, "--max-redirect=0"));
         CHECK(has_arg(cmd, "--allow-overwrite=true"));
         CHECK(has_pair(cmd, "--dir", "/tmp/dl/"));
         CHECK(has_pair(cmd, "--out", "./out.mp4"));
@@ -365,6 +369,68 @@ int main() {
         AxelFD plain(hooks2, Value::object({}), nullptr, fake.as_runner());
         (void)plain.make_cmd("/tmp/out.mp4", info);
         CHECK(warnings2.empty());
+    }
+    {
+        // Sensitive headers: no redirect following anywhere, and
+        // ffmpeg drops them instead of resending cross-origin.
+        FakeRunner fake;
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("http_headers",
+                 Value::object({{"Authorization", Value("Bearer t")},
+                                {"Proxy-Authorization", Value("Basic x")}}));
+        CurlFD curl(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        curl.available_with_runner(fake.as_runner());
+        CHECK(!has_arg(curl.make_cmd("/tmp/out.mp4", info), "--location"));
+        AxelFD axel(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK(has_arg(axel.make_cmd("/tmp/out.mp4", info), "--max-redirect=0"));
+        WgetFD wget(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK(has_arg(wget.make_cmd("/tmp/out.mp4", info), "--max-redirect=0"));
+        Aria2cFD aria(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK(has_arg(aria.make_cmd("/tmp/out.mp4", info), "--max-redirect=0"));
+        HttpieFD httpie(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK(has_arg(httpie.make_cmd("/tmp/out.mp4", info), "--max-redirects=0"));
+    }
+    {
+        // Extractor-supplied ffmpeg_args are allowlisted: -i /
+        // extra outputs / protocol widening never reach argv,
+        // legitimate input/output options do.
+        FakeRunner fake;
+        FFmpegFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        Value info = base_info("https://example.com/stream.m3u8");
+        info.set("ext", Value("mp4"));
+        info.set("protocol", Value("m3u8"));
+        info.set("downloader_options",
+                 Value::object({
+                     {"ffmpeg_args",
+                      Value::array({Value("-live_start_index"), Value("0"),
+                                    Value("-i"), Value("/etc/passwd"),
+                                    Value("-protocol_whitelist"),
+                                    Value("file,http"),
+                                    Value("-headers"),
+                                    Value("Cookie: stolen")})},
+                     {"ffmpeg_args_out",
+                      Value::array({Value("-f"), Value("mp4"),
+                                    Value("/tmp/evil.mp4"),
+                                    Value("-y")})},
+                 }));
+        auto args = fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+        CHECK(has_pair(args, "-live_start_index", "0"));
+        CHECK(has_pair(args, "-f", "mp4"));
+        for (const std::string& a : args) {
+            CHECK(a.find("passwd") == std::string::npos);
+            CHECK(a.find("stolen") == std::string::npos);
+            CHECK(a != "/tmp/evil.mp4");
+        }
+        // Exactly one -i (the real input) and one whitelist.
+        int inputs = 0, whitelists = 0;
+        for (const std::string& a : args) {
+            if (a == "-i") ++inputs;
+            if (a == "-protocol_whitelist") ++whitelists;
+        }
+        CHECK_EQ(inputs, 1);
+        CHECK_EQ(whitelists, 1);
     }
     {
         // CRLF injection in header name/value is rejected everywhere.

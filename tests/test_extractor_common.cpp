@@ -1,6 +1,7 @@
 // Tests for extractor_common: pure helpers of extractor/common.py.
 // Ground truth checked against the Python original (yt-dlp-src) where
 // noted; expectations follow the Python code directly otherwise.
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,7 @@
 #include "utils_errors.hpp"
 #include "utils_str.hpp"
 #include "utils_url.hpp"
+#include "xml_mini.hpp"
 
 using namespace ytdlp;
 
@@ -441,6 +443,99 @@ int main() {
         CHECK(n.find("props")->find("pageProps")->find("id")->as_number() == 9);
         Value n2 = search_nextjs_data("<html></html>", "vid1", false);
         CHECK(n2.is_object() && n2.as_object().empty());
+    }
+
+
+    // ---- Hand scans stay linear on adversarial pages ----
+    {
+        auto timed = [](auto&& fn) {
+            auto t0 = std::chrono::steady_clock::now();
+            fn();
+            return std::chrono::duration<double>(
+                       std::chrono::steady_clock::now() - t0)
+                .count();
+        };
+        // Nested comment starts before a single close: rescanning
+        // for '-->' per nesting level took ~19 s at this size.
+        std::string nested;
+        for (int i = 0; i < 20000; ++i) nested += "<!--";
+        nested += "-->";
+        nested += "<input type=\"hidden\" name=\"tok\" value=\"v\">";
+        Value h;
+        double secs = timed([&] { h = hidden_inputs(nested); });
+        CHECK(secs < 5.0);
+        CHECK(h.find("tok") && s(h, "tok") == "v");
+        // Comment stripping output is unchanged on small cases.
+        Value h2 = hidden_inputs(
+            "<!-- a --><input type=\"hidden\" name=\"a\" value=\"1\">"
+            "<!-- b <!-- c -->"
+            "<input type=\"hidden\" name=\"b\" value=\"2\">");
+        CHECK(h2.find("a") && s(h2, "a") == "1");
+        CHECK(h2.find("b") && s(h2, "b") == "2");
+
+        // og: many <meta starts inside one huge tag, with the
+        // content= before a '>' and the property= after it, so
+        // neither pattern matches. The per-candidate search for
+        // that far-away '>' was quadratic.
+        std::string og_page;
+        for (int i = 0; i < 20000; ++i) og_page += "<meta ";
+        og_page += "content=\"x\"> <meta property=\"og:title\">";
+        std::optional<std::string> og;
+        secs = timed([&] { og = og_search_title(og_page); });
+        CHECK(secs < 5.0);
+        CHECK(!og);
+        // title: many nested starts before one far '>'.
+        std::string title_page;
+        for (int i = 0; i < 20000; ++i) title_page += "<title ";
+        title_page += ">x</div>";
+        std::optional<std::string> title;
+        secs = timed([&] { title = html_extract_title(title_page); });
+        CHECK(secs < 5.0);
+        CHECK(!title);
+        CHECK_EQ(*html_extract_title("<title>Real</title>"), "Real");
+    }
+
+    // ---- XML entity decode / namespace scopes stay linear ----
+    {
+        CHECK_EQ(xml_unescape("&amp;&lt;&#65;&#x42;&unknown;&"),
+                 "&<AB&unknown;&");
+        std::string amps(200000, '&');
+        auto t0 = std::chrono::steady_clock::now();
+        std::string decoded = xml_unescape(amps);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        CHECK_EQ(decoded.size(), amps.size());
+
+        // Many namespace declarations on the root, many children:
+        // copying the inherited map per child was quadratic.
+        std::string xml = "<root xmlns:a=\"urn:a\" xmlns:b=\"urn:b\"";
+        for (int i = 0; i < 2000; ++i)
+            xml += " xmlns:n" + std::to_string(i) + "=\"urn:n\"";
+        xml += ">";
+        for (int i = 0; i < 20000; ++i) xml += "<a:x/><b:y/>";
+        xml += "</root>";
+        t0 = std::chrono::steady_clock::now();
+        auto doc = parse_xml(xml);
+        secs = std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+        CHECK(secs < 5.0);
+        CHECK(doc && doc->children.size() == 40000);
+        if (doc && doc->children.size() == 40000) {
+            CHECK_EQ(doc->children[0].tag, "{urn:a}x");
+            CHECK_EQ(doc->children[1].tag, "{urn:b}y");
+        }
+        // Shadowing still resolves to the nearest declaration.
+        auto shadow = parse_xml(
+            "<r xmlns:a=\"urn:outer\"><c xmlns:a=\"urn:inner\">"
+            "<a:x/></c><a:y/></r>");
+        CHECK(shadow && shadow->children.size() == 2);
+        if (shadow && shadow->children.size() == 2) {
+            CHECK_EQ(shadow->children[0].children[0].tag, "{urn:inner}x");
+            CHECK_EQ(shadow->children[1].tag, "{urn:outer}y");
+        }
     }
 
     return test_finish("extractor_common");

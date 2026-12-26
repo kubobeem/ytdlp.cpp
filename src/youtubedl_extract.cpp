@@ -58,6 +58,7 @@
 #include "update.hpp"
 #include "utils_date.hpp"
 #include "utils_legacy.hpp"
+#include "utils_networking.hpp"
 #include "utils_parse.hpp"
 #include "utils_url.hpp"
 #include "youtubedl.hpp"
@@ -481,7 +482,26 @@ void YoutubeDL::load_cookies(const std::string& data, bool autoscope_flag,
         c.discard = false;
         c.httponly = morsel.flag_attrs.count("httponly") != 0;
         if (!domain.empty()) {
-            cookiejar().set_cookie(c);
+            // Info-dict / header cookies are extractor-controlled:
+            // a Domain attribute must be validated against the
+            // format URL exactly like a Set-Cookie response header,
+            // otherwise an extractor for evil.example could plant
+            // cookies for victim.example (incl. __Host- ones).
+            // Without a URL to validate against, drop it.
+            if (autoscope_url.empty()) {
+                report_warning(
+                    "Dropping cookie with a Domain attribute that "
+                    "cannot be validated against a URL");
+            } else {
+                std::string sc = key + "=" + morsel.value;
+                sc += "; Domain=" + domain;
+                if (!c.path.empty()) sc += "; Path=" + c.path;
+                if (c.secure) sc += "; Secure";
+                if (c.httponly) sc += "; HttpOnly";
+                if (c.expires) sc += "; Max-Age=" + std::to_string(
+                    *c.expires - (int64_t)std::time(nullptr));
+                add_set_cookie_header(cookiejar(), autoscope_url, sc);
+            }
         } else if (autoscope_flag) {
             deprecation_warning(
                 "Passing cookies as a header is a potential security risk; "
@@ -496,15 +516,16 @@ void YoutubeDL::load_cookies(const std::string& data, bool autoscope_flag,
             apply_header_cookies(autoscope_url);
             // apply_header_cookies scopes the pending header cookies;
             // this one was not pending yet, so scope it directly.
+            // Shared authority parser: a URL it rejects scopes
+            // nothing, and the cookie is host-only.
             Cookie scoped = c;
-            auto parsed = url_parse(autoscope_url);
-            std::string host = parsed.netloc;
-            auto at = host.find('@');
-            if (at != std::string::npos) host = host.substr(at + 1);
-            auto colon = host.find(':');
-            if (colon != std::string::npos) host = host.substr(0, colon);
-            if (!host.empty()) {
-                scoped.domain = "." + host;
+            UrlAuthority auth = parse_url_authority(autoscope_url);
+            if (auth.valid && !auth.host.empty()) {
+                scoped.domain = auth.host;
+                scoped.host_only = true;
+                scoped.domain_specified = false;
+                scoped.domain_initial_dot = false;
+                if (scoped.path.empty()) scoped.path = "/";
                 cookiejar().set_cookie(scoped);
             }
         } else {
@@ -515,15 +536,18 @@ void YoutubeDL::load_cookies(const std::string& data, bool autoscope_flag,
 }
 
 void YoutubeDL::apply_header_cookies(const std::string& url) {
-    auto parsed = url_parse(url);
-    std::string host = parsed.netloc;
-    auto at = host.find('@');
-    if (at != std::string::npos) host = host.substr(at + 1);
-    auto colon = host.find(':');
-    if (colon != std::string::npos) host = host.substr(0, colon);
-    if (host.empty()) return;
+    // Shared authority parser (same host the fetcher will use):
+    // "https://evil.example\@victim.example/" scopes to
+    // evil.example, never victim.example; an unparseable
+    // authority scopes nothing. Header cookies are host-only.
+    UrlAuthority auth = parse_url_authority(url);
+    if (!auth.valid || auth.host.empty()) return;
     for (auto c : header_cookies_) {
-        c.domain = "." + host;
+        c.domain = auth.host;
+        c.host_only = true;
+        c.domain_specified = false;
+        c.domain_initial_dot = false;
+        if (c.path.empty()) c.path = "/";
         cookiejar().set_cookie(c);
     }
 }
@@ -1845,7 +1869,7 @@ HTTPHeaderDict YoutubeDL::calc_headers(Value& info_dict, bool load_cookies_flag)
     if (load_cookies_flag) {
         if (auto c = res.get("Cookie")) load_cookies(*c, false, get_str(info_dict, "url").value_or(""));
         if (const Value* cookies = info_dict.find("cookies")) {
-            if (cookies->is_string()) load_cookies(cookies->as_string(), false, "");
+            if (cookies->is_string()) load_cookies(cookies->as_string(), false, get_str(info_dict, "url").value_or(""));
         }
     }
     res.pop("Cookie");

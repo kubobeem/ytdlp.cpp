@@ -615,14 +615,24 @@ struct MsInfo {
 // is shared across periods/representations/tracks of the manifest,
 // since each of them regenerates its own list.
 constexpr long long kMaxManifestFragments = 1000000;
+// Byte budget as well as count: 10k fragments with 10 KB URLs are
+// 100 MB of fragment list from a small manifest, and the count cap
+// alone allows ~10 GB. Charge URL/template bytes plus per-entry
+// overhead against 64 MiB.
+constexpr long long kMaxManifestFragmentBytes = 64LL << 20;
 
 struct FragmentBudget {
     long long remaining = kMaxManifestFragments;
+    long long remaining_bytes = kMaxManifestFragmentBytes;
     bool warned = false;
     // Take one fragment slot; false when the budget is exhausted.
-    bool take(const WarnFn2& warn) {
-        if (remaining > 0) {
+    bool take(const WarnFn2& warn, long long bytes = 256) {
+        // Byte budget charges long fragment URLs/templates;
+        // short ones are bounded by the count cap alone.
+        long long charge = bytes > 256 ? bytes : 0;
+        if (remaining > 0 && remaining_bytes >= charge) {
             --remaining;
+            remaining_bytes -= charge;
             return true;
         }
         if (!warned) {
@@ -630,7 +640,8 @@ struct FragmentBudget {
             if (warn)
                 warn("Manifest declares more than " +
                      std::to_string(kMaxManifestFragments) +
-                     " fragments; truncating the fragment list");
+                     " fragments (or too many fragment bytes); "
+                     "truncating the fragment list");
         }
         return false;
     }
@@ -1030,7 +1041,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         rep_ms.has_fragments = true;
                         long long total = rep_ms.total_number.value_or(0);
                         for (long long i = 0; i < total; ++i) {
-                            if (!budget.take(deps.warn)) break;
+                            if (!budget.take(deps.warn, (long long)media_template.size() + 64)) break;
                             long long n = sat_add_ll(rep_ms.start_number, i);
                             std::string u = apply_template(
                                 media_template,
@@ -1048,7 +1059,9 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         std::optional<long long> segment_d;
                         long long segment_number = rep_ms.start_number;
                         auto add_segment = [&]() {
-                            if (!budget.take(deps.warn)) return false;
+                            if (!budget.take(deps.warn,
+                                             (long long)media_template.size() + 64))
+                                return false;
                             std::string u = apply_template(
                                 media_template,
                                 {{"Time", segment_time},
@@ -1097,7 +1110,10 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         long long count = s.r >= 0 ? s.r + 1 : 0;
                         for (long long i = 0; i < count; ++i) {
                             if (segment_index >= rep_ms.segment_urls.size()) break;
-                            if (!budget.take(deps.warn)) break;
+                            if (!budget.take(
+                                    deps.warn,
+                                    (long long)rep_ms.segment_urls[segment_index].size()))
+                                break;
                             std::string uri = rep_ms.segment_urls[segment_index++];
                             rep_ms.fragments.push_back(Value::object({
                                 {location_key(uri), Value(uri)},
@@ -1112,7 +1128,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                     if (rep_ms.segment_duration && rep_ms.timescale != 0)
                         segment_duration = *rep_ms.segment_duration / rep_ms.timescale;
                     for (const std::string& u : rep_ms.segment_urls) {
-                        if (!budget.take(deps.warn)) break;
+                        if (!budget.take(deps.warn, (long long)u.size())) break;
                         Value frag = Value::object({{location_key(u), Value(u)}});
                         if (segment_duration) frag.set("duration", Value(*segment_duration));
                         rep_ms.fragments.push_back(frag);
@@ -1373,7 +1389,8 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
                     frag_duration = (next_time - frag_time) / repeat;
                 }
                 for (long long i = 0; i < repeat; ++i) {
-                    if (!budget.take(warn)) break;
+                    if (!budget.take(warn, (long long)track_url_pattern.size() + 64))
+                        break;
                     // \{start[ _]time\} by hand: re_sub recompiled a
                     // regex per fragment.
                     std::string u = track_url_pattern;

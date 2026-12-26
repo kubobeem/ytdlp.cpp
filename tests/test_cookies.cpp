@@ -977,6 +977,41 @@ static void test_cookie_url_and_set_cookie_security() {
         CHECK(!add_set_cookie_header(j, "https://example.com/",
                                      "__host-H=1; Path=/", now));
     }
+    // Two-label public suffixes and set_cookie/send-side filters.
+    {
+        YoutubeDLCookieJar j;
+        CHECK(!add_set_cookie_header(j, "https://evil.co.uk/",
+                                     "X=1; Domain=co.uk; Path=/", now));
+        CHECK(!add_set_cookie_header(j, "https://evil.github.io/",
+                                     "X=1; Domain=github.io; Path=/", now));
+        CHECK(!add_set_cookie_header(j, "https://com/",
+                                     "X=1; Domain=com; Path=/", now) ||
+              !j.get_cookie_header("https://google.com/", now));
+        CHECK(j.empty() || !j.get_cookie_header("https://victim.co.uk/", now));
+        // Direct set_cookie cannot plant empty/public-suffix domains.
+        Cookie c;
+        c.name = "P"; c.value = "1"; c.path = "/"; c.expires = 1893456000LL;
+        c.domain = ""; j.set_cookie(c);
+        c.domain = ".co.uk"; c.host_only = false; j.set_cookie(c);
+        c.domain = ".com"; j.set_cookie(c);
+        c.name = "__Host-Q"; c.domain = ".example.com"; c.secure = true;
+        c.host_only = false; j.set_cookie(c);
+        CHECK(!j.get_cookie_header("https://victim.co.uk/", now));
+        CHECK(!j.get_cookie_header("https://google.com/", now));
+        CHECK(!j.get_cookie_header("https://example.com/", now));
+        // Domain == host is host-only (no subdomain widening).
+        YoutubeDLCookieJar j2;
+        CHECK(add_set_cookie_header(j2, "https://example.com/",
+                                    "X=1; Domain=example.com; Path=/", now));
+        CHECK(j2.get_cookie_header("https://example.com/", now));
+        CHECK(!j2.get_cookie_header("https://sub.example.com/", now));
+        // Secure cookie is sent to loopback over http.
+        YoutubeDLCookieJar j3;
+        CHECK(add_set_cookie_header(j3, "http://localhost/",
+                                    "S=1; Path=/; Secure", now));
+        CHECK(j3.get_cookie_header("http://localhost/", now));
+        CHECK(!j3.get_cookie_header("http://example.com/", now));
+    }
 }
 
 

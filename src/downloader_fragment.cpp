@@ -2,6 +2,7 @@
 #include "downloader_fragment.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <ctime>
@@ -16,6 +17,7 @@
 #include "progress.hpp"
 #include "utils_errors.hpp"
 #include "utils_misc.hpp"
+#include "utils_networking.hpp"
 
 namespace ytdlp {
 namespace {
@@ -36,6 +38,39 @@ HTTPHeaderDict value_to_headers(const Value& v) {
         }
     }
     return h;
+}
+
+
+bool same_origin(const std::string& a, const std::string& b) {
+    UrlAuthority x = parse_url_authority(a);
+    UrlAuthority y = parse_url_authority(b);
+    return x.valid && y.valid && x.scheme == y.scheme && x.host == y.host &&
+           x.port == y.port;
+}
+bool sensitive_name(const std::string& n) {
+    std::string low = n;
+    for (auto& c : low) c = (char)std::tolower((unsigned char)c);
+    return low == "cookie" || low == "authorization" ||
+           low == "proxy-authorization" || low == "x-api-key" ||
+           low == "api-key" || low == "x-auth-token";
+}
+// Manifest/fragment URLs are attacker-controlled: sensitive
+// headers scoped to the manifest origin must not ride to a
+// different origin's segment/key URLs.
+HTTPHeaderDict strip_sensitive_cross_origin(HTTPHeaderDict headers,
+                                            const std::string& manifest_url,
+                                            const std::string& target_url) {
+    if (manifest_url.empty() || same_origin(manifest_url, target_url))
+        return headers;
+    HTTPHeaderDict out;
+    for (const auto& kv : headers.items())
+        if (!sensitive_name(kv.first)) out.set(kv.first, kv.second);
+    return out;
+}
+Value strip_sensitive_value(const Value& hh, const std::string& manifest_url,
+                            const std::string& target_url) {
+    return headers_to_value(strip_sensitive_cross_origin(
+        value_to_headers(hh), manifest_url, target_url));
 }
 
 std::vector<uint8_t> be64_iv(long long media_sequence) {
@@ -121,7 +156,9 @@ void FragmentFD::report_skip_fragment(long long frag_index, const std::string& e
 
 Request FragmentFD::prepare_url(const Value& info_dict, const std::string& url) {
     HTTPHeaderDict headers;
-    if (const Value* hh = info_dict.find("http_headers")) headers = value_to_headers(*hh);
+    if (const Value* hh = info_dict.find("http_headers"))
+        headers = strip_sensitive_cross_origin(value_to_headers(*hh),
+                                               info_dict.get_string("url"), url);
     return Request(url, std::nullopt, headers);
 }
 
@@ -395,9 +432,14 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
         ctx.tmpfilename + "-Frag" + std::to_string(ctx.fragment_index);
     Value fragment_info_dict = Value::object({{"url", Value(frag_url)}});
     if (headers) {
-        fragment_info_dict.set("http_headers", headers_to_value(*headers));
+        fragment_info_dict.set(
+            "http_headers",
+            headers_to_value(strip_sensitive_cross_origin(
+                *headers, info_dict.get_string("url"), frag_url)));
     } else if (const Value* hh = info_dict.find("http_headers")) {
-        fragment_info_dict.set("http_headers", *hh);
+        fragment_info_dict.set(
+            "http_headers",
+            strip_sensitive_value(*hh, info_dict.get_string("url"), frag_url));
     }
     if (request_data) fragment_info_dict.set("request_data", Value(*request_data));
     if (ctx.ctx_id) fragment_info_dict.set("ctx_id", Value(*ctx.ctx_id));

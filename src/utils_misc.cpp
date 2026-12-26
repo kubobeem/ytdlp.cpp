@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #ifndef O_NOFOLLOW
@@ -253,11 +254,11 @@ bool is_reserved_stem(const std::string& stem) {
     std::string up;
     for (char c : stem) up += (char)std::toupper((unsigned char)c);
     while (!up.empty() && (up.back() == ' ' || up.back() == '.')) up.pop_back();
-    static const char* const reserved[] = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"};
+    static const char* const reserved[] = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$"};
     for (const char* r : reserved)
         if (up == r) return true;
     return up.size() == 4 && (up.compare(0, 3, "COM") == 0 || up.compare(0, 3, "LPT") == 0) &&
-           up[3] >= '1' && up[3] <= '9';
+           up[3] >= '0' && up[3] <= '9';
 }
 
 // If `component` names a reserved device, insert `marker` after the
@@ -1380,6 +1381,27 @@ void setproctitle(const std::string& title) {
 
 // ---- locked_file ----
 
+
+namespace {
+// A download target must be a regular file: a FIFO would block
+// the open (or feed attacker bytes), a device would swallow the
+// download, and a hardlink to another file would truncate it.
+// Checked on the opened fd, so there is no path race.
+void check_regular_file_fd(int fd, const std::string& filename, bool writable) {
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        throw std::system_error(EINVAL, std::generic_category(),
+                                "locked_file: not a regular file " + filename);
+    }
+    if (writable && st.st_nlink > 1) {
+        ::close(fd);
+        throw std::system_error(EPERM, std::generic_category(),
+                                "locked_file: refusing hardlinked file " + filename);
+    }
+}
+}  // namespace
+
 LockedFile::LockedFile(const std::string& filename, const std::string& mode, bool block)
     : mode_(mode) {
     static const std::set<std::string> kModes = {"r", "rb", "a", "ab", "w", "wb"};
@@ -1387,7 +1409,7 @@ LockedFile::LockedFile(const std::string& filename, const std::string& mode, boo
         throw std::invalid_argument("locked_file: unsupported mode '" + mode + "'");
     bool writable = mode.find_first_of("wax+") != std::string::npos;
     bool readable = mode.find_first_of("r+") != std::string::npos;
-    int flags = O_CLOEXEC;
+    int flags = O_CLOEXEC | O_NONBLOCK;
     if (writable) flags |= O_CREAT;
     // Never write through a pre-planted symlink at a predictable
     // download/.part name; reads may still follow links.
@@ -1399,6 +1421,11 @@ LockedFile::LockedFile(const std::string& filename, const std::string& mode, boo
     fd_ = ::open(filename.c_str(), flags, 0666);
     if (fd_ < 0)
         throw std::system_error(errno, std::generic_category(), "locked_file: open " + filename);
+    check_regular_file_fd(fd_, filename, writable);
+    {
+        int fl = ::fcntl(fd_, F_GETFL);
+        if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
+    }
     bool exclusive = mode.find('r') == std::string::npos;
     int op = exclusive ? LOCK_EX : LOCK_SH;
     if (!block) op |= LOCK_NB;
@@ -1426,7 +1453,7 @@ LockedFile LockedFile::open_without_lock(const std::string& filename, const std:
         throw std::invalid_argument("locked_file: unsupported mode '" + mode + "'");
     bool writable = mode.find_first_of("wax+") != std::string::npos;
     bool readable = mode.find_first_of("r+") != std::string::npos;
-    int flags = O_CLOEXEC;
+    int flags = O_CLOEXEC | O_NONBLOCK;
     if (writable) flags |= O_CREAT;
     if (writable) flags |= O_NOFOLLOW;
     if (mode.find('a') != std::string::npos) flags |= O_APPEND;
@@ -1437,6 +1464,11 @@ LockedFile LockedFile::open_without_lock(const std::string& filename, const std:
     int fd = ::open(filename.c_str(), flags, 0666);
     if (fd < 0)
         throw std::system_error(errno, std::generic_category(), "open " + filename);
+    check_regular_file_fd(fd, filename, writable);
+    {
+        int fl = ::fcntl(fd, F_GETFL);
+        if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    }
     LockedFile lf;
     lf.fd_ = fd;
     lf.mode_ = mode;

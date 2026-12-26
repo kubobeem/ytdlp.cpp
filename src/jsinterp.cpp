@@ -1,5 +1,6 @@
 #include "jsinterp.hpp"
 #include "infodict.hpp"
+#include "linear_regex.hpp"
 #include "regex_stack.hpp"
 #include "utils_date.hpp"
 #include "utils_str.hpp"
@@ -715,9 +716,12 @@ std::pair<JSValue, bool> JSInterpreter::interpret_statement(const std::string& s
     // Statement evaluation runs several std::regexes over the
     // statement text (assign/final/ctrl patterns with greedy
     // quantifiers); size the stack to the statement like PyRegex
-    // does. Nested statements are smaller and run inline.
+    // does. The regexes only ever see one statement, which the
+    // inner function caps at 32 KiB, so cap the sizing there too
+    // instead of at the whole (possibly multi-megabyte) input.
+    // Nested statements are smaller and run inline.
     std::pair<JSValue, bool> result;
-    run_with_regex_stack(stmt_in.size(), [&] {
+    run_with_regex_stack(std::min(stmt_in.size(), size_t(32768)), [&] {
         result = interpret_statement_inner(stmt_in, local_vars, allow_recursion,
                                            is_var_declaration);
     });
@@ -1402,12 +1406,46 @@ std::pair<std::vector<std::string>, std::string> JSInterpreter::extract_function
     // position), like regex backtracking.
     std::string_view code(code_);
     auto is_ws = [](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; };
+    // One-entry caches for the repeated forward searches below.
+    // Candidates are tried in order, so a cached result at or
+    // after the current search start is still the first hit;
+    // without this, thousands of candidate definitions in code
+    // with no ')' / '}' rescanned the rest of the file for each
+    // candidate (quadratic: 20000 unclosed definitions took
+    // ~14 s).
+    size_t ws_from = std::string_view::npos, ws_result = 0;
     auto skip_ws = [&](size_t p, bool required) -> std::optional<size_t> {
-        size_t q = p;
-        while (q < code.size() && is_ws(code[q])) ++q;
+        size_t q;
+        if (ws_from != std::string_view::npos && ws_from <= p && p <= ws_result) {
+            q = ws_result;
+        } else {
+            q = p;
+            while (q < code.size() && is_ws(code[q])) ++q;
+            ws_from = p;
+            ws_result = q;
+        }
         if (required && q == p) return std::nullopt;
         return q;
     };
+    size_t paren_from = std::string_view::npos;
+    size_t paren_result = std::string_view::npos;
+    bool paren_dead = false;
+    auto find_close_paren = [&](size_t from) -> size_t {
+        if (paren_dead) return std::string_view::npos;
+        if (paren_from != std::string_view::npos && paren_from <= from &&
+            from <= paren_result)
+            return paren_result;
+        size_t result = code.find(')', from);
+        if (result == std::string_view::npos) paren_dead = true;
+        else {
+            paren_from = from;
+            paren_result = result;
+        }
+        return result;
+    };
+    // Last '}' in the whole code, computed once (parse_tail used
+    // to rfind it for every candidate).
+    const size_t last_close = code.rfind('}');
     auto lit = [&](size_t p, std::string_view s) {
         return code.substr(p, s.size()) == s;
     };
@@ -1418,14 +1456,13 @@ std::pair<std::vector<std::string>, std::string> JSInterpreter::extract_function
         auto q = skip_ws(p, false);
         if (!q || *q >= code.size() || code[*q] != '(') return std::nullopt;
         size_t args_begin = *q + 1;
-        size_t args_end = code.find(')', args_begin);
+        size_t args_end = find_close_paren(args_begin);
         if (args_end == std::string_view::npos) return std::nullopt;
         auto brace = skip_ws(args_end + 1, false);
         if (!brace || *brace >= code.size() || code[*brace] != '{')
             return std::nullopt;
         // \{[\s\S]+\}: some '}' must exist at least two chars past
         // the '{' (the greedy body plus the closing brace).
-        size_t last_close = code.rfind('}');
         if (last_close == std::string_view::npos || last_close <= *brace + 1)
             return std::nullopt;
         std::vector<std::string> args;
@@ -1620,26 +1657,26 @@ JSValue JSInterpreter::extract_object(const std::string& objname) {
 }
 JSValue JSInterpreter::extract_object(const std::string& objname,
                                       const std::vector<LocalNameSpace::ScopePtr>& global_stack) {
-    // The object/field regexes run over the whole player code.
-    JSValue result;
-    run_with_regex_stack(code_.size(),
-                         [&] { result = extract_object_inner(objname, global_stack); });
-    return result;
+    // The object/field patterns run over the whole player code on
+    // the linear engine, so no sized stack is needed however
+    // large the code is.
+    return extract_object_inner(objname, global_stack);
 }
 
 JSValue JSInterpreter::extract_object_inner(const std::string& objname,
                                             const std::vector<LocalNameSpace::ScopePtr>& global_stack) {
     if (!valid_js_name(objname)) throw Exception("Invalid JS object name");
     std::string pat = regex_escape(objname) + R"(\s*=\s*\{)";
-    std::regex re(pat);
-    std::smatch m;
-    // Python: (?<![a-zA-Z$0-9.]) before the name — lookbehind is unsupported
-    // by std::regex ECMAScript, so check the preceding char manually and
-    // keep searching (this skips `a.xy={}` when looking for `xy`).
+    auto re = LinearRegex::compile(pat, false);
+    if (!re) throw Exception("Could not find object " + objname);
+    RegexMatch m;
+    // Python: (?<![a-zA-Z$0-9.]) before the name — check the
+    // preceding char manually and keep searching (this skips
+    // `a.xy={}` when looking for `xy`).
     size_t search_from = 0;
     bool found = false;
-    while (std::regex_search(code_.cbegin() + (long)search_from, code_.cend(), m, re)) {
-        size_t pos = search_from + (size_t)m.position();
+    while (re->search(code_, search_from, m)) {
+        size_t pos = static_cast<size_t>(m.position());
         if (pos == 0 || !(std::isalnum((unsigned char)code_[pos - 1]) || code_[pos - 1] == '$' ||
                           code_[pos - 1] == '_' || code_[pos - 1] == '.')) {
             found = true;
@@ -1648,7 +1685,8 @@ JSValue JSInterpreter::extract_object_inner(const std::string& objname,
         search_from = pos + 1;
     }
     if (!found) throw Exception("Could not find object " + objname);
-    size_t brace = code_.find('{', search_from + (size_t)m.position() + m.length() - 1);
+    size_t brace = code_.find('{', static_cast<size_t>(m.position()) +
+                                       static_cast<size_t>(m.length()) - 1);
     if (brace == std::string::npos) throw Exception("Could not find object " + objname);
     int depth = 0;
     size_t end = brace;
@@ -1659,10 +1697,14 @@ JSValue JSInterpreter::extract_object_inner(const std::string& objname,
     std::string fields = code_.substr(brace + 1, end - brace - 1);
     if (fields.size() > (4u << 20)) throw Exception("JS object too large");
     static const std::string KEY = R"((?:[a-zA-Z$0-9]+|"[a-zA-Z$0-9]+"|'[a-zA-Z$0-9]+'))";
-    std::regex field_re("(" + KEY + R"()\s*:\s*function\s*\(([^)]*)\)\{([^}]+)\})");
+    auto field_re = LinearRegex::compile(
+        "(" + KEY + R"()\s*:\s*function\s*\(([^)]*)\)\{([^}]+)\})", false);
     std::vector<std::pair<std::string, JSValue>> obj;
-    for (auto it = std::sregex_iterator(fields.begin(), fields.end(), field_re); it != std::sregex_iterator(); ++it) {
-        auto fm = *it;
+    RegexMatch fm;
+    size_t field_off = 0;
+    while (field_re && field_re->search(fields, field_off, fm)) {
+        field_off = static_cast<size_t>(fm.position()) +
+                    static_cast<size_t>(fm.length());
         std::vector<std::string> argnames;
         for (auto& a : split_comma(fm[2].str())) argnames.push_back(trim_str(a));
         std::string name = remove_quotes(fm[1].str());

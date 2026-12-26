@@ -676,32 +676,46 @@ struct XmlNode {
 
 std::string xml_decode_entities(const std::string& s) {
     std::string out;
+    // Remember the first ';' found: it stays the first ';' for
+    // every later '&' before it, and a failed search means no
+    // ';' exists in the rest at all. Without this, a run of '&'
+    // with no ';' rescanned the whole text per '&' (quadratic).
+    size_t known_semi = std::string::npos;
+    bool no_semi = false;
     for (size_t i = 0; i < s.size();) {
         if (s[i] != '&') { out += s[i++]; continue; }
-        size_t semi = s.find(';', i);
-        if (semi == std::string::npos) { out += s[i++]; continue; }
-        std::string ent = s.substr(i + 1, semi - i - 1);
+        if (no_semi) { out += s[i++]; continue; }
+        if (known_semi == std::string::npos || known_semi < i) {
+            known_semi = s.find(';', i);
+            if (known_semi == std::string::npos) {
+                no_semi = true;
+                out += s[i++];
+                continue;
+            }
+        }
+        size_t semi = known_semi;
+        std::string_view ent(s.data() + i + 1, semi - i - 1);
         if (ent == "amp") out += '&';
         else if (ent == "lt") out += '<';
         else if (ent == "gt") out += '>';
         else if (ent == "quot") out += '"';
         else if (ent == "apos") out += '\'';
         else if (ent.size() > 1 && ent[0] == '#') {
-            {
-                auto cpv = ent[1] == 'x' || ent[1] == 'X'
-                               ? parse_ll(ent.substr(2), 16)
-                               : parse_ll(ent.substr(1));
-                long long cp = cpv.value_or(-1);
-                if (cp < 0 || cp > 0x10FFFF ||
-                    (cp >= 0xD800 && cp <= 0xDFFF)) {
-                    // Invalid code point: keep the entity literal.
-                    out += '&'; out += ent; out += ';';
-                } else if (cp < 0x80) out += (char)cp;
-                else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 63)); }
-                else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
-                else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 63)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
-            }
-        } else { out += '&'; out += ent; out += ';'; }
+            auto cpv = ent[1] == 'x' || ent[1] == 'X'
+                           ? parse_ll(ent.substr(2), 16)
+                           : parse_ll(ent.substr(1));
+            long long cp = cpv.value_or(-1);
+            if (cp < 0 || cp > 0x10FFFF ||
+                (cp >= 0xD800 && cp <= 0xDFFF)) {
+                // Invalid code point: keep the entity literal.
+                out.append(s, i, semi - i + 1);
+            } else if (cp < 0x80) out += (char)cp;
+            else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 63)); }
+            else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
+            else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 63)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
+        } else {
+            out.append(s, i, semi - i + 1);
+        }
         i = semi + 1;
     }
     return out;

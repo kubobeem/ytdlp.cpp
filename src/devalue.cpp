@@ -273,7 +273,11 @@ std::pair<Value, std::string> devalue_parse_iter(
                     try {
                         if (arr.size() < 2 || !arr[1].is_string())
                             throw std::runtime_error("Invalid ArrayBuffer encoding");
+                        if (arr[1].as_string().size() > (90u << 20))
+                            throw std::runtime_error("ArrayBuffer too large");
                         auto bytes = base64_decode_bytes(arr[1].as_string());
+                        if (bytes.size() > (64u << 20))
+                            throw std::runtime_error("ArrayBuffer too large");
                         result = Value(std::string(bytes.begin(), bytes.end()));
                     } catch (const std::exception& e) {
                         note_error(std::string("Invalid ArrayBuffer at ") + std::to_string(source) + ": " + e.what());
@@ -336,6 +340,8 @@ std::pair<Value, std::string> devalue_parse_iter(
                                 if (end > data.size())
                                     throw std::runtime_error("View exceeds ArrayBuffer length");
                             }
+                            if ((end - offset) / info.size > (1u << 20))
+                                throw std::runtime_error("TypedArray too large");
                             Value::Array items;
                             for (size_t p = offset; p < end; p += info.size) {
                                 const auto* bytes = reinterpret_cast<const uint8_t*>(data.data() + p);
@@ -403,9 +409,14 @@ std::pair<Value, std::string> devalue_parse_iter(
     {
         constexpr int kMaxDepth = 512;
         constexpr size_t kMaxExpandedNodes = size_t(1) << 20;
+        // Expanded byte budget too: a DAG reusing one 100 KB leaf
+        // string stays under the node cap while dump() expands to
+        // gigabytes. Charge string/key bytes on every visit.
+        constexpr size_t kMaxExpandedBytes = size_t(64) << 20;
         bool too_deep = false;
         bool too_large = false;
         size_t visits = 0;
+        size_t expanded_bytes = 0;
         std::vector<std::pair<Value, int>> walk;
         walk.emplace_back(return_value.as_array().at(0), 0);
         while (!walk.empty() && !too_deep && !too_large) {
@@ -413,10 +424,19 @@ std::pair<Value, std::string> devalue_parse_iter(
             walk.pop_back();
             if (++visits > kMaxExpandedNodes) { too_large = true; break; }
             if (depth > kMaxDepth) { too_deep = true; break; }
-            if (v.is_array()) {
+            if (v.is_string()) {
+                expanded_bytes += v.as_string().size() + 2;
+                if (expanded_bytes > kMaxExpandedBytes) { too_large = true; break; }
+            } else if (v.is_array()) {
+                expanded_bytes += 2;
                 for (const Value& e : v.as_array()) walk.emplace_back(e, depth + 1);
             } else if (v.is_object()) {
-                for (const auto& kv : v.as_object()) walk.emplace_back(kv.second, depth + 1);
+                expanded_bytes += 2;
+                for (const auto& kv : v.as_object()) {
+                    expanded_bytes += kv.first.size() + 3;
+                    walk.emplace_back(kv.second, depth + 1);
+                }
+                if (expanded_bytes > kMaxExpandedBytes) { too_large = true; break; }
             }
         }
         if (too_deep || too_large) {

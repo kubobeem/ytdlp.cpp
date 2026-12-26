@@ -1,7 +1,7 @@
 #include "utils_str.hpp"
 #include "safe_parse.hpp"
 #include "infodict.hpp"
-#include "regex_stack.hpp"
+#include "linear_regex.hpp"
 #include <algorithm>
 #include <cctype>
 #include <limits>
@@ -59,6 +59,35 @@ size_t string_end(const std::string& s, size_t pos) {
         if (q != '`' && s[i] == '\n') return std::string::npos;
     }
     return std::string::npos;
+}
+
+// regex_replace_fn on the linear-time engine: the js_to_json
+// rewriting patterns have unbounded quantifiers over untrusted
+// page text, which recursed per character (and could backtrack
+// quadratically) in std::regex. Patterns are fixed literals in
+// this file and all compile on the linear engine; if one ever
+// stops compiling there, fall back to no replacement rather than
+// to std::regex over unbounded input.
+std::string linear_replace_fn(
+    const std::string& s, const char* pattern,
+    const std::function<std::string(const RegexMatch&)>& fn) {
+    auto re = LinearRegex::compile(pattern, false);
+    if (!re) return s;
+    std::string out;
+    size_t last = 0;
+    RegexMatch m;
+    while (re->search(s, last, m)) {
+        size_t pos = static_cast<size_t>(m.position());
+        out += s.substr(last, pos - last);
+        out += fn(m);
+        last = pos + static_cast<size_t>(m.length());
+        if (m.length() == 0) {  // empty match: advance one char
+            if (last < s.size()) out += s[last++];
+            else break;
+        }
+    }
+    out += s.substr(last);
+    return out;
 }
 
 std::string regex_replace_fn(const std::string& s, const std::regex& re,
@@ -323,12 +352,22 @@ int qualities_quality(const std::vector<std::string>& quality_ids, const std::st
 }
 
 std::map<std::string, std::string> parse_m3u8_attributes(const std::string& attrib) {
+    // Linear engine: the value runs are unbounded and the
+    // attribute line is server-controlled, so std::regex recursed
+    // once per character of a long value and segfaulted.
     std::map<std::string, std::string> out;
-    static const std::regex re(R"(([^=,\s]+)=("(?:[^"\\]|\\.)*"|[^,]*))");
-    for (auto it = std::sregex_iterator(attrib.begin(), attrib.end(), re); it != std::sregex_iterator(); ++it) {
-        std::string v = (*it)[2].str();
+    static const auto re = LinearRegex::compile(
+        R"(([^=,\s]+)=("(?:[^"\\]|\\.)*"|[^,]*))", false);
+    if (!re) return out;
+    RegexMatch m;
+    size_t off = 0;
+    while (re->search(attrib, off, m)) {
+        std::string v = m[2].str();
         if (v.size() >= 2 && v[0] == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
-        out[(*it)[1].str()] = v;
+        out[m[1].str()] = v;
+        size_t next = static_cast<size_t>(m.position()) +
+                      static_cast<size_t>(m.length());
+        off = next > off ? next : off + 1;
     }
     return out;
 }
@@ -385,11 +424,18 @@ long long urshift(long long val, int n) {
 }
 
 std::optional<std::string> decode_packed_codes(const std::string& code) {
-    static const std::regex re(R"(\}\('(.+)',(\d+),(\d+),'([^']+)'\.split\('\|'\)\))");
-    std::smatch m;
-    if (!std::regex_search(code, m, re)) return std::nullopt;
+    // Linear engine: the greedy (.+) over the packed payload
+    // recursed per character in std::regex.
+    static const auto re = LinearRegex::compile(
+        R"(\}\('(.+)',(\d+),(\d+),'([^']+)'\.split\('\|'\)\))", false);
+    RegexMatch m;
+    if (!re || !re->search(code, 0, m)) return std::nullopt;
     std::string p = m[1].str();
     int a = safe_stoi(m[2].str()), c = safe_stoi(m[3].str());
+    // Radix outside [2, 62] cannot encode (encode_base_n would
+    // throw or, for 1, never terminate); a count past the word
+    // list only spins the replacement loop below.
+    if (a < 2 || a > 62 || c < 0) return std::nullopt;
     std::string k = m[4].str();
     std::vector<std::string> parts;
     size_t pos = 0;
@@ -398,8 +444,9 @@ std::optional<std::string> decode_packed_codes(const std::string& code) {
         if (cc < a) return "";
         return encode_base_n(cc, a);
     };
+    if (c > (int)parts.size()) c = (int)parts.size();
     while (c--) {
-        if (c < (int)parts.size() && !parts[c].empty()) {
+        if (!parts[c].empty()) {
             std::string from = e(c);
             if (from.empty()) continue;
             // word-boundary replace of `from` with parts[c]
@@ -419,18 +466,32 @@ std::optional<std::string> decode_packed_codes(const std::string& code) {
 }
 
 std::string strip_jsonp(const std::string& code) {
-    std::smatch m;
-    // Use dotall emulation: std::regex has no (?s) in ECMAScript; do it manually.
-    std::string s = code;
     // Find first '(' after func name and last ')'.
-    size_t lp = s.find('(');
+    size_t lp = code.find('(');
     if (lp == std::string::npos) return code;
-    size_t rp = s.rfind(')');
+    size_t rp = code.rfind(')');
     if (rp == std::string::npos || rp < lp) return code;
-    std::string inner = s.substr(lp + 1, rp - lp - 1);
-    std::string head = s.substr(0, lp);
-    if (!std::regex_match(head, std::regex(R"(\s*(?:window\.)?[a-zA-Z0-9_.$]*\s*)"))) return code;
-    return inner;
+    // Head must match \s*(?:window\.)?[a-zA-Z0-9_.$]*\s* in
+    // full. Hand scan: the identifier run is unbounded and
+    // server-controlled, so the std::regex version recursed once
+    // per character of a long head and segfaulted.
+    auto is_space = [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\v' ||
+               c == '\f' || c == '\r';
+    };
+    size_t i = 0;
+    while (i < lp && is_space(code[i])) ++i;
+    if (code.compare(i, 7, "window.") == 0) i += 7;
+    while (i < lp) {
+        char c = code[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$';
+        if (!ok) break;
+        ++i;
+    }
+    while (i < lp && is_space(code[i])) ++i;
+    if (i != lp) return code;
+    return code.substr(lp + 1, rp - lp - 1);
 }
 
 namespace {
@@ -440,9 +501,8 @@ std::string js_to_json_inner(const std::string& code_in,
 
 std::string js_to_json(const std::string& code_in,
                        const std::map<std::string, std::string>& vars, bool strict) {
-    // The new Map([...]) rewriting recurses per nesting level, and
-    // the rewriting regexes recurse per character over untrusted
-    // page text: cap the former, stack-size the latter.
+    // The new Map([...]) rewriting recurses per nesting level over
+    // untrusted page text: cap the depth.
     static thread_local int depth = 0;
     if (depth > 100) return "{}";
     if (depth == 0) {
@@ -473,10 +533,9 @@ std::string js_to_json(const std::string& code_in,
         int& d;
         ~DepthGuard() { --d; }
     } guard{depth};
-    std::string out;
-    run_with_regex_stack(code_in.size(),
-                         [&] { out = js_to_json_inner(code_in, vars, strict); });
-    return out;
+    // The rewriting regexes run on the linear engine now, so no
+    // sized stack is needed however large the input is.
+    return js_to_json_inner(code_in, vars, strict);
 }
 
 namespace {
@@ -497,11 +556,11 @@ std::string js_to_json_inner(const std::string& code_in, const std::map<std::str
     };
     std::string code = code_in;
     // Array(...) -> [...]
-    code = regex_replace_fn(code, std::regex(R"((?:new\s+)?Array\((.*?)\))"), [](const std::smatch& m) {
+    code = linear_replace_fn(code, R"((?:new\s+)?Array\((.*?)\))", [](const RegexMatch& m) {
         return "[" + m[1].str() + "]";
     });
     // new Map([...]) -> JSON object
-    code = regex_replace_fn(code, std::regex(R"(new Map\((\[.*?\])?\))"), [&](const std::smatch& m) {
+    code = linear_replace_fn(code, R"(new Map\((\[.*?\])?\))", [&](const RegexMatch& m) {
         if (!m[1].matched) return std::string("{}");
         try {
             Value v = parse_json(js_to_json(m[1].str(), vars));
@@ -518,16 +577,16 @@ std::string js_to_json_inner(const std::string& code_in, const std::map<std::str
         return std::string("{}");
     });
     if (!strict) {
-        code = regex_replace_fn(code, std::regex(R"(new Date\(('(?:\\.|[^\\'])*'|"(?:\\.|[^\\"])*")\))"), [](const std::smatch& m) {
+        code = linear_replace_fn(code, R"(new Date\(('(?:\\.|[^\\'])*'|"(?:\\.|[^\\"])*")\))", [](const RegexMatch& m) {
             return m[1].str();
         });
-        code = regex_replace_fn(code, std::regex(R"(new \w+\((.*?)\))"), [](const std::smatch& m) {
+        code = linear_replace_fn(code, R"(new \w+\((.*?)\))", [](const RegexMatch& m) {
             return json_quote(m[0].str());
         });
-        code = regex_replace_fn(code, std::regex(R"(parseInt\([^\d]+(\d+)[^\d]+\))"), [](const std::smatch& m) {
+        code = linear_replace_fn(code, R"(parseInt\([^\d]+(\d+)[^\d]+\))", [](const RegexMatch& m) {
             return m[1].str();
         });
-        code = regex_replace_fn(code, std::regex(R"(\(function\([^)]*\)\s*\{[^}]*\}\s*\)\s*\(\s*(["'][^)]*["'])\s*\))"), [](const std::smatch& m) {
+        code = linear_replace_fn(code, R"(\(function\([^)]*\)\s*\{[^}]*\}\s*\)\s*\(\s*(["'][^)]*["'])\s*\))", [](const RegexMatch& m) {
             return m[1].str();
         });
     }

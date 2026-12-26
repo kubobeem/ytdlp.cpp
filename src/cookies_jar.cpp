@@ -201,7 +201,9 @@ std::string effective_request_host(const std::string& req_host) {
 // with a dot (or is empty, in which case CPython's `if domain and
 // ...` leaves it empty, and every host ends with "").
 bool host_matches_domain(std::string_view host, std::string_view domain) {
-    if (domain.empty()) return true;
+    // An empty domain matches nothing: a jar entry with no domain
+    // must never be sent to every host.
+    if (domain.empty()) return false;
     if (domain[0] == '.') {
         // "." + host ends with domain  <=>  host ends with domain[1:]
         // and the char before that (or the implicit dot) is a dot.
@@ -214,6 +216,79 @@ bool host_matches_domain(std::string_view host, std::string_view domain) {
     if (!ends_with(host, domain)) return false;
     return host.size() == domain.size() ||
            host[host.size() - domain.size() - 1] == '.';
+}
+
+
+std::string bare_domain_str(std::string_view domain) {
+    if (!domain.empty() && domain[0] == '.') domain.remove_prefix(1);
+    return std::string(domain);
+}
+
+// Embedded subset of the public suffix list: the multi-label
+// suffixes a cookie must never be scoped to (Domain=co.uk would
+// reach every *.co.uk). Single labels are handled separately.
+// This is not the full PSL; it covers the common two-label
+// suffixes and well-known private suffixes. A domain equal to the
+// request host itself is still allowed (host-only).
+bool is_public_suffix_domain(std::string_view bare) {
+    if (bare.empty()) return true;
+    if (bare.find('.') == std::string_view::npos) return true;
+    static const char* const kSuffixes[] = {
+        "ac.uk","co.uk","gov.uk","ltd.uk","me.uk","net.uk","nhs.uk","org.uk","plc.uk","police.uk","sch.uk",
+        "asn.au","com.au","csiro.au","edu.au","gov.au","id.au","net.au","org.au",
+        "ac.nz","co.nz","geek.nz","gen.nz","govt.nz","health.nz","kiwi.nz","maori.nz","mil.nz","net.nz","org.nz","parliament.nz","school.nz",
+        "ac.jp","ad.jp","co.jp","ed.jp","go.jp","gr.jp","lg.jp","ne.jp","or.jp",
+        "ac.kr","co.kr","es.kr","go.kr","hs.kr","kg.kr","mil.kr","ms.kr","ne.kr","or.kr","pe.kr","sc.kr",
+        "com.br","edu.br","gov.br","mil.br","net.br","org.br",
+        "com.cn","edu.cn","gov.cn","mil.cn","net.cn","org.cn",
+        "com.tw","edu.tw","gov.tw","idv.tw","mil.tw","net.tw","org.tw",
+        "com.hk","edu.hk","gov.hk","idv.hk","net.hk","org.hk",
+        "com.sg","edu.sg","gov.sg","net.sg","org.sg",
+        "ac.in","co.in","edu.in","firm.in","gen.in","gov.in","ind.in","mil.in","net.in","nic.in","org.in","res.in",
+        "ac.id","co.id","go.id","mil.id","net.id","or.id","sch.id","web.id",
+        "com.mx","edu.mx","gob.mx","net.mx","org.mx",
+        "com.ar","edu.ar","gob.ar","gov.ar","int.ar","mil.ar","net.ar","org.ar","tur.ar",
+        "ac.za","co.za","edu.za","gov.za","mil.za","net.za","org.za","web.za",
+        "com.pl","edu.pl","gov.pl","net.pl","org.pl",
+        "com.tr","edu.tr","gov.tr","mil.tr","net.tr","org.tr",
+        "com.ru","net.ru","org.ru","com.ua","edu.ua","gov.ua","net.ua","org.ua",
+        "github.io","gitlab.io","herokuapp.com","appspot.com","blogspot.com","wordpress.com",
+        "s3.amazonaws.com","cloudfront.net","azurewebsites.net","firebaseapp.com","web.app",
+        "netlify.app","vercel.app","pages.dev","workers.dev","r2.dev","githubusercontent.com",
+        "co.il","ac.il","gov.il","muni.il","net.il","org.il",
+        "com.eg","edu.eg","gov.eg","net.eg","org.eg",
+        "com.sa","edu.sa","gov.sa","med.sa","net.sa","org.sa","pub.sa","sch.sa",
+        "com.pk","edu.pk","gov.pk","net.pk","org.pk",
+        "com.bd","edu.bd","gov.bd","net.bd","org.bd",
+        "com.vn","edu.vn","gov.vn","net.vn","org.vn",
+        "ac.th","co.th","go.th","in.th","mi.th","net.th","or.th",
+        "com.my","edu.my","gov.my","mil.my","name.my","net.my","org.my",
+        "com.ph","edu.ph","gov.ph","mil.ph","net.ph","org.ph",
+        "ac.ir","co.ir","gov.ir","id.ir","net.ir","org.ir","sch.ir",
+        "com.co","edu.co","gov.co","mil.co","net.co","org.co",
+        "com.pe","edu.pe","gob.pe","mil.pe","net.pe","org.pe",
+        "com.ve","edu.ve","gob.ve","mil.ve","net.ve","org.ve",
+        "com.cl","gov.cl","gob.cl","mil.cl","net.cl","org.cl",
+        "ac.at","co.at","or.at","ac.be","ac.ch","ac.es","com.es","gob.es","nom.es","org.es",
+        "asso.fr","com.fr","gouv.fr","nom.fr","prd.fr","presse.fr",
+        "ac.gr","com.gr","edu.gr","gov.gr","net.gr","org.gr",
+        "ac.hu","co.hu","info.hu","org.hu","priv.hu","sport.hu","tm.hu",
+        "ac.ie","gov.ie","ac.il","ac.ke","co.ke","go.ke","ne.ke","or.ke",
+        "ac.ng","com.ng","edu.ng","gov.ng","net.ng","org.ng",
+        "ac.th","ac.ug","co.ug","go.ug","ne.ug","or.ug","sc.ug",
+        "ac.tz","co.tz","go.tz","ne.tz","or.tz",
+        "com.gh","edu.gh","gov.gh","net.gh","org.gh",
+        "co.hu","co.id","co.il","co.in","co.jp","co.ke","co.kr","co.nz","co.th","co.tz","co.ug","co.uk","co.za",
+        "k12.ca.us","k12.ak.us","k12.al.us","k12.az.us","k12.ar.us","k12.ct.us","k12.de.us","k12.fl.us","k12.ga.us","k12.hi.us","k12.id.us","k12.il.us","k12.in.us","k12.ia.us","k12.ks.us","k12.ky.us","k12.la.us","k12.me.us","k12.md.us","k12.ma.us","k12.mi.us","k12.mn.us","k12.ms.us","k12.mo.us","k12.mt.us","k12.ne.us","k12.nv.us","k12.nh.us","k12.nj.us","k12.nm.us","k12.ny.us","k12.nc.us","k12.nd.us","k12.oh.us","k12.ok.us","k12.or.us","k12.pa.us","k12.ri.us","k12.sc.us","k12.sd.us","k12.tn.us","k12.tx.us","k12.ut.us","k12.vt.us","k12.va.us","k12.wa.us","k12.wv.us","k12.wi.us","k12.wy.us",
+    };
+    for (const char* suf : kSuffixes)
+        if (bare == suf) return true;
+    return false;
+}
+
+bool is_loopback_host(std::string_view host) {
+    return host == "localhost" || ends_with(host, ".localhost") ||
+           host == "127.0.0.1" || host == "[::1]" || host == "::1";
 }
 
 bool domain_return_ok(const std::string& domain, const std::string& req_host,
@@ -469,6 +544,13 @@ std::string value_decode(const std::string& val) {
 
 // ---- YoutubeDLCookieJar ---------------------------------------------------
 
+namespace {
+bool has_prefix_ci_early(const std::string& name, const std::string& prefix) {
+    return name.size() >= prefix.size() &&
+           to_lower_str(name.substr(0, prefix.size())) == prefix;
+}
+}  // namespace
+
 void YoutubeDLCookieJar::set_cookie(const Cookie& c) {
     Cookie copy = c;
     set_cookie(std::move(copy));
@@ -492,6 +574,20 @@ std::string cookie_index_key(const std::string& domain,
 void YoutubeDLCookieJar::set_cookie(Cookie&& c) {
     // http.cookiejar.Cookie.__init__ normalises the domain to lowercase.
     c.domain = to_lower_str(std::move(c.domain));
+    // Never store a cookie that would be sent everywhere or to a
+    // public suffix, whatever path produced it (file load, browser
+    // import, info-dict cookies): empty domain, or a non-host-only
+    // single-label / public-suffix domain, is dropped. A host-only
+    // cookie for the suffix itself (host == domain) is fine.
+    {
+        std::string bare = bare_domain_str(c.domain);
+        if (bare.empty()) return;
+        if (!c.host_only && is_public_suffix_domain(bare)) return;
+        if (has_prefix_ci_early(c.name, "__secure-") && !c.secure) return;
+        if (has_prefix_ci_early(c.name, "__host-") &&
+            (!c.secure || !c.host_only || c.path != "/"))
+            return;
+    }
     if (index_dirty_) {
         index_.clear();
         index_.reserve(cookies_.size() * 2);
@@ -851,10 +947,24 @@ std::vector<Cookie> YoutubeDLCookieJar::get_cookies_for_url(
             if (!bare.empty() && bare[0] == '.') bare.remove_prefix(1);
             if (u.host != bare) continue;
         }
+        // Sending-side filter, in case a jar was populated before
+        // these checks existed: no empty/public-suffix domains
+        // (exact-host cookies excepted).
+        {
+            std::string bare = bare_domain_str(cookie.domain);
+            if (bare.empty()) continue;
+            if (bare != u.host && is_public_suffix_domain(bare)) continue;
+        }
         if (!path_return_ok(cookie.path, u.path)) continue;
-        if (cookie.secure && u.scheme != "https" && u.scheme != "wss") continue;
+        if (cookie.secure && u.scheme != "https" && u.scheme != "wss" &&
+            !is_loopback_host(u.host))
+            continue;
         if (cookie.is_expired(now)) continue;
-        if (!return_ok_domain_v0(cookie.domain, erhn)) continue;
+        // erhn appends ".local" to dotless hosts, which would
+        // never match a localhost cookie; accept the raw host too.
+        if (!return_ok_domain_v0(cookie.domain, erhn) &&
+            !host_matches_domain(u.host, cookie.domain))
+            continue;
         out.push_back(cookie);
     }
     // _cookie_attrs() returns cookies in order of most specific
@@ -1056,23 +1166,32 @@ bool add_set_cookie_header(YoutubeDLCookieJar& jar, const std::string& url,
             }
             // A server may only set cookies for its own domain suffix.
             if (!host_suffix_match(u.host, domain)) return false;
-            // No public-suffix list here, but a single-label Domain
-            // (Domain=com from evil.com) is always a public suffix
-            // or a TLD, never a registrable domain: reject it unless
-            // it is the host itself (intranet/localhost names). This
-            // stops Domain=com cookies from reaching every .com.
-            // Two-label public suffixes (co.uk) are not caught.
-            if (domain.find('.') == std::string::npos && domain != u.host)
+            // A public suffix (single label like Domain=com, or a
+            // two-label suffix like co.uk / github.io from the
+            // embedded list) is never a registrable domain: reject
+            // it unless it is the host itself.
+            if (is_public_suffix_domain(domain) && domain != u.host)
                 return false;
-            // An IP host may only set cookies for itself, not for a
-            // numeric suffix of its address.
-            if (is_ip_host(u.host) && domain != u.host) return false;
-            // Keep the leading dot (browser/Netscape convention) so
-            // save/reload preserves subdomain matching.
-            c.domain = "." + domain;
+            // An IP or loopback host may only set cookies for
+            // itself, not for a suffix of its address/name.
+            if ((is_ip_host(u.host) || is_loopback_host(u.host)) &&
+                domain != u.host)
+                return false;
             c.domain_specified = true;
-            c.domain_initial_dot = true;
-            c.host_only = false;
+            if (domain == u.host) {
+                // Domain naming the host itself is host-only: it
+                // must not widen to subdomains.
+                c.domain = domain;
+                c.domain_initial_dot = false;
+                c.host_only = true;
+            } else {
+                // Keep the leading dot (browser/Netscape
+                // convention) so save/reload preserves subdomain
+                // matching.
+                c.domain = "." + domain;
+                c.domain_initial_dot = true;
+                c.host_only = false;
+            }
         } else if (key == "path" && !val.empty() && val[0] == '/' &&
                    !field_has_forbidden_char(val, true)) {
             c.path = val;

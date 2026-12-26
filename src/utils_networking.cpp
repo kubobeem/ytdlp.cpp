@@ -501,6 +501,72 @@ UrlAuthority parse_url_authority(const std::string& url) {
         if (host.empty() || host.front() == '.' || host.back() == '.' ||
             host.find("..") != std::string::npos)
             return out;
+        // Non-canonical numeric hosts (0x7f.1, 2130706433,
+        // 0177.0.0.1, 127.1) are interpreted as IPs by curl but
+        // would not string-match the canonical form in cookie /
+        // origin checks: reject anything numeric-looking that is
+        // not a canonical dotted quad.
+        {
+            bool numericish = true;
+            for (unsigned char c : host) {
+                if (!std::isdigit(c) && c != '.' && c != 'x' && c != 'X' &&
+                    !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F')) {
+                    numericish = false;
+                    break;
+                }
+            }
+            // Only when every label is numeric/hex-ish and at
+            // least one label starts with a digit.
+            bool all_labels_numeric = numericish;
+            if (all_labels_numeric) {
+                size_t start = 0;
+                while (start <= host.size()) {
+                    size_t dot = host.find('.', start);
+                    std::string label = host.substr(
+                        start, dot == std::string::npos ? dot : dot - start);
+                    if (label.empty() ||
+                        !std::isdigit((unsigned char)label[0])) {
+                        all_labels_numeric = false;
+                        break;
+                    }
+                    if (dot == std::string::npos) break;
+                    start = dot + 1;
+                }
+            }
+            if (all_labels_numeric) {
+                // Canonical dotted quad only.
+                int parts = 0;
+                size_t start = 0;
+                bool canonical = true;
+                while (start <= host.size()) {
+                    size_t dot = host.find('.', start);
+                    std::string label = host.substr(
+                        start, dot == std::string::npos ? dot : dot - start);
+                    ++parts;
+                    if (label.empty() || label.size() > 3 ||
+                        (label.size() > 1 && label[0] == '0'))
+                        canonical = false;
+                    long v = 0;
+                    for (char c : label) {
+                        if (!std::isdigit((unsigned char)c)) canonical = false;
+                        else v = v * 10 + (c - '0');
+                    }
+                    if (v > 255) canonical = false;
+                    if (dot == std::string::npos) break;
+                    start = dot + 1;
+                }
+                if (!canonical || parts != 4) return out;
+            }
+        }
+        // IDN: normalize to punycode so cookie/origin matching
+        // agrees with what the fetcher resolves.
+        bool non_ascii = false;
+        for (unsigned char c : host)
+            if (c >= 0x80) non_ascii = true;
+        if (non_ascii) {
+            host = idna_encode(host);
+            if (host.empty()) return out;
+        }
     }
     out.host = to_lower_ascii(host);
     out.port = out.scheme == "https" || out.scheme == "wss" ? 443
@@ -551,8 +617,13 @@ bool valid_http_header_name(const std::string& name) {
 }
 
 bool valid_http_header_value(const std::string& value) {
-    return value.find_first_of("\r\n") == std::string::npos &&
-           value.find('\0') == std::string::npos;
+    // No C0 controls or DEL at all (tab is the one exception RFC
+    // 9110 allows in field values): other controls can smuggle
+    // request lines through tools that re-emit the header.
+    for (unsigned char c : value) {
+        if ((c < 0x20 && c != '\t') || c == 0x7f) return false;
+    }
+    return true;
 }
 
 bool valid_http_headers(const std::map<std::string, std::string>& headers) {

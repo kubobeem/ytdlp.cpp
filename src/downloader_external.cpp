@@ -90,6 +90,14 @@ bool sensitive_header_name(std::string n) {
     return n == "cookie" || n == "authorization" || n == "proxy-authorization" ||
            n == "x-api-key" || n == "api-key" || n == "x-auth-token";
 }
+
+bool has_sensitive_headers(const Value& info_dict) {
+    const Value* headers = info_dict.find("http_headers");
+    if (!headers || !headers->is_object()) return false;
+    for (const auto& kv : headers->as_object())
+        if (sensitive_header_name(kv.first)) return true;
+    return false;
+}
 // scheme://user:pass@host -> scheme://user:***@host (also key=URL form).
 std::string redact_url_password(std::string a) {
     size_t scheme = a.find("://");
@@ -342,6 +350,24 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         for (const auto& frag : frags->as_array())
             require_http_url(frag.get_string("url"));
     }
+    // Pre-planted symlinks at fragment/control names must not be
+    // written through by the external tool (it truncates whatever
+    // it opens): remove the links themselves first.
+    {
+        std::error_code ec;
+        auto remove_if_symlink = [&](const std::string& path) {
+            if (fs::is_symlink(fs::symlink_status(path, ec))) {
+                fs::remove(path, ec);
+                ec.clear();
+            }
+        };
+        remove_if_symlink(tmpfilename + ".aria2");
+        if (const Value* frags = info_dict.find("fragments");
+            frags && frags->is_array()) {
+            for (size_t i = 0; i < frags->as_array().size(); ++i)
+                remove_if_symlink(tmpfilename + "-Frag" + std::to_string(i));
+        }
+    }
     std::vector<std::string> cmd = make_cmd(tmpfilename, info_dict);
     debug_cmd(cmd);
 
@@ -381,6 +407,15 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
     long long assembled_bytes = 0;
     for (size_t frag_index = 0; frag_index < frag_list.size(); ++frag_index) {
         std::string fragment_filename = tmpfilename + "-Frag" + std::to_string(frag_index);
+        // A fragment that is (now) a symlink was swapped in after
+        // the download: never read through it into the output.
+        {
+            std::error_code ec;
+            if (fs::is_symlink(fs::symlink_status(fragment_filename, ec))) {
+                report_error("Refusing symlinked fragment file");
+                return -1;
+            }
+        }
         OpenedFile src_opened = sanitize_open(fragment_filename, "rb");
         if (!src_opened.file) {
             if (skip_unavailable && frag_index > 1) {
@@ -426,18 +461,26 @@ ProcessResult ExternalFD::call_process(const std::vector<std::string>& cmd,
     return runner_(cmd, opts);
 }
 
-std::string ExternalFD::write_cookies() {
+std::string ExternalFD::write_cookies(const std::string& url) {
     if (!cookiejar_) return "";
-    if (!cookiejar_->filename() && cookies_tempfile_.empty()) {
+    if (cookies_tempfile_.empty()) {
         cookies_tempfile_ = make_temp_cookies_file();
         to_screen("[download] Writing temporary cookies file to \"" + cookies_tempfile_ + "\"");
     }
-    // save(None) writes to the jar filename; save(temp) to the temp file.
-    // Reuse an existing temp file instead of leaking one per call.
-    std::optional<std::string> target =
-        cookies_tempfile_.empty() ? std::nullopt : std::optional<std::string>(cookies_tempfile_);
+    // Only the cookies that would be sent to this URL go into the
+    // file: handing an external tool the whole jar would let a
+    // redirect (or the tool itself) present other sites' cookies.
+    // The user's own cookie file is never handed over either.
+    YoutubeDLCookieJar filtered;
+    if (!url.empty()) {
+        for (const auto& c : cookiejar_->get_cookies_for_url(url))
+            filtered.set_cookie(c);
+    } else {
+        for (const auto& c : cookiejar_->cookies()) filtered.set_cookie(c);
+    }
+    std::optional<std::string> target = cookies_tempfile_;
     try {
-        cookiejar_->save(target, true, true);
+        filtered.save(target, true, true);
     } catch (...) {
         if (!cookies_tempfile_.empty()) {
             std::error_code ec;
@@ -454,7 +497,6 @@ std::string ExternalFD::write_cookies() {
                         fs::perms::owner_read | fs::perms::owner_write,
                         fs::perm_options::replace, ec);
     }
-    if (cookiejar_->filename()) return *cookiejar_->filename();
     return cookies_tempfile_;
 }
 
@@ -598,16 +640,21 @@ std::string CurlFD::available_with_runner(const ProcessRunner& runner) const {
 std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
                                           const Value& info_dict) {
     require_http_url(info_dict.get_string("url"));
-    std::vector<std::string> cmd = {exe(), "--location", "--proto", "=http,https",
+    std::vector<std::string> cmd = {exe(), "--proto", "=http,https",
                                     "--proto-redir", "=http,https", "-o",
                                     tmpfilename, "--compressed"};
+    // curl resends custom headers (incl. Proxy-Authorization) on
+    // redirect, even cross-origin. With sensitive headers present,
+    // do not follow redirects at all; jar cookies are domain
+    // scoped by curl itself, so they may still redirect.
+    if (!has_sensitive_headers(info_dict)) cmd.insert(cmd.begin() + 1, "--location");
 
     if (curl_version_ >= kMinVersionForStdinCookies) {
         cmd += {"--cookie", "-"};
     } else if (fs::is_symlink("/dev/fd/0")) {
         cmd += {"--cookie", "/dev/fd/0"};
     } else {
-        std::string cookies_file = write_cookies();
+        std::string cookies_file = write_cookies(info_dict.get_string("url"));
         if (cookies_file.find('=') != std::string::npos) {
             throw DownloadError(
                 "curl version too old or temp directory contains `=`; please use another "
@@ -651,12 +698,15 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
 }
 
 ProcessResult CurlFD::call_process(const std::vector<std::string>& cmd, const Value& info_dict) {
-    (void)info_dict;
     ProcessOptions opts;
     opts.capture_stderr = capture_stderr_;
     if (curl_version_ >= kMinVersionForStdinCookies || fs::is_symlink("/dev/fd/0")) {
         if (cookiejar_) {
-            opts.stdin_data = cookiejar_->save_to_string(true, true);
+            YoutubeDLCookieJar filtered;
+            for (const auto& c :
+                 cookiejar_->get_cookies_for_url(info_dict.get_string("url")))
+                filtered.set_cookie(c);
+            opts.stdin_data = filtered.save_to_string(true, true);
         } else {
             opts.stdin_data = "";
         }
@@ -681,8 +731,11 @@ std::vector<std::string> AxelFD::make_cmd(const std::string& tmpfilename,
     std::optional<std::string> ch = cookie_header(info_dict.get_string("url"));
     if (ch) {
         argv_credentials = true;
-        cmd += {"-H", header_arg_str("Cookie", *ch), "--max-redirect=0"};
+        cmd += {"-H", header_arg_str("Cookie", *ch)};
     }
+    // axel resends -H headers on redirect; never follow one when
+    // credentials ride along.
+    if (ch || has_sensitive_headers(info_dict)) cmd += {"--max-redirect=0"};
     // axel only takes headers via -H argv (no file/stdin channel).
     if (argv_credentials) warn_argv_credentials("axel");
     auto conf = configuration_args();
@@ -697,7 +750,13 @@ std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
                                           const Value& info_dict) {
     require_http_url(info_dict.get_string("url"));
     std::vector<std::string> cmd = {exe(), "-O", tmpfilename, "-nv", "--compression=auto"};
-    cmd += {"--load-cookies", write_cookies()};
+    // wget resends --header on redirect and will follow http->ftp.
+    // Restrict schemes, and do not follow redirects when sensitive
+    // headers or jar cookies are present.
+    if (has_sensitive_headers(info_dict) ||
+        cookie_header(info_dict.get_string("url")))
+        cmd += {"--max-redirect=0"};
+    cmd += {"--load-cookies", write_cookies(info_dict.get_string("url"))};
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
@@ -741,7 +800,10 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
                                     "--download-result=hide", "--http-accept-gzip=true",
                                     "--file-allocation=none", "-x16", "-j16", "-s16",
                                     "--min-split-size", "1M"};
-    cmd += {"--load-cookies=" + write_cookies()};
+    cmd += {"--load-cookies=" + write_cookies(info_dict.get_string("url"))};
+    if (has_sensitive_headers(info_dict) ||
+        cookie_header(info_dict.get_string("url")))
+        cmd += {"--max-redirect=0"};
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
         for (const auto& kv : headers->as_object()) {
@@ -805,6 +867,7 @@ std::vector<std::string> HttpieFD::make_cmd(const std::string& tmpfilename,
         sensitive.emplace_back("Cookie", *ch);
     }
     std::vector<std::string> cmd = {exe(), "--download", "--output", tmpfilename};
+    if (!sensitive.empty()) cmd.push_back("--max-redirects=0");
     if (!sensitive.empty())
         cmd.push_back("--session-read-only=" + write_httpie_session(sensitive));
     // '--' so a URL starting with '-' is never parsed as an option;
@@ -837,16 +900,70 @@ std::string num_str(double d) {
 
 // traverse_obj(info, ('downloader_options', 'ffmpeg_args', ...)):
 // the list of ffmpeg_args strings, or empty.
-std::vector<std::string> ffmpeg_args_from(const Value& info) {
+// downloader_options.ffmpeg_args is extractor-controlled. Only a
+// small allowlist of input options may pass; anything that could
+// add an input (-i), an output, widen protocols, or set headers /
+// cookies is dropped. Values must be plain tokens.
+std::vector<std::string> sanitize_ffmpeg_args(
+    const std::vector<std::string>& args, bool output) {
+    static const char* const kInput[] = {
+        "-live_start_index", "-seekable", "-http_seekable", "-reconnect",
+        "-reconnect_streamed", "-reconnect_delay_max", "-reconnect_at_eof",
+        "-rw_timeout", "-timeout", "-listen_timeout", "-multiple_requests",
+        "-icy", "-seek_timestamp", "-start_at_zero", "-use_wallclock_as_timestamps",
+    };
+    static const char* const kOutput[] = {
+        "-f", "-c", "-c:v", "-c:a", "-c:s", "-codec", "-vcodec", "-acodec",
+        "-scodec", "-map", "-movflags", "-bsf:a", "-bsf:v", "-avoid_negative_ts",
+        "-max_muxing_queue_size", "-shortest", "-t", "-ss", "-to",
+    };
     std::vector<std::string> out;
-    const Value* opts = info.find("downloader_options");
-    if (!opts || !opts->is_object()) return out;
-    const Value* args = opts->find("ffmpeg_args");
-    if (!args || !args->is_array()) return out;
-    for (const auto& a : args->as_array()) {
-        if (a.is_string()) out.push_back(a.as_string());
+    for (size_t i = 0; i < args.size();) {
+        const std::string& a = args[i];
+        bool allowed = false;
+        const char* const* table = output ? kOutput : kInput;
+        size_t table_n = output ? sizeof(kOutput) / sizeof(kOutput[0])
+                                : sizeof(kInput) / sizeof(kInput[0]);
+        for (size_t t = 0; t < table_n; ++t)
+            if (a == table[t]) allowed = true;
+        // -c:<stream> / -bsf:<stream> forms
+        if (output && (a.rfind("-c:", 0) == 0 || a.rfind("-bsf:", 0) == 0) &&
+            a.find_first_of(" \t\r\n") == std::string::npos)
+            allowed = true;
+        if (!allowed) {
+            // Skip the option and, if the next token looks like its
+            // value, that too.
+            ++i;
+            if (i < args.size() && (args[i].empty() || args[i][0] != '-')) ++i;
+            continue;
+        }
+        out.push_back(a);
+        ++i;
+        if (i < args.size() && (args[i].empty() || args[i][0] != '-' ||
+                                (args[i].size() > 1 &&
+                                 std::isdigit((unsigned char)args[i][1])))) {
+            // Value: no control chars, no URL-ish / path-ish payload
+            // for input options (they take numbers/flags).
+            const std::string& v = args[i];
+            bool bad = v.find_first_of("\r\n") != std::string::npos ||
+                       (!output && v.find("://") != std::string::npos);
+            if (!bad) out.push_back(v);
+            ++i;
+        }
     }
     return out;
+}
+
+std::vector<std::string> ffmpeg_args_from(const Value& info, bool output = false) {
+    std::vector<std::string> raw;
+    const Value* opts = info.find("downloader_options");
+    if (!opts || !opts->is_object()) return raw;
+    const Value* args = opts->find(output ? "ffmpeg_args_out" : "ffmpeg_args");
+    if (!args || !args->is_array()) return raw;
+    for (const auto& a : args->as_array()) {
+        if (a.is_string()) raw.push_back(a.as_string());
+    }
+    return sanitize_ffmpeg_args(raw, output);
 }
 
 }  // namespace
@@ -973,10 +1090,20 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         if (http_headers && http_headers->is_object() && is_http) {
             std::string headers_str;
             for (const auto& kv : http_headers->as_object()) {
-                argv_credentials |= sensitive_header_name(kv.first);
+                // ffmpeg resends -headers on every redirect and
+                // segment request, cross-origin included, with no
+                // way to scope them. Sensitive headers are dropped
+                // (jar cookies still go via -cookies, which ffmpeg
+                // domain-scopes).
+                if (sensitive_header_name(kv.first)) {
+                    report_warning(
+                        "Dropping sensitive header for ffmpeg "
+                        "downloader (it would be resent cross-origin)");
+                    continue;
+                }
                 headers_str += header_arg(kv.first, kv.second) + "\r\n";
             }
-            args += {"-headers", headers_str};
+            if (!headers_str.empty()) args += {"-headers", headers_str};
         }
         if (start_time) args += {"-ss", num_str(start_time)};
         if (end_time) args += {"-t", num_str(*end_time - start_time)};
@@ -1108,17 +1235,24 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         args += {"-f", it == ext_to_out_formats().end() ? ext : it->second};
     }
 
-    std::vector<std::string> out_args = ffmpeg_args_from(info_dict);
-    // ffmpeg_args_out lives under downloader_options too, with its own key.
-    const Value* opts = info_dict.find("downloader_options");
-    if (opts && opts->is_object()) {
-        const Value* out = opts->find("ffmpeg_args_out");
-        if (out && out->is_array()) {
-            out_args.clear();
-            for (const auto& a : out->as_array()) {
-                if (a.is_string()) out_args.push_back(a.as_string());
-            }
-        }
+    std::vector<std::string> out_args = ffmpeg_args_from(info_dict, true);
+    if (out_args.empty()) {
+        // Fall back to ffmpeg_args as output args only through the
+        // output allowlist as well.
+        const Value* opts = info_dict.find("downloader_options");
+        if (!(opts && opts->is_object() && opts->find("ffmpeg_args_out")))
+            out_args = sanitize_ffmpeg_args(
+                [&] {
+                    std::vector<std::string> raw;
+                    if (opts && opts->is_object()) {
+                        if (const Value* a = opts->find("ffmpeg_args"))
+                            if (a->is_array())
+                                for (const auto& e : a->as_array())
+                                    if (e.is_string()) raw.push_back(e.as_string());
+                    }
+                    return raw;
+                }(),
+                true);
     }
     args.insert(args.end(), out_args.begin(), out_args.end());
 

@@ -71,6 +71,49 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   `-x` conversion targets) is replaced instead of followed.
 - CI actions are pinned to commit SHAs with least-privilege
   permissions.
+- Second hardening pass on the paths above: cookies supplied by
+  an extractor (`cookies` / `Cookie` header in the info dict) are
+  now validated against the format URL like `Set-Cookie` (a
+  crafted `Domain=` can no longer plant cookies for another
+  site), two-label public suffixes (`co.uk`, `github.io`, ...)
+  are rejected on set and filtered on send, `Domain=` equal to
+  the host is host-only, and `Secure` cookies work on loopback.
+- External downloaders no longer follow redirects while carrying
+  sensitive headers (curl/wget/aria2c/axel/httpie), only the
+  cookies for the target URL are handed over (never the whole
+  cookie file), ffmpeg no longer receives sensitive headers it
+  would resend to every segment, and fragment downloads strip
+  sensitive headers cross-origin.
+- Extractor-supplied `ffmpeg_args`/`ffmpeg_args_out` are
+  allowlisted, so they cannot add inputs, extra outputs or widen
+  the protocol whitelist; ffmpeg postprocessor outputs go
+  through a random temp file + rename like downloads, and concat
+  spec / metadata files are never written through a symlink.
+- Regex matching is capped by input length (no more stack-size
+  escalation or halved-stack retry), catastrophic-backtracking
+  patterns hit a step budget instead of hanging, and several
+  hand-written scanners that were quadratic on hostile pages
+  (HTML comments, og/title, XML entities/namespaces, JS function
+  extraction) are linear now. `YTDLP_CPP_NO_BIG_STACK` disables
+  the large worker stack and re-enables the crash risk on huge
+  pages; the input caps still apply.
+- Byte budgets where only counts were capped before: devalue
+  expansion, manifest fragment URLs, and the curl-CLI fallback
+  now counts decompressed bytes while streaming (gzip bombs stop
+  at the cap instead of filling the disk first).
+- Header values with control characters are rejected, numeric IP
+  spellings (`0x7f.1`, `2130706433`, ...) and IDN hosts are
+  normalized/rejected consistently, `data:` HLS keys work again
+  (including uppercase scheme), download targets must be regular
+  files (FIFO/device/hardlink refused), and Windows reserved
+  names include `COM0`/`LPT0`/`CLOCK$` in the library too.
+- Known limits: the public-suffix list is a built-in subset, not
+  the full PSL; some extractor regexes still run on the large
+  worker stack; an active local attacker swapping intermediate
+  directories during a download (TOCTOU) is out of scope -- the
+  final component is protected, intermediate ones are not.
+  Windows symlink behaviour is exercised in CI with native
+  symlinks; junction handling is not separately verified.
 
 ## v0.1.2 - 2026-12-25
 

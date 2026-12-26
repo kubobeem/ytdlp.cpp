@@ -98,5 +98,17 @@ int main() {
         Value v = devalue_parse(j(R"([["Ref",1],["EmptyRef",2],"{\"k\": 7}"])"), rev);
         CHECK_EQ(v.get_number("k"), 7.0);
     }
+    // DAG byte expansion: one 100 KB leaf reused 2^10 times is
+    // under the node cap but over the expanded-byte budget.
+    {
+        Value::Array parsed;
+        for (int i = 0; i < 10; ++i)
+            parsed.push_back(Value::array(
+                {Value((double)(i + 1)), Value((double)(i + 1))}));
+        parsed.push_back(Value(std::string(100000, 'x')));
+        auto [v, err] = devalue_parse_iter(Value(std::move(parsed)));
+        CHECK(!err.empty());
+        CHECK(v.is_null());
+    }
     return test_finish("devalue");
 }

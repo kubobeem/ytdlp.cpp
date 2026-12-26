@@ -4,6 +4,7 @@
 #include "utils_networking.hpp"
 
 #include <algorithm>
+#include <signal.h>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -971,6 +972,11 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         "--proto", "=http,https",
         "--proto-redir", "=http,https",
         "--compressed",
+        // With a body cap, stream the (decompressed) body through
+        // stdout and count it in the parent: --max-filesize only
+        // bounds the compressed transfer, so a gzip bomb could
+        // expand far past the cap on disk before being measured.
+        // Uncapped downloads keep -o + -w as before.
         "-o", meta_path,
         "-w", "%{http_code}\n%{url_effective}\n",
         "-D", "-",  // headers to stdout before the -w trailer? No:
@@ -984,6 +990,15 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         return std::nullopt;
     }
     args.back() = hdr_path;
+    const bool capped_stream = body_cap >= 0;
+    if (capped_stream) {
+        std::vector<std::string> filtered;
+        for (size_t i = 0; i < args.size();) {
+            if (args[i] == "-o" || args[i] == "-w") { i += 2; continue; }
+            filtered.push_back(args[i++]);
+        }
+        args = std::move(filtered);
+    }
     // Same explicit CA bundle as the libcurl path: a curl found
     // next to the exe (or an MSYS2 curl) may default to a bundle
     // path that does not exist outside its install tree.
@@ -999,14 +1014,6 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     if (opts.connect_timeout_sec > 0) {
         args.push_back("--connect-timeout");
         args.push_back(std::to_string(opts.connect_timeout_sec));
-    }
-    if (body_cap >= 0) {
-        // Stop the transfer at the cap instead of filling the temp
-        // file first and measuring afterwards. This bounds the
-        // transferred (compressed) size; the decompressed size is
-        // checked against the cap below.
-        args.push_back("--max-filesize");
-        args.push_back(std::to_string(body_cap));
     }
     for (const auto& [k, v] : p.headers) {
         args.push_back("-H");
@@ -1053,10 +1060,28 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         close(in_pipe[1]);
     }
     std::string meta;
-    char buf[4096];
-    ssize_t n;
-    while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0)
-        meta.append(buf, static_cast<size_t>(n));
+    bool capped_overflow = false;
+    if (capped_stream) {
+        std::FILE* out = std::fopen(meta_path.c_str(), "wb");
+        std::int64_t total = 0;
+        char buf[16384];
+        ssize_t n;
+        while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0) {
+            total += n;
+            if (total > body_cap) {
+                capped_overflow = true;
+                ::kill(pid, SIGKILL);
+                break;
+            }
+            if (out) std::fwrite(buf, 1, static_cast<size_t>(n), out);
+        }
+        if (out) std::fclose(out);
+    } else {
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(out_pipe[0], buf, sizeof(buf))) > 0)
+            meta.append(buf, static_cast<size_t>(n));
+    }
     close(out_pipe[0]);
     int wstatus = 0;
     waitpid(pid, &wstatus, 0);
@@ -1093,6 +1118,18 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         resp.final_url = trim(meta.substr(nl + 1));
     }
     if (resp.final_url.empty()) resp.final_url = p.url;
+    if (capped_stream && resp.status == 0) {
+        // No -w trailer in streaming mode: status from the
+        // header dump's first line ("HTTP/1.1 200 ...").
+        size_t sp = headers.find(' ');
+        if (sp != std::string::npos)
+            resp.status = std::atol(headers.c_str() + sp + 1);
+    }
+    if (capped_overflow) {
+        resp.body_overflow = true;
+        cleanup_temps();
+        return resp;
+    }
     if (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
         cleanup_temps();  // partial body discarded, target intact
         // Exit 63 is --max-filesize: report it as body overflow

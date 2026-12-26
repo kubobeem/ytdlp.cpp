@@ -2523,20 +2523,23 @@ int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
     // stack dies on ~16 KiB of greedy run. Since 2026-12-26 the
     // central extractor regex path (PyRegex: _search_regex,
     // findall, valid-URL dispatch) runs on a linear-time Pike VM
-    // (linear_regex.hpp) and the worst webpage-wide shapes
-    // (data-html, ld+json, iframe src, WebVTT lines) are hand
-    // scans, so those no longer recurse at all. What remains on
-    // std::regex is the backreference fallback inside PyRegex
-    // plus ~90 direct sregex_iterator / ~200 regex_search sites
-    // in individual extractors and core helpers, many over
+    // (linear_regex.hpp), backreference patterns on a
+    // step-budgeted backtracking VM, and the worst webpage-wide
+    // shapes (data-html, ld+json, iframe src, WebVTT lines) are
+    // hand scans, so those no longer recurse at all. What remains
+    // on std::regex is the direct sregex_iterator / regex_search
+    // sites in individual extractors and core helpers, many over
     // webpage-sized input. Until those are converted too, the
     // whole CLI runs on a thread with a 512 MiB stack, covering a
     // ~1 MiB greedy run. That reservation is virtual address
     // space only: pages are committed on first touch, so RSS
     // grows only by the depth actually reached (a few KiB for
-    // ordinary runs). YTDLP_CPP_NO_BIG_STACK=1 opts out (e.g. for
-    // address-space-constrained environments), at the risk of
-    // the segfault above.
+    // ordinary runs). YTDLP_CPP_NO_BIG_STACK (any value) opts out
+    // of this thread and of run_with_regex_stack's sized threads
+    // (e.g. for address-space-constrained environments), at the
+    // risk of the segfault above. If no worker thread can be
+    // created at all, fail loudly instead of silently running on
+    // the small default stack.
     static thread_local bool in_worker = false;
     if (!in_worker && !std::getenv("YTDLP_CPP_NO_BIG_STACK")) {
         struct Job {
@@ -2546,28 +2549,38 @@ int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
             std::ostream* err;
             int rc = 1;
         } job{&args, &deps, &out, &err, 1};
-        pthread_attr_t attr;
-        if (pthread_attr_init(&attr) == 0) {
-            pthread_attr_setstacksize(&attr, size_t(512) << 20);
+        auto entry = [](void* p) -> void* {
+            in_worker = true;
+            auto* job = static_cast<Job*>(p);
+            try {
+                job->rc = run_cli_inner(*job->args, *job->deps, *job->out,
+                                        *job->err);
+            } catch (...) {
+                job->rc = 1;
+            }
+            return nullptr;
+        };
+        // Smaller stacks still beat the default; only give up
+        // when no worker thread can be created at all.
+        for (size_t stack_size :
+             {size_t(512) << 20, size_t(128) << 20, size_t(32) << 20}) {
+            pthread_attr_t attr;
+            if (pthread_attr_init(&attr) != 0) continue;
+            pthread_attr_setstacksize(&attr, stack_size);
             pthread_t thread;
-            auto entry = [](void* p) -> void* {
-                in_worker = true;
-                auto* job = static_cast<Job*>(p);
-                try {
-                    job->rc = run_cli_inner(*job->args, *job->deps, *job->out,
-                                            *job->err);
-                } catch (...) {
-                    job->rc = 1;
-                }
-                return nullptr;
-            };
-            if (pthread_create(&thread, &attr, entry, &job) == 0) {
+            bool created =
+                pthread_create(&thread, &attr, entry, &job) == 0;
+            pthread_attr_destroy(&attr);
+            if (created) {
                 pthread_join(thread, nullptr);
-                pthread_attr_destroy(&attr);
                 return job.rc;
             }
-            pthread_attr_destroy(&attr);
         }
+        err << "ERROR: cannot create a worker thread with a large "
+               "enough stack; set YTDLP_CPP_NO_BIG_STACK=1 to run "
+               "on the default stack at the risk of crashing on "
+               "large pages\n";
+        return 1;
     }
 #elif defined(_WIN32)
     // Same 512 MiB stack as the POSIX branch above (Windows'
@@ -2576,15 +2589,23 @@ int run_cli(const std::vector<std::string>& args, const CliDeps& deps,
     // pages commit on touch. YTDLP_CPP_NO_BIG_STACK opts out.
     if (!cli_in_worker && !std::getenv("YTDLP_CPP_NO_BIG_STACK")) {
         CliJob job{&args, &deps, &out, &err, 1};
-        HANDLE thread = CreateThread(nullptr, size_t(512) << 20,
-                                     cli_thread_entry, &job,
-                                     STACK_SIZE_PARAM_IS_A_RESERVATION,
-                                     nullptr);
-        if (thread) {
-            WaitForSingleObject(thread, INFINITE);
-            CloseHandle(thread);
-            return job.rc;
+        for (size_t stack_size :
+             {size_t(512) << 20, size_t(128) << 20, size_t(32) << 20}) {
+            HANDLE thread = CreateThread(nullptr, stack_size,
+                                         cli_thread_entry, &job,
+                                         STACK_SIZE_PARAM_IS_A_RESERVATION,
+                                         nullptr);
+            if (thread) {
+                WaitForSingleObject(thread, INFINITE);
+                CloseHandle(thread);
+                return job.rc;
+            }
         }
+        err << "ERROR: cannot create a worker thread with a large "
+               "enough stack; set YTDLP_CPP_NO_BIG_STACK=1 to run "
+               "on the default stack at the risk of crashing on "
+               "large pages\n";
+        return 1;
     }
 #endif
     return run_cli_inner(args, deps, out, err);

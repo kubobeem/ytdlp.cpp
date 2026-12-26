@@ -34,7 +34,10 @@ void append_utf8(std::string& out, unsigned long cp) {
 struct Parser {
     const std::string& s;
     size_t pos = 0;
-    // Namespace scope stack: each level maps prefix -> URI ("" = default).
+    // Namespace scope stack: each level holds only the prefixes
+    // declared on that element ("" = default); lookup walks the
+    // stack. Copying the whole inherited map per element made a
+    // root with many declarations times many children quadratic.
     std::vector<std::map<std::string, std::string>> ns_stack{{}};
 
     explicit Parser(const std::string& text) : s(text) {}
@@ -163,7 +166,7 @@ struct Parser {
         }
 
         // New namespace scope from xmlns declarations on this element.
-        ns_stack.push_back(ns_stack.back());
+        ns_stack.emplace_back();
         for (const auto& [k, v] : raw_attrs) {
             if (k == "xmlns") ns_stack.back()[""] = v;
             else if (k.rfind("xmlns:", 0) == 0) ns_stack.back()[k.substr(6)] = v;
@@ -305,8 +308,14 @@ std::string xml_unescape(const std::string& s) {
     out.reserve(s.size());
     for (size_t i = 0; i < s.size(); ++i) {
         if (s[i] != '&') { out += s[i]; continue; }
-        size_t semi = s.find(';', i);
-        if (semi == std::string::npos || semi - i > 10) { out += '&'; continue; }
+        // Entities are at most 10 chars ("&#1114111;"); only look
+        // that far for the ';' instead of scanning the rest of the
+        // text for every '&' (quadratic on '&' runs with no ';').
+        size_t semi = std::string::npos;
+        for (size_t j = i + 1; j < s.size() && j <= i + 10; ++j) {
+            if (s[j] == ';') { semi = j; break; }
+        }
+        if (semi == std::string::npos) { out += '&'; continue; }
         std::string ent = s.substr(i + 1, semi - i - 1);
         if (ent == "amp") out += '&';
         else if (ent == "lt") out += '<';

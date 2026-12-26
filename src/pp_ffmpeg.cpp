@@ -7,6 +7,11 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+#include <random>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -90,11 +95,49 @@ std::string ffmpeg_escape(const std::string& text) {
 }
 
 void write_text_file(const std::string& path, const std::string& content) {
+    // Never write through a pre-planted symlink/FIFO: the concat
+    // spec and ffmetadata files are predictable names in the
+    // download directory.
+#ifndef _WIN32
+    int fd = ::open(path.c_str(),
+                    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                    0600);
+    if (fd < 0) throw PostProcessingError("Unable to write file: " + path);
+    size_t written = 0;
+    bool ok = true;
+    while (written < content.size()) {
+        ssize_t n = ::write(fd, content.data() + written,
+                            content.size() - written);
+        if (n <= 0) { ok = false; break; }
+        written += (size_t)n;
+    }
+    if (::close(fd) != 0) ok = false;
+    if (!ok) throw PostProcessingError("Unable to write file: " + path);
+#else
+    std::error_code ec;
+    if (fs::is_symlink(fs::symlink_status(path, ec)))
+        throw PostProcessingError("Unable to write file: " + path);
     std::ofstream f(path, std::ios::binary);
     if (!f) throw PostProcessingError("Unable to write file: " + path);
     f << content;
     f.flush();
     if (!f) throw PostProcessingError("Unable to write file: " + path);
+#endif
+}
+
+// Random sibling temp name preserving the extension (ffmpeg picks
+// the muxer from it): "out.mp4" -> "out.tmp-<rand>.mp4".
+std::string random_temp_sibling(const std::string& path) {
+    static std::atomic<unsigned long long> counter{0};
+    std::random_device rd;
+    char buf[48];
+    std::snprintf(buf, sizeof buf, ".tmp-%016llx%llu",
+                  (unsigned long long)(((uint64_t)rd() << 32) | rd()),
+                  counter.fetch_add(1, std::memory_order_relaxed));
+    fs::path p(path);
+    std::string ext = p.extension().string();
+    std::string stem = path.substr(0, path.size() - ext.size());
+    return stem + buf + ext;
 }
 
 // RAII cleanup for temp files: removed on scope exit (exception or
@@ -672,7 +715,22 @@ Value FFmpegPostProcessor::get_metadata_object(const std::string& path,
     check_version();
     std::vector<std::string> cmd = {probe_executable(), "-hide_banner", "-show_format",
                                     "-show_streams", "-print_format", "json"};
-    cmd.insert(cmd.end(), opts.begin(), opts.end());
+    // Caller opts must not add inputs or widen protocols: drop
+    // -i/-protocol_whitelist/-f and their values, and any bare
+    // positional (which ffprobe would treat as another input).
+    for (size_t i = 0; i < opts.size();) {
+        const std::string& a = opts[i];
+        if (a == "-i" || a == "-protocol_whitelist" || a == "-f" ||
+            a == "-headers" || a == "-cookies") {
+            i += 2;
+            continue;
+        }
+        if (a.empty() || a[0] != '-') { ++i; continue; }
+        cmd.push_back(a);
+        ++i;
+        if (i < opts.size() && (opts[i].empty() || opts[i][0] != '-'))
+            cmd.push_back(opts[i++]);
+    }
     cmd.push_back("-protocol_whitelist");
     cmd.push_back("file");
     cmd.push_back(ffmpeg_filename_argument(path));
@@ -836,11 +894,24 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
         auto a = make_args(path, opts, "i", i);
         cmd.insert(cmd.end(), a.begin(), a.end());
     }
+    // Write to a random sibling temp and rename over the
+    // destination: ffmpeg -y truncates whatever it is pointed at,
+    // so a pre-planted symlink at the output path must not be
+    // followed, and a failed run must not destroy the old file.
+    std::vector<std::pair<std::string, std::string>> temp_outputs;
+    TempFileGuard temp_guard;
     i = 0;
     for (const auto& [path, opts] : output_path_opts) {
         ++i;
         if (!path) continue;
-        auto a = make_args(path, opts, "o", i);
+        std::optional<std::string> effective = path;
+        if (*path != "-" && path->rfind("pipe:", 0) != 0) {
+            std::string tmp = random_temp_sibling(*path);
+            temp_outputs.emplace_back(tmp, *path);
+            temp_guard.add(tmp);
+            effective = tmp;
+        }
+        auto a = make_args(effective, opts, "o", i);
         cmd.insert(cmd.end(), a.begin(), a.end());
     }
     write_debug("ffmpeg command line: " + shell_quote(cmd));
@@ -859,6 +930,12 @@ std::string FFmpegPostProcessor::real_run_ffmpeg(
             last = trim(lines.back());
         }
         throw FFmpegPostProcessorError(last);
+    }
+    for (const auto& [tmp, dest] : temp_outputs) {
+        if (path_lexists(tmp)) {
+            replace_file(tmp, dest);
+            temp_guard.dismiss(tmp);
+        }
     }
     if (oldest_mtime) {
         for (const auto& [out_path, opts] : output_path_opts) {

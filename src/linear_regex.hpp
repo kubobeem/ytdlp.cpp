@@ -19,11 +19,17 @@
 // O(text * program) time and O(program) stack -- no recursion over
 // the input at all.
 //
-// Deliberately unsupported (compile() returns nullopt and the
-// caller falls back to std::regex): backreferences (\1, \k<..>),
+// Deliberately unsupported by compile() (returns nullopt):
+// backreferences (\1, \k<..>), repeats of nullable bodies,
 // lookaround, possessive quantifiers, and anything else outside
-// the subset. Those patterns keep the old behaviour (and the old
-// risk, bounded by the CLI's big-stack thread).
+// the subset. compile_backtracking() accepts the first two and
+// runs them on an explicit-stack backtracking VM with a hard
+// step budget, so nested quantifiers plus a backreference
+// (((a+)+)b\1 on a run of a's) stop after a bounded number of
+// steps and report no match instead of hanging exponentially or
+// recursing per character on the C++ stack. Only patterns both
+// compilers reject (lookaround, possessive quantifiers, unknown
+// escapes) still reach std::regex in the caller.
 //
 // Byte semantics match the current std::regex ECMAScript setup:
 // '.' excludes \n and \r, ^/$ anchor at the very start/end of the
@@ -75,6 +81,16 @@ public:
     // syntax errors). icase folds ASCII letters.
     static std::optional<LinearRegex> compile(const std::string& pattern,
                                               bool icase);
+    // Like compile(), but also accepts backreferences and repeats
+    // of nullable bodies, executed by the step-budgeted
+    // backtracking VM (search/fullmatch/match_at dispatch on it).
+    // Exhausting the budget reports no match.
+    static std::optional<LinearRegex> compile_backtracking(
+        const std::string& pattern, bool icase);
+    bool backtracking() const { return backtrack_; }
+    // Total VM steps one search/fullmatch/match_at call may take
+    // on the backtracking VM before giving up (no match).
+    static constexpr size_t kBacktrackStepBudget = 8000000;
 
     // Leftmost-first search starting at byte offset `start`
     // (anchors and \b still see the whole text, like Python's
@@ -92,10 +108,12 @@ public:
     // NFA instruction (internal; public only so the compiler in
     // linear_regex.cpp can build programs).
     struct Inst {
-        enum Op { kChar, kSplit, kJmp, kSave, kAssert, kMatch } op;
+        enum Op { kChar, kSplit, kJmp, kSave, kAssert, kMatch, kBackref } op;
         std::bitset<256> cls;  // kChar: accepted bytes
-        int x = -1;            // kSplit/kJmp: target; kSave: slot
-        int y = -1;            // kSplit: lower-priority target
+        int x = -1;            // kSplit/kJmp: target; kSave: slot;
+                               // kBackref: capture group (1-based)
+        int y = -1;            // kSplit: lower-priority target;
+                               // kSave/kBackref: next pc
         int assert_kind = 0;   // kAssert: 0=^ 1=$ 2=\b 3=\B
     };
     std::vector<Inst> prog_;
@@ -106,10 +124,18 @@ public:
     std::bitset<256> first_bits_;
     bool empty_possible_ = false;
     bool anchored_start_ = false;
+    // Backtracking VM only: a backreference (whose first byte
+    // depends on the capture) is epsilon-reachable, so the
+    // first-byte prefilter must not skip positions.
+    bool first_unknown_ = false;
+    bool backtrack_ = false;
+    bool icase_ = false;
 
     enum Mode { kSearch, kFull, kAt };
     bool run(const std::string& text, size_t start, Mode mode,
              RegexMatch& m) const;
+    bool run_backtrack(const std::string& text, size_t start, Mode mode,
+                       RegexMatch& m) const;
 };
 
 }  // namespace ytdlp

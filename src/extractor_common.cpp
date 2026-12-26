@@ -194,13 +194,23 @@ bool og_property_at(const std::string& html, size_t pos, const std::string& prop
 }
 
 // CONTENT match starting exactly at pos (pos at "content=").
-bool og_content_at(const std::string& html, size_t pos, bool icase, OgMatch& out) {
+// quote_dead[q] remembers a search start from which no quote q
+// exists in the rest of the page, so a page full of unclosed
+// content=" values does not rescan to the end for each one.
+bool og_content_at(const std::string& html, size_t pos, bool icase, OgMatch& out,
+                   size_t* quote_dead = nullptr) {
     if (!lit_at(html, pos, "content=", icase)) return false;
     size_t p = pos + 8;
     out.start = pos;
     if (p < html.size() && (html[p] == '"' || html[p] == '\'')) {
         char quote = html[p];
+        size_t qi = quote == '\'' ? 0 : 1;
+        if (quote_dead && quote_dead[qi] != std::string::npos &&
+            quote_dead[qi] <= p + 1)
+            return false;
         size_t close = html.find(quote, p + 1);
+        if (close == std::string::npos && quote_dead)
+            quote_dead[qi] = p + 1;
         // ([^"]+?) needs at least one character before the quote.
         if (close == std::string::npos || close == p + 1) return false;
         out.value_begin = p + 1;
@@ -243,10 +253,11 @@ std::vector<OgMatch> og_property_matches(const std::string& html, const std::str
 }
 std::vector<OgMatch> og_content_matches(const std::string& html, bool icase) {
     std::vector<OgMatch> out;
+    size_t quote_dead[2] = {std::string::npos, std::string::npos};
     for (size_t pos = find_lit(html, "content=", 0, icase); pos != std::string::npos;
          pos = find_lit(html, "content=", pos + 1, icase)) {
         OgMatch m;
-        if (og_content_at(html, pos, icase, m)) out.push_back(m);
+        if (og_content_at(html, pos, icase, m, quote_dead)) out.push_back(m);
     }
     return out;
 }
@@ -269,6 +280,28 @@ std::optional<std::string> og_scan_one(const std::string& html, const std::strin
     auto capture = [&](const OgMatch& c) {
         return html.substr(c.value_begin, c.value_end - c.value_begin);
     };
+    // First-'>' searches with a one-entry cache (plus the
+    // smallest start known to have no '>' after it). Searching
+    // from each <meta / content= instead rescanned to the end of
+    // a page with no '>' at all, once per candidate (quadratic).
+    size_t gt_cache_from = std::string::npos;
+    size_t gt_cache_result = std::string::npos;
+    size_t gt_dead_from = std::string::npos;
+    auto next_gt = [&](size_t from) {
+        if (gt_dead_from != std::string::npos && from >= gt_dead_from)
+            return std::string::npos;
+        if (gt_cache_from != std::string::npos &&
+            gt_cache_from <= from && from <= gt_cache_result)
+            return gt_cache_result;
+        size_t result = html.find('>', from);
+        if (result == std::string::npos) {
+            if (from < gt_dead_from) gt_dead_from = from;
+        } else {
+            gt_cache_from = from;
+            gt_cache_result = result;
+        }
+        return result;
+    };
     if (!property_first) {
         // Keep only CONTENT matches that a PROPERTY can follow.
         std::vector<OgMatch> usable;
@@ -278,7 +311,7 @@ std::optional<std::string> og_scan_one(const std::string& html, const std::strin
                 // PROPERTY at >= end+1 with no '>' in between.
                 const OgMatch* p = og_first_from(props, c.end + 1);
                 if (!p) continue;
-                size_t gt = html.find('>', c.end);
+                size_t gt = next_gt(c.end);
                 if (gt != std::string::npos && gt < p->start) continue;
                 usable.push_back(c);
                 continue;
@@ -290,7 +323,7 @@ std::optional<std::string> og_scan_one(const std::string& html, const std::strin
             // the shrunken tail as the [^>]+? filler. Greedy first:
             // full value when a PROPERTY follows it before any '>'.
             const OgMatch* p = og_first_from(props, c.value_end + 1);
-            size_t gt = html.find('>', c.value_end);
+            size_t gt = next_gt(c.value_end);
             if (p && (gt == std::string::npos || gt >= p->start)) {
                 usable.push_back(c);
                 continue;
@@ -316,7 +349,7 @@ std::optional<std::string> og_scan_one(const std::string& html, const std::strin
          meta = find_lit(html, "<meta", meta + 1, icase)) {
         // [^>]+? after "<meta": the next piece starts at >= meta+6
         // and at or before the first '>' after "<meta".
-        size_t gt = html.find('>', meta + 5);
+        size_t gt = next_gt(meta + 5);
         size_t limit = gt == std::string::npos ? html.size() : gt;
         if (property_first) {
             const OgMatch* p = og_first_from(props, meta + 6);
@@ -340,16 +373,27 @@ std::optional<std::string> og_scan(const std::string& html, const std::string& p
 
 // (?s)<title\b[^>]*>([^<]+)</title>, leftmost match capture.
 std::optional<std::string> title_scan(const std::string& html, bool icase) {
+    // Cached first-'>' / first-'<' positions: candidate starts
+    // only move forward, so a cached position at or after the
+    // current search start is still the first one. Without this,
+    // many nested "<title" starts before one far-away '>'
+    // rescanned the gap for each candidate (quadratic).
+    size_t cached_gt = std::string::npos;
+    size_t cached_lt = std::string::npos;
     for (size_t pos = find_lit(html, "<title", 0, icase); pos != std::string::npos;
          pos = find_lit(html, "<title", pos + 1, icase)) {
         size_t p = pos + 6;
         // \b after "title"
         bool after = p < html.size() && is_word_byte(html[p]);
         if (after) continue;  // 'e' is a word char, so no boundary
-        size_t gt = html.find('>', p);
+        if (cached_gt == std::string::npos || cached_gt < p)
+            cached_gt = html.find('>', p);
+        size_t gt = cached_gt;
         if (gt == std::string::npos) return std::nullopt;
         size_t v = gt + 1;
-        size_t lt = html.find('<', v);
+        if (cached_lt == std::string::npos || cached_lt < v)
+            cached_lt = html.find('<', v);
+        size_t lt = cached_lt;
         if (lt == std::string::npos || lt == v) continue;  // ([^<]+)
         if (!lit_at(html, lt, "</title>", icase)) continue;
         return html.substr(v, lt - v);
@@ -704,8 +748,10 @@ std::vector<std::string> ld_json_blocks(const std::string& html) {
         }
         size_t close = html.find(kClose, content_begin);
         if (close == std::string::npos) {
-            pos = tag + 1;
-            continue;
+            // No closing tag after this block, so no later block
+            // can close either; rescanning from each later <script
+            // would be quadratic on a page of unclosed blocks.
+            break;
         }
         out.push_back(html.substr(content_begin, close - content_begin));
         pos = close + kClose.size();
@@ -940,21 +986,30 @@ std::optional<std::string> twitter_search_player(const std::string& html) {
 static std::string strip_html_comments(const std::string& html) {
     // Python: re.sub(r'<!--(?:(?!<!--).)*-->', '', html) -- the body
     // cannot contain '<!--'; a nested '<!--' restarts the match.
+    // The first '-->' found is remembered across restarts: it is
+    // still the first one for every nested start whose body would
+    // begin at or before it, so a run of nested '<!--' before a
+    // single '-->' is one scan, not one rescan per nesting level
+    // (20000 nested starts over 80 KiB took ~19 s before).
     std::string out;
     size_t pos = 0;
+    size_t known_end = std::string::npos;
     while (pos < html.size()) {
         size_t start = html.find("<!--", pos);
         if (start == std::string::npos) { out += html.substr(pos); break; }
         out += html.substr(pos, start - pos);
-        size_t end = html.find("-->", start + 4);
-        size_t nested = html.find("<!--", start + 4);
+        if (known_end == std::string::npos || known_end < start + 4)
+            known_end = html.find("-->", start + 4);
+        size_t end = known_end;
         if (end == std::string::npos) break;  // unterminated: drop the rest
+        size_t nested = html.find("<!--", start + 4);
         if (nested != std::string::npos && nested < end) {
             // The regex would fail here and re-search from the nested start.
             pos = nested;
             continue;
         }
         pos = end + 3;
+        known_end = std::string::npos;
     }
     return out;
 }

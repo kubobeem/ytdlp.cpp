@@ -104,7 +104,7 @@ public:
 
     // _write_cookies: save the jar (to its filename, or to a fresh temp
     // file when the jar has no filename) and return the path.
-    std::string write_cookies();
+    std::string write_cookies(const std::string& url = "");
 
     // Option helpers (Python: _option / _bool_option / _valueless_option).
     std::vector<std::string> option(const std::string& command_option, const std::string& param,

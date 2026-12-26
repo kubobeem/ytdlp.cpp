@@ -2,8 +2,10 @@
 // Python's `re` is translated to ECMAScript syntax by the small
 // PyRegex helper below and executed on the linear-time Pike VM in
 // linear_regex.hpp (std::regex's recursive backtracker segfaults
-// on long greedy runs and hangs on nested quantifiers; it remains
-// only as a fallback for backreference patterns). Differences
+// on long greedy runs and hangs on nested quantifiers).
+// Backreference patterns run on a step-budgeted backtracking VM
+// in the same header; std::regex remains only for patterns both
+// engines reject, over a capped input window. Differences
 // from Python (deliberate):
 //  - (?P<name>...) named groups become plain captures (names are
 //    tracked separately); (?s) is honoured by rewriting '.' to
@@ -71,7 +73,8 @@ public:
     // re.fullmatch with full positional groups (whole text must match).
     bool match(const std::string& text, RegexMatch& m) const;
     // True when this pattern runs on the linear-time engine
-    // (false = std::regex fallback, e.g. backreferences).
+    // (false = backtracking VM, e.g. backreferences, or the
+    // capped std::regex fallback).
     bool linear() const { return linear_.has_value(); }
     // re.subn: returns (new_string, number_of_substitutions).
     std::pair<std::string, int> subn(const std::string& replacement,
@@ -88,9 +91,9 @@ private:
     bool icase_ = false;
     // Compiled once in the constructor; search/match/subn reuse it
     // instead of recompiling on every call. Exactly one of these
-    // is set: the linear engine when it supports the pattern,
-    // std::regex otherwise.
+    // is set, in this preference order.
     std::optional<LinearRegex> linear_;
+    std::optional<LinearRegex> backtrack_;
     std::optional<std::regex> re_;
 };
 

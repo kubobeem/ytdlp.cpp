@@ -889,6 +889,25 @@ static void test_headers_and_render() {
     CHECK(!h2.get("Cookie").has_value());
     CHECK_EQ(get_s(info2, "cookies"), "sid=abc; Domain=example.com; Path=/");
 
+    // info_dict cookies cannot plant for another domain: the
+    // Domain attribute is validated against the format URL.
+    {
+        Value evil = make_video("vid1");
+        evil.set("url", S("https://evil.example/v.mp4"));
+        evil.set("cookies", S("SID=planted; Domain=.victim.example; Path=/"));
+        (void)ydl.calc_headers(evil, true);
+        CHECK(!ydl.cookiejar().get_cookie_header(
+            "https://victim.example/", 1893456000LL));
+        Value evil2 = make_video("vid1");
+        evil2.set("url", S("https://evil.example\\@victim.example/v.mp4"));
+        evil2.set("http_headers",
+                  Value::object({{"Cookie", S("SID=planted2")}}));
+        (void)ydl.calc_headers(evil2, true);
+        auto vh = ydl.cookiejar().get_cookie_header(
+            "https://victim.example/", 1893456000LL);
+        CHECK(!vh || vh->find("planted2") == std::string::npos);
+    }
+
     // Render tables smoke tests.
     std::string ft = ydl.render_formats_table(make_video("vid1")).value_or("");
     CHECK(ft.find("f720") != std::string::npos);

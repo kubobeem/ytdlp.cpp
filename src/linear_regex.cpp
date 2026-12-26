@@ -43,7 +43,7 @@ Bits class_bits(char kind) {  // d w s D W S
 
 // ---- AST ----
 struct Node {
-    enum Kind { kEmpty, kClass, kAssert, kGroup, kConcat, kAlt, kRepeat } kind;
+    enum Kind { kEmpty, kClass, kAssert, kGroup, kConcat, kAlt, kRepeat, kBackref } kind;
     Bits cls;                 // kClass
     int assert_kind = 0;      // kAssert
     int group = 0;            // kGroup (1-based)
@@ -78,6 +78,11 @@ bool nullable(const Node& n) {
             return false;
         case Node::kRepeat:
             return n.min_rep == 0 || nullable(n.kids[0]);
+        case Node::kBackref:
+            // A backreference to an unmatched group matches empty
+            // (ECMAScript semantics, as in the std::regex fallback
+            // this replaces), so it can be nullable.
+            return true;
     }
     return false;
 }
@@ -85,6 +90,9 @@ bool nullable(const Node& n) {
 struct Parser {
     const std::string& pat;
     bool icase;
+    // Backtracking VM: also accept backreferences and repeats of
+    // nullable bodies (the Pike VM cannot reproduce either).
+    bool allow_backtrack = false;
     size_t i = 0;
     int groups = 0;
     int depth = 0;
@@ -179,7 +187,7 @@ struct Parser {
             bool greedy = true;
             if (peek() == '?') { greedy = false; ++i; }
             else if (peek() == '+') throw ParseError{};  // possessive
-            if (hi != 1 && nullable(atom)) throw ParseError{};
+            if (hi != 1 && nullable(atom) && !allow_backtrack) throw ParseError{};
             Node n(Node::kRepeat);
             n.min_rep = lo;
             n.max_rep = hi;
@@ -268,7 +276,12 @@ struct Parser {
                 return char_node(static_cast<unsigned char>(cc & 0x1F));
             }
             default:
-                if (c >= '1' && c <= '9') throw ParseError{};  // backref
+                if (c >= '1' && c <= '9') {
+                    if (!allow_backtrack) throw ParseError{};  // backref
+                    Node n(Node::kBackref);
+                    n.group = c - '0';
+                    return n;
+                }
                 if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
                     throw ParseError{};  // unknown letter escape
                 return char_node(static_cast<unsigned char>(c));
@@ -529,6 +542,11 @@ struct Compiler {
             }
             case Node::kRepeat:
                 return compile_repeat(n);
+            case Node::kBackref: {
+                Inst in; in.op = Inst::kBackref; in.x = n.group;
+                int pc = emit(in);
+                return {pc, {{pc, 1}}};
+            }
         }
         throw ParseError{};
     }
@@ -597,10 +615,13 @@ struct Compiler {
 
 }  // namespace
 
-std::optional<LinearRegex> LinearRegex::compile(const std::string& pattern,
-                                                bool icase) {
+namespace {
+std::optional<LinearRegex> compile_impl(const std::string& pattern,
+                                        bool icase, bool backtrack) {
+    using Inst = LinearRegex::Inst;
     try {
         Parser parser(pattern, icase);
+        parser.allow_backtrack = backtrack;
         Node ast = parser.parse_alt();
         if (!parser.eof()) throw ParseError{};  // stray ')'
         Compiler compiler;
@@ -617,6 +638,8 @@ std::optional<LinearRegex> LinearRegex::compile(const std::string& pattern,
         LinearRegex re;
         re.prog_ = std::move(compiler.prog);
         re.groups_ = static_cast<size_t>(parser.groups);
+        re.backtrack_ = backtrack;
+        re.icase_ = icase;
         // Prefilter analysis: epsilon-reachable instructions from
         // the start. Track reachability with and without passing
         // a ^ assert.
@@ -657,6 +680,15 @@ std::optional<LinearRegex> LinearRegex::compile(const std::string& pattern,
                         stack.emplace_back(in.x,
                                            via_bol || in.assert_kind == 0);
                         break;
+                    case Inst::kBackref:
+                        // First byte depends on the capture (and an
+                        // unmatched group matches empty): no
+                        // prefiltering, and the match may be empty.
+                        re.first_unknown_ = true;
+                        re.empty_possible_ = true;
+                        if (!via_bol) any_no_bol = true;
+                        stack.emplace_back(in.y, via_bol);
+                        break;
                 }
             }
             re.anchored_start_ = !any_no_bol;
@@ -665,6 +697,17 @@ std::optional<LinearRegex> LinearRegex::compile(const std::string& pattern,
     } catch (const ParseError&) {
         return std::nullopt;
     }
+}
+}  // namespace
+
+std::optional<LinearRegex> LinearRegex::compile(const std::string& pattern,
+                                                bool icase) {
+    return compile_impl(pattern, icase, false);
+}
+
+std::optional<LinearRegex> LinearRegex::compile_backtracking(
+    const std::string& pattern, bool icase) {
+    return compile_impl(pattern, icase, true);
 }
 
 namespace {
@@ -810,6 +853,7 @@ bool LinearRegex::run(const std::string& text, size_t start,
                     break;
                 case Inst::kChar:
                 case Inst::kMatch:
+                case Inst::kBackref:  // backtracking VM only
                     list.push_back({cur_pc, std::move(cur_caps)});
                     break;
             }
@@ -888,19 +932,173 @@ bool LinearRegex::run(const std::string& text, size_t start,
     return true;
 }
 
+// Explicit-stack backtracking VM for the patterns the Pike VM
+// cannot run (backreferences, nullable repeats). Leftmost-first
+// semantics like std::regex, but the thread stack lives on the
+// heap (no recursion per consumed character) and a hard step
+// budget bounds the total work: nested quantifiers that would
+// backtrack exponentially exhaust the budget and report no
+// match instead of hanging. The budget is shared across all
+// start positions of one search, so a long text cannot multiply
+// the work either.
+bool LinearRegex::run_backtrack(const std::string& text, size_t start,
+                                Mode mode, RegexMatch& m) const {
+    const size_t n = text.size();
+    if (start > n) return false;
+    const size_t nslots = 2 * (groups_ + 1);
+    // A path that traverses more epsilon instructions than this
+    // without consuming input is looping through a nullable
+    // repeat ((a*)*, (?:|a)*); kill that path and backtrack, the
+    // way a backtracker's empty-iteration guard does.
+    const int max_epsilon_run = static_cast<int>(prog_.size()) * 4 + 16;
+
+    struct BThread {
+        int pc;
+        size_t pos;
+        Caps caps;
+        int epsilon_run;
+    };
+    CapsPool pool(nslots);
+    std::vector<BThread> stack;
+    size_t steps = 0;
+
+    // Start positions to try, leftmost first.
+    size_t first = start;
+    size_t last = mode == kSearch ? n : start;
+    if (mode == kSearch && anchored_start_) {
+        if (start > 0) return false;  // ^ can only match at 0
+        last = 0;
+    }
+    for (size_t attempt = first; attempt <= last; ++attempt) {
+        if (mode == kSearch && attempt > first && !empty_possible_ &&
+            !first_unknown_ &&
+            (attempt >= n ||
+             !first_bits_.test(static_cast<unsigned char>(text[attempt]))))
+            continue;
+        stack.clear();
+        Caps caps(pool.acquire(), &pool);
+        for (size_t i = 0; i < nslots; ++i) caps.p->slots[i] = -1;
+        stack.push_back({0, attempt, std::move(caps), 0});
+        while (!stack.empty()) {
+            if (++steps > kBacktrackStepBudget) return false;
+            BThread t = std::move(stack.back());
+            stack.pop_back();
+            if (t.pc < 0) continue;
+            const Inst& in = prog_[static_cast<size_t>(t.pc)];
+            switch (in.op) {
+                case Inst::kChar:
+                    if (t.pos < n &&
+                        in.cls.test(static_cast<unsigned char>(text[t.pos])))
+                        stack.push_back(
+                            {in.x, t.pos + 1, std::move(t.caps), 0});
+                    break;
+                case Inst::kSplit:
+                    if (t.epsilon_run >= max_epsilon_run) break;
+                    stack.push_back(
+                        {in.y, t.pos, t.caps, t.epsilon_run + 1});
+                    stack.push_back({in.x, t.pos, std::move(t.caps),
+                                     t.epsilon_run + 1});
+                    break;
+                case Inst::kJmp:
+                    if (t.epsilon_run < max_epsilon_run)
+                        stack.push_back({in.x, t.pos, std::move(t.caps),
+                                         t.epsilon_run + 1});
+                    break;
+                case Inst::kSave: {
+                    if (t.epsilon_run >= max_epsilon_run) break;
+                    if (t.caps.p->ref == 1) {
+                        t.caps.p->slots[static_cast<size_t>(in.x)] =
+                            static_cast<long>(t.pos);
+                        stack.push_back({in.y, t.pos, std::move(t.caps),
+                                         t.epsilon_run + 1});
+                    } else {
+                        Caps next(pool.acquire(), &pool);
+                        std::memcpy(next.p->slots, t.caps.p->slots,
+                                    nslots * sizeof(long));
+                        next.p->slots[static_cast<size_t>(in.x)] =
+                            static_cast<long>(t.pos);
+                        stack.push_back({in.y, t.pos, std::move(next),
+                                         t.epsilon_run + 1});
+                    }
+                    break;
+                }
+                case Inst::kAssert:
+                    if (t.epsilon_run < max_epsilon_run &&
+                        assert_ok(in.assert_kind, text, t.pos))
+                        stack.push_back({in.x, t.pos, std::move(t.caps),
+                                         t.epsilon_run + 1});
+                    break;
+                case Inst::kBackref: {
+                    size_t g = static_cast<size_t>(in.x);
+                    long a = g <= groups_ ? t.caps.p->slots[2 * g] : -1;
+                    long b = g <= groups_ ? t.caps.p->slots[2 * g + 1] : -1;
+                    if (a < 0 || b < a) {
+                        // Unmatched group: matches empty
+                        // (ECMAScript, as the old fallback did).
+                        if (t.epsilon_run < max_epsilon_run)
+                            stack.push_back({in.y, t.pos,
+                                             std::move(t.caps),
+                                             t.epsilon_run + 1});
+                        break;
+                    }
+                    size_t len = static_cast<size_t>(b - a);
+                    if (t.pos + len > n) break;
+                    bool eq = true;
+                    for (size_t k = 0; k < len; ++k) {
+                        unsigned char want = static_cast<unsigned char>(
+                            text[static_cast<size_t>(a) + k]);
+                        unsigned char got =
+                            static_cast<unsigned char>(text[t.pos + k]);
+                        if (icase_) {
+                            if (want >= 'A' && want <= 'Z') want += 32;
+                            if (got >= 'A' && got <= 'Z') got += 32;
+                        }
+                        if (want != got) { eq = false; break; }
+                    }
+                    if (eq)
+                        stack.push_back({in.y, t.pos + len,
+                                         std::move(t.caps),
+                                         len ? 0 : t.epsilon_run + 1});
+                    break;
+                }
+                case Inst::kMatch:
+                    if (mode == kFull && t.pos != n) break;
+                    m.groups.assign(groups_ + 1, RegexSubMatch{});
+                    for (size_t g = 0; g <= groups_; ++g) {
+                        long a = t.caps.p->slots[2 * g];
+                        long b = t.caps.p->slots[2 * g + 1];
+                        if (a >= 0 && b >= a) {
+                            m.groups[g].matched = true;
+                            m.groups[g].text = text.substr(
+                                static_cast<size_t>(a),
+                                static_cast<size_t>(b - a));
+                        }
+                    }
+                    m.pos = t.caps.p->slots[0];
+                    return true;
+            }
+        }
+        if (attempt == n) break;
+    }
+    return false;
+}
+
 bool LinearRegex::search(const std::string& text, size_t start,
                          RegexMatch& m) const {
-    return run(text, start, kSearch, m);
+    return backtrack_ ? run_backtrack(text, start, kSearch, m)
+                      : run(text, start, kSearch, m);
 }
 
 bool LinearRegex::fullmatch(const std::string& text, size_t start,
                             RegexMatch& m) const {
-    return run(text, start, kFull, m);
+    return backtrack_ ? run_backtrack(text, start, kFull, m)
+                      : run(text, start, kFull, m);
 }
 
 bool LinearRegex::match_at(const std::string& text, size_t start,
                            RegexMatch& m) const {
-    return run(text, start, kAt, m);
+    return backtrack_ ? run_backtrack(text, start, kAt, m)
+                      : run(text, start, kAt, m);
 }
 
 }  // namespace ytdlp

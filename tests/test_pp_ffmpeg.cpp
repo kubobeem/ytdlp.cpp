@@ -993,5 +993,49 @@ int main() {
         }
     }
 
+    {
+        // Output path pre-planted as a symlink: ffmpeg writes a
+        // random temp sibling and renames over the link, so the
+        // target is never truncated.
+        std::string dir = tmpdir("symlink_out");
+        std::string in = dir + "/in.mp4";
+        std::string victim = dir + "/victim.txt";
+        std::string out = dir + "/out.mp4";
+        write_file(in, "input");
+        write_file(victim, "keep-me");
+        std::error_code ec;
+        fs::create_symlink(victim, out, ec);
+        if (!ec && fs::is_symlink(out)) {
+            PpYdl ydl = make_ydl();
+            FakeRunner fake;
+            FFmpegPostProcessor pp(&ydl, fake.as_runner());
+            pp.run_ffmpeg(in, out, {"-c", "copy"});
+            CHECK_EQ(read_file(victim), "keep-me");
+            CHECK(!fs::is_symlink(out));
+            CHECK_EQ(read_file(out), "fake-output");
+        }
+    }
+    {
+        // get_metadata_object opts cannot inject another input.
+        std::string dir = tmpdir("meta_opts");
+        std::string in = dir + "/in.mp4";
+        write_file(in, "input");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegPostProcessor pp(&ydl, fake.as_runner());
+        pp.get_metadata_object(in, {"-i", "/etc/passwd",
+                                    "-protocol_whitelist", "http,file",
+                                    "extra-input"});
+        bool saw_i = false, saw_passwd = false, saw_http = false;
+        for (const auto& a : fake.calls.back()) {
+            if (a == "-i") saw_i = true;
+            if (a.find("passwd") != std::string::npos) saw_passwd = true;
+            if (a.find("http") != std::string::npos) saw_http = true;
+        }
+        CHECK(!saw_i);
+        CHECK(!saw_passwd);
+        CHECK(!saw_http);
+    }
+
     return test_finish("pp_ffmpeg");
 }

@@ -2,6 +2,7 @@
 // replace, packed). NaN is checked with isnan; Undefined via is_undefined.
 #include "test_common.hpp"
 #include "jsinterp.hpp"
+#include <chrono>
 #include <cmath>
 #include <limits>
 using namespace ytdlp;
@@ -412,5 +413,42 @@ int main() {
         expr += std::string(5000, ')');
         CHECK_THROWS(call("function f(){return " + expr + ";}"));
     }
+    // Adversarial player code: thousands of unclosed function
+    // definitions. extract_function_code used to rescan the rest
+    // of the code (rfind('}') / find(')')) per candidate and took
+    // ~14 s at this size; it must stay linear and just fail.
+    {
+        std::string code;
+        for (int i = 0; i < 20000; ++i) code += "function f(){";
+        JSInterpreter jsi(code);
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK_THROWS(jsi.extract_function_code("f"));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+    }
+    {
+        std::string code;
+        for (int i = 0; i < 20000; ++i) code += "function f(";
+        JSInterpreter jsi(code);
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK_THROWS(jsi.extract_function_code("f"));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+    }
+    // extract_object over large code (linear patterns, no sized
+    // stack): object after a long run of filler.
+    {
+        std::string code = "var filler = '" + std::string(300000, 'x') +
+                           "'; var xy = {a: function(){return 1},"
+                           " b: function(x){return x + 1}};";
+        JSInterpreter jsi(code);
+        JSValue obj = jsi.extract_object("xy");
+        CHECK(obj.is_object());
+    }
+
     return test_finish("jsinterp");
 }

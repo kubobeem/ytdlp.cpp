@@ -8,10 +8,12 @@
 // stack (no 512 MiB CLI thread), so a return to std::regex on
 // these paths crashes or hangs here.
 #include "test_common.hpp"
+#include <chrono>
 #include "../src/extractor_common.hpp"
 #include "../src/extractor_net.hpp"
 #include "../src/linear_regex.hpp"
 #include "../src/pp_metadataparser.hpp"
+#include "../src/utils_str.hpp"
 #include "../src/webvtt.hpp"
 using namespace ytdlp;
 
@@ -177,6 +179,76 @@ int main() {
                 CHECK_EQ(b.text.size(), kLong + 1);
             }
         CHECK_EQ(cues, 1);
+    }
+
+
+    // ---- Backtracking VM: backreferences with a step budget ----
+    {
+        auto bt = LinearRegex::compile_backtracking(R"(<(video|audio)>([\s\S]*?)</\1>)", false);
+        CHECK(bt && bt->backtracking());
+        CHECK(bt && bt->search("<audio>hi</audio>", 0, m));
+        CHECK_EQ(m[2].str(), "hi");
+        // Nullable repeats the Pike VM rejects.
+        auto nullable = LinearRegex::compile_backtracking(R"((a*)*b)", false);
+        CHECK(nullable && nullable->search("aaab", 0, m));
+        CHECK_EQ(m[0].str(), "aaab");
+        CHECK(nullable && nullable->search("b", 0, m));
+        // Case-insensitive backreference.
+        auto icase = LinearRegex::compile_backtracking(R"((Ab)\1)", true);
+        CHECK(icase && icase->search("xabAB", 0, m));
+        // Nested quantifiers plus a backreference: exponential in
+        // std::regex (a x22 took seconds, a x26 tens of seconds).
+        // The step budget must cut it off promptly with no match.
+        PyRegex evil(R"(((a+)+)b\1)");
+        CHECK(!evil.linear());
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(!evil.search_match(std::string(30, 'a'), m));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 10.0);
+        // A long legitimate backreference match still works and
+        // does not recurse on the C++ stack.
+        PyRegex quoted(R"RE(data-info=(["'])(?P<value>.*?)\1)RE");
+        std::string page = "data-info='" + std::string(kLong, 'v') + "'";
+        CHECK(quoted.search_match(page, m));
+        CHECK_EQ(m[2].str().size(), kLong);
+        // Input/pattern caps on the remaining std::regex path.
+        CHECK_THROWS(run_with_regex_stack(kRegexStackMaxInput + 1, [] {}));
+        CHECK_THROWS(PyRegex(std::string((size_t(1) << 20) + 1, 'a')));
+    }
+
+    // ---- utils_str helpers on long server-controlled input ----
+    {
+        std::string attrs = "BANDWIDTH=123,CODECS=\"avc1.640028,mp4a.40.2\",URI=\"" +
+                            std::string(kLong, 'u') + "\"";
+        auto parsed = parse_m3u8_attributes(attrs);
+        CHECK_EQ(parsed["BANDWIDTH"], "123");
+        CHECK_EQ(parsed["CODECS"], "avc1.640028,mp4a.40.2");
+        CHECK_EQ(parsed["URI"].size(), kLong);
+
+        CHECK_EQ(strip_jsonp("window.cb({\"a\":1});"), "{\"a\":1}");
+        CHECK_EQ(strip_jsonp(std::string(kLong, 'a') + "({})"), "{}");
+        CHECK_EQ(strip_jsonp("not-a-callback({})"), "not-a-callback({})");
+
+        auto packed = decode_packed_codes(
+            "}('11 10',2,4,'a|b|Y|Z'.split('|'))");
+        CHECK(packed && *packed == "Z Y");
+        std::string long_packed = "}('11 " + std::string(kLong, 'x') +
+                                  "',2,4,'a|b|Y|Z'.split('|'))";
+        auto packed2 = decode_packed_codes(long_packed);
+        CHECK(packed2 && packed2->size() == kLong + 2);
+        // Bogus radix/count must not spin.
+        CHECK(!decode_packed_codes("}('0',1,1,'hello'.split('|'))"));
+        auto packed3 = decode_packed_codes(
+            "}('11',2,999999999,'a|b|Y|Z'.split('|'))");
+        CHECK(packed3 && *packed3 == "Z");
+
+        std::string js = "{a: Array(1,2), b: new Map([[\"x\",1]]), c: '" +
+                         std::string(kLong, 's') + "'}";
+        std::string json = js_to_json(js);
+        CHECK(json.find("[1,2]") != std::string::npos);
+        CHECK(json.size() > kLong);
     }
 
     return test_finish("linear_regex");

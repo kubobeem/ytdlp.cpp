@@ -39,10 +39,24 @@ void append_u32(std::vector<uint8_t>& out, uint32_t v) {
 std::string decode_entities_local(const std::string& s) {
     std::string out;
     out.reserve(s.size());
+    // Remember the first ';' found (and when none exists): a run
+    // of '&' with a far-away or missing ';' otherwise rescanned
+    // the whole text per '&' (quadratic).
+    size_t known_semi = std::string::npos;
+    bool no_semi = false;
     for (size_t i = 0; i < s.size();) {
         if (s[i] != '&') { out += s[i++]; continue; }
+        if (no_semi) { out += s[i++]; continue; }
+        if (known_semi == std::string::npos || known_semi < i) {
+            known_semi = s.find(';', i);
+            if (known_semi == std::string::npos) {
+                no_semi = true;
+                out += s[i++];
+                continue;
+            }
+        }
         // Entities are short; a far-away ';' is not an entity end.
-        size_t semi = s.find(';', i);
+        size_t semi = known_semi;
         if (semi == std::string::npos || semi - i > 32) {
             out += s[i++];
             continue;

@@ -213,7 +213,7 @@ jobs:
         # not at hand.
         run: |
           set +e
-          PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)" > ctest-windows.log 2>&1
+          MSYS=winsymlinks:nativestrict PATH="/mingw64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)" > ctest-windows.log 2>&1
           rc=$?
           cat ctest-windows.log
           if [ $rc -ne 0 ]; then

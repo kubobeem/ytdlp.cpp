@@ -1,5 +1,6 @@
 // Port of yt_dlp/downloader/hls.py (HlsFD).
 #include "downloader_hls.hpp"
+#include "cookies.hpp"  // base64_decode_bytes
 
 #include <algorithm>
 #include <cctype>
@@ -479,6 +480,33 @@ bool HlsFD::build_fragments(const std::string& manifest, const std::string& man_
                         report_error("AES-128 HLS key tag without URI");
                         return false;
                     }
+                    // data: key URIs carry the key inline (some
+                    // packagers emit data:text/plain;base64,...).
+                    // Decode it here instead of fetching; scheme
+                    // match is case-insensitive.
+                    if (lower_local(raw_uri.substr(0, 5)) == "data:") {
+                        size_t comma = raw_uri.find(',');
+                        if (comma == std::string::npos ||
+                            lower_local(raw_uri.substr(0, comma))
+                                    .find(";base64") == std::string::npos) {
+                            report_error("Unsupported data: HLS key URI");
+                            return false;
+                        }
+                        try {
+                            auto key = base64_decode_bytes(
+                                raw_uri.substr(comma + 1));
+                            if (key.size() != 16) {
+                                report_error("Invalid data: HLS key length");
+                                return false;
+                            }
+                            decrypt_info.set(
+                                "KEY", Value(bytes_to_string_local(key)));
+                            decrypt_info.set("URI", Value(raw_uri));
+                        } catch (...) {
+                            report_error("Invalid data: HLS key URI");
+                            return false;
+                        }
+                    } else {
                     std::string uri = urljoin_or(man_url, raw_uri);
                     if (!extra_key_query.empty() || !extra_segment_query.empty()) {
                         uri = update_url_query(
@@ -490,6 +518,7 @@ bool HlsFD::build_fragments(const std::string& manifest, const std::string& man_
                     }
                     decrypt_info.set("URI", Value(uri));
                     if (decrypt_url != uri) decrypt_info.set("KEY", Value());
+                    }
                 }
             }
         } else if (is_tag(line, "#EXT-X-MEDIA-SEQUENCE")) {

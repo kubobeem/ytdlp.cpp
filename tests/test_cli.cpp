@@ -623,7 +623,7 @@ int main() {
             CHECK(!result);
             CHECK(!fs::exists(path));
         }
-#if !defined(__MSYS__)
+#if 1
         {
             // Pre-planted symlink at the output path is refused
             // (O_NOFOLLOW), not followed/truncated, and the link
@@ -780,7 +780,7 @@ int main() {
         CHECK(err.str().find("escapes") != std::string::npos);
         CHECK(!fs::exists(tmp.parent_path() / "evil.mp4"));
     }
-#if (defined(__unix__) || defined(__APPLE__)) && !defined(__MSYS__)
+#if defined(__unix__) || defined(__APPLE__)
     {
         // Pre-planted symlinks must never be written through:
         // final path, dangling final/dir links (containment),
