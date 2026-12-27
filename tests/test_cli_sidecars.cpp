@@ -653,6 +653,10 @@ int main() {
             mode_t old_mask = ::umask(mask);
             int rc = embed_sidecars(media2, efiles, eopts, out, err);
             ::umask(old_mask);
+            if (rc != 0)
+                std::printf("umask %o embed rc=%d err=%s\n",
+                            static_cast<unsigned>(mask), rc,
+                            err.str().c_str());
             CHECK_EQ(rc, 0);
             CHECK_EQ(read_file(media2), "converted");
         }

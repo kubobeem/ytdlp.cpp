@@ -2654,7 +2654,33 @@ bool StreamingChild::probe_root_exited(Impl& impl) {
     exited = impl.process &&
              WaitForSingleObject(impl.process, 0) == WAIT_OBJECT_0;
 #else
-    exited = impl.pid > 0 && child_exited(impl.pid) > 0;
+    if (impl.pid > 0) {
+        int probe = child_exited(impl.pid);
+        if (probe > 0) {
+            exited = true;
+        } else if (probe < 0) {
+            // waitid(WNOWAIT) unsupported (MSYS2): a zombie
+            // still answers kill(pid, 0), so read the state
+            // from /proc instead.  Missing entry = gone.
+            char proc_path[64];
+            std::snprintf(proc_path, sizeof proc_path,
+                          "/proc/%lld/stat",
+                          static_cast<long long>(impl.pid));
+            std::FILE* fp = std::fopen(proc_path, "r");
+            if (!fp) {
+                exited = errno == ENOENT;
+            } else {
+                char buf[512];
+                size_t n = std::fread(buf, 1, sizeof buf - 1, fp);
+                std::fclose(fp);
+                buf[n] = '\0';
+                const char* close = std::strrchr(buf, ')');
+                exited = close && close[1] == ' ' &&
+                         (close[2] == 'Z' || close[2] == 'X' ||
+                          close[2] == 'x');
+            }
+        }
+    }
 #endif
     if (exited) impl.root_exited.store(true);
     return exited;
