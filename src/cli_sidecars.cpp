@@ -1412,9 +1412,11 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     // replace_file_checked, whose copy fallback goes through a
     // claimed staging file with the same destination checks.
     bool ok = false;
+    const char* fail_stage = "create temp output";
     for (bool with_disposition : {true, false}) {
         TempOutput tmp;
         if (!create_temp_output(media_path, tmp)) break;
+        fail_stage = "run ffmpeg";
         // Embedding is a stream-copy remux of the whole media
         // file, so the bound is generous -- but finite.
         if (!run_ffmpeg(build_args(tmp.path, with_disposition),
@@ -1424,6 +1426,7 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
              file_size_or_zero(tmp.path) >
                  (std::int64_t)*opts.max_filesize))
             continue;  // retry without disposition; guard cleans up
+        fail_stage = "replace media file";
         if (replace_file_checked(tmp.path, media_path)) {
             tmp.dismiss();
             ok = true;
@@ -1432,7 +1435,8 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     }
     if (!thumb_tmp.empty()) remove_quiet(thumb_tmp);
     if (!ok) {
-        err << "ERROR: embedding failed (is ffmpeg installed?); original "
+        err << "ERROR: embedding failed at " << fail_stage
+            << " (is ffmpeg installed?); original "
                "file and sidecars kept\n";
         return 1;
     }
