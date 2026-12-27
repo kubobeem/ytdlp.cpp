@@ -1019,7 +1019,11 @@ int main() {
             struct stat st {};
             CHECK(::stat(tmp8.path.c_str(), &st) == 0);
             CHECK((st.st_mode & 0600) == 0600);
+#if !defined(__CYGWIN__) && !defined(__MSYS__)
+            // noacl mounts synthesise mode bits; group/other
+            // bits there say nothing about the ACL.
             CHECK((st.st_mode & 0077) == 0);
+#endif
             fs::remove(tmp8.path, ec);
         }
 #endif

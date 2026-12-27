@@ -871,11 +871,17 @@ int main() {
         // Clean exit before the deadline is not a timeout,
         // even when wait() happens after it, and a late
         // write signals nothing.
-        auto clean = spawn_streaming_child({"/bin/true"}, opts);
+        // Longer deadline than the 300 ms above: spawn/exec
+        // latency on MSYS2 can straddle 300 ms, which would
+        // make the timeout legitimate rather than a race.
+        ProcessOptions clean_opts;
+        clean_opts.timeout = std::chrono::milliseconds(1500);
+        auto clean =
+            spawn_streaming_child({"/bin/true"}, clean_opts);
         CHECK(clean.has_value());
         if (clean) {
             std::this_thread::sleep_for(
-                std::chrono::milliseconds(600));
+                std::chrono::milliseconds(2100));
             CHECK_EQ(clean->wait(), 0);
             CHECK(!clean->timed_out());
             CHECK(!clean->write_stdin("x", 1));

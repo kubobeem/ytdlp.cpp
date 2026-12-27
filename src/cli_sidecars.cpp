@@ -227,8 +227,15 @@ bool create_temp_output(const std::string& dest, TempOutput& tmp) {
         // from the claimed temp, and ffmpeg reopening it is
         // refused: restore owner rw on the inode, keeping
         // group/other bits umask-derived (see pp_ffmpeg).
+        // MSYS2/Cygwin synthesise st_mode (noacl), so the
+        // mode check cannot see a read-only claimed temp
+        // left by a restrictive umask: fchmod always there.
+        #if defined(__CYGWIN__) || defined(__MSYS__)
+        if (ok && ::fchmod(fd, 0600) != 0)
+        #else
         if (ok && (st.st_mode & 0600) != 0600 &&
             ::fchmod(fd, (st.st_mode & 0777) | 0600) != 0)
+        #endif
             ok = false;
         if (::close(fd) != 0) ok = false;
         if (!ok) {

@@ -298,8 +298,14 @@ std::string make_temp_sibling(const std::string& final_path,
             // claimed temp and ffmpeg reopening it is
             // refused: restore owner rw on the inode (see
             // pp_ffmpeg).
+            // MSYS2/Cygwin synthesise st_mode (noacl): fchmod
+            // always there (see pp_ffmpeg).
+            #if defined(__CYGWIN__) || defined(__MSYS__)
+            if (ok && ::fchmod(fd, 0600) != 0)
+            #else
             if (ok && (st.st_mode & 0600) != 0600 &&
                 ::fchmod(fd, (st.st_mode & 0777) | 0600) != 0)
+            #endif
                 ok = false;
             if (ok && claimed) {
                 claimed->path = cand_str;

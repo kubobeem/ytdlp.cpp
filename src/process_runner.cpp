@@ -2671,6 +2671,12 @@ bool StreamingChild::enforce_limits(Impl& impl) {
     if (probe_root_exited(impl)) return false;
     auto now = std::chrono::steady_clock::now();
     bool fire = false;
+    // Re-probe at the deadline: a child that exited between
+    // the first probe and now (slow spawn/exec on MSYS2 can
+    // straddle a short deadline) is a clean exit, not a
+    // timeout.
+    if (now >= impl.deadline && probe_root_exited(impl))
+        return false;
     if (now >= impl.deadline) {
         impl.timed_out.store(true);
         fire = true;
