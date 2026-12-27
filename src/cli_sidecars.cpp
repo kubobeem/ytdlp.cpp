@@ -665,6 +665,11 @@ bool run_ffmpeg(const std::vector<std::string>& args,
     ProcessResult r = run_process(full, opts);
     if (diag && (r.returncode != 0 || r.timed_out))
         *diag = "ffmpeg exit " + std::to_string(r.returncode) +
+                (r.spawn_errno
+                     ? " spawn errno " +
+                           std::to_string(r.spawn_errno) + " " +
+                           std::strerror(r.spawn_errno)
+                     : "") +
                 (r.timed_out ? " (timed out)" : "") +
                 (r.stderr_text.empty()
                      ? ""

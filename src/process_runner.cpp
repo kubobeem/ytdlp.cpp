@@ -2235,6 +2235,7 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
             return result;
         }
         if (got > 0) {
+            result.spawn_errno = exec_errno;
             unregister_group(pid);
             int status = 0;
             reap(pid, status);

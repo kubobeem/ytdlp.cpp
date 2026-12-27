@@ -51,6 +51,9 @@ struct ProcessResult {
     bool watchdog_killed = false;
     // The timeout expired and the process tree was killed.
     bool timed_out = false;
+    // errno from the failed spawn/exec when returncode is
+    // -1 (0 when unknown), for caller diagnostics.
+    int spawn_errno = 0;
 };
 
 struct ProcessOptions {
