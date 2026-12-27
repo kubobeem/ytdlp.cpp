@@ -280,10 +280,12 @@ using ManifestBudgetPtr = std::shared_ptr<ManifestBudget>;
 // extraction's one pool instead of resetting the allowance.
 // Outside an extraction there is no ambient budget and parsers
 // fall back to a fresh local one, as before.
-inline ManifestBudgetPtr& ambient_manifest_budget_slot() {
-    thread_local ManifestBudgetPtr slot;
-    return slot;
-}
+// Defined in extractor_net.cpp, not inline here: an inline
+// function's thread_local is not merged across translation
+// units by the MinGW linker, so each TU saw its own ambient
+// slot on Windows and the installed budget never reached the
+// fetchers.
+ManifestBudgetPtr& ambient_manifest_budget_slot();
 inline ManifestBudgetPtr ambient_manifest_budget() {
     return ambient_manifest_budget_slot();
 }

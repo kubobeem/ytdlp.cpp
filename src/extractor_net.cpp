@@ -20,6 +20,12 @@
 #include "utils_url.hpp"
 
 namespace ytdlp {
+
+ManifestBudgetPtr& ambient_manifest_budget_slot() {
+    thread_local ManifestBudgetPtr slot;
+    return slot;
+}
+
 namespace {
 
 void warn_or_drop(const WarnFn2& warn, const std::string& msg) {
