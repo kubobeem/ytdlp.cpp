@@ -1201,8 +1201,14 @@ bool LinearRegex::run(const std::string& text, size_t start,
     // own deadline; this only covers calls with neither.
     Deadline own_deadline;
     if (!budget && !deadline) {
+        // The bound grows with the text: walking a long input
+        // once is legitimate linear work (a possessive search
+        // over 9 MB needs seconds under a sanitizer), while
+        // the wide-program/short-text shape this guards stays
+        // near the 4 s base.
         own_deadline = std::chrono::steady_clock::now() +
-                       std::chrono::seconds(4);
+                       std::chrono::seconds(4) +
+                       std::chrono::milliseconds(n / 2000);
         deadline = &own_deadline;
     }
     size_t steps = 0;
@@ -1437,8 +1443,14 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
     const size_t step_limit = budget ? *budget : step_budget(n);
     Deadline own_deadline;
     if (!budget && !deadline) {
+        // The bound grows with the text: walking a long input
+        // once is legitimate linear work (a possessive search
+        // over 9 MB needs seconds under a sanitizer), while
+        // the wide-program/short-text shape this guards stays
+        // near the 4 s base.
         own_deadline = std::chrono::steady_clock::now() +
-                       std::chrono::seconds(4);
+                       std::chrono::seconds(4) +
+                       std::chrono::milliseconds(n / 2000);
         deadline = &own_deadline;
     }
     size_t steps = 0;

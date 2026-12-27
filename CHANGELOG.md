@@ -334,7 +334,8 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   genuine updates) and budgets rule additions and wildcard
   additions like deletions, so a substitution-plus-padding
   list cannot be embedded. A single unbudgeted regex match
-  carries a 4 s deadline in addition to its step budget.
+  carries a wall-clock deadline (4 s plus a per-byte
+  allowance for long texts) in addition to its step budget.
   Pattern-named `jxl`/`heic`/`heif` thumbnails are refused
   for embedding like other image-sequence patterns, and
   streaming-child teardown runs even when the exit probe
@@ -343,7 +344,7 @@ becomes the GitHub Release notes when its tag is pushed, so add a
 
 ### Known limits
 
-- The XML tree budget and the 4 s single-match regex
+- The XML tree budget and the single-match regex
   deadline are fail-closed: a legitimate document or match
   past either bound is refused / reported as no match
   rather than processed. The SDP raw scan can refuse a
