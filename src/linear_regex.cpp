@@ -1200,9 +1200,9 @@ bool LinearRegex::run(const std::string& text, size_t start,
     // no deadline anywhere. Shared-budget loops keep their
     // own deadline; this only covers calls with neither.
     Deadline own_deadline;
-    if (!budget && !deadline && prog_.size() > 1024) {
-        // Only wide programs get the wall-clock bound: a
-        // narrow pattern walking a long input is legitimate
+    if (!budget && !deadline && wide_alternation()) {
+        // Only wide alternations get the wall-clock bound:
+        // a narrow pattern walking a long input is legitimate
         // linear work (a possessive search over 9 MB needs
         // many seconds under a sanitizer) and its step budget
         // already binds it. The bound also grows with the
@@ -1444,9 +1444,9 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
     // from a shared allowance on every exit path.
     const size_t step_limit = budget ? *budget : step_budget(n);
     Deadline own_deadline;
-    if (!budget && !deadline && prog_.size() > 1024) {
-        // Only wide programs get the wall-clock bound: a
-        // narrow pattern walking a long input is legitimate
+    if (!budget && !deadline && wide_alternation()) {
+        // Only wide alternations get the wall-clock bound:
+        // a narrow pattern walking a long input is legitimate
         // linear work (a possessive search over 9 MB needs
         // many seconds under a sanitizer) and its step budget
         // already binds it. The bound also grows with the

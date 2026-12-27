@@ -334,7 +334,7 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   genuine updates) and budgets rule additions and wildcard
   additions like deletions, so a substitution-plus-padding
   list cannot be embedded. A single unbudgeted regex match with a wide
-  program carries a wall-clock deadline (4 s plus a
+  alternation carries a wall-clock deadline (4 s plus a
   per-byte allowance for long texts) in addition to its
   step budget.
   Pattern-named `jxl`/`heic`/`heif` thumbnails are refused

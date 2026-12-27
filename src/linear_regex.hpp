@@ -263,6 +263,19 @@ public:
     bool backtrack_ = false;
     bool icase_ = false;
 
+    // A program with many alternation branches: the shape
+    // whose per-position thread/capture work can spend a
+    // whole step allowance in seconds. Counted-repeat
+    // expansion also makes a large program, but with few
+    // splits, and walking it is legitimate linear work.
+    bool wide_alternation() const {
+        size_t splits = 0;
+        for (const Inst& inst : prog_)
+            if (inst.op == Inst::kSplit && ++splits > 512)
+                return true;
+        return false;
+    }
+
     enum Mode { kSearch, kFull, kAt };
     bool run(const std::string& text, size_t start, Mode mode,
              RegexMatch& m, size_t* budget,
