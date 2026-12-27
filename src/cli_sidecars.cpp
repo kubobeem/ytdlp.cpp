@@ -667,8 +667,11 @@ bool run_ffmpeg(const std::vector<std::string>& args,
         *diag = "ffmpeg exit " + std::to_string(r.returncode) +
                 (r.spawn_errno
                      ? " spawn errno " +
-                           std::to_string(r.spawn_errno) + " " +
-                           std::strerror(r.spawn_errno)
+                           std::to_string(r.spawn_errno % 1000) +
+                           " stage " +
+                           std::to_string(r.spawn_errno / 1000) +
+                           " " +
+                           std::strerror(r.spawn_errno % 1000)
                      : "") +
                 (r.timed_out ? " (timed out)" : "") +
                 (r.stderr_text.empty()

@@ -2173,11 +2173,11 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
             if (devnull < 0) child_fail(exec_fd, errno);
             if (!dup_to(devnull, STDIN_FILENO)) child_fail(exec_fd, errno);
         }
-        if (cwd != nullptr && ::chdir(cwd) != 0) child_fail(exec_fd, errno);
+        if (cwd != nullptr && ::chdir(cwd) != 0) child_fail(exec_fd, errno + 1000);
         close_fds_except(exec_fd);
         ::execve(exe.c_str(), const_cast<char* const*>(argv.data()),
                  const_cast<char* const*>(envp.data()));
-        child_fail(exec_fd, errno);
+        child_fail(exec_fd, errno + 2000);
     }
 
     // ---- Parent.
