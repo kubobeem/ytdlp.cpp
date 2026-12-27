@@ -22,6 +22,18 @@ update that trips a delta check needs an explicit
 new exception rule means adding it to KNOWN_EXCEPTIONS in the
 same commit. --expect-sha256 pins the input hash when it was
 obtained out of band.
+
+The embedded list is not trusted either: it is the baseline
+every delta is measured against, so a hand-edited blob could
+otherwise legitimise its own contents (an exception planted in
+the blob used to exempt the same exception in the input, and a
+blob already cut down made the next cut look small). The
+baseline is therefore validated against the same pins, its
+recorded counts must match the blob, the input VERSION must
+not roll back, and anchored count floors below stop the
+deletion budget being spent a little at a time over many
+updates. Raising a floor after a reviewed upstream cleanup
+means editing the baseline constants here in the same commit.
 """
 
 import argparse
@@ -59,6 +71,8 @@ VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_UTC$")
 # Rules whose absence would mean the input is not the real list
 # (or has been cut down): common suffixes across regions plus
 # the private-section anchors the cookie code relies on.
+# 80 rules; tests/test_update_public_suffix_list.py pins the
+# count so this comment cannot drift from the tuple again.
 KNOWN_RULES = (
     "com", "org", "net", "edu", "gov", "mil", "int", "info",
     "biz", "io", "uk", "co.uk", "ac.uk", "gov.uk", "*.sch.uk",
@@ -90,6 +104,22 @@ KNOWN_EXCEPTIONS = frozenset((
     "!city.yokohama.jp",
 ))
 MAX_EXCEPTIONS = 16
+
+# Anchored count floors, from the embedded list this script
+# last wrote (6953 ICANN + 3684 private, 326 wildcards). The
+# per-update deletion budget alone is spendable gradually:
+# deleting just under 2% per update walks the list down to the
+# plausibility floors in a few dozen updates, each step looking
+# small against the previous one. These floors are cumulative
+# instead -- a list (input or embedded baseline) below them is
+# refused without --allow-large-delta, however small the last
+# step was. The allowances cover ordinary upstream churn
+# between updates; a bigger reviewed cleanup lowers the
+# baseline here in the same commit that embeds it.
+BASELINE_ICANN = 6953
+BASELINE_PRIVATE = 3684
+BASELINE_WILDCARDS = 326
+BASELINE_ALLOWANCE = 50
 
 
 def parse_rules(text):
@@ -196,17 +226,20 @@ def validate_rules(icann, private, icann_rules, private_rules,
         raise ValueError("implausible exception rule count: %d"
                          % len(exception_rules))
     # Pinned exceptions: every known one must still be there,
-    # and no other exception is accepted unless the embedded
-    # list already carries it (i.e. it was reviewed when it
-    # was embedded). One planted exception is already a
-    # registrable-domain hole, so there is no small-delta
-    # allowance here.
+    # and no other exception is accepted at all. The embedded
+    # list used to exempt exceptions it already carried, which
+    # made the baseline self-certifying: plant !evil.sch.uk in
+    # the blob once and every later input carrying it passed.
+    # A genuinely new exception is pinned in KNOWN_EXCEPTIONS
+    # first, in a reviewed commit. One planted exception is
+    # already a registrable-domain hole, so there is no
+    # small-delta allowance here.
     missing = KNOWN_EXCEPTIONS - exception_rules
     if missing:
         raise ValueError("known exception rule missing: %s"
                          % ", ".join(sorted(missing)))
     previous = set(previous_rules) if previous_rules else set()
-    unpinned = exception_rules - KNOWN_EXCEPTIONS - previous
+    unpinned = exception_rules - KNOWN_EXCEPTIONS
     if unpinned:
         raise ValueError("unpinned exception rule: %s"
                          % ", ".join(sorted(unpinned)))
@@ -222,6 +255,31 @@ def validate_rules(icann, private, icann_rules, private_rules,
     for known in KNOWN_RULES:
         if known not in rules:
             raise ValueError("expected rule missing: %s" % known)
+    # Anchored floors (see BASELINE_* above): cumulative, so
+    # the per-update deletion budget below cannot be spent a
+    # little at a time. Wildcards get no allowance at all --
+    # dropping one reopens every name under it.
+    if not allow_large_delta:
+        if len(icann) < BASELINE_ICANN - BASELINE_ALLOWANCE:
+            raise ValueError(
+                "ICANN rule count %d is below the anchored "
+                "floor %d; refusing a gradual deletion "
+                "without --allow-large-delta"
+                % (len(icann),
+                   BASELINE_ICANN - BASELINE_ALLOWANCE))
+        if len(private) < BASELINE_PRIVATE - BASELINE_ALLOWANCE:
+            raise ValueError(
+                "private rule count %d is below the anchored "
+                "floor %d; refusing a gradual deletion "
+                "without --allow-large-delta"
+                % (len(private),
+                   BASELINE_PRIVATE - BASELINE_ALLOWANCE))
+        if wildcards < BASELINE_WILDCARDS:
+            raise ValueError(
+                "wildcard rule count %d is below the anchored "
+                "floor %d; refusing a gradual deletion "
+                "without --allow-large-delta"
+                % (wildcards, BASELINE_WILDCARDS))
     # Structural consistency, the part a crafted list abuses:
     # an exception rule (!co.uk) makes its target registrable
     # again, so it is only meaningful -- and only accepted --
@@ -359,6 +417,111 @@ def embedded_metadata(src):
     }
 
 
+def validate_previous(previous_rules, metadata,
+                      allow_large_delta=False):
+    """Validate the embedded baseline before diffing against it.
+
+    previous_rules is the blob in cookies_jar.cpp and metadata
+    its recorded counts/version/hash (embedded_metadata). The
+    delta checks are only as honest as this baseline: a blob
+    hand-edited to carry an unpinned exception, to drop rules
+    a little at a time, or to disagree with its own recorded
+    counts must be refused here instead of certifying the next
+    input. The recorded hash cannot be re-derived without the
+    original .dat file, so a blob and comment edited together
+    to match each other are caught by the pins and floors
+    below, not by the hash.
+    """
+    if metadata is None:
+        raise ValueError(
+            "embedded PSL comment not found or malformed; "
+            "refusing to diff against an unrecorded baseline")
+    rules = list(previous_rules)
+    if len(set(rules)) != len(rules):
+        raise ValueError("embedded PSL blob has duplicate rules")
+    wildcards = sum(r.startswith("*.") for r in rules)
+    exceptions = {r for r in rules if r.startswith("!")}
+    recorded = {
+        "total": len(rules),
+        "wildcards": wildcards,
+        "exceptions": len(exceptions),
+    }
+    for key, value in recorded.items():
+        if metadata[key] != value:
+            raise ValueError(
+                "embedded PSL %s %r does not match the blob "
+                "(%r); the baseline was hand-edited or its "
+                "metadata is stale" % (key, metadata[key], value))
+    if metadata["icann"] + metadata["private"] != len(rules):
+        raise ValueError(
+            "embedded PSL section counts %d + %d do not add "
+            "up to the blob's %d rules"
+            % (metadata["icann"], metadata["private"], len(rules)))
+    if not VERSION_RE.match(metadata["version"]):
+        raise ValueError("embedded PSL VERSION is malformed: %r"
+                         % metadata["version"])
+    for rule in rules:
+        if len(rule) > 253 or not ALABEL_RE.match(rule):
+            raise ValueError(
+                "embedded PSL rule is not a valid A-label rule: "
+                "%r" % rule[:80])
+    missing = [k for k in KNOWN_RULES if k not in rules]
+    if missing:
+        raise ValueError(
+            "embedded PSL is missing known rules: %s"
+            % ", ".join(missing[:5]))
+    # The exception pin applies to the baseline exactly as to
+    # the input, with no --allow-large-delta override: a new
+    # exception is reviewed by pinning it in KNOWN_EXCEPTIONS,
+    # not by embedding it first.
+    if exceptions != KNOWN_EXCEPTIONS:
+        raise ValueError(
+            "embedded PSL exception set %s is not the pinned "
+            "set %s; refusing a self-certifying baseline"
+            % (", ".join(sorted(exceptions)),
+               ", ".join(sorted(KNOWN_EXCEPTIONS))))
+    if not allow_large_delta:
+        if metadata["icann"] < BASELINE_ICANN - BASELINE_ALLOWANCE:
+            raise ValueError(
+                "embedded ICANN rule count %d is below the "
+                "anchored floor %d; the baseline has already "
+                "been cut down gradually"
+                % (metadata["icann"],
+                   BASELINE_ICANN - BASELINE_ALLOWANCE))
+        if (metadata["private"]
+                < BASELINE_PRIVATE - BASELINE_ALLOWANCE):
+            raise ValueError(
+                "embedded private rule count %d is below the "
+                "anchored floor %d; the baseline has already "
+                "been cut down gradually"
+                % (metadata["private"],
+                   BASELINE_PRIVATE - BASELINE_ALLOWANCE))
+        if wildcards < BASELINE_WILDCARDS:
+            raise ValueError(
+                "embedded wildcard rule count %d is below the "
+                "anchored floor %d; the baseline has already "
+                "been cut down gradually"
+                % (wildcards, BASELINE_WILDCARDS))
+
+
+def check_version(version, previous_version,
+                  allow_large_delta=False):
+    """Refuse an input older than the embedded list.
+
+    VERSION stamps sort lexicographically (date_time_UTC), so
+    a plain string compare is the monotonicity check. Rolling
+    back reinstates whatever the newer list removed, which is
+    a deletion by another name; a reviewed rollback uses
+    --allow-large-delta like any other large delta. Equal is
+    the same list again (a --check or a re-run) and passes.
+    """
+    if version < previous_version and not allow_large_delta:
+        raise ValueError(
+            "input VERSION %s is older than the embedded %s; "
+            "refusing a rollback without --allow-large-delta"
+            % (version, previous_version))
+
+
 def check_problems(src, rules, icann_count, private_count,
                    version, digest):
     """Ways the embedded list disagrees with a validated input.
@@ -434,12 +597,21 @@ def main():
     previous_rules = embedded_rules(src)
     if previous_rules is None:
         sys.exit("kPublicSuffixRules blob not found in %s" % TARGET)
+    previous_metadata = embedded_metadata(src)
+    try:
+        validate_previous(previous_rules, previous_metadata,
+                          allow_large_delta=args.allow_large_delta)
+    except ValueError as e:
+        sys.exit("embedded public suffix list is not a valid "
+                 "baseline: %s" % e)
     # Validate everything before touching TARGET: on any error
     # the embedded list stays exactly as it was.
     try:
         version, icann, private = parse_rules(raw.decode("utf-8"))
         icann_rules = [to_alabel(r) for r in icann]
         private_rules = [to_alabel(r) for r in private]
+        check_version(version, previous_metadata["version"],
+                      allow_large_delta=args.allow_large_delta)
         validate_rules(icann, private, icann_rules, private_rules,
                        previous_rules=previous_rules,
                        allow_large_delta=args.allow_large_delta)

@@ -686,5 +686,129 @@ int main() {
         CHECK_EQ(read_file(fn + ".part").size(), 9999u);
     }
 
+    // Unread body, over-limit Content-Length: the 9999
+    // bytes were transferred even though the abort never
+    // read them, so they are charged and a retry under
+    // the same budget is refused before transferring.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        int calls = 0;
+        auto transport = [&](const Request& req) {
+            ++calls;
+            return std::make_shared<Response>(
+                bytes_of(std::string(9999, 'y')), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length", "9999"}},
+                200, std::string("OK"));
+        };
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            HttpFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(1000)},
+                                     {"retries", Value(0)}}),
+                      transport);
+            fd.set_download_budget(budget);
+            CHECK(!fd.real_download(
+                fn, Value::object(
+                        {{"url", Value("http://example.com/f.bin")}})));
+        }
+        CHECK_EQ(calls, 1);
+        CHECK_EQ(budget->committed.load(), 9999);
+    }
+
+    // Unread body, HTTP 500: the error page counts too,
+    // and internal retries stop once the allowance is
+    // spent instead of re-sending it.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        int calls = 0;
+        auto transport = [&](const Request& req)
+            -> std::shared_ptr<Response> {
+            ++calls;
+            auto r = std::make_shared<Response>(
+                bytes_of(std::string(9999, 'e')), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length", "9999"}},
+                500, std::string("Internal Server Error"));
+            throw HTTPError(r);
+        };
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        HttpFD fd(YdlHooks{},
+                  Value::object({{"max_filesize", Value(1000)},
+                                 {"retries", Value(2)}}),
+                  transport);
+        fd.set_download_budget(budget);
+        CHECK(!fd.real_download(
+            fn, Value::object(
+                    {{"url", Value("http://example.com/f.bin")}})));
+        CHECK_EQ(calls, 1);
+        CHECK_EQ(budget->committed.load(), 9999);
+    }
+
+    // continuedl off, early 404: the credited 600-byte
+    // .part left in place must not be charged again
+    // (committed 1200 made completion impossible); the
+    // resume then finishes at exactly 700.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        std::string body(700, 'x');
+        write_file(fn + ".part", body.substr(0, 600));
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        budget->charge(600);
+        budget->note_charged_resume(fn + ".part", 600);
+        int calls = 0;
+        auto transport = [&](const Request& req) {
+            ++calls;
+            if (calls == 1) {
+                auto r = std::make_shared<Response>(
+                    std::vector<uint8_t>{}, req.url(),
+                    std::vector<std::pair<std::string, std::string>>{},
+                    404, std::string("Not Found"));
+                throw HTTPError(r);
+            }
+            auto range = parse_http_range(
+                req.headers().get("Range").value_or(""));
+            long long start = std::get<0>(range).value_or(0);
+            return std::make_shared<Response>(
+                bytes_of(body.substr((size_t)start)), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length",
+                     std::to_string(body.size() - (size_t)start)},
+                    {"Content-Range",
+                     "bytes " + std::to_string(start) + "-699/700"}},
+                200, std::string("OK"));
+        };
+        bool threw = false;
+        try {
+            HttpFD fd(YdlHooks{},
+                      Value::object({{"max_filesize", Value(1000)},
+                                     {"continuedl", Value(false)},
+                                     {"retries", Value(0)}}),
+                      transport);
+            fd.set_download_budget(budget);
+            fd.real_download(
+                fn, Value::object(
+                        {{"url", Value("http://example.com/f.bin")}}));
+        } catch (const HTTPError&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK_EQ(budget->committed.load(), 600);
+        CHECK_EQ(read_file(fn + ".part").size(), 600u);
+        HttpFD fd(YdlHooks{},
+                  Value::object({{"max_filesize", Value(1000)},
+                                 {"retries", Value(0)}}),
+                  transport);
+        fd.set_download_budget(budget);
+        CHECK(fd.real_download(
+            fn, Value::object(
+                    {{"url", Value("http://example.com/f.bin")}})));
+        CHECK_EQ(budget->committed.load(), 700);
+        CHECK_EQ(read_file(fn), body);
+    }
+
     return test_finish("downloader_http");
 }

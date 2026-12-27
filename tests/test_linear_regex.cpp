@@ -746,8 +746,12 @@ int main() {
         // byte; charging one step per scanned position ran
         // this findall for ~20 s with most of the allowance
         // unspent. Per-thread charging exhausts the shared
-        // budget in well under a second and returns the match
-        // already recorded.
+        // budget in well under a second. The first search
+        // records "a" almost immediately, but the a+b branches
+        // are still alive and could still win, so exhaustion
+        // reports no match rather than the provisional "a":
+        // the scan stops with nothing instead of returning a
+        // match the pattern would not have produced.
         std::string pat = "(?:";
         for (int i = 0; i < 200; ++i) {
             if (i) pat += '|';
@@ -760,8 +764,7 @@ int main() {
                           std::chrono::steady_clock::now() - t0)
                           .count();
         CHECK(secs < 5.0);
-        CHECK(!all.empty() && all.size() < 20000);
-        if (!all.empty()) CHECK_EQ(all[0][0], "a");
+        CHECK(all.empty());
     }
 
     // ---- findall charges materialising every group ----
@@ -849,6 +852,178 @@ int main() {
         CHECK_EQ(PyRegex("a").subn(R"(\r\f\v\a)", "a").first,
                  "\r\f\v\a");
         CHECK_EQ(PyRegex("a").subn(R"(\.)", "a").first, "\\.");
+    }
+
+    // ---- Single Pike search has its own step/memory budget ----
+    {
+        // No shared allowance: a wide alternation of capture
+        // groups copies a capture-slot set per branch per
+        // position. Unbudgeted, 4500 branches over one byte
+        // held ~324 MiB of slot sets and 1000 branches over
+        // 2000 bytes burned seconds; now the call runs under
+        // the same-sized budget a loop would share, plus a
+        // hard cap on live capture memory, and fails closed.
+        std::string pat = "(?:";
+        for (int i = 0; i < 4500; ++i) {
+            if (i) pat += '|';
+            pat += "(a)";
+        }
+        pat += ")b";
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(!PyRegex(pat).search_match("a", m));
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        CHECK(secs < 5.0);
+        std::string pat1000 = "(?:";
+        for (int i = 0; i < 1000; ++i) {
+            if (i) pat1000 += '|';
+            pat1000 += "(a)";
+        }
+        pat1000 += ")b";
+        t0 = std::chrono::steady_clock::now();
+        CHECK(!PyRegex(pat1000).search_match(
+            std::string(2000, 'a'), m));
+        secs = std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+        CHECK(secs < 5.0);
+        // A wide alternation that fits the budget still
+        // matches, including a late branch.
+        std::string hosts = "(?:";
+        for (int i = 0; i < 100; ++i) {
+            if (i) hosts += '|';
+            hosts += "(host" + std::to_string(i) + "x)";
+        }
+        hosts += ")";
+        CHECK(PyRegex(hosts).search_match("xhost99xy", m));
+        CHECK_EQ(m[100].str(), "host99x");
+        // A provisional match is not returned on exhaustion:
+        // "a" is recorded at once, but the a+b branch could
+        // still extend it, so a tiny shared budget reports no
+        // match instead of the wrong span.
+        PyRegex provisional(R"((?:a+b|a))");
+        auto tiny = PyRegex::make_budget(
+            20000, std::chrono::seconds(20));
+        tiny.steps = 1000;
+        CHECK(!provisional.search_match_from(
+            std::string(20000, 'a'), 0, m, &tiny));
+        CHECK(provisional.search_match(
+            std::string(20000, 'a') + "b", m));
+        CHECK_EQ(m.length(), 20001L);
+    }
+
+    // ---- Possessive repeat commits each iteration ----
+    {
+        // Not an atomic group around the repeat: the atomic
+        // form backtracks inside itself to reach the minimum
+        // count and matches "aba"; Python's possessive repeat
+        // commits the first iteration to "a", the second
+        // fails at "b" below the minimum, and the whole
+        // pattern fails.
+        CHECK(!PyRegex(R"((?:a|ab){2,5000}+)")
+                   .search_match("aba", m));
+        CHECK(!PyRegex(R"((?:a|ab){2,}+)").search_match("aba", m));
+        CHECK(!PyRegex(R"((?:a|ab){2,}+)").search_match("ababa", m));
+        CHECK(PyRegex(R"((?>(?:a|ab){2,}))").search_match("aba", m));
+        CHECK_EQ(m[0].str(), "aba");
+        CHECK(PyRegex(R"((?:a|ab)++)").search_match("aba", m));
+        CHECK_EQ(m[0].str(), "a");
+        CHECK(PyRegex(R"((?:ab|a)++)").search_match("aba", m));
+        CHECK_EQ(m[0].str(), "aba");
+        CHECK(!PyRegex(R"((?:a|ab)++c)").search_match("abc", m));
+        CHECK(PyRegex(R"((?:a|ab)+c)").search_match("abc", m));
+        CHECK(PyRegex(R"((?:aa|a){2,}+)").search_match("aaa", m));
+        CHECK_EQ(m[0].str(), "aaa");
+        // Captures from a failed final iteration roll back to
+        // the last committed iteration.
+        CHECK(PyRegex(R"((?:(a)b)++)").search_match("aba", m));
+        CHECK_EQ(m[0].str(), "ab");
+        CHECK_EQ(m[1].str(), "a");
+        // Nullable bodies: an empty iteration exits the
+        // repeat at once and satisfies the minimum, as in
+        // Python.
+        CHECK(PyRegex(R"((?:|a){2,}+)").search_match("a", m));
+        CHECK_EQ(m[0].str(), "");
+        CHECK(PyRegex(R"((?:a|){2,}+)").search_match("ab", m));
+        CHECK_EQ(m[0].str(), "a");
+        CHECK(PyRegex(R"((?:a?){2,}+)").search_match("", m));
+        CHECK_EQ(m[0].str(), "");
+        CHECK(PyRegex(R"((?:a*?)*+)").search_match("aaa", m));
+        CHECK_EQ(m[0].str(), "");
+    }
+
+    // ---- Nullable plain repeats exit on an empty iteration ----
+    {
+        // Expanded to split/star copies, an empty iteration
+        // looped back and explored consuming branches a
+        // backtracker never reaches; inside an atomic group
+        // the epsilon-run guard then killed the exit paths.
+        CHECK(PyRegex(R"((?>(?:|a)*))").search_match("c", m));
+        CHECK_EQ(m[0].str(), "");
+        CHECK(PyRegex(R"((?>(?:|a)*))").search_match("a", m));
+        CHECK_EQ(m[0].str(), "");
+        CHECK(PyRegex(R"((?:|a)*)").search_match("a", m));
+        CHECK_EQ(m[0].str(), "");
+        CHECK(PyRegex(R"((?:a*?)+)").search_match("a", m));
+        CHECK_EQ(m[0].str(), "");
+        CHECK(PyRegex(R"((?:a*?)*b)").search_match("ab", m));
+        CHECK_EQ(m[0].str(), "ab");
+        CHECK(PyRegex(R"((?:a?)*\b)").search_match("ac", m));
+        CHECK_EQ(m[0].str(), "");
+    }
+
+    // ---- Fallback shape: groups/branches/padding are charged ----
+    {
+        // Empty non-capturing groups used to estimate at ~0
+        // each, so 8000 of them reached std::regex and
+        // compiled for seconds; likewise 10000 one-character
+        // branches and 10000 captures. All are refused with
+        // the typed error before compiling.
+        std::string empty = R"(\Q)";
+        for (int i = 0; i < 8000; ++i) empty += "(?:)";
+        CHECK_THROWS(PyRegex(empty));
+        std::string alt = R"(\Q(?:a)";
+        for (int i = 1; i < 10000; ++i) alt += "|a";
+        alt += ")";
+        CHECK_THROWS(PyRegex(alt));
+        std::string captures = R"(\Q)";
+        for (int i = 0; i < 10000; ++i) captures += "(a)";
+        CHECK_THROWS(PyRegex(captures));
+        // Padding with a long character class does not raise
+        // the limit past the absolute cap: the amplified
+        // repeats behind it are still refused.
+        std::string padded = R"(\Q[)";
+        padded += std::string(60000, 'a');
+        padded += "]";
+        for (int i = 0; i < 5; ++i) padded += "(?:ab){4096}";
+        CHECK_THROWS(PyRegex(padded));
+        // At the caps, a fallback pattern still compiles (on
+        // the timed worker) and matches.
+        std::string alt_cap = R"(\Q(?:a)";
+        for (int i = 1; i < 4096; ++i) alt_cap += "|a";
+        alt_cap += ")";
+        PyRegex at_cap(alt_cap);
+        CHECK(at_cap.fallback());
+        CHECK(at_cap.search_match("Qa", m));
+    }
+
+    // ---- subn/findall advance by codepoint, not byte ----
+    {
+        // Empty matches belong between characters; inserting
+        // between the bytes of a multi-byte character produced
+        // invalid UTF-8.
+        auto [out, n] = PyRegex("x*").subn("-", "\xE3\x81\x82\xE3\x81\x84");
+        CHECK_EQ(out, "-\xE3\x81\x82-\xE3\x81\x84-");
+        CHECK_EQ(n, 3);
+        auto all = findall_regex("x*", "\xE3\x81\x82");
+        CHECK_EQ(all.size(), (size_t)2);
+        // The non-empty alternative at the same offset still
+        // counts after an empty match, multi-byte or not.
+        auto [out2, n2] = PyRegex("|\xE3\x81\x82").subn(
+            "-", "\xE3\x81\x82");
+        CHECK_EQ(n2, 3);
+        CHECK_EQ(out2, "---");
     }
 
     // ---- Fallback slot pool: reservation cap + poisoning ----

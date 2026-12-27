@@ -76,6 +76,13 @@ public:
                               long long resume_credit) {
         budget_allowance_ = allowance;
         budget_resume_credit_ = resume_credit;
+        // A fresh attempt starts from zero even when the
+        // already-downloaded path returns without entering
+        // real_download (which is what normally resets
+        // these): stale received bytes from the previous
+        // fragment were settled a second time.
+        received_bytes_ = 0;
+        budget_peak_bytes_ = 0;
     }
 
 protected:
@@ -105,6 +112,13 @@ protected:
                               const Value& info_dict);
     bool download_inner(Ctx& ctx, const Value& info_dict, bool is_test);
     void close_stream(Ctx& ctx);
+    // Count a response body this download never read (an
+    // over-limit Content-Length abort, an HTTP error page)
+    // as received: the bytes were transferred whether or
+    // not they were consumed, and leaving them uncharged
+    // let a 9999-byte body be re-sent against a 1000-byte
+    // limit on every retry with committed still 0.
+    void note_unread_body(const std::shared_ptr<Response>& resp);
 
     UrlOpener urlopen_;
     std::optional<long long> last_filetime_;

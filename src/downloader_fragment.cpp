@@ -324,7 +324,20 @@ void FragmentFD::prepare_frag_download(FragCtx& ctx) {
         }
     }
 
+    // Restarting from the beginning (continuedl off, corrupt
+    // or inconsistent .ytdl state) must truncate the stale
+    // .part file, not append to it: the open mode was chosen
+    // from the pre-restart size, so a 900-byte leftover used
+    // to ride into the output uncharged under a 1000-byte
+    // limit while only the new 100-byte fragment was counted.
+    open_mode = resume_len > 0 ? "ab" : "wb";
     OpenedFile opened = sanitize_open(tmpfilename, open_mode);
+    // Charge what is actually on disk after the open, not
+    // the size seen before it: truncation, a sanitized
+    // filename, or a file that changed in between must not
+    // leave the ledger describing a different file.
+    if (!opened.is_stdout)
+        resume_len = filesize_or_none(opened.filename);
     auto sink = std::make_shared<OutputSink>();
     sink->file = std::move(opened.file);
     sink->is_stdout = opened.is_stdout;
@@ -362,6 +375,7 @@ void FragmentFD::prepare_frag_download(FragCtx& ctx) {
             !ctx.download_budget->charge_within(*limit, uncredited)) {
             ctx.download_budget->note_charged_resume(ctx.tmpfilename,
                                                      credit);
+            if (ctx.dest_stream) ctx.dest_stream->close();
             throw DownloadError(
                 "File is larger than max-filesize (" +
                 std::to_string(ctx.download_budget->total_bytes()) +
@@ -634,6 +648,31 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
         }
         ~ReservationGuard() { flush(); }
     } reservation;
+    // Credit is taken against what is actually on disk --
+    // the .part file and a completed fragment file alike --
+    // not against frag_resume_len: with continuedl off the
+    // resume length is 0, so an early failure (404 before
+    // anything is truncated) used to leave the credited
+    // 600-byte .part in place, charge it a second time at
+    // settle, and spend the budget so the resume that would
+    // have completed the file was refused.  The total is
+    // capped at the bytes on disk and at what the budget
+    // has actually committed, so duplicate claims for the
+    // same bytes cannot inflate the inner cap.
+    auto take_disk_credit = [&] {
+        long long part = filesize_or_none(fragment_part);
+        long long whole = filesize_or_none(fragment_filename);
+        long long credit = ctx.download_budget->take_charged_resume(
+            fragment_part, part);
+        long long disk = part;
+        if (fragment_part != fragment_filename) {
+            credit += ctx.download_budget->take_charged_resume(
+                fragment_filename, whole);
+            disk += whole;
+        }
+        return std::min({credit, disk,
+                         ctx.download_budget->committed_bytes()});
+    };
     if (max_filesize) {
         if (!ctx.download_budget) {
             ctx.download_budget =
@@ -666,8 +705,7 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
         reservation.budget = ctx.download_budget;
         reservation.reserved = *reserved;
         reservation.active = true;
-        resume_credit = ctx.download_budget->take_charged_resume(
-            fragment_part, frag_resume_len);
+        resume_credit = take_disk_credit();
         YdlHooks quiet_hooks = hooks_;
         max_exceeded_msg = std::make_shared<std::string>();
         quiet_hooks.to_screen = [max_exceeded_msg](const std::string& m) {
@@ -692,10 +730,15 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
         // accounting (and resume credit) accurate.
         reservation.budget = ctx.download_budget;
         reservation.charge_only = true;
-        resume_credit = ctx.download_budget->take_charged_resume(
-            fragment_part, frag_resume_len);
+        resume_credit = take_disk_credit();
         dl->set_budget_allowance(
             std::numeric_limits<long long>::max(), resume_credit);
+    } else {
+        // No limit and no budget: still clear any allowance
+        // / received count a previous fragment left on the
+        // shared inner downloader.
+        dl->set_budget_allowance(
+            std::numeric_limits<long long>::max(), 0);
     }
     auto disk_bytes = [&] {
         long long bytes = filesize_or_none(fragment_filename);
@@ -714,13 +757,19 @@ bool FragmentFD::download_fragment(FragCtx& ctx, const std::string& frag_url,
                              : filesize_or_none(fragment_part);
         long long whole = filesize_or_none(fragment_filename);
         long long charged = resume_credit + reservation.settle_bytes;
-        if (part > 0)
+        // One claim for the leftover bytes, on the file that
+        // holds them: noting both the .part and the completed
+        // fragment let the same paid bytes be claimed twice.
+        if (part > 0) {
             ctx.download_budget->note_charged_resume(
                 fragment_part, std::min(part, charged));
-        else if (whole > 0)
+            ctx.download_budget->clear_charged_resume(
+                fragment_filename);
+        } else if (whole > 0) {
             ctx.download_budget->note_charged_resume(
                 fragment_filename, std::min(whole, charged));
-        else {
+            ctx.download_budget->clear_charged_resume(fragment_part);
+        } else {
             ctx.download_budget->clear_charged_resume(fragment_part);
             ctx.download_budget->clear_charged_resume(fragment_filename);
         }
@@ -901,12 +950,17 @@ void FragmentFD::append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_
         throw;
     }
     if (do_ytdl_file(ctx)) write_ytdl_file(ctx);
-    if (!param_bool("keep_fragments", false)) {
+    if (!param_bool("keep_fragments", false))
         try_remove(ctx.fragment_filename_sanitized);
-        if (ctx.download_budget)
-            ctx.download_budget->clear_charged_resume(
-                ctx.fragment_filename_sanitized);
-    }
+    // The claim moves to the assembled file (noted above)
+    // even when keep_fragments keeps the fragment file
+    // itself: the same paid bytes sat in both files, and
+    // leaving a claim on each let them be taken twice --
+    // 700 bytes committed, 1400 bytes of credit claimable
+    // across the .part and the kept fragment.
+    if (ctx.download_budget)
+        ctx.download_budget->clear_charged_resume(
+            ctx.fragment_filename_sanitized);
     ctx.fragment_filename_sanitized.clear();
 }
 

@@ -170,9 +170,9 @@ int main() {
                                        frag(2, "http://example.com/frag2")};
         bool ok = fd.download_and_append_fragments(ctx, frags, Value::object({}));
         CHECK(ok);
-        // Python keeps open_mode 'ab' on the corrupt path, so the stale
-        // bytes stay and fragments append after them.
-        CHECK_EQ(read_file(fn), "STALE;F1-data;F2-data;");
+        // Restarting truncates the stale .part file instead
+        // of appending after its uncharged bytes.
+        CHECK_EQ(read_file(fn), "F1-data;F2-data;");
     }
     // 4. Unavailable fragment skipped (default skip_unavailable_fragments).
     {
@@ -940,8 +940,9 @@ int main() {
         ctx.fragment_index = 3;
         CHECK_THROWS(fd.download_fragment(
             ctx, "http://example.com/f3", Value::object({})));
-        // Failed attempt charged its whole 30-byte reservation.
-        CHECK_EQ(budget->committed.load(), 32);
+        // Failed attempt charged the 31-byte body it
+        // transferred (unread past the 30-byte cap).
+        CHECK_EQ(budget->committed.load(), 33);
         int calls = ft->calls.load();
         ctx.fragment_index = 3;
         CHECK_THROWS(fd.download_fragment(
@@ -1082,6 +1083,151 @@ int main() {
             Value::object({})));
         CHECK_EQ(budget->committed.load(), 700);
         CHECK_EQ(read_file(fn).size(), 700u);
+    }
+
+    // 33. Restart truncates the stale .part file: a
+    // 900-byte leftover under a 1000-byte limit, with
+    // continuedl off or a corrupt .ytdl file, must not
+    // ride into the output uncharged.  The 100-byte
+    // fragment is the whole file and the whole charge.
+    for (bool corrupt : {false, true}) {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        write_file(fn + ".part", std::string(900, 's'));
+        if (corrupt) write_file(fn + ".ytdl", "not json");
+        auto ft = std::make_shared<FakeTransport>();
+        ft->bodies["http://example.com/f1"] = std::string(100, 'z');
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object(
+            {{"max_filesize", Value(1000)},
+             {"continuedl", Value(corrupt)}});
+        FragmentFD fd(YdlHooks{}, params,
+                      [ft](const Request& r) { return (*ft)(r); });
+        fd.set_download_budget(budget);
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        CHECK_EQ(read_file(fn + ".part").size(), 0u);
+        CHECK_EQ(budget->committed.load(), 0);
+        CHECK(fd.download_and_append_fragments(
+            ctx, {frag(1, "http://example.com/f1")},
+            Value::object({})));
+        CHECK_EQ(read_file(fn), std::string(100, 'z'));
+        CHECK_EQ(budget->committed.load(), 100);
+    }
+
+    // 34. continuedl off, early 404: the credited 600-byte
+    // fragment .part is left in place by the failure and
+    // must not be charged a second time (committed 1200
+    // made the completing resume impossible).  The resume
+    // then finishes the 700-byte file at committed 700.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        std::string body(700, 'x');
+        write_file(fn + ".part-Frag1.part", body.substr(0, 600));
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        budget->charge(600);
+        budget->note_charged_resume(fn + ".part-Frag1.part", 600);
+        int calls = 0;
+        auto transport = [&](const Request& req) {
+            ++calls;
+            if (calls == 1) {
+                auto r = std::make_shared<Response>(
+                    std::vector<uint8_t>{}, req.url(),
+                    std::vector<std::pair<std::string, std::string>>{},
+                    404, std::string("Not Found"));
+                throw HTTPError(r);
+            }
+            auto range = parse_http_range(
+                req.headers().get("Range").value_or(""));
+            long long start = std::get<0>(range).value_or(0);
+            return std::make_shared<Response>(
+                bytes_of(body.substr((size_t)start)), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length",
+                     std::to_string(body.size() - (size_t)start)},
+                    {"Content-Range",
+                     "bytes " + std::to_string(start) + "-699/700"}},
+                200, std::string("OK"));
+        };
+        {
+            FragmentFD fd(YdlHooks{},
+                          Value::object(
+                              {{"max_filesize", Value(1000)},
+                               {"continuedl", Value(false)},
+                               {"retries", Value(0)}}),
+                          transport);
+            fd.set_download_budget(budget);
+            FragCtx ctx;
+            ctx.filename = fn;
+            ctx.total_frags = 1;
+            fd.prepare_and_start_frag_download(ctx,
+                                               Value::object({}));
+            ctx.fragment_index = 1;
+            CHECK_THROWS(fd.download_fragment(
+                ctx, "http://example.com/f1", Value::object({})));
+            CHECK_EQ(budget->committed.load(), 600);
+            CHECK_EQ(read_file(fn + ".part-Frag1.part").size(),
+                     600u);
+            if (ctx.dest_stream) ctx.dest_stream->close();
+        }
+        {
+            FragmentFD fd(YdlHooks{},
+                          Value::object(
+                              {{"max_filesize", Value(1000)},
+                               {"retries", Value(0)}}),
+                          transport);
+            fd.set_download_budget(budget);
+            FragCtx ctx;
+            ctx.filename = fn;
+            ctx.total_frags = 1;
+            fd.prepare_and_start_frag_download(ctx,
+                                               Value::object({}));
+            CHECK(fd.download_and_append_fragments(
+                ctx, {frag(1, "http://example.com/f1")},
+                Value::object({})));
+            CHECK_EQ(budget->committed.load(), 700);
+            CHECK_EQ(read_file(fn), body);
+        }
+    }
+
+    // 35. keep_fragments moves the claim to the assembled
+    // file: after appending a 700-byte fragment the kept
+    // fragment file carries no second claim, so the paid
+    // bytes cannot be taken twice (1400 of credit against
+    // 700 committed).
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = std::make_shared<FakeTransport>();
+        ft->bodies["http://example.com/f1"] = std::string(700, 'k');
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        FragmentFD fd(YdlHooks{},
+                      Value::object(
+                          {{"max_filesize", Value(1000)},
+                           {"keep_fragments", Value(true)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        fd.set_download_budget(budget);
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        ctx.fragment_index = 1;
+        CHECK(fd.download_fragment(ctx, "http://example.com/f1",
+                                   Value::object({})));
+        auto content = fd.read_fragment(ctx);
+        CHECK(content && content->size() == 700u);
+        fd.append_fragment(ctx, *content);
+        CHECK_EQ(budget->committed.load(), 700);
+        CHECK_EQ(read_file(fn + ".part-Frag1").size(), 700u);
+        CHECK_EQ(budget->take_charged_resume(fn + ".part-Frag1",
+                                             700),
+                 0);
+        CHECK_EQ(budget->take_charged_resume(fn + ".part", 700),
+                 700);
+        if (ctx.dest_stream) ctx.dest_stream->close();
     }
 
     return test_finish("downloader_fragment");

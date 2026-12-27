@@ -134,9 +134,12 @@ public:
     // output's growth past the credit, whichever is larger;
     // discarded over-limit output included) and restores
     // params.  begin returns false (active=false) when the
-    // budget is already spent; when no budget/limit is set it
-    // is a no-op with active=false.  Nested calls (real_
-    // download -> call_downloader) apply it once.
+    // budget is already spent; with a budget but no limit
+    // it runs charge-only (credit taken, new bytes charged
+    // at end) so the ledger stays accurate for formats
+    // that do carry a limit; with no budget it is a no-op
+    // with active=false.  Nested calls (real_download ->
+    // call_downloader) apply it once.
     bool begin_shared_budget(Value& saved_params, bool& active,
                              const std::string& filename,
                              const std::string& tmpfilename,
@@ -233,6 +236,7 @@ protected:
     std::function<bool()> size_watchdog_;
     bool stdout_size_cap_ = false;
     bool budget_applied_ = false;
+    bool budget_charge_only_ = false;
     long long budget_reserved_ = 0;
     long long budget_resume_credit_ = 0;
     // Cumulative output accounting for the current download,
@@ -298,15 +302,23 @@ protected:
                 budget_state_->stdout_cumulative >
                     (std::uintmax_t)budget_state_->allowance);
     }
-    // The output was rewritten at the same size between
-    // watchdog polls (mtime moved, size did not): the whole
-    // output was produced again this attempt.
-    void note_budget_rewrite(std::uintmax_t total) const {
+    // One failed attempt produced at least `target` new
+    // bytes (snapshot growth plus same-size/shrunk files
+    // that were rewritten, see the snapshot accounting in
+    // the .cpp): top the cumulative count up to that,
+    // keeping any larger growth the watchdog observed
+    // while the tool ran.
+    void note_budget_attempt(std::uintmax_t produced_before,
+                             std::uintmax_t target,
+                             std::uintmax_t after_total) const {
         std::lock_guard<std::mutex> lock(budget_state_->mutex);
-        budget_state_->produced += total;
-        budget_state_->last_observed = total;
-        if (total > budget_state_->peak)
-            budget_state_->peak = total;
+        std::uintmax_t floor = produced_before + target;
+        if (floor < produced_before) floor = produced_before;
+        if (budget_state_->produced < floor)
+            budget_state_->produced = floor;
+        budget_state_->last_observed = after_total;
+        if (after_total > budget_state_->peak)
+            budget_state_->peak = after_total;
     }
     // nopart: the tool writes the final name directly, so a
     // pre-existing final file larger than the limit is not the
@@ -427,12 +439,16 @@ public:
 // carries the fix -- at least the banner's generation (8.x
 // ships libavformat 62, 9.x ships 63: a 62.x runtime under a
 // 9.1 banner is a swapped-in old libavformat) and at least
-// the minor that first carried the fix in its generation
-// (63.16 for the 63 line, 62.3 for the 8.1.4 backport), so
-// a same-generation downgrade does not inherit the banner's
-// verdict either. A missing or unparseable runtime is
-// unscoped, never a pass; the runtime also never promotes
-// an unscoped banner on its own.
+// the release that first carried the fix in its generation,
+// as a full (major, minor, micro) tuple (62.12.104 for the
+// 8.1.4 backport -- 8.1.0-8.1.3 shipped 62.12.100-103, so
+// the micro decides -- and 63.16.100 for 9.1), so a
+// same-generation downgrade does not inherit the banner's
+// verdict either. Generations above 63 branched after the
+// fix and carry no floor beyond their major. A missing,
+// micro-less or unparseable runtime is unscoped, never a
+// pass; the runtime also never promotes an unscoped banner
+// on its own.
 bool ffmpeg_supports_scoped_cookies(
     const std::optional<std::string>& version,
     const std::optional<std::string>& lavf_runtime = std::nullopt);

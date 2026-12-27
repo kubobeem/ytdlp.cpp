@@ -173,6 +173,16 @@ int create_exclusive_file(const std::string& path,
     struct stat st {};
     bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
               st.st_nlink == 1;
+    // A restrictive umask strips owner write (0277 leaves
+    // 0400, 0777 leaves 0000): ffmpeg creating the file
+    // fresh would still write through its creating fd, but
+    // reopening our claimed temp is refused, so every
+    // conversion failed. Restore owner rw on the claimed
+    // inode (fchmod, no path race); group/other bits stay
+    // umask-derived.
+    if (ok && (st.st_mode & 0600) != 0600 &&
+        ::fchmod(fd, (st.st_mode & 0777) | 0600) != 0)
+        ok = false;
     if (ok && claimed) {
         claimed->dev = (unsigned long long)st.st_dev;
         claimed->ino = (unsigned long long)st.st_ino;
@@ -217,8 +227,28 @@ std::string random_temp_sibling(const std::string& path,
                                 const std::string& marker = "tmp") {
     static std::atomic<unsigned long long> counter{0};
     std::random_device rd;
+    // The marker is caller-supplied (claim_temp_file is
+    // public): keep it a plain name fragment. A '/' or '\\'
+    // would claim the temp in another directory, a '%'
+    // would make it an image2 pattern, and an over-long
+    // marker would push the random part out of buf below
+    // (predictable name, suffix past the 240 budget the
+    // truncation arithmetic assumes). Cap and sanitise it;
+    // the internal markers ("tmp", "keyframes.temp", ...)
+    // pass through unchanged.
+    std::string clean_marker;
+    for (char c : marker) {
+        unsigned char u = static_cast<unsigned char>(c);
+        clean_marker +=
+            (std::isalnum(u) || c == '.' || c == '_' || c == '-')
+                ? c
+                : '-';
+        if (clean_marker.size() >= 32) break;
+    }
+    if (clean_marker.empty()) clean_marker = "tmp";
     char buf[80];
-    std::snprintf(buf, sizeof buf, ".%s-%016llx%016llx%llu", marker.c_str(),
+    std::snprintf(buf, sizeof buf, ".%s-%016llx%016llx%llu",
+                  clean_marker.c_str(),
                   (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   counter.fetch_add(1, std::memory_order_relaxed));
@@ -233,8 +263,12 @@ std::string random_temp_sibling(const std::string& path,
     // filename character, so "img%03d\\out.jpg" is one
     // basename carrying a pattern, not a directory + file.
     // Splitting on '\\' too left the pattern in the claimed
-    // temp's name.
-#if defined(_WIN32) || defined(__CYGWIN__)
+    // temp's name. On Windows, Cygwin and MSYS2 a backslash
+    // does separate (native ffmpeg resolves it that way),
+    // so "shots%03d\out.mp4" must keep its directory --
+    // MSYS2 was missing here, so its temps were claimed
+    // under a '%'-stripped, usually nonexistent directory.
+#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
     size_t slash = path.find_last_of("/\\");
 #else
     size_t slash = path.find_last_of('/');
@@ -274,8 +308,12 @@ std::string random_temp_sibling(const std::string& path,
     if (clean_ext.size() > 32) clean_ext.clear();
     size_t suffix_len = std::strlen(buf) + clean_ext.size();
     if (clean.size() + suffix_len > 240) {
-        size_t cut = 240 - suffix_len;
-        while (cut > 0 &&
+        // suffix_len is bounded well under 240 by the marker
+        // cap and buf size; guard anyway so a future change
+        // cannot underflow the cut into a huge index.
+        size_t cut = suffix_len < 240 ? 240 - suffix_len : 0;
+        if (cut > clean.size()) cut = clean.size();
+        while (cut > 0 && cut < clean.size() &&
                (static_cast<unsigned char>(clean[cut]) & 0xC0) == 0x80)
             --cut;
         clean.resize(cut);
@@ -885,55 +923,143 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
             // SDP: ffmpeg's probe does not require the v=0
             // line -- a body of o=/s=/c=/m= field lines is
             // accepted as SDP and its m=/c= lines name RTP
-            // endpoints (measured against ffmpeg).  Flag a
-            // leading run of SDP field lines carrying an m=
-            // line plus any of o=/s=/c=, or o=+s=+c=, as
-            // well as the classic v=0 first line (trailing
+            // endpoints (measured against ffmpeg 9.1).  The
+            // probe scans its whole 1 MiB buffer, so a fixed
+            // line budget here is trivially evaded by padding
+            // with a= lines (40 of them hid the m= line from
+            // the old 32-line scan): scan the whole head, keep
+            // reading while the verdict is undecided, and
+            // refuse an SDP-shaped head that is still
+            // undecided at the cap instead of guessing.
+            // Flag a leading run of SDP field lines carrying
+            // an m= line plus any of o=/s=/c=, or o=+s=+c=,
+            // as well as the classic v=0 line (trailing
             // blanks included).
+            bool run_unbroken = false;
             {
                 bool have_v = false, have_o = false, have_s = false,
                      have_c = false, have_m = false;
                 size_t pos = 0;
-                for (int lines = 0; lines < 32; ++lines) {
-                    if (pos + 1 >= stripped.size() ||
-                        stripped[pos + 1] != '=' ||
-                        stripped[pos] < 'a' || stripped[pos] > 'z')
-                        break;
-                    char field = stripped[pos];
+                run_unbroken = true;
+                while (run_unbroken) {
+                    if (pos >= stripped.size()) break;  // awaiting
                     size_t eol = stripped.find('\n', pos);
-                    std::string line = stripped.substr(
-                        pos, eol == std::string::npos
-                                 ? std::string::npos
-                                 : eol - pos);
-                    if (field == 'v' && line.size() >= 3 &&
-                        line[2] == '0' &&
-                        (line.size() == 3 || line[3] == ' ' ||
-                         line[3] == '\t' || line[3] == '\r'))
+                    bool complete = eol != std::string::npos;
+                    size_t line_end =
+                        complete ? eol : stripped.size();
+                    // A lone lowercase letter at the head tail
+                    // may still grow into a field line; a
+                    // complete one-letter line cannot.
+                    if (!complete && line_end - pos == 1 &&
+                        stripped[pos] >= 'a' && stripped[pos] <= 'z')
+                        break;
+                    if (line_end - pos < 2 ||
+                        stripped[pos] < 'a' || stripped[pos] > 'z' ||
+                        stripped[pos + 1] != '=') {
+                        run_unbroken = false;
+                        break;
+                    }
+                    char field = stripped[pos];
+                    if (field == 'v' && line_end - pos >= 3 &&
+                        stripped[pos + 2] == '0' &&
+                        (line_end - pos == 3 ||
+                         stripped[pos + 3] == ' ' ||
+                         stripped[pos + 3] == '\t' ||
+                         stripped[pos + 3] == '\r'))
                         have_v = true;
                     have_o |= field == 'o';
                     have_s |= field == 's';
                     have_c |= field == 'c';
                     have_m |= field == 'm';
-                    if (eol == std::string::npos) break;
+                    if (!complete) break;  // head ends mid-line
                     pos = eol + 1;
                 }
                 if (have_v || (have_m && (have_o || have_s || have_c)) ||
                     (have_o && have_s && have_c))
                     marker = true;
-                // Head ends inside the first field line: the
-                // next chunk may complete an SDP body.
-                if (!eof && stripped.size() >= 2 &&
-                    stripped[1] == '=' && stripped[0] >= 'a' &&
-                    stripped[0] <= 'z' &&
-                    stripped.find('\n') == std::string::npos)
-                    partial = true;
+                // An unbroken field-line run is undecided
+                // until it breaks, completes an SDP body, or
+                // the file ends: the m=/c= lines may sit in
+                // the next chunk, however many a= lines pad
+                // the way there.
+                if (run_unbroken && !eof) partial = true;
             }
-            if (stripped == "v" || stripped == "v=" ||
-                (stripped == "v=0" && !eof))
+            // The probe also fires on a c=IN IP line or an
+            // a=rtpmap anywhere in its buffer, junk padding
+            // included (measured: comment/blank/junk lines
+            // before c=IN IP4 still reach the rtp whitelist;
+            // c= with any other value, an indented c=, and
+            // m= alone do not).  Scan the head for those two
+            // shapes wherever they sit.
+            if (starts_with(stripped, "c=IN IP") ||
+                stripped.find("\nc=IN IP") != std::string::npos ||
+                stripped.find("a=rtpmap") != std::string::npos)
+                marker = true;
+            // A distinctive prefix of either shape split by
+            // the head tail is undecided, like a split
+            // marker above.
+            for (const char* shape : {"\nc=IN IP", "a=rtpmap"}) {
+                size_t n = std::char_traits<char>::length(shape);
+                for (size_t k = 4; k < n && k <= stripped.size();
+                     ++k) {
+                    if (stripped.compare(stripped.size() - k, k,
+                                         shape, k) == 0)
+                        partial = true;
+                }
+            }
+            if (stripped.size() < 7 &&
+                starts_with("c=IN IP", stripped))
                 partial = true;
+            // A text-like head (valid UTF-8, no controls) is
+            // worth reading to the cap: the c=IN IP line may
+            // sit past the first chunk behind junk padding,
+            // and only the cap (the probe's own buffer size)
+            // or EOF settles it.  Binary media decides from
+            // the first chunk as before, and a text file that
+            // reaches the cap with no SDP shape in it is
+            // allowed -- a long subtitle is not a playlist.
+            bool text_like = true;
+            for (size_t i = 0; i < stripped.size() && text_like;) {
+                unsigned char c = (unsigned char)stripped[i];
+                if (c < 0x80) {
+                    if ((c < 0x20 && c != '\t' && c != '\n' &&
+                         c != '\v' && c != '\f' && c != '\r') ||
+                        c == 0x7F)
+                        text_like = false;
+                    ++i;
+                    continue;
+                }
+                size_t extra = c >= 0xC2 && c <= 0xDF ? 1
+                               : c >= 0xE0 && c <= 0xEF ? 2
+                               : c >= 0xF0 && c <= 0xF4 ? 3
+                                                        : 0;
+                if (extra == 0) {
+                    text_like = false;
+                    break;
+                }
+                if (i + extra >= stripped.size()) {
+                    // Split by the head tail: undecided only
+                    // while more of the file may follow.
+                    if (eof) text_like = false;
+                    break;
+                }
+                for (size_t k = 1; k <= extra; ++k) {
+                    if (((unsigned char)stripped[i + k] & 0xC0) !=
+                        0x80)
+                        text_like = false;
+                }
+                i += extra + 1;
+            }
             if (marker) { result = true; break; }
-            if (!partial || eof) { result = false; break; }
-            if (head.size() >= kPrologCap) { result = true; break; }
+            if (eof) { result = false; break; }
+            // Still undecided at the cap (unbroken SDP run,
+            // split marker/shape): refuse rather than guess.
+            // Text alone at the cap is decided above.
+            if (head.size() >= kPrologCap) {
+                result = partial;
+                break;
+            }
+            if (!partial && !text_like) { result = false; break; }
         }
         read_more(std::min<size_t>(65536, kPrologCap - head.size()));
     }
@@ -1241,7 +1367,11 @@ std::optional<std::string> ffmpeg_banner_version(const std::string& out) {
 // in). Scanned by hand; std::regex has no (?m). Only a
 // clean major.minor[.micro] is returned -- anything else is
 // "missing", which the scoped-cookie gate treats as
-// unscoped rather than guessing.
+// unscoped rather than guessing. A micro-less
+// "major.minor" is returned as-is (other consumers only
+// compare generations), but the gate needs the full tuple
+// and refuses it, and get_ffmpeg_version falls back to
+// the other probe looking for a complete one.
 std::optional<std::string> lavf_runtime_version(
     const std::string& out) {
     for (const std::string& line : split_char(out, '\n')) {
@@ -1300,16 +1430,28 @@ FFmpegPostProcessor::get_ffmpeg_version(const std::string& prog) {
     auto out = exe_version_output(path, {"-bsfs"});
     std::optional<std::string> ver;
     if (out) ver = ffmpeg_banner_version(*out);
+    std::optional<std::string> lavf_bsfs;
+    if (out) lavf_bsfs = lavf_runtime_version(*out);
+    // A complete runtime tuple has both dots; a missing or
+    // micro-less one cannot pass the scoped-cookie gate.
+    auto lavf_complete = [](const std::optional<std::string>& v) {
+        return v && std::count(v->begin(), v->end(), '.') == 2;
+    };
     std::optional<std::string> vout;
-    if (!ver) {
-        // The -bsfs banner normally carries the version; ask
-        // directly when it does not (trimmed builds, wrappers,
-        // a failed -bsfs probe). The -version output is kept:
-        // its banner carries the libavformat line too, and a
-        // runtime version missing from both probes means the
-        // scoped-cookie gate falls back to the safe form.
+    if (!ver || (prog == "ffmpeg" && !lavf_complete(lavf_bsfs))) {
+        // The -bsfs banner normally carries both the version
+        // and the libavformat line; ask directly when either
+        // is missing (trimmed builds, wrappers, a failed
+        // -bsfs probe). Gating the fallback on the version
+        // alone refused scoped cookies for a build whose
+        // -bsfs output had a banner but no libavformat line,
+        // even though -version would have supplied it. The
+        // -version output is kept: a runtime version missing
+        // from both probes means the scoped-cookie gate
+        // falls back to the safe form. (ffprobe needs no
+        // runtime, so it only falls back for the version.)
         vout = exe_version_output(path, {"-version"});
-        if (vout) ver = ffmpeg_banner_version(*vout);
+        if (vout && !ver) ver = ffmpeg_banner_version(*vout);
     }
     if (ver) {
         static const std::vector<std::string> kFixups = {
@@ -1333,10 +1475,16 @@ FFmpegPostProcessor::get_ffmpeg_version(const std::string& prog) {
     if (ver) version_cache[cache_key] = ver;
     FfmpegFeatures feats;
     if (prog == "ffmpeg" && (out || vout)) {
-        std::optional<std::string> lavf_runtime;
-        if (out) lavf_runtime = lavf_runtime_version(*out);
-        if (!lavf_runtime && vout)
-            lavf_runtime = lavf_runtime_version(*vout);
+        std::optional<std::string> lavf_runtime = lavf_bsfs;
+        if (!lavf_complete(lavf_runtime) && vout) {
+            // Prefer a complete tuple from -version over a
+            // missing/micro-less one from -bsfs; keep the
+            // -bsfs value when -version has nothing better
+            // (the gate refuses it either way).
+            if (auto from_version = lavf_runtime_version(*vout);
+                lavf_complete(from_version) || !lavf_runtime)
+                lavf_runtime = from_version;
+        }
         if (out) {
             bool has_setts = false;
             for (const std::string& l : split_char(*out, '\n')) {
@@ -1731,9 +1879,25 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
         }
         // Without -f, ffmpeg picks the muxer from the extension:
         // a destination ending .m3u8/.mpd would select the
-        // hls/dash muxer and spawn segment files.
-        std::string ext = lower_str(fs::path(*path).extension().string());
-        if (!ext.empty() && ext[0] == '.') ext = ext.substr(1);
+        // hls/dash muxer and spawn segment files. Split the
+        // basename by hand: fs::path on MSYS2/Cygwin does not
+        // treat '\\' as a separator, so "frame%03d\out.exr"
+        // would report no parent directory (and a dotted
+        // directory would leak into the extension), hiding
+        // the pattern directory checked below.
+#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
+        size_t slash = path->find_last_of("/\\");
+#else
+        size_t slash = path->find_last_of('/');
+#endif
+        std::string base = slash == std::string::npos
+                               ? *path
+                               : path->substr(slash + 1);
+        size_t dot = base.find_last_of('.');
+        std::string ext =
+            dot == std::string::npos || dot == 0
+                ? ""
+                : lower_str(base.substr(dot + 1));
         static const char* const kBadExts[] = {
             "m3u8", "mpd", "hls", "dash", "segment", "tee", "image2",
             "mpjpeg", "ismv", "isma", "f4m", "smil",
@@ -1751,12 +1915,22 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
         // instead of the claimed temp. The basename's '%'
         // is stripped from the temp; the directory cannot be
         // rewritten, so refuse image outputs under one.
+        // Every extension ffmpeg's image2 muxer claims
+        // ("frame%03d/out.exr" expanded just like .jpg; dpx,
+        // exr and jls were missing), plus the still-image
+        // formats with their own muxers already listed.
         static const char* const kImageExts[] = {
             "jpg", "jpeg", "png", "webp", "gif", "bmp", "tif",
             "tiff", "avif", "heic", "heif", "jxl", "ppm", "pgm",
-            "pbm", "pam", "pnm", "qoi", "tga",
+            "pbm", "pam", "pnm", "qoi", "tga", "dpx", "exr",
+            "jls", "jxs", "ljpg", "pcx", "pfm", "pgmyuv", "phm",
+            "sgi", "jp2", "j2c", "j2k", "xwd", "sun", "ras",
+            "rs", "im1", "im8", "im24", "sunras", "vbn", "xbm",
+            "xface", "pix", "y", "hdr", "wbmp",
         };
-        std::string dir = fs::path(*path).parent_path().string();
+        std::string dir = slash == std::string::npos
+                              ? ""
+                              : path->substr(0, slash);
         if (!dir.empty() && has_image2_pattern(dir)) {
             for (const char* img : kImageExts) {
                 if (ext == img)

@@ -24,12 +24,13 @@
 //  - fragments: the pre-existing per-fragment charge (expanded
 //    URL length plus per-entry overhead), kept in its own pool
 //    so fragment truncation counts are unchanged;
-//  - sub-manifest hops: one slot per sub-manifest fetch (an
-//    F4M media entry pointing at another manifest, a SMIL
-//    entry, an HLS variant playlist fetched to count its
-//    discontinuities, ...), plus the fetched byte count
-//    where the caller has the document in hand (the HLS
-//    variant fetch).  The
+//  - sub-manifest hops: one slot per manifest fetch (the
+//    top-level document, an F4M media entry pointing at
+//    another manifest, a SMIL entry, an HLS variant playlist
+//    fetched to count its discontinuities, a SMIL plain
+//    entry's validation fetch, ...), plus the downloaded
+//    byte count, charged in request_webpage_budgeted so no
+//    parser can fetch a manifest document uncharged.  The
 //    depth cap alone does not bound the total: a branching
 //    chain of tiny manifests hops ~100k times within depth 8
 //    before the retained-byte pool (charged ~512 bytes a hop)
@@ -188,6 +189,18 @@ struct ManifestBudget {
         return fragments_left <= 0 ||
                fragment_bytes_left <
                    expanded_url_bytes + kFragmentOverheadCharge;
+    }
+    // True when one format/track of `retained_bytes` could
+    // be charged right now, without charging it.  Callers
+    // that must fetch before they can build the format (SMIL
+    // plain-entry validation) check this first, so a fetch
+    // is never spent on a format the budget would refuse,
+    // while a failed validation does not waste the slot.
+    bool can_take_format(long long retained_bytes) const {
+        if (retained_bytes < 0) retained_bytes = 0;
+        return formats_left > 0 &&
+               retained_bytes <=
+                   retained_bytes_left - kFormatOverheadCharge;
     }
     // True when no further format/track can be charged, so
     // work done only to build one (fetching a variant playlist

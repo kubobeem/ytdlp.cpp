@@ -1273,8 +1273,10 @@ int main() {
             deps.fetch, "https://example.com/root.f4m",
             std::nullopt, deps);
         CHECK(fmts.empty());
+        // The root document charges a hop too, so the total
+        // fetch count is the hop pool itself, not pool + 1.
         CHECK(fetches <=
-              1 + (int)ManifestBudget::kMaxSubManifestHops);
+              (int)ManifestBudget::kMaxSubManifestHops);
         CHECK_EQ(deps.budget->hops_left, 0);
     }
     {
@@ -1322,10 +1324,12 @@ int main() {
         CHECK(secs < 5.0);
         CHECK_EQ(fmts.size(), 4050u);
         // 9 media templates of 256 KiB plus the small init
-        // templates; re-preparing the ninth per representation
-        // would charge ~450 x 256 KiB.
+        // templates, charged at twice the source size (the
+        // prepared form can be that large); re-preparing the
+        // ninth per representation would charge
+        // ~450 x 512 KiB.
         CHECK(deps.budget->prepare_bytes_left >=
-              ManifestBudget::kMaxPrepareBytes - (3LL << 20));
+              ManifestBudget::kMaxPrepareBytes - (6LL << 20));
 
         // Fragment budget spent up front: no template is
         // prepared at all (the spent check runs first), but
@@ -1393,6 +1397,111 @@ int main() {
                           .count();
         CHECK(secs < 5.0);
         CHECK_EQ(subs.as_object().size(), 2000u);
+    }
+
+    // ---- Manifest fetch charging: SMIL plain validation and
+    // XML sub-manifest bytes draw from the hop/byte pool. ----
+    {
+        // 20000 distinct plain mp4 entries, each validation
+        // fetch returning a 100 KB body: the hop pool stops
+        // the validation traffic at 256 fetches instead of
+        // 20000 fetches / 2 GB for at most 4096 formats.
+        std::string xml = "<smil><body>";
+        for (int i = 0; i < 20000; ++i)
+            xml += "<video src=\"https://example.com/v" +
+                   std::to_string(i) + ".mp4\"/>";
+        xml += "</body></smil>";
+        long long fetches = 0, bytes = 0;
+        bool capped = true;
+        ManifestDeps deps;
+        deps.budget = std::make_shared<ManifestBudget>();
+        deps.fetch = [&](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            ++fetches;
+            bytes += 100000;
+            if (req.max_bytes < 0) capped = false;
+            return FetchResult{std::string(100000, 'x'), req.url};
+        };
+        auto [fmts, subs] = parse_smil_formats_and_subtitles(
+            must_parse(xml), "https://example.com/m.smil",
+            std::nullopt, deps);
+        CHECK(capped);
+        CHECK(fetches <= ManifestBudget::kMaxSubManifestHops);
+        CHECK(bytes <= ManifestBudget::kMaxSubManifestBytes +
+                           100000);
+        CHECK_EQ(fmts.size(), (size_t)fetches);
+        CHECK_EQ(deps.budget->hops_left, 0);
+    }
+    {
+        // F4M sub-manifests of 1 MiB each: the byte pool, not
+        // just the hop count, bounds the total download.
+        // 300 subs used to fetch 257 documents (root + 256
+        // hops) however large each one was.
+        std::string root =
+            "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">";
+        for (int i = 0; i < 300; ++i)
+            root += "<media bitrate=\"800\" url=\"sub" +
+                    std::to_string(i) + ".f4m\"/>";
+        root += "</manifest>";
+        std::string sub =
+            "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">"
+            "<padding>" +
+            std::string(1 << 20, 'p') +
+            "</padding><media bitrate=\"800\" url=\"v.mp4\"/>"
+            "</manifest>";
+        long long fetches = 0, bytes = 0;
+        ManifestDeps deps;
+        deps.budget = std::make_shared<ManifestBudget>();
+        deps.fetch = [&](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            ++fetches;
+            const std::string& body =
+                req.url.find("root") != std::string::npos
+                    ? root
+                    : sub;
+            bytes += (long long)body.size();
+            return FetchResult{body, req.url};
+        };
+        auto fmts = extract_f4m_formats(
+            deps.fetch, "https://example.com/root.f4m",
+            std::nullopt, deps);
+        CHECK(fetches <= ManifestBudget::kMaxSubManifestHops);
+        CHECK(bytes <= ManifestBudget::kMaxSubManifestBytes +
+                           (long long)sub.size());
+        CHECK(deps.budget->hop_bytes_left < (2LL << 20));
+        CHECK(!fmts.empty());
+    }
+    {
+        // One XML document that alone overruns the byte pool
+        // left is discarded, not parsed, and the pool is
+        // spent so the next document is not fetched either.
+        int fetches = 0;
+        ManifestDeps deps;
+        deps.budget = std::make_shared<ManifestBudget>();
+        deps.budget->hop_bytes_left = 1024;
+        deps.fetch = [&](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            ++fetches;
+            return FetchResult{std::string(kMpdSingle) +
+                                   "<!--" +
+                                   std::string(100000, 'p') +
+                                   "-->",
+                               req.url};
+        };
+        ManifestOpts opts;
+        opts.fatal = false;
+        auto fmts = extract_mpd_formats(
+            deps.fetch, "https://example.com/m.mpd",
+            std::nullopt, deps, opts);
+        CHECK(fmts.empty());
+        CHECK_EQ(fetches, 1);
+        CHECK_EQ(deps.budget->hop_bytes_left, 0);
+        // Pool spent: no further fetch at all.
+        auto fmts2 = extract_mpd_formats(
+            deps.fetch, "https://example.com/m2.mpd",
+            std::nullopt, deps, opts);
+        CHECK(fmts2.empty());
+        CHECK_EQ(fetches, 1);
     }
 
     return test_finish("test_extractor_manifests");

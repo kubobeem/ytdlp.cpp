@@ -123,6 +123,30 @@ void HttpFD::close_stream(Ctx& ctx) {
     }
 }
 
+void HttpFD::note_unread_body(const std::shared_ptr<Response>& resp) {
+    if (!resp) return;
+    // The buffered body is what actually arrived.  A larger
+    // declared Content-Length counts too, but only up to
+    // spending the allowance: a header alone must not be
+    // able to charge an arbitrary amount for bytes that
+    // never arrived, while a body that was sent in full is
+    // charged in full however far past the limit it went.
+    long long unread = (long long)resp->body().size();
+    if (auto declared =
+            parse_ll_opt(resp->get_header("Content-length"));
+        declared && *declared > unread && budget_allowance_ &&
+        *budget_allowance_ < LLONG_MAX / 2) {
+        long long cap = *budget_allowance_ >= LLONG_MAX
+                            ? LLONG_MAX
+                            : *budget_allowance_ + 1;
+        unread = std::min(*declared, std::max(unread, cap));
+    }
+    received_bytes_ =
+        received_bytes_ > LLONG_MAX - unread
+            ? LLONG_MAX
+            : received_bytes_ + unread;
+}
+
 void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
                                   const std::optional<std::vector<uint8_t>>& request_data,
                                   const HTTPHeaderDict& headers, RequestExtensions extensions,
@@ -228,6 +252,11 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
         ctx.data_len = ctx.content_len =
             parse_ll_opt(ctx.data->get_header("Content-length"));
     } catch (const HTTPError& err) {
+        // The error page was transferred even though nothing
+        // reads it: a 500 with a 9999-byte body used to be
+        // retried against a 1000-byte limit with committed
+        // still 0.
+        note_unread_body(err.response);
         if (err.status == 416) {
             try {
                 // Preserve proxies/extensions on the retry (only the
@@ -238,6 +267,10 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
                 auto cl_opt = parse_ll_opt(ctx.data->get_header("Content-Length"));
                 if (cl_opt && ctx.resume_len - 100 < *cl_opt &&
                     *cl_opt < ctx.resume_len + 100) {
+                    // This response's body is never read (the
+                    // file is already complete, or over the
+                    // limit and refused below).
+                    note_unread_body(ctx.data);
                     // Already-downloaded is still bounded by
                     // max_filesize: an over-limit .part must not
                     // be renamed into place as the final file.
@@ -277,6 +310,7 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
                 ctx.open_mode = "wb";
                 return;
             } catch (const HTTPError& err2) {
+                note_unread_body(err2.response);
                 if (err2.status < 500 || err2.status >= 600) throw;
                 // 5xx on the retry: fall through; download() will fail
                 // on the stale/empty response, like Python.
@@ -309,6 +343,7 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
     // checks the same bound before renaming).
     if (max_filesize && ctx.open_mode == "ab" &&
         ctx.resume_len > *max_filesize) {
+        note_unread_body(ctx.data);
         to_screen("\r[download] File is larger than max-filesize (" +
                   std::to_string(ctx.resume_len) + " bytes > " +
                   std::to_string(*max_filesize) + " bytes). Aborting.");
@@ -319,12 +354,14 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
         long long total = *data_len;
         auto min_filesize = filesize_limit_param(params_, "min_filesize");
         if (min_filesize && total < *min_filesize) {
+            note_unread_body(ctx.data);
             to_screen("\r[download] File is smaller than min-filesize (" +
                       std::to_string(total) + " bytes < " +
                       std::to_string(*min_filesize) + " bytes). Aborting.");
             return false;
         }
         if (max_filesize && total > *max_filesize) {
+            note_unread_body(ctx.data);
             to_screen("\r[download] File is larger than max-filesize (" +
                       std::to_string(total) + " bytes > " +
                       std::to_string(*max_filesize) + " bytes). Aborting.");
@@ -539,12 +576,20 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
     // budget, and notes the credit for whatever partial
     // file it leaves behind.
     std::string tmpfilename = temp_name(filename);
-    long long resume_len = 0;
-    if (param_bool("continuedl", true) && tmpfilename != "-") {
+    // Credit is taken against the partial file actually on
+    // disk, whether or not this attempt will resume it:
+    // with continuedl off the resume length is 0, so an
+    // early failure (404 before anything is truncated) used
+    // to leave the credited 600-byte .part in place, charge
+    // it a second time at settle, and spend the budget so
+    // the resume that would have completed the file was
+    // refused.
+    long long disk_len = 0;
+    if (tmpfilename != "-") {
         struct stat st {};
         if (::stat(tmpfilename.c_str(), &st) == 0 &&
             S_ISREG(st.st_mode))
-            resume_len = (long long)st.st_size;
+            disk_len = (long long)st.st_size;
     }
     received_bytes_ = 0;
     budget_peak_bytes_ = 0;
@@ -605,8 +650,10 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
                              " bytes). Aborting.");
                 return false;
             }
-            long long credit = download_budget_->take_charged_resume(
-                tmpfilename, resume_len);
+            long long credit = std::min(
+                download_budget_->take_charged_resume(tmpfilename,
+                                                      disk_len),
+                download_budget_->committed_bytes());
             budget_guard.saved = params_;
             budget_guard.restore_params = true;
             params_.set("max_filesize",
@@ -621,8 +668,10 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
             // No limit to reserve against, but keep the shared
             // accounting (and resume credit) accurate for
             // formats that do carry one.
-            long long credit = download_budget_->take_charged_resume(
-                tmpfilename, resume_len);
+            long long credit = std::min(
+                download_budget_->take_charged_resume(tmpfilename,
+                                                      disk_len),
+                download_budget_->committed_bytes());
             budget_guard.credit = credit;
             budget_guard.active = true;
             budget_resume_credit_ = credit;
@@ -701,6 +750,22 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
             budget_guard.ok = result;
             return result;
         } catch (const RetryDownload& err) {
+            // Cumulative received bytes (unread error bodies
+            // included) past the allowance: another attempt
+            // would only transfer more against a spent
+            // budget, however many retries remain.
+            if (budget_allowance_ &&
+                *budget_allowance_ < LLONG_MAX / 2 &&
+                received_bytes_ > *budget_allowance_) {
+                close_stream(ctx);
+                to_screen("\r[download] File is larger than "
+                          "max-filesize (" +
+                          std::to_string(received_bytes_) +
+                          " bytes received > " +
+                          std::to_string(*budget_allowance_) +
+                          " bytes). Aborting.");
+                return false;
+            }
             rm.set_error(err.source_error);
             continue;
         } catch (const NextFragment&) {

@@ -93,11 +93,34 @@ std::vector<std::vector<std::string>> findall_regex(const std::string& pattern, 
     // the next match may not be empty at the same offset, but
     // a non-empty match starting there still counts. The
     // std::regex fallback cannot express that, so it keeps
-    // advancing one byte past an empty match.
+    // advancing past an empty match -- by a whole UTF-8
+    // codepoint, not one byte, and an empty match reported
+    // inside a codepoint after an empty match at its start
+    // is skipped the same way (see subn).
+    auto utf8_len = [&text](size_t at) {
+        unsigned char lead = static_cast<unsigned char>(text[at]);
+        size_t len = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3
+                     : lead >= 0xC2 ? 2 : 1;
+        if (at + len > text.size()) return size_t(1);
+        for (size_t k = 1; k < len; ++k)
+            if ((static_cast<unsigned char>(text[at + k]) & 0xC0) !=
+                0x80)
+                return size_t(1);
+        return len;
+    };
     bool forbid_empty = false;
+    size_t empty_at = 0;
     while (pos <= text.size() &&
            rx.search_match_from(text, pos, m, &budget,
                                 forbid_empty)) {
+        if (forbid_empty && m.length() == 0 &&
+            static_cast<size_t>(m.position()) > empty_at &&
+            static_cast<size_t>(m.position()) <
+                empty_at + utf8_len(empty_at)) {
+            pos = empty_at + utf8_len(empty_at);
+            forbid_empty = false;
+            continue;
+        }
         // Copying every group out is the expensive part when
         // groups nest: 200 nested groups over a 1 MiB text
         // copied ~210 MB (each match's groups are spans into
@@ -105,12 +128,8 @@ std::vector<std::vector<std::string>> findall_regex(const std::string& pattern, 
         // all). Charge the copies -- bytes plus a per-group
         // allocation allowance -- against the same budget and
         // stop with the matches so far when it runs out,
-        // instead of materialising without bound. One match
-        // whose copy fits the whole allowance is still
-        // materialised when the search itself exhausted the
-        // budget (the recorded-match path in the Pike VM):
-        // total copies stay within twice the allowance, and
-        // a single match copying more than the allowance is
+        // instead of materialising without bound. A single
+        // match copying more than the whole allowance is
         // refused outright.
         size_t copy_cost = 0;
         for (size_t i = 0; i < m.size(); ++i)
@@ -127,10 +146,11 @@ std::vector<std::vector<std::string>> findall_regex(const std::string& pattern, 
         if (m.length() == 0) {
             if (adv >= text.size()) break;
             if (rx.fallback()) {
-                pos = adv + 1;
+                pos = adv + utf8_len(adv);
                 forbid_empty = false;
             } else {
                 pos = adv;
+                empty_at = adv;
                 forbid_empty = true;
             }
         } else {
@@ -156,12 +176,69 @@ std::optional<FetchResult> request_webpage(
     }
     FetchRequest req{url, video_id, data, headers, query};
     auto res = fetch(req);
-    if (!res) {
+    if (!res || res->failed) {
         if (fatal) {
             throw ExtractorError(errnote.value_or("Unable to download webpage"), false, "", video_id);
         }
         return std::nullopt;
     }
+    return res;
+}
+
+std::optional<FetchResult> request_webpage_budgeted(
+    const WebpageFetcher& fetch, const std::string& url,
+    const std::optional<std::string>& video_id,
+    const std::optional<std::string>& errnote, bool fatal,
+    const std::optional<std::string>& data,
+    const std::map<std::string, std::string>& headers,
+    const std::map<std::string, std::string>& query,
+    const ManifestBudgetPtr& budget, WarnFn2 warn) {
+    if (!budget)
+        return request_webpage(fetch, url, video_id, errnote, fatal,
+                               data, headers, query);
+    // Charge the hop before fetching: the count is what stops
+    // a branching manifest fetching without bound, and it
+    // must bind before the network work happens, not after.
+    if (!budget->take_hop(warn)) return std::nullopt;
+    if (!fetch) {
+        if (fatal)
+            throw ExtractorError(
+                errnote.value_or("Unable to download webpage"),
+                false, "", video_id);
+        return std::nullopt;
+    }
+    FetchRequest req{url, video_id, data, headers, query};
+    // The byte pool left is the body cap, so a real fetcher
+    // aborts the transfer at the pool. A fetcher that ignores
+    // the cap is still charged the full body below and the
+    // document is discarded when it overruns, which bounds
+    // the total at the pool plus one document.
+    req.max_bytes = budget->hop_bytes_left;
+    auto res = fetch(req);
+    if (!res) {
+        // No body was reported; a fetcher honouring max_bytes
+        // reports failures with their downloaded byte count
+        // instead (see FetchResult::failed), so an error or
+        // over-cap body is charged rather than free.
+        if (fatal)
+            throw ExtractorError(
+                errnote.value_or("Unable to download webpage"),
+                false, "", video_id);
+        return std::nullopt;
+    }
+    long long downloaded =
+        res->downloaded_bytes >= 0
+            ? res->downloaded_bytes
+            : static_cast<long long>(res->content.size());
+    bool within_pool = budget->take_hop_bytes(warn, downloaded);
+    if (res->failed) {
+        if (fatal)
+            throw ExtractorError(
+                errnote.value_or("Unable to download webpage"),
+                false, "", video_id);
+        return std::nullopt;
+    }
+    if (!within_pool) return std::nullopt;
     return res;
 }
 
@@ -243,12 +320,22 @@ std::optional<std::string> xml_find_text(const std::string& xml, const std::stri
 
 bool is_valid_url(const WebpageFetcher& fetch, const std::string& url,
                   const std::optional<std::string>& video_id, const std::string& item,
-                  const std::map<std::string, std::string>& headers, ScreenFn screen) {
+                  const std::map<std::string, std::string>& headers, ScreenFn screen,
+                  ManifestBudgetPtr budget, WarnFn2 warn) {
     std::string u = proto_relative_url(url, "http:");
     if (!starts_with(u, "http://") && !starts_with(u, "https://")) return true;
+    if (!budget) budget = ambient_manifest_budget();
     try {
-        request_webpage(fetch, u, video_id, std::nullopt, true, std::nullopt, headers);
-        return true;
+        // Budgeted when a budget is in play: this fetch
+        // downloads the whole body, and a manifest of plain
+        // entries used to spend it once per entry, uncharged,
+        // however large each body was. A refused hop comes
+        // back as no result, not an exception, and is
+        // reported as an invalid URL like a failed fetch.
+        auto res = request_webpage_budgeted(
+            fetch, u, video_id, std::nullopt, true, std::nullopt,
+            headers, {}, budget, warn);
+        return res.has_value();
     } catch (const ExtractorError& e) {
         if (screen) screen((video_id ? *video_id + ": " : "") + item + " URL is invalid, skipping: " + e.cause);
         return false;
@@ -546,26 +633,56 @@ void skip_ws(const std::string& s, size_t& i) {
     while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
 }
 
+// 128-bit FNV-1a pair for JWPlayer source dedup: keying a
+// set by the URL itself retained a second copy of every
+// distinct source URL (500k plain sources kept ~100 MiB of
+// dedup keys alone, before the formats they produced).
+struct SourceHash {
+    uint64_t a = 0, b = 0;
+    bool operator==(const SourceHash& o) const {
+        return a == o.a && b == o.b;
+    }
+};
+struct SourceHashHasher {
+    size_t operator()(const SourceHash& h) const {
+        return static_cast<size_t>(h.a ^ (h.b << 1));
+    }
+};
+SourceHash source_hash_of(const std::string& url) {
+    SourceHash h{1469598103934665603ULL,
+                 1099511628211ULL ^ 0x9e3779b97f4a7c15ULL};
+    for (unsigned char c : url) {
+        h.a = (h.a ^ c) * 1099511628211ULL;
+        h.b = (h.b ^ (c + 0x9e3779b97f4a7c15ULL + (h.b << 6) +
+                      (h.b >> 2))) *
+              14029467366897019727ULL;
+    }
+    h.a ^= url.size() + 0x9e3779b97f4a7c15ULL;
+    h.b ^= url.size() * 0xbf58476d1ce4e5b9ULL;
+    return h;
+}
+
 // Parse one jwplayer source into formats (Python: _parse_jwplayer_formats).
+// Plain and audio sources are charged to the budget like any
+// other format: they used to bypass the format cap entirely,
+// so 20000 plain sources produced 20000 formats (and the
+// dedup set retained every URL) while manifest sources were
+// hop-charged. Manifest sources charge their hop and bytes
+// inside the extract_* callback (request_webpage_budgeted),
+// like every other manifest fetch.
 std::vector<Value> parse_jwplayer_formats(
     const Value& sources, const std::optional<std::string>& video_id,
     const std::optional<std::string>& m3u8_id, const std::optional<std::string>& mpd_id,
     const std::optional<std::string>& base_url, const ManifestExtractors& manifests,
-    WarnFn2 warn) {
+    WarnFn2 warn, const ManifestBudgetPtr& budget) {
     std::vector<Value> formats;
     if (!sources.is_array()) return formats;
-    // Hashed dedup: an ordered set pays the common-prefix
-    // length of long source URLs on every comparison.
-    std::unordered_set<std::string> urls;
-    // Each manifest source is a sub-manifest hop against the
-    // extraction's budget, when one is ambient: a page of
-    // nothing but manifest sources otherwise fetches one
-    // manifest per source, unbounded in total.
-    ManifestBudgetPtr budget = ambient_manifest_budget();
-    auto take_hop = [&]() {
-        return !budget || budget->take_hop(warn);
-    };
+    std::unordered_set<SourceHash, SourceHashHasher> urls;
     for (const auto& source : sources.as_array()) {
+        // No format can be charged any more, so no remaining
+        // source can add one; stop instead of walking (and
+        // dedup-hashing) the rest of a hostile source list.
+        if (budget->format_budget_spent()) break;
         if (!source.is_object()) continue;
         const Value* file_v = source.find("file");
         std::string source_url;
@@ -573,36 +690,68 @@ std::vector<Value> parse_jwplayer_formats(
             auto joined = urljoin_opt(base_url, proto_relative_url(file_v->as_string()));
             if (joined) source_url = *joined;
         }
-        if (source_url.empty() || urls.count(source_url)) continue;
-        urls.insert(source_url);
-        std::string source_type;
+        if (source_url.empty() ||
+            !urls.insert(source_hash_of(source_url)).second)
+            continue;
+        // Borrow the type in place: copying a possibly huge
+        // type/label string per source, before any charge,
+        // was its own amplification.
         const Value* type_v = source.find("type");
-        if (type_v && type_v->is_string()) source_type = type_v->as_string();
-        auto ext = determine_ext(source_url, mimetype2ext(source_type));
+        std::string_view source_type =
+            (type_v && type_v->is_string())
+                ? std::string_view(type_v->as_string())
+                : std::string_view();
+        auto ext = determine_ext(
+            source_url,
+            source_type.size() <= 128
+                ? mimetype2ext(std::string(source_type))
+                : std::nullopt);
         std::string ext_s = ext.value_or("");
-        if (source_type == "hls" || ext_s == "m3u8" || source_url.find("format=m3u8-aapl") != std::string::npos) {
-            if (manifests.m3u8 && take_hop()) {
+        auto is_type = [&](const char* t) {
+            return source_type == t;
+        };
+        if (is_type("hls") || ext_s == "m3u8" || source_url.find("format=m3u8-aapl") != std::string::npos) {
+            if (manifests.m3u8) {
                 auto [fmts, subs] = manifests.m3u8(source_url, video_id, m3u8_id);
                 for (Value& f : fmts) formats.push_back(std::move(f));
             }
-        } else if (source_type == "dash" || ext_s == "mpd" || source_url.find("format=mpd-time-csf") != std::string::npos) {
-            if (manifests.mpd && take_hop()) {
+        } else if (is_type("dash") || ext_s == "mpd" || source_url.find("format=mpd-time-csf") != std::string::npos) {
+            if (manifests.mpd) {
                 auto [fmts, subs] = manifests.mpd(source_url, video_id, mpd_id);
                 for (Value& f : fmts) formats.push_back(std::move(f));
             }
         } else if (ext_s == "smil") {
-            if (manifests.smil && take_hop()) {
+            if (manifests.smil) {
                 auto [fmts, subs] = manifests.smil(source_url, video_id, std::nullopt);
                 for (Value& f : fmts) formats.push_back(std::move(f));
             }
-        } else if (starts_with(source_type, "audio") || ext_s == "oga" || ext_s == "aac" ||
+        } else if (source_type.rfind("audio", 0) == 0 || ext_s == "oga" || ext_s == "aac" ||
                    ext_s == "mp3" || ext_s == "mpeg" || ext_s == "vorbis") {
+            if (!budget->take_format(
+                    warn, static_cast<long long>(source_url.size() +
+                                                 ext_s.size())))
+                continue;
             Value f = Value::object({{"url", Value(source_url)},
                                      {"vcodec", Value("none")},
                                      {"ext", Value(ext_s)}});
-            formats.push_back(f);
+            formats.push_back(std::move(f));
         } else {
-            auto format_id = str_or_none(source.find("label") ? *source.find("label") : Value());
+            const Value* label_v = source.find("label");
+            long long label_bytes =
+                (label_v && label_v->is_string())
+                    ? static_cast<long long>(
+                          label_v->as_string().size())
+                    : 0;
+            // url is retained once (twice on the rtmp split
+            // below, as url + play_path), format_id retains
+            // the label.
+            if (!budget->take_format(
+                    warn, 2 * static_cast<long long>(
+                              source_url.size()) +
+                              label_bytes +
+                              static_cast<long long>(ext_s.size())))
+                continue;
+            auto format_id = str_or_none(label_v ? *label_v : Value());
             auto height = int_or_none(source.find("height") ? *source.find("height") : Value());
             if (!height && format_id) {
                 auto res = parse_resolution(*format_id);
@@ -641,7 +790,7 @@ std::vector<Value> parse_jwplayer_formats(
                     f.set("play_path", Value(best_sep + source_url.substr(best + best_sep.size())));
                 }
             }
-            formats.push_back(f);
+            formats.push_back(std::move(f));
         }
     }
     return formats;
@@ -736,22 +885,59 @@ Value parse_jwplayer_data(const Value& jwplayer_data,
                           const ManifestExtractors& manifests, WarnFn2 warn) {
     Value entries = Value::array({});
     if (!jwplayer_data.is_object()) return entries;
+    // One budget for every playlist item: the extraction's
+    // ambient pool when there is one, else a local pool for
+    // this data alone. Plain sources, subtitle tracks and
+    // the entries themselves all draw from it, so a playlist
+    // of plain sources is capped like any other manifest
+    // instead of producing a format per source.
+    ManifestBudgetPtr budget = manifest_budget_or_new(
+        ManifestBudgetPtr{});
     const Value* playlist_v = jwplayer_data.find("playlist");
-    std::vector<Value> playlist_items;
+    // Borrow the items in place: copying the playlist array
+    // (and deep-copying each item, sources and all) doubled
+    // the retained data before any budget saw it.
+    std::vector<const Value*> playlist_items;
     if (playlist_v && playlist_v->is_array()) {
-        playlist_items = playlist_v->as_array();
+        playlist_items.reserve(playlist_v->as_array().size());
+        for (const Value& item : playlist_v->as_array())
+            playlist_items.push_back(&item);
     } else if (playlist_v && !playlist_v->is_null()) {
-        playlist_items = {*playlist_v};
+        playlist_items = {playlist_v};
     } else {
-        playlist_items = {jwplayer_data};
+        playlist_items = {&jwplayer_data};
     }
-    for (const auto& video_data : playlist_items) {
-        if (!video_data.is_object()) continue;
-        Value vd = video_data.deep_copy();
-        if (!vd.contains("sources")) {
-            vd.set("sources", Value::array({vd}));
-        }
+    auto str_bytes = [](const Value& obj, const char* key) {
+        const Value* v = obj.find(key);
+        return (v && v->is_string())
+                   ? static_cast<long long>(v->as_string().size())
+                   : 0LL;
+    };
+    for (const Value* item_ptr : playlist_items) {
+        const Value& vd = *item_ptr;
+        if (!vd.is_object()) continue;
+        // Charge the entry itself (id/title/description/
+        // thumbnail/... copies) before building it or
+        // fetching any of its manifest sources: a playlist
+        // of items with no usable formats otherwise retained
+        // an entry per item, uncharged.
+        long long entry_bytes =
+            str_bytes(vd, "mediaid") + str_bytes(vd, "title") +
+            str_bytes(vd, "description") +
+            str_bytes(vd, "subtitle") + str_bytes(vd, "image") +
+            str_bytes(vd, "genre") +
+            (base_url ? static_cast<long long>(base_url->size())
+                      : 0) +
+            (video_id ? static_cast<long long>(video_id->size())
+                      : 0);
+        if (!budget->take_retained(warn, entry_bytes, 4096))
+            continue;
         const Value* sources = vd.find("sources");
+        Value flat_sources;
+        if (!sources) {
+            flat_sources = Value::array({vd});
+            sources = &flat_sources;
+        }
         std::string this_video_id;
         if (video_id) {
             this_video_id = *video_id;
@@ -760,8 +946,8 @@ Value parse_jwplayer_data(const Value& jwplayer_data,
             if (mid && mid->is_string()) this_video_id = mid->as_string();
         }
         auto formats = parse_jwplayer_formats(
-            sources ? *sources : Value(), this_video_id.empty() ? std::nullopt : std::optional<std::string>(this_video_id),
-            m3u8_id, mpd_id, base_url, manifests, warn);
+            *sources, this_video_id.empty() ? std::nullopt : std::optional<std::string>(this_video_id),
+            m3u8_id, mpd_id, base_url, manifests, warn, budget);
 
         Value subtitles = Value::object({});
         std::unordered_map<std::string, size_t> subtitle_labels;
@@ -769,17 +955,50 @@ Value parse_jwplayer_data(const Value& jwplayer_data,
         const Value* tracks = vd.find("tracks");
         if (tracks && tracks->is_array()) {
             for (const auto& track : tracks->as_array()) {
+                if (budget->format_budget_spent()) break;
                 if (!track.is_object()) continue;
                 const Value* kind = track.find("kind");
                 if (!kind || !kind->is_string()) continue;
-                std::string k = lower_ascii(kind->as_string());
-                if (k != "captions" && k != "subtitles") continue;
+                // Compare in place, case-insensitively: the
+                // kind string is not length-capped, and
+                // lower-casing a copy per track was uncharged.
+                std::string_view k = kind->as_string();
+                auto kind_is = [&](const char* want) {
+                    size_t n = std::char_traits<char>::length(want);
+                    if (k.size() != n) return false;
+                    for (size_t i = 0; i < n; ++i)
+                        if (std::tolower(
+                                static_cast<unsigned char>(k[i])) !=
+                            want[i])
+                            return false;
+                    return true;
+                };
+                if (!kind_is("captions") && !kind_is("subtitles"))
+                    continue;
                 const Value* file_v = track.find("file");
                 if (!file_v || !file_v->is_string()) continue;
+                const Value* label_v = track.find("label");
+                long long label_bytes =
+                    (label_v && label_v->is_string() &&
+                     !label_v->as_string().empty())
+                        ? static_cast<long long>(
+                              label_v->as_string().size())
+                        : 2;
+                // The joined URL and the label (retained as
+                // the subtitles key and again in the index)
+                // are charged before either is copied.
+                long long track_bytes =
+                    static_cast<long long>(
+                        file_v->as_string().size()) +
+                    (base_url ? static_cast<long long>(
+                                    base_url->size())
+                              : 0) +
+                    2 * label_bytes;
+                if (!budget->take_format(warn, track_bytes))
+                    continue;
                 auto track_url = urljoin_opt(base_url, file_v->as_string());
                 if (!track_url || track_url->empty()) continue;
                 std::string label = "en";
-                const Value* label_v = track.find("label");
                 if (label_v && label_v->is_string() && !label_v->as_string().empty()) label = label_v->as_string();
                 Value sub = Value::object({{"url", Value(proto_relative_url(*track_url))}});
                 // Indexed append: find + set rescanned every
@@ -837,7 +1056,7 @@ Value parse_jwplayer_data(const Value& jwplayer_data,
             {"duration", float_or_none(duration_v ? *duration_v : Value())
                              ? Value(*float_or_none(duration_v ? *duration_v : Value()))
                              : Value()},
-            {"subtitles", subtitles},
+            {"subtitles", std::move(subtitles)},
             {"alt_title", clean(get_str("subtitle"))},
             {"genre", clean(get_str("genre"))},
             {"channel", clean([&]() -> std::optional<std::string> {
@@ -865,13 +1084,14 @@ Value parse_jwplayer_data(const Value& jwplayer_data,
                 if (yt.search_match(u->as_string(), m)) {
                     entry.set("_type", Value("url_transparent"));
                     entry.set("url", Value(u->as_string()));
-                    entries.as_array().push_back(entry);
+                    entries.as_array().push_back(std::move(entry));
                     continue;
                 }
             }
         }
-        entry.set("formats", Value(formats));
-        entries.as_array().push_back(entry);
+        entry.set("formats",
+                  Value(Value::Array(std::move(formats))));
+        entries.as_array().push_back(std::move(entry));
     }
     if (entries.as_array().size() == 1) return entries.as_array()[0];
     return playlist_result(entries);
@@ -892,22 +1112,41 @@ Value extract_jwplayer_data(const std::string& webpage,
 
 namespace {
 
-// Views into the playlist text: copying every line doubled the
-// retained size of a large playlist for the whole parse.
-std::vector<std::string_view> split_lines(const std::string& s) {
-    std::vector<std::string_view> lines;
+// Line views into the playlist text, visited in place:
+// copying every line doubled the retained size of a large
+// playlist, and even a vector of views is a second structure
+// proportional to the line count. The callback returns false
+// to stop early (a capped discontinuity count).
+template <typename Fn>
+void for_each_line(const std::string& s, Fn&& fn) {
     size_t pos = 0;
     while (pos <= s.size()) {
         size_t nl = s.find('\n', pos);
         std::string_view line(
             s.data() + pos,
             (nl == std::string::npos ? s.size() : nl) - pos);
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-        lines.push_back(line);
+        if (!line.empty() && line.back() == '\r')
+            line.remove_suffix(1);
+        if (!fn(line)) return;
         if (nl == std::string::npos) break;
         pos = nl + 1;
     }
-    return lines;
+}
+// Discontinuity index count (discontinuities + 1), counted
+// in place and capped: more indices than format slots can
+// ever remain would only be truncated by the caller.
+long long discontinuity_count(const std::string& doc,
+                              long long cap) {
+    long long count = 1;
+    size_t pos = 0;
+    while (pos < doc.size() && count <= cap) {
+        if (doc.compare(pos, 20, "#EXT-X-DISCONTINUITY") == 0)
+            ++count;
+        size_t nl = doc.find('\n', pos);
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return count > cap ? cap : count;
 }
 bool starts_with_view(std::string_view s, const char* p) {
     size_t n = std::char_traits<char>::length(p);
@@ -935,17 +1174,18 @@ std::optional<double> parse_m3u8_vod_duration(
     (void)warn;
     if (m3u8_doc.find("#EXT-X-ENDLIST") == std::string::npos) return std::nullopt;
     double total = 0;
-    for (std::string_view line : split_lines(m3u8_doc)) {
-        if (!starts_with_view(line, "#EXTINF:")) continue;
-        std::string rest(line.substr(8));
+    for_each_line(m3u8_doc, [&](std::string_view line) {
+        if (!starts_with_view(line, "#EXTINF:")) return true;
+        std::string_view rest = line.substr(8);
         size_t comma = rest.find(',');
-        std::string num = comma == std::string::npos ? rest : rest.substr(0, comma);
+        std::string num(rest.substr(0, comma));
         try {
             total += std::stod(num);
         } catch (...) {
             // Python would raise here; treat a bad duration as 0 for this line.
         }
-    }
+        return true;
+    });
     long long total_int = static_cast<long long>(total);
     return total_int == 0 ? std::nullopt : std::optional<double>(static_cast<double>(total_int));
 }
@@ -954,7 +1194,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
     const std::string& m3u8_doc,
     const std::optional<std::string>& m3u8_url,
     const M3u8Opts& opts,
-    const std::function<std::vector<std::optional<long long>>(const std::string&)>& split_indices,
+    const std::function<std::optional<long long>(const std::string&)>& split_count,
     WarnFn2 warn) {
     // Formats/tracks are charged before they are built: the
     // base/manifest URL is shared by every format, so each one
@@ -975,43 +1215,43 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         auto joined = urljoin(base, url);
         return joined.value_or(url);
     };
-    // _extract_m3u8_playlist_indices
+    // _extract_m3u8_playlist_indices, as a count: the index
+    // list itself is never materialised. Rebuilding a vector
+    // of up to a format-budget of indices for every variant
+    // (and then walking it, charging a format that a shared
+    // 10 MiB NAME made unaffordable, 200000 times over) was
+    // quadratic in the variant count -- 13 s on a 20 MiB
+    // master. Callers iterate the count and stop at the
+    // first format the budget refuses: every index of one
+    // variant charges the same retained bytes, and the
+    // budget only shrinks, so later indices cannot succeed
+    // where an earlier one failed.
+    struct IndexCount {
+        long long count = 0;  // 0 = no formats for this entry
+        bool null_index = true;  // the single index is None
+    };
     auto playlist_indices = [&](const std::optional<std::string>& manifest_url,
                                 const std::optional<std::string>& doc) {
-        std::vector<std::optional<long long>> out;
-        if (!opts.hls_split_discontinuity) {
-            out.push_back(std::nullopt);
-            return out;
+        if (!opts.hls_split_discontinuity)
+            return IndexCount{1, true};
+        long long cap = budget->formats_left + 1;
+        if (doc)
+            return IndexCount{
+                discontinuity_count(*doc, cap), false};
+        if (manifest_url && split_count) {
+            // Resolving indices fetches the variant playlist;
+            // once no format can be charged that fetch is
+            // pure waste. A variant whose retained bytes the
+            // budget cannot afford is likewise not fetched:
+            // the caller checks can_take_format first.
+            if (budget->format_budget_spent())
+                return IndexCount{0, false};
+            auto count = split_count(*manifest_url);
+            if (!count) return IndexCount{0, false};
+            return IndexCount{*count > cap ? cap : *count,
+                              false};
         }
-        if (doc) {
-            long long count = 1;
-            for (std::string_view line : split_lines(*doc)) {
-                if (starts_with_view(line, "#EXT-X-DISCONTINUITY")) ++count;
-            }
-            // Each index becomes a format charged to the budget;
-            // materialising more indices than format slots remain
-            // is pure amplification.
-            long long cap = budget->formats_left + 1;
-            if (count > cap) count = cap;
-            for (long long i = 0; i < count; ++i) out.push_back(i);
-            return out;
-        }
-        if (manifest_url && split_indices) {
-            // Each index becomes a format charged below; once
-            // no format can be charged, resolving indices --
-            // which fetches the variant playlist -- is pure
-            // waste, and materialising more indices than format
-            // slots remain is the same amplification the media
-            // playlist path above caps.
-            if (budget->format_budget_spent()) return out;
-            out = split_indices(*manifest_url);
-            long long cap = budget->formats_left + 1;
-            if (static_cast<long long>(out.size()) > cap)
-                out.resize(static_cast<size_t>(cap));
-            return out;
-        }
-        out.push_back(std::nullopt);
-        return out;
+        return IndexCount{1, true};
     };
 
     if (m3u8_doc.find("#EXT-X-TARGETDURATION") != std::string::npos) {
@@ -1023,9 +1263,15 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             std::vector<uint8_t> bytes(m3u8_doc.begin(), m3u8_doc.end());
             url = encode_data_uri(bytes, "application/x-mpegurl");
         }
-        for (auto idx : playlist_indices(std::nullopt, m3u8_doc)) {
+        IndexCount indices =
+            playlist_indices(std::nullopt, m3u8_doc);
+        for (long long i = 0; i < indices.count; ++i) {
+            std::optional<long long> idx =
+                indices.null_index
+                    ? std::nullopt
+                    : std::optional<long long>(i);
             if (!budget->take_format(warn, (long long)url.size()))
-                continue;
+                break;
             Value f = Value::object({
                 {"format_id", Value(join_id({opts.m3u8_id, idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt}))},
                 {"format_index", opt_ll(idx)},
@@ -1140,8 +1386,18 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                         2 * name->size() + 2 * group_id->size() +
                         (language ? language->size() : 0) +
                         (opts.m3u8_id ? opts.m3u8_id->size() : 0));
-        for (auto idx : playlist_indices(manifest_url, std::nullopt)) {
-            if (!budget->take_format(warn, retained)) continue;
+        // Do not fetch the variant playlist to count its
+        // discontinuities when this entry's format could not
+        // be charged anyway (a shared long NAME).
+        if (!budget->can_take_format(retained)) return;
+        IndexCount indices =
+            playlist_indices(manifest_url, std::nullopt);
+        for (long long i = 0; i < indices.count; ++i) {
+            std::optional<long long> idx =
+                indices.null_index
+                    ? std::nullopt
+                    : std::optional<long long>(i);
+            if (!budget->take_format(warn, retained)) break;
             Value f = Value::object({
                 {"format_id", Value(join_id({opts.m3u8_id, *group_id, *name,
                                              idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt}))},
@@ -1180,17 +1436,18 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         return &vg->second;
     };
 
-    auto lines = split_lines(m3u8_doc);
-    for (std::string_view line : lines) {
-        if (starts_with_view(line, "#EXT-X-MEDIA:")) extract_media(line);
-    }
-    for (std::string_view line : lines) {
+    for_each_line(m3u8_doc, [&](std::string_view line) {
+        if (starts_with_view(line, "#EXT-X-MEDIA:"))
+            extract_media(line);
+        return true;
+    });
+    for_each_line(m3u8_doc, [&](std::string_view line) {
         if (starts_with_view(line, "#EXT-X-STREAM-INF:")) {
             last_stream_inf = parse_m3u8_attributes(std::string(line.substr(18)));
         } else if (!line.empty() && line[0] == '#' ) {
-            continue;
+            return true;
         } else if (line.find_first_not_of(" \t\r") == std::string_view::npos) {
-            continue;
+            return true;
         } else {
             size_t s = line.find_first_not_of(" \t\r");
             size_t e = line.find_last_not_of(" \t\r");
@@ -1229,8 +1486,20 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 attr_bytes + group_name_bytes +
                 (opts.m3u8_id ? (long long)opts.m3u8_id->size() : 0) +
                 256;
-            for (auto idx : playlist_indices(manifest_url, std::nullopt)) {
-                if (!budget->take_format(warn, retained)) continue;
+            // As in extract_media: no variant fetch for a
+            // format the budget cannot afford.
+            if (!budget->can_take_format(retained)) {
+                last_stream_inf.clear();
+                return true;
+            }
+            IndexCount indices =
+                playlist_indices(manifest_url, std::nullopt);
+            for (long long i = 0; i < indices.count; ++i) {
+                std::optional<long long> idx =
+                    indices.null_index
+                        ? std::nullopt
+                        : std::optional<long long>(i);
+                if (!budget->take_format(warn, retained)) break;
                 std::vector<std::optional<std::string>> fid_parts = {
                     opts.m3u8_id, std::nullopt,
                     idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt};
@@ -1326,7 +1595,8 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             }
             last_stream_inf.clear();
         }
-    }
+        return true;
+    });
 
     // Audio-only formats that only carry a GROUP-ID get a source_preference
     // from the quality of the video formats grouped with them.
@@ -1399,9 +1669,22 @@ std::pair<std::vector<Value>, Value> extract_m3u8_formats_and_subtitles(
         warn_or_drop(warn, msg);
         return {{}, Value::object({})};
     }
-    auto response = request_webpage(fetch, m3u8_url, video_id,
-                                    errnote.value_or("Failed to download m3u8 information"),
-                                    opts.fatal, data, headers, query);
+    // One budget for the master fetch, the parse and the
+    // variant fetches below. The master document itself is
+    // charged a hop and its bytes like every other manifest
+    // fetch: a caller looping over playlist URLs otherwise
+    // downloaded each master uncharged, and the hop pool
+    // only ever saw the variant fetches.
+    ManifestBudgetPtr budget = manifest_budget_or_new(opts.budget);
+    // A shared budget that can no longer charge any format
+    // or track makes the fetch pure waste.
+    if ((opts.budget || ambient_manifest_budget()) &&
+        budget->format_budget_spent())
+        return {{}, Value::object({})};
+    auto response = request_webpage_budgeted(
+        fetch, m3u8_url, video_id,
+        errnote.value_or("Failed to download m3u8 information"),
+        opts.fatal, data, headers, query, budget, warn);
     if (!response) return {{}, Value::object({})};
     if (response->content.size() < 7 || response->content.compare(0, 7, "#EXTM3U") != 0) {
         std::string msg = "Response data has no m3u header";
@@ -1410,13 +1693,9 @@ std::pair<std::vector<Value>, Value> extract_m3u8_formats_and_subtitles(
         return {{}, Value::object({})};
     }
     std::string final_url = response->final_url.empty() ? m3u8_url : response->final_url;
-    // One budget for the parse and for the variant fetches
-    // below, so the indices a fetch produces are charged
-    // against the same pool as the formats built from them.
-    ManifestBudgetPtr budget = manifest_budget_or_new(opts.budget);
     M3u8Opts parse_opts = opts;
     parse_opts.budget = budget;
-    std::function<std::vector<std::optional<long long>>(const std::string&)> split_indices;
+    std::function<std::optional<long long>(const std::string&)> split_count;
     if (opts.hls_split_discontinuity) {
         // Discontinuity count per variant URL, fetched once:
         // variants routinely share one media playlist (and a
@@ -1427,10 +1706,14 @@ std::pair<std::vector<Value>, Value> extract_m3u8_formats_and_subtitles(
         // charged.  Keyed by URL hash like the DASH stream
         // numbers, so retaining the cache does not retain a
         // copy of every (possibly long) variant URL; a failed
-        // or over-budget fetch is cached too, so it is not
-        // retried per variant.  Distinct URLs are bounded by
-        // the budget's sub-manifest hop count and fetched-byte
-        // pool, charged around each fetch.
+        // fetch is cached too, so it is not retried per
+        // variant.  A hop refusal is NOT cached: the pool
+        // only shrinks, so re-checking is O(1), while caching
+        // a refusal per distinct URL retained an entry for
+        // every variant past the pool (500k variants kept
+        // ~100 MiB of refusal cache).  Distinct URLs are
+        // bounded by the budget's hop count and byte pool,
+        // charged in request_webpage_budgeted.
         struct UrlHash {
             uint64_t a = 0, b = 0;
             bool operator==(const UrlHash& o) const {
@@ -1458,55 +1741,34 @@ std::pair<std::vector<Value>, Value> extract_m3u8_formats_and_subtitles(
         auto cache = std::make_shared<
             std::unordered_map<UrlHash, std::optional<long long>,
                                UrlHashHasher>>();
-        split_indices = [&, cache](const std::string& manifest_url) {
-            std::vector<std::optional<long long>> out;
+        split_count = [&, cache](const std::string& manifest_url)
+            -> std::optional<long long> {
             UrlHash key = url_hash(manifest_url);
             auto it = cache->find(key);
-            std::optional<long long> count;
-            if (it != cache->end()) {
-                count = it->second;
-            } else {
-                if (!budget->take_hop(warn)) {
-                    cache->emplace(key, std::nullopt);
-                    return out;
-                }
-                auto doc = download_webpage(fetch, manifest_url, video_id,
-                                            std::nullopt, opts.fatal,
-                                            data, headers, query);
-                if (!doc ||
-                    !budget->take_hop_bytes(
-                        warn, static_cast<long long>(doc->size()))) {
-                    cache->emplace(key, std::nullopt);
-                    return out;
-                }
-                // Count in place, capped: more indices than
-                // format slots can ever remain would only be
-                // truncated by the caller, and materialising a
-                // line-view vector for a playlist of nothing
-                // but discontinuity lines is its own
-                // amplification.
-                long long cap = ManifestBudget::kMaxFormats + 1;
-                long long n = 1;
-                size_t pos = 0;
-                while (pos < doc->size() && n <= cap) {
-                    if (doc->compare(pos, 20,
-                                     "#EXT-X-DISCONTINUITY") == 0)
-                        ++n;
-                    size_t nl = doc->find('\n', pos);
-                    if (nl == std::string::npos) break;
-                    pos = nl + 1;
-                }
-                count = n;
-                cache->emplace(key, count);
+            if (it != cache->end()) return it->second;
+            // No hop left: refuse without caching (see above).
+            // take_hop in the budgeted fetch would refuse too,
+            // but it cannot tell the caller apart from a fetch
+            // failure, which is cached.
+            if (budget->hops_left <= 0 ||
+                budget->hop_bytes_left <= 0) {
+                budget->take_hop(warn);  // emit the one warning
+                return std::nullopt;
             }
-            if (!count) return out;
-            long long cap = budget->formats_left + 1;
-            long long n = *count > cap ? cap : *count;
-            for (long long i = 0; i < n; ++i) out.push_back(i);
-            return out;
+            auto doc = request_webpage_budgeted(
+                fetch, manifest_url, video_id, std::nullopt,
+                opts.fatal, data, headers, query, budget, warn);
+            if (!doc) {
+                cache->emplace(key, std::nullopt);
+                return std::nullopt;
+            }
+            long long count = discontinuity_count(
+                doc->content, ManifestBudget::kMaxFormats + 1);
+            cache->emplace(key, count);
+            return count;
         };
     }
-    return parse_m3u8_formats_and_subtitles(response->content, final_url, parse_opts, split_indices, warn);
+    return parse_m3u8_formats_and_subtitles(response->content, final_url, parse_opts, split_count, warn);
 }
 
 std::vector<Value> extract_m3u8_formats(

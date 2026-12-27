@@ -580,21 +580,45 @@ namespace {
 // the engines can run -- single-character runs and counter
 // repeats -- never get here.
 //
-// The expanded-size limit is the larger of the program cap
-// and the pattern's own length: what is refused is
-// amplification, a small pattern expanding into a huge NFA.
-// A pattern that is simply long -- PeerTube's _VALID_URL
-// alternates ~1000 instance hostnames in 27k characters,
-// past both engines' program cap -- materialises no more
-// states than the caller already wrote down, and std::regex
-// compiled it fine before this check existed. Padding an
-// amplified repeat with literal text does not help it past:
-// the padding counts toward the expanded size too, so the
-// total stays over the length it was padded to.
-bool fallback_shape_unsafe(const std::string& pat) {
+// The expanded-size limit grows with the pattern's own
+// length, with slack, up to an absolute cap. What is refused
+// is amplification, a small pattern expanding into a huge
+// NFA; a pattern that is simply long -- PeerTube's
+// _VALID_URL alternates ~1000 instance hostnames in 27k
+// characters, past both engines' program cap -- materialises
+// roughly the states the caller already wrote down, and
+// std::regex compiled it fine before this check existed.
+// The slack covers the parts of a legitimate long pattern
+// whose expansion is a few times their written length (a
+// [\da-zA-Z]{22} tail expands to ~66 states in 18
+// characters; comparing against the bare pattern length
+// refused the whole PeerTube shape once that tail was
+// added). The absolute cap is what padding cannot buy past:
+// padding with literal text counts toward the expanded size
+// too, but padding with a long character class or empty
+// groups raised the old max(20000, length) limit almost for
+// free, so the estimate now also charges every group (empty
+// non-capturing ones included -- 8000 of them compiled for
+// seconds at an estimated size of ~1) and caps the total
+// group and alternation-branch counts, whose compile cost in
+// libstdc++ grows faster than the state count (10000
+// one-character branches took seconds at an estimated size
+// the old limit allowed). The compile itself also runs on a
+// timed worker (see the constructor), so an estimate that
+// still misses a shape costs a bounded wait and a typed
+// refusal, not an unbounded compile.
+struct FallbackShape {
+    size_t expanded = 0;
+    size_t groups = 0;
+    size_t branches = 0;
+    bool unsafe = false;
+};
+
+FallbackShape fallback_shape(const std::string& pat) {
     // Saturating expanded-size estimate, capped just past
     // the limit it is compared against.
-    const size_t limit = std::max<size_t>(20000, pat.size());
+    const size_t limit = std::min<size_t>(
+        40000, std::max<size_t>(20000, pat.size() + 8192));
     const size_t kCap = limit + 1;
     auto sat_add = [&](size_t a, size_t b) {
         size_t total = a + b;
@@ -611,7 +635,8 @@ bool fallback_shape_unsafe(const std::string& pat) {
         size_t overhead = 0;   // group save/atomic instructions
     };
     std::vector<Frame> stack(1);
-    size_t groups = 0;
+    size_t groups = 0;    // every group open, capturing or not
+    size_t branches = 0;  // every '|' separator
     auto add_atom = [&](size_t size) {
         Frame& f = stack.back();
         f.branch = sat_add(f.branch, size);
@@ -630,6 +655,7 @@ bool fallback_shape_unsafe(const std::string& pat) {
             continue;
         }
         if (c == '[') {
+            size_t class_begin = i;
             ++i;
             if (i < pat.size() && pat[i] == '^') ++i;
             if (i < pat.size() && pat[i] == ']') ++i;
@@ -638,19 +664,27 @@ bool fallback_shape_unsafe(const std::string& pat) {
                 ++i;
             }
             if (i < pat.size()) ++i;  // ']'
-            add_atom(1);
+            // One state, but a class written out over
+            // thousands of characters is padding the limit
+            // would otherwise grow by for free; charge a
+            // little of its written length.
+            size_t written = i - class_begin;
+            add_atom(1 + std::min<size_t>(64, written / 16));
             continue;
         }
         if (c == '(') {
-            size_t overhead = 2;  // capture saves
+            // Every group costs std::regex compile time and
+            // states, empty non-capturing ones included:
+            // charge them all the same overhead and count
+            // them all against the group cap.
+            if (++groups > 4096) return {0, groups, branches, true};
+            size_t overhead = 2;
             size_t advance = 1;
             if (i + 1 < pat.size() && pat[i + 1] == '?') {
-                overhead = 0;
                 advance = 2;
                 if (i + 2 < pat.size() &&
                     (pat[i + 2] == ':' || pat[i + 2] == '>' ||
                      pat[i + 2] == '=' || pat[i + 2] == '!')) {
-                    if (pat[i + 2] == '>') overhead = 2;  // atomic
                     advance = 3;
                 } else {
                     // (?flags) / (?flags:...) / (?<name>...):
@@ -660,13 +694,15 @@ bool fallback_shape_unsafe(const std::string& pat) {
                            pat[j] != ')')
                         ++j;
                     if (j < pat.size() && pat[j] == ')') {
-                        i = j + 1;  // zero-width, not an atom
+                        // Zero-width flags group: not an atom
+                        // a quantifier can repeat, but not free
+                        // padding either.
+                        add_atom(1);
+                        i = j + 1;
                         continue;
                     }
                     advance = j - i + 1;
                 }
-            } else {
-                ++groups;
             }
             Frame frame;
             frame.overhead = overhead;
@@ -687,8 +723,10 @@ bool fallback_shape_unsafe(const std::string& pat) {
             continue;
         }
         if (c == '|') {
+            if (++branches > 4096) return {0, groups, branches, true};
             Frame& f = stack.back();
-            f.total = sat_add(f.total, sat_add(f.branch, 1));
+            // Split plus the jump over the other branches.
+            f.total = sat_add(f.total, sat_add(f.branch, 2));
             f.branch = 0;
             f.last_atom = 0;
             ++i;
@@ -736,15 +774,18 @@ bool fallback_shape_unsafe(const std::string& pat) {
                 ++i;
                 continue;
             }
-            if (lo > 4096 || hi > 4096) return true;
-            // Copies std::regex expands: {n,m} -> m, {n,} ->
-            // n copies plus a star, {n} -> n.
-            size_t copies = comma && hi == 0
-                                ? (lo == 0 ? 1 : lo)
-                                : hi;
+            if (lo > 4096 || hi > 4096)
+                return {0, groups, branches, true};
+            // Copies std::regex expands: {n,m} -> m (the
+            // optional ones each with a split), {n,} -> n
+            // copies plus a starred copy, {n} -> n.
+            bool unbounded = comma && hi == 0;
+            size_t copies = unbounded ? lo + 1 : hi;
             Frame& f = stack.back();
+            size_t splits = unbounded ? 1
+                            : copies > lo ? copies - lo : 0;
             size_t expanded = sat_add(
-                sat_mul(copies, f.last_atom), 1);
+                sat_mul(copies, f.last_atom), splits);
             f.branch = sat_add(f.branch - f.last_atom, expanded);
             f.last_atom = expanded;
             i = j + 1;
@@ -758,8 +799,14 @@ bool fallback_shape_unsafe(const std::string& pat) {
     size_t expanded = 0;
     for (const Frame& f : stack)
         expanded = sat_add(expanded, sat_add(f.total, f.branch));
-    return expanded > limit || groups > 10000;
+    return {expanded, groups, branches, expanded > limit};
 }
+
+// Defined with the fallback worker pool below; declared here
+// so the constructor can compile on a timed worker too.
+bool run_fallback_timed(
+    size_t input_size, std::function<void()> fn,
+    std::chrono::steady_clock::time_point deadline);
 }  // namespace
 
 PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
@@ -778,8 +825,15 @@ PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
     // the step-budgeted backtracking VM; only patterns both
     // engines reject reach std::regex. Compiling a deeply
     // nested fallback pattern recurses in std::regex too, so
-    // size the stack by the pattern length the same way as
-    // matching. Every compile failure leaves as
+    // the compile runs on a fallback-pool worker whose stack
+    // is sized by the pattern length, under a deadline: the
+    // shape check above is an estimate, and shapes it misses
+    // (thousands of empty groups or one-character branches)
+    // compiled for seconds inline, with no bound at all. A
+    // compile that misses the deadline is abandoned on its
+    // worker -- the pool slot stays held until it finishes,
+    // exactly like an abandoned match -- and refused with the
+    // typed error. Every compile failure leaves as
     // std::invalid_argument (the documented contract): a raw
     // std::regex_error -- syntax error, or the NFA state limit
     // on an expanded counted repeat the shape check missed --
@@ -791,20 +845,90 @@ PyRegex::PyRegex(const std::string& pattern) : pattern_(pattern) {
     if (!linear_ && !backtrack_) {
         if (translated_.size() > kRegexStackMaxInput)
             throw std::invalid_argument("regex pattern too large");
-        if (fallback_shape_unsafe(translated_))
+        FallbackShape shape = fallback_shape(translated_);
+        if (shape.unsafe)
             throw std::invalid_argument(
                 "regex pattern too large for the fallback engine");
-        try {
-            run_with_regex_stack(translated_.size(), [this] {
-                re_ = std::regex(translated_,
-                                 std::regex::ECMAScript |
-                                     (icase_ ? std::regex::icase
-                                             : std::regex::flag_type(0)));
-            });
-        } catch (const std::regex_error& e) {
-            throw std::invalid_argument(
-                std::string("invalid regex pattern: ") + e.what());
+        auto compile_inline = [this] {
+            try {
+                run_with_regex_stack(translated_.size(), [this] {
+                    re_ = std::regex(
+                        translated_,
+                        std::regex::ECMAScript |
+                            (icase_ ? std::regex::icase
+                                    : std::regex::flag_type(0)));
+                });
+            } catch (const std::regex_error& e) {
+                throw std::invalid_argument(
+                    std::string("invalid regex pattern: ") +
+                    e.what());
+            }
+        };
+        // Small shapes compile inline as before: their
+        // compile is milliseconds at these caps, and routing
+        // them through the pool would make constructing an
+        // ordinary fallback pattern fail whenever abandoned
+        // match workers happen to hold every slot. Only
+        // shapes large enough for the estimate to matter pay
+        // for the timed worker.
+        if (shape.expanded <= 8192 && shape.groups <= 512 &&
+            shape.branches <= 512) {
+            compile_inline();
+            return;
         }
+        // The job owns copies of everything it touches, so an
+        // abandoned compile never reads this object.
+        struct CompileState {
+            std::string pat;
+            bool icase;
+            std::optional<std::regex> re;
+            std::exception_ptr error;
+        };
+        auto state = std::make_shared<CompileState>(
+            CompileState{translated_, icase_, std::nullopt,
+                         nullptr});
+        bool completed = false;
+        try {
+            completed = run_fallback_timed(
+                translated_.size(),
+                [state] {
+                    try {
+                        state->re = std::regex(
+                            state->pat,
+                            std::regex::ECMAScript |
+                                (state->icase
+                                     ? std::regex::icase
+                                     : std::regex::flag_type(0)));
+                    } catch (...) {
+                        state->error = std::current_exception();
+                    }
+                },
+                std::chrono::steady_clock::now() +
+                    std::chrono::seconds(2));
+        } catch (const RegexFallbackUnavailable&) {
+            // Every pool slot is held by an abandoned worker.
+            // The shape already passed the caps above, so
+            // compile inline rather than refusing a legitimate
+            // pattern (whose failure PyRegex::cached would
+            // then remember) for another pattern's poisoning;
+            // its matches will report the warned no-match
+            // until a slot frees.
+            compile_inline();
+            return;
+        }
+        if (!completed)
+            throw std::invalid_argument(
+                "regex pattern too large for the fallback engine");
+        if (state->error) {
+            try {
+                std::rethrow_exception(state->error);
+            } catch (const std::regex_error& e) {
+                throw std::invalid_argument(
+                    std::string("invalid regex pattern: ") +
+                    e.what());
+            }
+        }
+        re_ = std::move(state->re);
     }
 }
 
@@ -1535,21 +1659,59 @@ std::pair<std::string, int> PyRegex::subn_inner(const std::string& replacement,
     // directly; the std::regex fallback cannot, so it keeps
     // the advance-one-character behaviour.
     bool forbid_empty = false;
+    // The scanner advances by character, and Python's
+    // character is a codepoint: after an empty match at the
+    // start of a multi-byte UTF-8 sequence, the next empty
+    // match belongs after the whole sequence, not between
+    // its bytes (x* substituted into a three-byte character
+    // inserted the replacement between every byte, producing
+    // invalid UTF-8). A non-empty match starting at the same
+    // offset still counts, as the scanner rule requires; an
+    // empty match the search reports inside the sequence is
+    // skipped and the scan resumes after it. (A pattern that
+    // itself matches part of a sequence -- '.' is one byte
+    // in these engines -- still can; that is the engines'
+    // documented byte semantics.)
+    auto utf8_len = [&text](size_t pos) {
+        unsigned char lead = static_cast<unsigned char>(text[pos]);
+        size_t len = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3
+                     : lead >= 0xC2 ? 2 : 1;
+        if (pos + len > text.size()) return size_t(1);
+        for (size_t k = 1; k < len; ++k)
+            if ((static_cast<unsigned char>(text[pos + k]) & 0xC0) !=
+                0x80)
+                return size_t(1);
+        return len;
+    };
+    size_t scan = 0;
+    size_t empty_at = 0;
     while (std::chrono::steady_clock::now() < budget.deadline &&
-           search_match_from(text, last, m, &budget, forbid_empty)) {
+           search_match_from(text, scan, m, &budget, forbid_empty)) {
+        if (forbid_empty && m.length() == 0 &&
+            static_cast<size_t>(m.position()) > empty_at &&
+            static_cast<size_t>(m.position()) <
+                empty_at + utf8_len(empty_at)) {
+            scan = empty_at + utf8_len(empty_at);
+            forbid_empty = false;
+            continue;
+        }
         std::optional<std::string> expanded = expand(m);
         if (!expanded) break;  // expansion cap: keep the rest as-is
         out += text.substr(last, static_cast<size_t>(m.position()) - last);
         out += *expanded;
         last = static_cast<size_t>(m.position()) + m.length();
+        scan = last;
         ++n;
         if (m.length() == 0) {
             if (last >= text.size()) break;
             if (fallback()) {
-                out += text[last];
-                ++last;
+                size_t len = utf8_len(last);
+                out += text.substr(last, len);
+                last += len;
+                scan = last;
                 forbid_empty = false;
             } else {
+                empty_at = last;
                 forbid_empty = true;
             }
         } else {

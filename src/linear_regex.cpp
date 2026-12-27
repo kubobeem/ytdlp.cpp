@@ -730,6 +730,15 @@ struct Compiler {
                 if (backtrack &&
                     single_char_body(n.kids[0], cls, cap_groups))
                     return 1;
+                // A possessive repeat over any other body is a
+                // committed-iteration marker pair around one
+                // copy of the body, however large the bound:
+                // (?:a|ab){2,5000}+ must not be sized as 5000
+                // body copies, or an outer repeat would
+                // counter-ise (or the program cap reject) a
+                // pattern that emits a dozen instructions.
+                if (backtrack && n.possessive)
+                    return sat_add(2, expanded_size(n.kids[0]));
                 size_t copies = repeat_copies(n);
                 if (copies == 0) return 1;  // {0}: one jump
                 // Each copy is the body plus at most one
@@ -767,6 +776,21 @@ struct Compiler {
 
     bool repeat_needs_counter(const Node& n) {
         if (!backtrack) return false;
+        // A repeat of a nullable body always counter-ises,
+        // however small the bound. Expanded to split/star
+        // copies, an empty iteration loops back to the split
+        // and the VM explores consuming branches a backtracker
+        // never reaches after an empty iteration (it discards
+        // the empty iteration and exits the repeat): (?:a*?)+
+        // matched "a" where Python matches "", and the
+        // epsilon-run guard then killed the exit alternatives
+        // of an enclosing atomic group ((?>(?:|a)*) reported
+        // no match on "c"). The counter pair's empty-iteration
+        // exit at kRepEnd is exactly that guard. (A quest,
+        // max 1, cannot loop and stays expanded.)
+        if (nullable(n.kids[0]) &&
+            (n.max_rep < 0 || n.max_rep > 1))
+            return true;
         if (repeat_copies(n) <= 1) return false;
         size_t expanded = expanded_size(n);
         if (expanded > 4096) return true;
@@ -807,19 +831,29 @@ struct Compiler {
             return {pc, {{pc, 0}}};
         }
         if (n.possessive) {
-            // Possessive repeat over a group/alternation is an
-            // atomic group around the plain repeat: once the
-            // repeat exits, no alternative inside it is retried.
-            Inst b; b.op = Inst::kAtomicBegin;
+            // Possessive repeat over a group/alternation: a
+            // committed-iteration marker pair, not an atomic
+            // group around the plain repeat. The atomic form
+            // still backtracks inside the repeat to reach the
+            // minimum count or a longer overall match, so
+            // (?:a|ab){2,}+ matched "aba" where Python (each
+            // iteration committed to its first body match:
+            // "a", then the second iteration fails at "b" with
+            // the count below the minimum) reports no match.
+            Inst b; b.op = Inst::kPossBegin;
+            b.min_rep = n.min_rep;
+            b.max_rep = n.max_rep;
+            b.nullable_body = nullable(body);
             int pcb = emit(b);
-            Frag inner = repeat_needs_counter(n)
-                             ? compile_repeat_counter(n)
-                             : compile_repeat_plain(n);
+            Frag inner = compile(body);
             prog[static_cast<size_t>(pcb)].x = inner.start;
-            Inst e; e.op = Inst::kAtomicEnd;
+            Inst e; e.op = Inst::kPossEnd; e.x = pcb;
             int pce = emit(e);
             patch(inner.outs, pce);
-            return {pcb, {{pce, 0}}};
+            // Both the begin (iteration-failure exit) and the
+            // end (count/empty-iteration exit) jump to
+            // whatever follows the repeat.
+            return {pcb, {{pcb, 1}, {pce, 1}}};
         }
         if (repeat_needs_counter(n)) return compile_repeat_counter(n);
         return compile_repeat_plain(n);
@@ -957,7 +991,16 @@ std::optional<LinearRegex> compile_impl(const std::string& pattern,
                             stack.emplace_back(in.y, via_bol);
                         break;
                     case Inst::kRepEnd:
+                    case Inst::kPossEnd:
                         stack.emplace_back(in.y, via_bol);
+                        break;
+                    case Inst::kPossBegin:
+                        // Body is reachable; the exit is too
+                        // when the repeat may run zero times or
+                        // an empty iteration exits it at once.
+                        stack.emplace_back(in.x, via_bol);
+                        if (in.min_rep == 0 || in.nullable_body)
+                            stack.emplace_back(in.y, via_bol);
                         break;
                     case Inst::kBackref:
                         // First byte depends on the capture (and an
@@ -999,8 +1042,14 @@ struct CapsObj {
     int ref = 1;
     long slots[1];
 };
+// Raised when a run's capture-slot pool would grow past
+// LinearRegex::kCapsMemoryLimit; both VMs catch it and fail
+// closed with no match, like a step-budget exhaustion.
+struct CapsMemoryExceeded {};
+
 struct CapsPool {
     size_t nslots;
+    size_t allocated = 0;  // bytes of slot sets ever malloc'd
     std::vector<CapsObj*> free_list;
     explicit CapsPool(size_t n) : nslots(n) {}
     ~CapsPool() {
@@ -1013,8 +1062,11 @@ struct CapsPool {
             p->ref = 1;
             return p;
         }
-        void* mem = std::malloc(sizeof(CapsObj) +
-                                (nslots - 1) * sizeof(long));
+        size_t bytes = sizeof(CapsObj) + (nslots - 1) * sizeof(long);
+        if (allocated + bytes > LinearRegex::kCapsMemoryLimit)
+            throw CapsMemoryExceeded{};
+        allocated += bytes;
+        void* mem = std::malloc(bytes);
         return new (mem) CapsObj();
     }
     void release(CapsObj* p) {
@@ -1126,8 +1178,20 @@ bool LinearRegex::run(const std::string& text, size_t start,
     // Charging one step per scanned position instead under-
     // counted a wide alternation by its thread count: 200
     // branches over a 20k text ran a findall loop for ~20 s
-    // with most of the allowance still unspent.
-    const size_t step_limit = budget ? *budget : 0;
+    // with most of the allowance still unspent. A single call
+    // without a shared allowance gets the same-sized budget
+    // of its own (step_budget, as the backtracking VM always
+    // had): unbudgeted, 1000 capture branches over a 2000-byte
+    // text burned seconds copying capture slots at every
+    // position, and 4500 branches over one byte held hundreds
+    // of MiB of slot sets. The pool's own byte cap
+    // (kCapsMemoryLimit) bounds the live copies between step
+    // checks. The allowance scales with the program size
+    // (see pike_step_budget): the shared loop budget's flat
+    // 16 steps/byte is a loop total, not a per-search cost a
+    // wide program can meet.
+    const size_t step_limit =
+        budget ? *budget : pike_step_budget(n, prog_.size());
     size_t steps = 0;
     size_t deadline_checked_at = 0;
     auto finish = [&](bool result) {
@@ -1154,8 +1218,20 @@ bool LinearRegex::run(const std::string& text, size_t start,
             // (thousands of groups behind an alternation), so
             // the budget is checked inside it, not only
             // between positions. The caller sees steps past
-            // the limit and reports no match.
-            if (budget && steps > step_limit) return;
+            // the limit and reports no match. The deadline is
+            // checked here too: one closure over thousands of
+            // branches is the bulk of a position's work, so
+            // checking only between positions let a single
+            // closure run far past a loop's deadline.
+            if (steps > step_limit) return;
+            if (deadline &&
+                steps - deadline_checked_at >= 0x10000) {
+                deadline_checked_at = steps;
+                if (std::chrono::steady_clock::now() >= *deadline) {
+                    steps = step_limit + 1;
+                    return;
+                }
+            }
             auto [cur_pc, cur_caps] = std::move(stack.back());
             stack.pop_back();
             if (cur_pc < 0 || seen[static_cast<size_t>(cur_pc)] == generation)
@@ -1204,6 +1280,8 @@ bool LinearRegex::run(const std::string& text, size_t start,
                 case Inst::kRepeatChar:      // backtracking VM only
                 case Inst::kRepBegin:        // backtracking VM only
                 case Inst::kRepEnd:          // backtracking VM only
+                case Inst::kPossBegin:       // backtracking VM only
+                case Inst::kPossEnd:         // backtracking VM only
                 case Inst::kBackref:  // backtracking VM only
                     list.push_back({cur_pc, std::move(cur_caps)});
                     break;
@@ -1213,27 +1291,21 @@ bool LinearRegex::run(const std::string& text, size_t start,
 
     Caps matched_caps;
     bool have_match = false;
-    // Budget/deadline exhaustion mid-scan: a match already
-    // recorded (higher-priority threads were still alive) is
-    // still a real leftmost match, so return it instead of
-    // discarding it -- a wide alternation whose branches only
-    // fail at the end of the text otherwise reports no match
-    // at all once its thread work is charged honestly. The
-    // match copy stays bounded by the allowance.
-    auto give_up = [&]() {
-        if (have_match &&
-            static_cast<size_t>(matched_caps.p->slots[1] -
-                                matched_caps.p->slots[0]) <=
-                (budget ? step_limit : n)) {
-            build_match(m, text, matched_caps.p->slots, groups_);
-            return finish(true);
-        }
-        return finish(false);
-    };
+    // Budget/deadline exhaustion mid-scan fails closed with
+    // no match, even when a match was already recorded: the
+    // recorded match is only final once every higher-priority
+    // thread has died, and exhaustion by definition happens
+    // while they are still alive and could still extend or
+    // replace it ((?:a+b|a) over a long run of a's recorded
+    // "a" long before the a+b branch could win). Returning
+    // the provisional match handed callers a wrong span and
+    // wrong captures; a loop that already collected matches
+    // keeps those, it just stops here.
+    auto give_up = [&]() { return finish(false); };
     ++generation;
     for (size_t pos = start;; ++pos) {
         ++steps;  // the position itself (injection/prefilter)
-        if (budget && steps > step_limit) return give_up();
+        if (steps > step_limit) return give_up();
         if (deadline && steps - deadline_checked_at >= 0x10000) {
             deadline_checked_at = steps;
             if (std::chrono::steady_clock::now() >= *deadline)
@@ -1261,7 +1333,7 @@ bool LinearRegex::run(const std::string& text, size_t start,
         // Every live thread is examined at this position; a
         // wide alternation keeps hundreds alive per byte.
         steps += clist.size();
-        if (budget && steps > step_limit) return give_up();
+        if (steps > step_limit) return give_up();
         for (const Thread& t : clist) {
             const Inst& in = prog_[static_cast<size_t>(t.pc)];
             if (in.op == Inst::kMatch) {
@@ -1285,7 +1357,7 @@ bool LinearRegex::run(const std::string& text, size_t start,
                 in.cls.test(static_cast<unsigned char>(text[pos])))
                 add_thread(nlist, in.x, pos + 1, t.caps);
         }
-        if (budget && steps > step_limit) return give_up();
+        if (steps > step_limit) return give_up();
         if (pos == n) break;
         clist.swap(nlist);
         if (clist.empty() && (have_match || anchored)) break;
@@ -1295,12 +1367,17 @@ bool LinearRegex::run(const std::string& text, size_t start,
         // straight to the next candidate byte.
         if (clist.empty() && !have_match && !anchored &&
             !empty_possible_ && !anchored_start_) {
+            // Chunked so the deadline/budget checks at the top
+            // of the loop run at least every 64 KiB skipped:
+            // one unbounded skip over a webpage-sized text
+            // with no candidate byte ran far past both.
             size_t next = pos + 1;
-            while (next < n &&
+            size_t chunk_end = std::min(n, pos + 1 + 0x10000);
+            while (next < chunk_end &&
                    !first_bits_.test(static_cast<unsigned char>(text[next])))
                 ++next;
             steps += next - (pos + 1);  // bytes the prefilter scanned
-            if (budget && steps > step_limit) return give_up();
+            if (steps > step_limit) return give_up();
             if (next >= n) break;
             pos = next - 1;  // loop increments to next
         }
@@ -1311,7 +1388,7 @@ bool LinearRegex::run(const std::string& text, size_t start,
     stack.clear();
     if (!have_match) return finish(false);
     const long* caps = matched_caps.p->slots;
-    if (budget) {
+    {
         // The shared match copy and the per-group span table
         // are real work per match; charge both so a loop
         // copying a webpage-sized match (or materialising
@@ -1354,9 +1431,24 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
     const size_t nslots = 2 * (groups_ + 1);
     // A path that traverses more epsilon instructions than this
     // without consuming input is looping through a nullable
-    // repeat ((a*)*, (?:|a)*); kill that path and backtrack, the
-    // way a backtracker's empty-iteration guard does.
+    // repeat; kill that path and backtrack. Repeats of a
+    // nullable body counter-ise (or run as possessive markers)
+    // and exit on an empty iteration, so this is now only a
+    // safety net for epsilon cycles no repeat guard covers,
+    // not the empty-iteration semantics itself: relying on it
+    // for that killed the exit alternatives of an enclosing
+    // atomic group, whose epsilon counts had grown with every
+    // empty loop iteration ((?>(?:|a)*) found no match).
     const int max_epsilon_run = static_cast<int>(prog_.size()) * 4 + 16;
+    // Deadline check for the bulk scans below (backreference
+    // comparison, class-run scans, alternative truncation):
+    // they charge their bytes to the step budget, but one scan
+    // over a webpage-sized run otherwise runs far past a
+    // loop's deadline before the next per-step check.
+    auto deadline_passed = [&] {
+        return deadline &&
+               std::chrono::steady_clock::now() >= *deadline;
+    };
 
     // One active counter repeat (kRepBegin/kRepEnd) on a
     // thread: iterations completed and where the current
@@ -1367,12 +1459,17 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
         size_t iter_start;
     };
     struct BThread {
-        int pc;  // -2: atomic marker; -3: kRepeatChar alternative
+        // pc -2: atomic marker; -3: kRepeatChar alternative;
+        // -4: possessive-iteration marker (the iteration above
+        // it failed: exit the repeat when the completed count
+        // reaches the minimum, else fail the path).
+        int pc;
         int epsilon_run;
-        size_t pos;  // -3: start of the repeat run
-        Caps caps;
-        int rep_pc = -1;    // -3: the kRepeatChar instruction
-        size_t rep_len = 0;  // -3: next run length to try
+        size_t pos;  // -3: run start; -4: iteration start
+        Caps caps;   // -4: captures from before the iteration
+        int rep_pc = -1;    // -3/-4: the repeat instruction
+        size_t rep_len = 0;  // -3: next run length to try;
+                             // -4: iterations completed
         // Counter repeats in flight, shared between branch
         // threads (copied only when a repeat begins/ends, so
         // a split inside a repeat does not allocate per
@@ -1489,6 +1586,20 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                       std::move(t.reps)});
                 continue;
             }
+            if (t.pc == -4) {
+                // A possessive iteration failed outright (every
+                // alternative the body pushed has been tried).
+                // The iterations before it are committed, so
+                // the only question is the minimum count: exit
+                // the repeat with the captures from before the
+                // failed iteration, or fail this path and let
+                // alternatives from before the repeat run.
+                const Inst& bin = prog_[static_cast<size_t>(t.rep_pc)];
+                if (t.rep_len >= static_cast<size_t>(bin.min_rep))
+                    push({bin.y, 0, t.pos, std::move(t.caps), -1, 0,
+                          std::move(t.reps)});
+                continue;
+            }
             if (t.pc < 0) continue;  // atomic marker, body failed
             const Inst& in = prog_[static_cast<size_t>(t.pc)];
             switch (in.op) {
@@ -1559,6 +1670,9 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                     size_t compared = 0;
                     for (size_t k = 0; k < len; ++k) {
                         ++compared;
+                        if ((compared & 0xFFFF) == 0 &&
+                            deadline_passed())
+                            return finish(false);
                         unsigned char want = static_cast<unsigned char>(
                             text[static_cast<size_t>(a) + k]);
                         unsigned char got =
@@ -1595,8 +1709,11 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                     size_t run = 0;
                     while (run < limit &&
                            in.cls.test(static_cast<unsigned char>(
-                               text[t.pos + run])))
+                               text[t.pos + run]))) {
                         ++run;
+                        if ((run & 0xFFFF) == 0 && deadline_passed())
+                            return finish(false);
+                    }
                     steps += run;
                     if (steps > step_limit) return finish(false);
                     if (run >= static_cast<size_t>(in.min_rep)) {
@@ -1629,8 +1746,12 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                         len = 0;
                         while (len < cap &&
                                in.cls.test(static_cast<unsigned char>(
-                                   text[t.pos + len])))
+                                   text[t.pos + len]))) {
                             ++len;
+                            if ((len & 0xFFFF) == 0 &&
+                                deadline_passed())
+                                return finish(false);
+                        }
                         steps += len;
                         if (steps > step_limit) return finish(false);
                         if (len < static_cast<size_t>(in.min_rep))
@@ -1641,8 +1762,12 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                         size_t k = 0;
                         while (k < len &&
                                in.cls.test(static_cast<unsigned char>(
-                                   text[t.pos + k])))
+                                   text[t.pos + k]))) {
                             ++k;
+                            if ((k & 0xFFFF) == 0 &&
+                                deadline_passed())
+                                return finish(false);
+                        }
                         steps += k;
                         if (steps > step_limit) return finish(false);
                         if (k < len) break;
@@ -1767,9 +1892,13 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                             rest->pop_back();
                             reps = std::move(rest);
                         }
-                        push({in.y, t.epsilon_run + 1, t.pos,
-                              std::move(t.caps), -1, 0,
-                              std::move(reps)});
+                        // The empty-iteration exit is progress,
+                        // not another epsilon loop turn: reset
+                        // the run so an enclosing atomic group
+                        // or repeat does not inherit a count
+                        // grown by empty iterations.
+                        push({in.y, 0, t.pos, std::move(t.caps), -1,
+                              0, std::move(reps)});
                     } else {
                         push({in.x, t.epsilon_run + 1, t.pos,
                               std::move(t.caps), -1, 0,
@@ -1790,17 +1919,89 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
                              std::move(t.reps)});
                     break;
                 }
-                case Inst::kAtomicEnd: {
+                case Inst::kPossBegin: {
                     if (t.epsilon_run >= max_epsilon_run) break;
+                    if (in.max_rep == 0) {
+                        push({in.y, t.epsilon_run + 1, t.pos,
+                              std::move(t.caps), -1, 0,
+                              std::move(t.reps)});
+                        break;
+                    }
+                    // Marker below every alternative the first
+                    // iteration pushes, carrying the count (0),
+                    // the iteration start, and the captures
+                    // from before it. kPossEnd truncates back
+                    // to the marker, committing the iteration;
+                    // if the iteration fails outright the marker
+                    // itself is popped and decides the exit
+                    // (see the -4 case above). Alternatives from
+                    // before the repeat stay below the marker
+                    // and remain reachable when what follows
+                    // the repeat fails.
+                    push({-4, 0, t.pos, t.caps, t.pc, 0, t.reps});
+                    push({in.x, t.epsilon_run + 1, t.pos,
+                          std::move(t.caps), -1, 0,
+                          std::move(t.reps)});
+                    break;
+                }
+                case Inst::kPossEnd: {
+                    // The body matched: discard every alternative
+                    // it left (the iteration is committed to its
+                    // first match) and either start the next
+                    // iteration under a fresh marker or exit.
+                    // An empty iteration exits at once, whatever
+                    // the count: further iterations would match
+                    // empty too, and Python counts the empty
+                    // iteration as satisfying the minimum
+                    // ((?:|a){2,}+ matches "" on "a", (?:a?){2,}+
+                    // matches "" on "").
+                    while (!stack.empty() && stack.back().pc != -4) {
+                        stack.pop_back();
+                        if ((++steps & 0xFFFF) == 0 &&
+                            deadline_passed())
+                            return finish(false);
+                    }
+                    if (steps > step_limit) return finish(false);
+                    if (stack.empty()) break;  // no marker: defensive
+                    BThread marker = std::move(stack.back());
+                    stack.pop_back();
+                    const Inst& bin = prog_[static_cast<size_t>(in.x)];
+                    size_t count = marker.rep_len + 1;
+                    bool done = t.pos == marker.pos ||
+                                (bin.max_rep >= 0 &&
+                                 count >= static_cast<size_t>(
+                                              bin.max_rep));
+                    if (done) {
+                        push({in.y, 0, t.pos, std::move(t.caps), -1,
+                              0, std::move(t.reps)});
+                    } else {
+                        push({-4, 0, t.pos, t.caps, in.x, count,
+                              t.reps});
+                        push({bin.x, 0, t.pos, std::move(t.caps), -1,
+                              0, std::move(t.reps)});
+                    }
+                    break;
+                }
+                case Inst::kAtomicEnd: {
+                    // No epsilon-run check here: the cut is
+                    // progress, and the alternatives that reach
+                    // it after empty loop iterations inside the
+                    // group carry counts grown by those loops --
+                    // breaking on the count discarded exactly
+                    // the exit paths that should match
+                    // ((?>(?:|a)*) on "c"). Reset the run for
+                    // what follows instead.
                     // Discarding retained alternatives is work
                     // proportional to their count; charge it.
                     while (!stack.empty() && stack.back().pc != -2) {
                         stack.pop_back();
-                        ++steps;
+                        if ((++steps & 0xFFFF) == 0 &&
+                            deadline_passed())
+                            return finish(false);
                     }
                     if (steps > step_limit) return finish(false);
                     if (!stack.empty()) stack.pop_back();  // marker
-                    push({in.x, t.epsilon_run + 1, t.pos, std::move(t.caps), -1, 0,
+                    push({in.x, 0, t.pos, std::move(t.caps), -1, 0,
                              std::move(t.reps)});
                     break;
                 }
@@ -1827,34 +2028,62 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
     }
     } catch (const StackLimitExceeded&) {
         return finish(false);
+    } catch (const CapsMemoryExceeded&) {
+        return finish(false);
     }
     return finish(false);
 }
+
+namespace {
+// The Pike VM's capture pool throws CapsMemoryExceeded past
+// its byte cap (the backtracking VM catches it internally);
+// here it becomes the same fail-closed no-match a step-budget
+// exhaustion reports. A shared budget is not deducted on this
+// path -- the caller's loop sees no match and stops, and its
+// deadline bounds any caller that keeps trying.
+template <typename Run>
+bool run_fail_closed(Run&& run) {
+    try {
+        return run();
+    } catch (const CapsMemoryExceeded&) {
+        return false;
+    }
+}
+}  // namespace
 
 bool LinearRegex::search(const std::string& text, size_t start,
                          RegexMatch& m, size_t* budget,
                          const Deadline* deadline,
                          bool forbid_empty_at_start) const {
-    return backtrack_ ? run_backtrack(text, start, kSearch, m, budget,
-                                      deadline, forbid_empty_at_start)
-                      : run(text, start, kSearch, m, budget, deadline,
-                            forbid_empty_at_start);
+    return run_fail_closed([&] {
+        return backtrack_
+                   ? run_backtrack(text, start, kSearch, m, budget,
+                                   deadline, forbid_empty_at_start)
+                   : run(text, start, kSearch, m, budget, deadline,
+                         forbid_empty_at_start);
+    });
 }
 
 bool LinearRegex::fullmatch(const std::string& text, size_t start,
                             RegexMatch& m, size_t* budget,
                             const Deadline* deadline) const {
-    return backtrack_
-               ? run_backtrack(text, start, kFull, m, budget, deadline)
-               : run(text, start, kFull, m, budget, deadline);
+    return run_fail_closed([&] {
+        return backtrack_
+                   ? run_backtrack(text, start, kFull, m, budget,
+                                   deadline)
+                   : run(text, start, kFull, m, budget, deadline);
+    });
 }
 
 bool LinearRegex::match_at(const std::string& text, size_t start,
                            RegexMatch& m, size_t* budget,
                            const Deadline* deadline) const {
-    return backtrack_
-               ? run_backtrack(text, start, kAt, m, budget, deadline)
-               : run(text, start, kAt, m, budget, deadline);
+    return run_fail_closed([&] {
+        return backtrack_
+                   ? run_backtrack(text, start, kAt, m, budget,
+                                   deadline)
+                   : run(text, start, kAt, m, budget, deadline);
+    });
 }
 
 }  // namespace ytdlp

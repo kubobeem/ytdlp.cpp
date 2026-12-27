@@ -61,18 +61,29 @@ struct ProcessOptions {
                                   // stdin instead of /dev/null
     std::string cwd;              // empty: inherit the working directory
     std::map<std::string, std::string> env_extra;  // added to the environment
-    // Cap captured stdout at this many bytes (0 = unlimited,
-    // opt-in only). Excess output is drained and discarded so
-    // the child never blocks on a full pipe; the kept prefix
-    // is the beginning, and
+    // Cap captured stdout at this many bytes. Excess output
+    // is drained and discarded so the child never blocks on
+    // a full pipe; the kept prefix is the beginning, and
     // ProcessResult::output_limit_exceeded reports that
     // anything was discarded. The default bounds a caller
     // that forgot to set a cap: captured tool output is
     // diagnostics or a small payload at every call site that
     // does not set its own limit, and a runaway child must
-    // not grow the capture without bound.
+    // not grow the capture without bound. An explicit 0 is
+    // a literal zero cap -- the first captured byte already
+    // exceeds it (and kills the tree when
+    // kill_on_output_limit is set) -- never "unlimited":
+    // a spent size budget computes to 0 at several call
+    // sites (curl body cap, --max-filesize), and reading
+    // that as unlimited let a 5 MB stdout sail through a
+    // 0-byte cap with no overflow reported. There is no
+    // unlimited capture; "no cap specified" is the 16 MiB
+    // default above.
     size_t max_output_bytes = size_t(16) << 20;
-    // Cap captured stderr likewise (0 = same as max_output_bytes).
+    // Cap captured stderr likewise (0 = same as
+    // max_output_bytes, so a zero stdout cap with no stderr
+    // cap set discards stderr too; set it separately when
+    // diagnostics should survive a spent payload budget).
     // Set separately when stdout is the payload (bounded by a
     // file-size limit) but stderr is only diagnostics: log
     // chatter must neither be truncated to the payload limit
@@ -101,21 +112,39 @@ struct ProcessOptions {
     // (the usual delegated systemd user slice), and teardown
     // kills the whole cgroup, so even a daemon that scrubbed
     // its environment (env -i / unset) and double-forked is
-    // caught.  Without a writable cgroup, teardown falls
-    // back to /proc: descendants by ppid, session/process-
-    // group members, and a per-run environment token catching
-    // double-forked daemons reparented to us as subreaper --
-    // a daemon that both setsids and scrubs the token can
-    // escape that fallback (it cannot escape the cgroup
-    // unless it can write another cgroup's cgroup.procs).
+    // caught.  Setting YTDLP_CPP_NO_CGROUP in the environment
+    // opts out of the cgroup (debugging, or a slice where the
+    // extra directories are unwelcome); it is checked on every
+    // run, so unsetting it re-enables containment at once.
+    // When cgroup placement fails the run itself is NOT
+    // failed: a warning is printed once per failure episode,
+    // placement is retried after a short backoff (or sooner
+    // when our own cgroup changes), and teardown falls back
+    // to /proc.  That fallback identifies a process by more
+    // than its pid: while the direct child is still unreaped
+    // (so its pid cannot have been recycled) the starttimes
+    // of its descendants and session/process-group members
+    // are recorded, and after it is reaped a session member
+    // is only killed when its pid+starttime still matches
+    // that record or it carries this run's per-run
+    // environment token -- a recycled pid that later became
+    // an unrelated session leader is never enough on its
+    // own.  The token also catches double-forked daemons
+    // reparented to us as subreaper.  A daemon that both
+    // setsids and scrubs the token, and was never recorded
+    // before doing so, can still escape the /proc fallback
+    // (it cannot escape the cgroup unless it can write
+    // another cgroup's cgroup.procs).
     // After the child exits, captured pipes are drained for
     // a short grace period only, never until a grandchild
     // closes them.
     // Used to stop an external
     // downloader the moment its output file grows past
     // --max-filesize instead of letting it fill the disk and
-    // measuring afterwards.  Must be cheap and thread-safe: on
-    // Windows it runs on its own thread.
+    // measuring afterwards.  Must be cheap and thread-safe:
+    // it runs on a watchdog thread (Windows run_process, and
+    // StreamingChild everywhere), and must not call back into
+    // the same StreamingChild.
     std::function<bool()> watchdog;
     // Wall-clock limit for the whole run; on expiry the whole
     // process tree is killed and timed_out is set.  The default
@@ -126,6 +155,17 @@ struct ProcessOptions {
     // reserved for the user's own interactive commands
     // (--exec, the post-update restart).
     std::chrono::milliseconds timeout = std::chrono::hours(24);
+    // StreamingChild only: longest gap with no successful
+    // stdin write progress while stdin is still open.  On
+    // expiry the tree is killed and timed_out() is set, the
+    // same as the total timeout.  This bounds both a caller
+    // that stops feeding the child and a write_stdin() call
+    // blocked on a child that stopped reading.  It does not
+    // apply after close_stdin() (the child may legitimately
+    // spend a while finishing), and run_process ignores it.
+    // Zero (the default) disables the idle limit; the total
+    // timeout still applies.
+    std::chrono::milliseconds stream_idle_timeout{0};
 };
 
 using ProcessRunner = std::function<ProcessResult(const std::vector<std::string>& cmd,
@@ -173,9 +213,28 @@ std::string windows_command_line(const std::vector<std::string>& cmd);
 // child, so an exception mid-stream cannot leak a zombie or a
 // child blocked on stdin. Like run_process, the child runs in
 // its own session / job object: SIGINT & friends are forwarded
-// to its tree, write_stdin never blocks forever on a child
-// that stopped reading, and wait() kills any grandchild left
-// behind instead of orphaning it.
+// to its tree, and wait() kills any grandchild left behind
+// instead of orphaning it.
+//
+// The total timeout, the idle timeout and the watchdog are
+// enforced by a background thread, not only from inside
+// write_stdin()/wait(): a caller that neither writes nor
+// waits still gets its tree killed at the deadline, a
+// write_stdin() blocked on a child that stopped reading is
+// cut off at the same deadlines, and a grandchild left
+// behind by a child that already exited is torn down
+// promptly instead of at the next wait().  With both
+// timeouts disabled (timeout = 0, no idle limit) a blocked
+// write can still wait indefinitely -- that combination is
+// the interactive opt-out.  The object itself is not
+// thread-safe for concurrent caller calls (one writer, one
+// wait); timed_out()/watchdog_killed() may be read from
+// another thread.  On Windows a single WriteFile
+// chunk cannot be given a deadline directly; the watchdog
+// thread bounds it by terminating the job object and
+// cancelling the pending write, which is best-effort when
+// no job object could be created and a grandchild is the
+// process holding the stdin pipe open.
 class StreamingChild {
 public:
     StreamingChild();
@@ -186,7 +245,9 @@ public:
     StreamingChild& operator=(StreamingChild&& other) noexcept;
 
     // Write all bytes to the child's stdin. False when the child
-    // is gone / the pipe broke (further writes also fail).
+    // is gone / the pipe broke (further writes also fail), and
+    // after wait() -- a reaped child's pid may have been
+    // recycled, so a late write never signals anything.
     bool write_stdin(const char* data, size_t size);
     void close_stdin();
     // Close stdin (if still open) and wait. Exit code, 128+signal
@@ -200,7 +261,13 @@ public:
 
 private:
     struct Impl;
-    bool check_limits();  // deadline/watchdog; kills the tree
+    bool check_limits();  // deadline/idle/watchdog; kills the tree
+    void start_watchdog();
+    void stop_watchdog();
+    static bool enforce_limits(Impl& impl);
+    static bool probe_root_exited(Impl& impl);
+    static void kill_tree_now(Impl& impl);
+    static void watchdog_loop(Impl* impl);
     std::unique_ptr<Impl> impl_;
     friend std::optional<StreamingChild> spawn_streaming_child(
         const std::vector<std::string>& cmd, const ProcessOptions& opts);

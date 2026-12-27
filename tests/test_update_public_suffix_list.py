@@ -27,11 +27,13 @@ def make_list(icann_extra=(), private_extra=()):
               "*.nagoya.jp", "*.sapporo.jp", "*.sendai.jp",
               "*.yokohama.jp"]
     # Filler plain rules and wildcards with no parent/child
-    # relationship to each other or to the known rules.
-    icann += ["r%d.example" % i for i in range(5000)]
-    icann += ["*.w%d.example" % i for i in range(100)]
+    # relationship to each other or to the known rules. The
+    # counts clear the anchored BASELINE_* floors, like the
+    # real list the synthetic one stands in for.
+    icann += ["r%d.example" % i for i in range(6800)]
+    icann += ["*.w%d.example" % i for i in range(320)]
     icann += list(icann_extra)
-    private = ["p%d.example.net" % i for i in range(1000)]
+    private = ["p%d.example.net" % i for i in range(3700)]
     private += list(private_extra)
     return icann, private
 
@@ -149,6 +151,47 @@ class ValidateRulesTest(unittest.TestCase):
                     + ["old%d.example.org" % i for i in range(10)])
         validate(icann, private, previous_rules=previous)
 
+    def test_known_rules_count_is_eighty(self):
+        # The script comment says 80; pin it so the two cannot
+        # drift apart again (it once read 73).
+        self.assertEqual(len(psl.KNOWN_RULES), 80)
+        self.assertEqual(len(set(psl.KNOWN_RULES)), 80)
+
+    def test_exception_in_previous_does_not_exempt_input(self):
+        # Self-certifying baseline: !evil.sch.uk planted in
+        # the embedded blob used to exempt the same exception
+        # in the input. The pin has no previous exemption now.
+        icann, private = make_list(icann_extra=["!evil.sch.uk"])
+        previous = icann + private
+        with self.assertRaisesRegex(ValueError,
+                                    "unpinned exception"):
+            validate(icann, private, previous_rules=previous)
+
+    def test_gradual_deletion_hits_anchored_floor(self):
+        # Each step deletes only a handful of rules against
+        # its predecessor, well inside the per-update budget;
+        # the cumulative anchored floor is what stops the
+        # walk down. Build a list just under the ICANN floor
+        # and diff it against a predecessor 10 rules larger.
+        icann, private = make_list()
+        floor = psl.BASELINE_ICANN - psl.BASELINE_ALLOWANCE
+        # Drop plain filler only, keeping every pinned rule
+        # and wildcard, until just under the floor.
+        drop = len(icann) - (floor - 1)
+        icann = [r for r in icann
+                 if not r.startswith("r") or not r[1:2].isdigit()]
+        icann += ["r%d.example" % i
+                  for i in range(6800 - drop)]
+        self.assertEqual(len(icann), floor - 1)
+        previous = icann + private + [
+            "old%d.example.org" % i for i in range(10)]
+        with self.assertRaisesRegex(ValueError,
+                                    "anchored floor"):
+            validate(icann, private, previous_rules=previous)
+        # A reviewed cleanup can still override explicitly.
+        validate(icann, private, previous_rules=previous,
+                 allow_large_delta=True)
+
     def test_wildcard_deletion_rejected(self):
         # Dropping one wildcard reopens every name under it,
         # however small the total delta is.
@@ -159,6 +202,83 @@ class ValidateRulesTest(unittest.TestCase):
             validate(icann, private, previous_rules=previous)
         validate(icann, private, previous_rules=previous,
                  allow_large_delta=True)
+
+
+def make_metadata(rules, icann_count, version="2026-01-01_00-00-00_UTC"):
+    return {
+        "total": len(rules),
+        "icann": icann_count,
+        "private": len(rules) - icann_count,
+        "wildcards": sum(r.startswith("*.") for r in rules),
+        "exceptions": sum(r.startswith("!") for r in rules),
+        "version": version,
+        "sha256": "a" * 64,
+    }
+
+
+class ValidatePreviousTest(unittest.TestCase):
+    def test_synthetic_baseline_passes(self):
+        icann, private = make_list()
+        rules = icann + private
+        psl.validate_previous(rules, make_metadata(rules, len(icann)))
+
+    def test_planted_exception_in_baseline_rejected(self):
+        icann, private = make_list(icann_extra=["!evil.sch.uk"])
+        rules = icann + private
+        with self.assertRaisesRegex(ValueError,
+                                    "self-certifying"):
+            psl.validate_previous(
+                rules, make_metadata(rules, len(icann)))
+        # Not even the large-delta override exempts it: a new
+        # exception is pinned in KNOWN_EXCEPTIONS first.
+        with self.assertRaisesRegex(ValueError,
+                                    "self-certifying"):
+            psl.validate_previous(
+                rules, make_metadata(rules, len(icann)),
+                allow_large_delta=True)
+
+    def test_stale_metadata_rejected(self):
+        # Blob hand-edited (a rule dropped) while the recorded
+        # counts still describe the old blob.
+        icann, private = make_list()
+        rules = icann + private
+        metadata = make_metadata(rules, len(icann))
+        with self.assertRaisesRegex(ValueError, "hand-edited"):
+            psl.validate_previous(rules[:-1], metadata)
+        # And a missing comment is no baseline at all.
+        with self.assertRaisesRegex(ValueError, "unrecorded"):
+            psl.validate_previous(rules, None)
+
+    def test_cut_down_baseline_rejected(self):
+        # The baseline itself already walked below the floor
+        # a little at a time; diffing against it would make
+        # the next cut look small.
+        icann, private = make_list()
+        floor = psl.BASELINE_ICANN - psl.BASELINE_ALLOWANCE
+        drop = len(icann) - (floor - 1)
+        icann = [r for r in icann
+                 if not r.startswith("r") or not r[1:2].isdigit()]
+        icann += ["r%d.example" % i
+                  for i in range(6800 - drop)]
+        rules = icann + private
+        with self.assertRaisesRegex(ValueError,
+                                    "anchored floor"):
+            psl.validate_previous(
+                rules, make_metadata(rules, len(icann)))
+
+    def test_version_rollback_rejected(self):
+        with self.assertRaisesRegex(ValueError, "rollback"):
+            psl.check_version("2025-12-31_23-59-59_UTC",
+                              "2026-01-01_00-00-00_UTC")
+        # Equal (re-run / --check) and newer both pass, and a
+        # reviewed rollback can override explicitly.
+        psl.check_version("2026-01-01_00-00-00_UTC",
+                          "2026-01-01_00-00-00_UTC")
+        psl.check_version("2026-01-02_00-00-00_UTC",
+                          "2026-01-01_00-00-00_UTC")
+        psl.check_version("2025-12-31_23-59-59_UTC",
+                          "2026-01-01_00-00-00_UTC",
+                          allow_large_delta=True)
 
 
 class ParseRulesTest(unittest.TestCase):

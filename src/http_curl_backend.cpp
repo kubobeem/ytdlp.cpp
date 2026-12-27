@@ -548,6 +548,11 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     popts.capture_stderr = !show_progress;  // progress bar is stderr
     popts.max_stderr_bytes = 1u << 20;
     if (capped_stream) {
+        // body_cap == 0 (budget already spent) is a literal
+        // zero cap to the runner, not "unlimited": the first
+        // body byte trips output_limit_exceeded and kills
+        // curl, and capped_overflow below fails the fetch.
+        // An empty body still succeeds.
         popts.max_output_bytes = static_cast<size_t>(body_cap);
         popts.kill_on_output_limit = true;
     } else {

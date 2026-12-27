@@ -7,11 +7,13 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
 #include <thread>
 #include <fstream>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -280,6 +282,57 @@ int main() {
         CHECK_EQ(read_xattr(file, "com.apple.metadata:kMDItemWhereFroms"), "\x01<missing>");
         fs::remove_all(dir);
     }
+
+#if defined(__linux__)
+    {
+        // Cgroup containment failure must warn (once per
+        // episode, not once per run) and must not fail the
+        // runs themselves; where the cgroup is writable
+        // there is no warning at all.  This is the first
+        // spawn in the process, so the episode starts here.
+        ::unsetenv("YTDLP_CPP_NO_CGROUP");
+        bool cgroup_writable = false;
+        {
+            std::ifstream cg("/proc/self/cgroup");
+            std::string line;
+            while (std::getline(cg, line)) {
+                if (line.rfind("0::", 0) == 0) {
+                    std::string base = "/sys/fs/cgroup" +
+                        (line.substr(3) == "/" ? "" : line.substr(3));
+                    cgroup_writable = ::access(base.c_str(), W_OK) == 0;
+                }
+            }
+        }
+        int pipefd[2];
+        CHECK(::pipe(pipefd) == 0);
+        std::fflush(stderr);
+        int saved_stderr = ::dup(STDERR_FILENO);
+        CHECK(saved_stderr >= 0);
+        ::dup2(pipefd[1], STDERR_FILENO);
+        int ok = 0;
+        for (int i = 0; i < 20; ++i)
+            ok += run_process({"/bin/true"}).returncode == 0;
+        std::fflush(stderr);
+        ::dup2(saved_stderr, STDERR_FILENO);
+        ::close(saved_stderr);
+        ::close(pipefd[1]);
+        std::string captured;
+        char buf[4096];
+        ssize_t n;
+        while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0)
+            captured.append(buf, static_cast<size_t>(n));
+        ::close(pipefd[0]);
+        CHECK_EQ(ok, 20);
+        size_t warnings = 0;
+        for (size_t pos = 0;
+             (pos = captured.find("cgroup v2 containment unavailable",
+                                  pos)) != std::string::npos;
+             ++pos)
+            ++warnings;
+        CHECK(warnings <= 1);
+        if (!cgroup_writable) CHECK_EQ(warnings, size_t(1));
+    }
+#endif
 
     // ---- run_shell_command: shell by spec, but no std::system ----
     CHECK_EQ(run_shell_command("exit 3"), 3);
@@ -639,6 +692,57 @@ int main() {
         CHECK_EQ(r.returncode, 0);
         CHECK(r.stderr_limit_exceeded);
         CHECK_EQ(r.stderr_text.size(), size_t(4));
+        // A zero cap is literal zero, never unlimited: a
+        // spent budget (curl body cap, --max-filesize)
+        // computes to 0, and the first captured byte must
+        // already report overflow.  "No cap specified" is
+        // the separate 16 MiB default.
+        CHECK_EQ(ProcessOptions{}.max_output_bytes,
+                 size_t(16) << 20);
+        ProcessOptions zero;
+        zero.max_output_bytes = 0;
+        r = run_process({"/bin/sh", "-c", "printf x"}, zero);
+        CHECK_EQ(r.returncode, 0);
+        CHECK(r.output_limit_exceeded);
+        CHECK(r.stdout_text.empty());
+        // Empty output fits a zero cap.
+        r = run_process({"/bin/sh", "-c", "true"}, zero);
+        CHECK_EQ(r.returncode, 0);
+        CHECK(!r.output_limit_exceeded);
+        CHECK(r.stdout_text.empty());
+        // Megabytes through a zero cap stay discarded.
+        r = run_process(
+            {"/bin/sh", "-c", "head -c 5000000 /dev/zero"}, zero);
+        CHECK(r.output_limit_exceeded);
+        CHECK(r.stdout_text.empty());
+        // With kill_on_output_limit the tree dies at the
+        // first byte instead of draining to completion.
+        zero.kill_on_output_limit = true;
+        auto zero_t0 = std::chrono::steady_clock::now();
+        r = run_process(
+            {"/bin/sh", "-c", "while :; do echo x; done"}, zero);
+        double zero_secs = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() -
+                               zero_t0)
+                               .count();
+        CHECK(r.output_limit_exceeded);
+        CHECK_EQ(r.term_signal, 9);
+        CHECK(r.stdout_text.empty());
+        CHECK(zero_secs < 5.0);
+        // Stderr follows a zero stdout cap when it has no
+        // cap of its own (max_stderr_bytes 0 = same as
+        // stdout); an explicit stderr cap survives it.
+        ProcessOptions zero_err;
+        zero_err.max_output_bytes = 0;
+        r = run_process(
+            {"/bin/sh", "-c", "printf err >&2"}, zero_err);
+        CHECK(r.stderr_limit_exceeded);
+        CHECK(r.stderr_text.empty());
+        zero_err.max_stderr_bytes = 1024;
+        r = run_process(
+            {"/bin/sh", "-c", "printf err >&2"}, zero_err);
+        CHECK(!r.stderr_limit_exceeded);
+        CHECK_EQ(r.stderr_text, "err");
     }
     {
         // StreamingChild deadline: wait() kills a hung child
@@ -676,7 +780,131 @@ int main() {
                    .count();
         CHECK(secs < 3.0);
     }
+    {
+        // The deadline is enforced by the watchdog thread,
+        // not only from write_stdin()/wait(): spawn with a
+        // 300 ms timeout, touch nothing for 900 ms, and the
+        // tree is already dead with timed_out() set.
+        ProcessOptions opts;
+        opts.timeout = std::chrono::milliseconds(300);
+        auto child = spawn_streaming_child(
+            {"/bin/sh", "-c", "cat > /dev/null; sleep 10"}, opts);
+        CHECK(child.has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(900));
+        if (child) {
+            CHECK(child->timed_out());
+            auto t0 = std::chrono::steady_clock::now();
+            CHECK_EQ(child->wait(), 128 + 9);
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(secs < 1.0);
+            // A write after wait() must not signal anything:
+            // the root is reaped and its pid may be recycled.
+            CHECK(!child->write_stdin("x", 1));
+        }
+        // Idle deadline: one write, then silence past the
+        // idle limit while stdin is still open.
+        ProcessOptions idle;
+        idle.stream_idle_timeout = std::chrono::milliseconds(300);
+        auto idle_child = spawn_streaming_child(
+            {"/bin/sh", "-c", "cat > /dev/null"}, idle);
+        CHECK(idle_child.has_value());
+        if (idle_child) {
+            CHECK(idle_child->write_stdin("x", 1));
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(900));
+            CHECK(idle_child->timed_out());
+            CHECK_EQ(idle_child->wait(), 128 + 9);
+        }
+        // Steady writes keep the idle deadline from firing,
+        // and closing stdin disarms it while the child
+        // finishes.
+        ProcessOptions steady;
+        steady.stream_idle_timeout = std::chrono::milliseconds(500);
+        auto steady_child = spawn_streaming_child(
+            {"/bin/sh", "-c", "cat > /dev/null"}, steady);
+        CHECK(steady_child.has_value());
+        if (steady_child) {
+            bool ok = true;
+            for (int i = 0; i < 10; ++i) {
+                ok &= steady_child->write_stdin("x", 1);
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(100));
+            }
+            CHECK(ok);
+            steady_child->close_stdin();
+            CHECK_EQ(steady_child->wait(), 0);
+            CHECK(!steady_child->timed_out());
+        }
+        // A write blocked on a child that never reads is cut
+        // off by the idle deadline, not by pipe capacity.
+        auto blocked = spawn_streaming_child(
+            {"/bin/sh", "-c", "sleep 10"}, idle);
+        CHECK(blocked.has_value());
+        if (blocked) {
+            std::string payload(1 << 20, 'x');
+            auto t0 = std::chrono::steady_clock::now();
+            CHECK(!blocked->write_stdin(payload.data(),
+                                        payload.size()));
+            double secs = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+            CHECK(secs < 3.0);
+            CHECK(blocked->timed_out());
+            CHECK_EQ(blocked->wait(), 128 + 9);
+        }
+        // Watchdog predicate likewise fires while the caller
+        // is idle.
+        std::atomic<bool> stop_flag{false};
+        ProcessOptions watched;
+        watched.watchdog = [&] { return stop_flag.load(); };
+        auto watched_child = spawn_streaming_child(
+            {"/bin/sh", "-c", "cat > /dev/null; sleep 10"}, watched);
+        CHECK(watched_child.has_value());
+        stop_flag.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        if (watched_child) {
+            CHECK(watched_child->watchdog_killed());
+            CHECK_EQ(watched_child->wait(), 128 + 9);
+        }
+        // Clean exit before the deadline is not a timeout,
+        // even when wait() happens after it, and a late
+        // write signals nothing.
+        auto clean = spawn_streaming_child({"/bin/true"}, opts);
+        CHECK(clean.has_value());
+        if (clean) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(600));
+            CHECK_EQ(clean->wait(), 0);
+            CHECK(!clean->timed_out());
+            CHECK(!clean->write_stdin("x", 1));
+            CHECK(!clean->timed_out());
+        }
+    }
 #if defined(__linux__)
+    {
+        // Root exits leaving a setsid daemon behind: the
+        // watchdog thread tears the daemon down promptly,
+        // without waiting for wait().
+        std::string dir = tmpdir("stream_daemon_exit");
+        std::string file = dir + "/out.bin";
+        write_file(file, "");
+        auto child = spawn_streaming_child(
+            {"/bin/sh", "-c",
+             "setsid /bin/sh -c 'while :; do echo "
+             "xxxxxxxxxxxxxxxxxxxx >> \"$0\"; sleep 0.01; "
+             "done' \"$0\" & exit 0",
+             file});
+        CHECK(child.has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        std::error_code ec;
+        auto size1 = fs::file_size(file, ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK_EQ(fs::file_size(file, ec), size1);
+        if (child) CHECK_EQ(child->wait(), 0);
+        fs::remove_all(dir);
+    }
     {
         // Env-scrubbed daemon that stays in the child's
         // session (double-fork, no setsid, token unset):
@@ -695,6 +923,43 @@ int main() {
         auto size1 = fs::file_size(file, ec);
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         CHECK_EQ(fs::file_size(file, ec), size1);
+        fs::remove_all(dir);
+    }
+    {
+        // Same scrubbed session daemon with the cgroup
+        // explicitly disabled: the /proc snapshot taken
+        // while the root was unreaped must catch it, and an
+        // unrelated session leader must not be touched by
+        // the session scan.
+        pid_t unrelated = ::fork();
+        CHECK(unrelated >= 0);
+        if (unrelated == 0) {
+            ::setsid();
+            ::sleep(10);
+            ::_exit(0);
+        }
+        std::string dir = tmpdir("daemon_scrub_no_cgroup");
+        std::string file = dir + "/out.bin";
+        write_file(file, "");
+        ::setenv("YTDLP_CPP_NO_CGROUP", "1", 1);
+        ProcessResult r = run_process(
+            {"/bin/sh", "-c",
+             "(env -i /bin/sh -c 'while :; do echo "
+             "xxxxxxxxxxxxxxxxxxxx >> \"$0\"; sleep 0.01; done' "
+             "\"$0\" &); echo done",
+             file});
+        ::unsetenv("YTDLP_CPP_NO_CGROUP");
+        CHECK_EQ(r.returncode, 0);
+        std::error_code ec;
+        auto size1 = fs::file_size(file, ec);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        CHECK_EQ(fs::file_size(file, ec), size1);
+        if (unrelated > 0) {
+            CHECK(::kill(unrelated, 0) == 0);
+            ::kill(unrelated, SIGKILL);
+            int status = 0;
+            ::waitpid(unrelated, &status, 0);
+        }
         fs::remove_all(dir);
     }
     {

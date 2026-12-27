@@ -404,10 +404,13 @@ int main() {
             fetch, "https://example.com/master.m3u8", "x", opts);
         CHECK_EQ(fetches, 2);  // master + the shared variant
         CHECK_EQ(fmts.size(), 600u);  // 200 variants x 3 indices
+        // The master document charges a hop and its bytes
+        // too, like every other manifest fetch.
         CHECK_EQ(opts.budget->hops_left,
-                 ManifestBudget::kMaxSubManifestHops - 1);
+                 ManifestBudget::kMaxSubManifestHops - 2);
         CHECK_EQ(opts.budget->hop_bytes_left,
                  ManifestBudget::kMaxSubManifestBytes -
+                     (long long)master.size() -
                      (long long)media.size());
     }
     {
@@ -432,10 +435,11 @@ int main() {
         opts.hls_split_discontinuity = true;
         auto [fmts, subs] = extract_m3u8_formats_and_subtitles(
             fetch, "https://example.com/master.m3u8", "x", opts);
+        // Master + variants together are the hop pool.
         CHECK_EQ(fetches,
-                 1 + (int)ManifestBudget::kMaxSubManifestHops);
+                 (int)ManifestBudget::kMaxSubManifestHops);
         CHECK_EQ(fmts.size(),
-                 (size_t)ManifestBudget::kMaxSubManifestHops * 2);
+                 (size_t)(ManifestBudget::kMaxSubManifestHops - 1) * 2);
     }
     {
         // A media playlist of nothing but discontinuities:
@@ -461,13 +465,15 @@ int main() {
         double secs = std::chrono::duration<double>(
                           std::chrono::steady_clock::now() - t0)
                           .count();
+        if (secs >= 5.0)
+            std::printf("m3u8 index case took %.2f s\n", secs);
         CHECK(secs < 5.0);
         CHECK_EQ(fetches, 2);
         CHECK_EQ(fmts.size(), (size_t)ManifestBudget::kMaxFormats);
     }
     {
-        // Format budget already spent: variant playlists are
-        // not fetched at all.
+        // Format budget already spent: nothing is fetched,
+        // not even the master.
         std::string master = "#EXTM3U\n";
         for (int i = 0; i < 50; ++i)
             master += "#EXT-X-STREAM-INF:BANDWIDTH=100000\nv" +
@@ -484,8 +490,117 @@ int main() {
         opts.budget->formats_left = 0;
         auto [fmts, subs] = extract_m3u8_formats_and_subtitles(
             fetch, "https://example.com/master.m3u8", "x", opts);
-        CHECK_EQ(fetches, 1);  // the master only
+        CHECK_EQ(fetches, 0);  // not even the master
         CHECK(fmts.empty());
+    }
+
+    // ---- JWPlayer plain sources / tracks are format-capped.
+    {
+        // 20000 plain sources used to produce 20000 formats:
+        // plain entries bypassed the format budget that
+        // manifest sources were charged against.
+        Value::Array sources;
+        for (int i = 0; i < 20000; ++i)
+            sources.push_back(Value::object(
+                {{"file", Value("https://cdn.example.com/v" +
+                                std::to_string(i) + ".mp4")},
+                 {"label", Value("720p")}}));
+        Value data = Value::object(
+            {{"title", Value("T")},
+             {"sources", Value(std::move(sources))}});
+        Value entry = parse_jwplayer_data(data, "x");
+        const Value* fmts = entry.find("formats");
+        CHECK(fmts && fmts->is_array());
+        CHECK_EQ(fmts->as_array().size(),
+                 (size_t)ManifestBudget::kMaxFormats);
+    }
+    {
+        // Subtitle tracks draw from the same pool.
+        Value::Array tracks;
+        for (int i = 0; i < 20000; ++i)
+            tracks.push_back(Value::object(
+                {{"file", Value("https://cdn.example.com/s" +
+                                std::to_string(i) + ".vtt")},
+                 {"kind", Value("captions")},
+                 {"label", Value("en")}}));
+        Value data = Value::object(
+            {{"title", Value("T")},
+             {"file", Value("https://cdn.example.com/v.mp4")},
+             {"tracks", Value(std::move(tracks))}});
+        Value entry = parse_jwplayer_data(data, "x");
+        const Value* subs = entry.find("subtitles");
+        const Value* en = subs ? subs->find("en") : nullptr;
+        CHECK(en && en->is_array());
+        CHECK(en->as_array().size() <=
+              (size_t)ManifestBudget::kMaxFormats);
+    }
+
+    // ---- m3u8 discontinuity indices are a count, not a
+    // per-variant materialised list. ----
+    {
+        // A shared 256 KiB group NAME makes each format
+        // expensive; 50000 variants over one variant playlist
+        // with 5000 discontinuities used to rebuild (and
+        // walk) a ~4000-entry index list per variant.
+        std::string name(256 << 10, 'n');
+        std::string master =
+            "#EXTM3U\n#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"g\","
+            "NAME=\"" +
+            name + "\"\n";
+        for (int i = 0; i < 50000; ++i)
+            master +=
+                "#EXT-X-STREAM-INF:BANDWIDTH=100000,VIDEO=\"g\"\n"
+                "v.m3u8\n";
+        std::string media =
+            "#EXTM3U\n#EXT-X-TARGETDURATION:10\n";
+        for (int i = 0; i < 5000; ++i)
+            media += "#EXT-X-DISCONTINUITY\n#EXTINF:10,\na.ts\n";
+        int fetches = 0;
+        WebpageFetcher fetch =
+            [&](const FetchRequest& req) -> std::optional<FetchResult> {
+            ++fetches;
+            if (req.url == "https://example.com/master.m3u8")
+                return FetchResult{master, req.url};
+            return FetchResult{media, req.url};
+        };
+        M3u8Opts opts{std::string("mp4")};
+        opts.hls_split_discontinuity = true;
+        auto t0 = std::chrono::steady_clock::now();
+        auto [fmts, subs] = extract_m3u8_formats_and_subtitles(
+            fetch, "https://example.com/master.m3u8", "x", opts);
+        double secs = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+        if (secs >= 5.0)
+            std::printf("m3u8 index case took %.2f s\n", secs);
+        CHECK(secs < 5.0);
+        CHECK_EQ(fetches, 2);
+        CHECK(!fmts.empty());
+        CHECK(fmts.size() < 1000u);
+    }
+
+    // ---- is_valid_url validation fetches are hop/byte
+    // charged when a budget is supplied. ----
+    {
+        int fetches = 0;
+        WebpageFetcher fetch =
+            [&](const FetchRequest& req) -> std::optional<FetchResult> {
+            ++fetches;
+            CHECK(req.max_bytes >= 0);
+            return FetchResult{std::string(1000, 'x'), req.url};
+        };
+        auto budget = std::make_shared<ManifestBudget>();
+        budget->hops_left = 2;
+        CHECK(is_valid_url(fetch, "https://example.com/a.mp4",
+                           "x", "video", {}, nullptr, budget));
+        CHECK(is_valid_url(fetch, "https://example.com/b.mp4",
+                           "x", "video", {}, nullptr, budget));
+        // Hop pool spent: reported invalid, not fetched.
+        CHECK(!is_valid_url(fetch, "https://example.com/c.mp4",
+                            "x", "video", {}, nullptr, budget));
+        CHECK_EQ(fetches, 2);
+        CHECK_EQ(budget->hop_bytes_left,
+                 ManifestBudget::kMaxSubManifestBytes - 2000);
     }
 
     return test_finish("extractor_net");

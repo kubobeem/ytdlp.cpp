@@ -229,12 +229,18 @@ void append_formats(std::vector<Value>& out, std::vector<Value>&& sub) {
 
 std::optional<std::pair<XmlNode, std::string>> download_xml_doc(
     const WebpageFetcher& fetch, const std::string& url,
-    const std::optional<std::string>& video_id, bool fatal, bool fix_ampersands) {
-    // Fetch once (request_webpage carries the final URL after redirects,
-    // like Python's urlh.url); parse the body as XML.
-    auto handle = request_webpage(fetch, url, video_id, std::nullopt, fatal);
+    const std::optional<std::string>& video_id, bool fatal, bool fix_ampersands,
+    ManifestBudgetPtr budget, WarnFn2 warn) {
+    if (!budget) budget = ambient_manifest_budget();
+    // Fetch once (the budgeted fetch carries the final URL
+    // after redirects, like Python's urlh.url, and charges
+    // the hop and the document bytes to the shared pool);
+    // parse the body as XML.
+    auto handle = request_webpage_budgeted(
+        fetch, url, video_id, std::nullopt, fatal, std::nullopt,
+        {}, {}, budget, warn);
     if (!handle) return std::nullopt;
-    std::string text = handle->content;
+    std::string text = std::move(handle->content);
     if (fix_ampersands) text = trim_str(fix_xml_ampersands(text));
     auto doc = parse_xml(text);
     if (!doc) {
@@ -382,17 +388,16 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
                               }()) +
                        "/" + *media_url);
             auto ext = det_ext(cur_manifest_url);
-            // A sub-manifest entry charges one hop before
-            // fetching, on top of the retained-byte charge
-            // above: that charge is ~512 bytes for a tiny
-            // entry, so a branching chain of tiny manifests
-            // (depth-capped, but unbounded in total) fetched
-            // ~100k manifests before it bound.  Refused a hop,
-            // the entry is skipped, not demoted to a direct
-            // format below.
-            if (ext && (*ext == "f4m" || *ext == "m3u8") &&
-                !budget->take_hop(deps.warn))
-                continue;
+            // A sub-manifest entry's fetch charges one hop
+            // plus its bytes inside extract_f4m_formats /
+            // extract_m3u8_formats (request_webpage_budgeted),
+            // on top of the retained-byte charge above: that
+            // charge is ~512 bytes for a tiny entry, so a
+            // branching chain of tiny manifests (depth-capped,
+            // but unbounded in total) fetched ~100k manifests
+            // before it bound.  Refused a hop, the sub-parse
+            // returns no formats and the entry is not demoted
+            // to a direct format below.
             if (ext && *ext == "f4m") {
                 ManifestOpts sub = sub_opts(opts);
                 auto f4m_formats = extract_f4m_formats(deps.fetch, cur_manifest_url,
@@ -466,7 +471,12 @@ std::vector<Value> extract_f4m_formats(const WebpageFetcher& fetch,
                                        const ManifestDeps& deps,
                                        const ManifestOpts& opts) {
     bool fatal = opts.fatal && !deps.ignore_no_formats_error;
-    auto res = download_xml_doc(fetch, manifest_url, video_id, fatal, true);
+    // A shared budget that can charge no further format
+    // makes the fetch pure waste (nested entries past the
+    // format cap used to download their manifests anyway).
+    if (budget_of(deps)->format_budget_spent()) return {};
+    auto res = download_xml_doc(fetch, manifest_url, video_id, fatal, true,
+                     budget_of(deps), deps.warn);
     if (!res) return {};
     return parse_f4m_formats(res->first, res->second, video_id, deps, opts);
 }
@@ -679,20 +689,15 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
         std::string src_url = starts_with(*src, "http") ? *src : join_url(base + "/", *src);
         src_url = trim_str(src_url);
 
-        // Sub-manifest branches charge one hop each before
-        // fetching: the retained-byte charge above is ~512
-        // bytes for a tiny entry, so a SMIL of nothing but
-        // sub-manifest entries fetched ~100k manifests before
-        // it bound.  The depth cap bounds nesting, not this
-        // total.  An entry refused a hop is skipped outright,
-        // not demoted to a plain HTTP format below.
-        bool is_sub_manifest =
-            (proto && *proto == "m3u8") ||
-            (src_ext && (*src_ext == "m3u8" || *src_ext == "f4m" ||
-                         *src_ext == "mpd")) ||
-            re_search(R"(\.ism/[Mm]anifest)", src_url);
-        if (is_sub_manifest && !budget->take_hop(deps.warn))
-            continue;
+        // Sub-manifest branches charge one hop plus the
+        // document bytes inside their extract_* fetch
+        // (request_webpage_budgeted): the retained-byte
+        // charge above is ~512 bytes for a tiny entry, so a
+        // SMIL of nothing but sub-manifest entries fetched
+        // ~100k manifests before it bound.  The depth cap
+        // bounds nesting, not this total.  An entry refused
+        // a hop yields no formats and is not demoted to a
+        // plain HTTP format below.
         if ((proto && *proto == "m3u8") || (src_ext && *src_ext == "m3u8")) {
             M3u8Opts mo;
             mo.ext = ext.value_or("mp4");
@@ -741,7 +746,22 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
             append_formats(formats, std::move(ism_formats));
             merge_subs_into(subtitles, std::move(ism_subs),
                             subtitle_index);
-        } else if (starts_with(src_url, "http") && is_valid_url(deps.fetch, *src, video_id)) {
+        } else if (starts_with(src_url, "http") &&
+                   // The validation fetch downloads the whole
+                   // body.  Check the format could be charged
+                   // before spending it, and charge the fetch
+                   // itself as a hop plus its bytes: plain
+                   // entries used to fetch every entry at full
+                   // size, uncharged -- 20000 distinct 100 KB
+                   // bodies was 2 GB of validation traffic for
+                   // at most 4096 retained formats, and the
+                   // retained-byte pool alone allowed ~100k
+                   // such fetches.
+                   budget->can_take_format(
+                       static_cast<long long>(src_url.size())) &&
+                   is_valid_url(deps.fetch, *src, video_id,
+                                "video", {}, nullptr, budget,
+                                deps.warn)) {
             if (!budget->take_format(
                     deps.warn, static_cast<long long>(src_url.size())))
                 continue;
@@ -837,7 +857,10 @@ std::pair<std::vector<Value>, Value> extract_smil_formats_and_subtitles(
     const std::optional<std::string>& video_id, const ManifestDeps& deps,
     const ManifestOpts& opts) {
     bool fatal = opts.fatal && !deps.ignore_no_formats_error;
-    auto res = download_xml_doc(fetch, smil_url, video_id, fatal, false);
+    if (budget_of(deps)->format_budget_spent())
+        return {{}, Value::object({})};
+    auto res = download_xml_doc(fetch, smil_url, video_id, fatal, false,
+                     budget_of(deps), deps.warn);
     if (!res) return {{}, Value::object({})};
     return parse_smil_formats_and_subtitles(res->first, res->second, video_id, deps, opts);
 }
@@ -857,7 +880,8 @@ Value extract_smil_info(const WebpageFetcher& fetch, const std::string& smil_url
                         const std::optional<std::string>& video_id,
                         const ManifestDeps& deps, const ManifestOpts& opts) {
     bool fatal = opts.fatal && !deps.ignore_no_formats_error;
-    auto res = download_xml_doc(fetch, smil_url, video_id, fatal, false);
+    auto res = download_xml_doc(fetch, smil_url, video_id, fatal, false,
+                     budget_of(deps), deps.warn);
     if (!res) return Value::object({});
     return parse_smil(res->first, res->second, video_id, deps, opts);
 }
@@ -1297,8 +1321,14 @@ const std::string* materialize_template(
     if (entry.rejected || entry.spent || entry.unavailable)
         return nullptr;
     if (entry.per_rep) {
+        // Charged at twice the source size: preparation
+        // passes over the source and builds a prepared form
+        // that '%' escaping can grow to twice the source, so
+        // the source size alone understated the work and the
+        // bytes by up to half.
         if (!budget->take_prepare(
-                warn, static_cast<long long>(entry.src_keep->size())))
+                warn,
+                2 * static_cast<long long>(entry.src_keep->size())))
             return nullptr;
         own = prepare_template(*entry.src_keep, rep_id, identifiers);
         return own ? &*own : nullptr;
@@ -1493,8 +1523,10 @@ struct TemplateCache {
             entry.per_rep = true;
             return insert(init_kind, std::move(entry));
         }
+        // Twice the source size, as in materialize_template:
+        // the prepared form can be that large.
         if (!budget->take_prepare(
-                warn, static_cast<long long>(src->size()))) {
+                warn, 2 * static_cast<long long>(src->size()))) {
             entry.unavailable = true;
             return insert(init_kind, std::move(entry));
         }
@@ -2325,7 +2357,9 @@ std::vector<MpdPeriod> extract_mpd_periods(const WebpageFetcher& fetch,
                                            const ManifestDeps& deps,
                                            const ManifestOpts& opts) {
     bool fatal = opts.fatal && !deps.ignore_no_formats_error;
-    auto res = download_xml_doc(fetch, mpd_url, video_id, fatal, false);
+    if (budget_of(deps)->format_budget_spent()) return {};
+    auto res = download_xml_doc(fetch, mpd_url, video_id, fatal, false,
+                     budget_of(deps), deps.warn);
     if (!res) return {};
     std::string final_url = res->second;
     std::string mpd_base;
@@ -2359,7 +2393,8 @@ std::vector<Value> extract_mpd_formats(const WebpageFetcher& fetch,
 std::optional<long long> extract_mpd_vod_duration(
     const WebpageFetcher& fetch, const std::string& mpd_url,
     const std::optional<std::string>& video_id, const ManifestDeps& deps) {
-    auto res = download_xml_doc(fetch, mpd_url, video_id, false, false);
+    auto res = download_xml_doc(fetch, mpd_url, video_id, false, false,
+                     budget_of(deps), deps.warn);
     if (!res) return std::nullopt;
     auto d = res->first.attr("mediaPresentationDuration");
     if (!d) return std::nullopt;
@@ -2677,7 +2712,10 @@ std::pair<std::vector<Value>, Value> extract_ism_formats_and_subtitles(
     const std::optional<std::string>& video_id, const ManifestDeps& deps,
     const ManifestOpts& opts) {
     bool fatal = opts.fatal && !deps.ignore_no_formats_error;
-    auto res = download_xml_doc(fetch, ism_url, video_id, fatal, false);
+    if (budget_of(deps)->format_budget_spent())
+        return {{}, Value::object({})};
+    auto res = download_xml_doc(fetch, ism_url, video_id, fatal, false,
+                     budget_of(deps), deps.warn);
     if (!res) return {{}, Value::object({})};
     return parse_ism_formats_and_subtitles(res->first, res->second, opts.ism_id, deps.warn,
                                            budget_of(deps));
@@ -2735,10 +2773,10 @@ std::pair<std::vector<Value>, Value> extract_akamai_formats_and_subtitles(
         f4m_url += (f4m_url.find('?') != std::string::npos ? "&" : "?") + hdcore_sign;
     ManifestOpts sub = sub_opts(opts);
     sub.f4m_id = "hds";
-    // Both derived manifests are sub-manifest hops.
-    std::vector<Value> f4m_formats;
-    if (budget->take_hop(deps.warn))
-        f4m_formats = extract_f4m_formats(fetch, f4m_url, video_id, deps, sub);
+    // Both derived manifests charge their hop and bytes in
+    // their extract_* fetch.
+    std::vector<Value> f4m_formats =
+        extract_f4m_formats(fetch, f4m_url, video_id, deps, sub);
     for (auto& entry : f4m_formats) {
         entry.set("extra_param_to_segment_url", Value(hdcore_sign));
         formats.push_back(std::move(entry));
@@ -2757,7 +2795,7 @@ std::pair<std::vector<Value>, Value> extract_akamai_formats_and_subtitles(
     mo.budget = budget;
     std::vector<Value> m3u8_formats;
     Value m3u8_subs = Value::object({});
-    if (budget->take_hop(deps.warn)) {
+    {
         auto got = extract_m3u8_formats_and_subtitles(
             fetch, m3u8_url, video_id, mo, std::nullopt, std::nullopt,
             {}, {}, deps.warn);
@@ -2873,7 +2911,7 @@ std::vector<Value> extract_wowza_formats(
     ManifestBudgetPtr budget = budget_of(deps);
     std::vector<Value> formats;
     ManifestOpts sub = sub_opts(ManifestOpts{});
-    if (!has_skip("m3u8") && budget->take_hop(deps.warn)) {
+    if (!has_skip("m3u8")) {
         M3u8Opts mo;
         mo.ext = "mp4";
         mo.entry_protocol = m3u8_entry_protocol;
@@ -2884,18 +2922,18 @@ std::vector<Value> extract_wowza_formats(
                                       std::nullopt, std::nullopt, {}, {}, deps.warn);
         append_formats(formats, std::move(f));
     }
-    if (!has_skip("f4m") && budget->take_hop(deps.warn)) {
+    if (!has_skip("f4m")) {
         sub.f4m_id = "hds";
         auto f = extract_f4m_formats(fetch, manifest_url("manifest.f4m"), video_id, deps, sub);
         append_formats(formats, std::move(f));
     }
-    if (!has_skip("dash") && budget->take_hop(deps.warn)) {
+    if (!has_skip("dash")) {
         sub.mpd_id = "dash";
         auto f = extract_mpd_formats(fetch, manifest_url("manifest.mpd"), video_id, deps, sub);
         append_formats(formats, std::move(f));
     }
     if (re_search(R"((?:/smil:|\.smil))", url_base)) {
-        if (!has_skip("smil") && budget->take_hop(deps.warn)) {
+        if (!has_skip("smil")) {
             auto f = extract_smil_formats(fetch, manifest_url("jwplayer.smil"), video_id,
                                           deps, sub);
             append_formats(formats, std::move(f));
@@ -3026,11 +3064,11 @@ std::vector<Value> parse_html5_media_entries(
         std::optional<std::string> ext = obj_str(type_info, "ext");
         if (!ext) ext = det_ext(full_url);
         if (ext && *ext == "m3u8") {
-            // One hop per referenced sub-manifest: a page of
-            // nothing but <video src=*.m3u8> tags otherwise
-            // fetches a manifest per tag, unbounded in total.
-            if (!budget->take_hop(deps.warn))
-                return std::make_pair(false, std::vector<Value>{});
+            // One hop plus the document bytes per referenced
+            // sub-manifest, charged in the extract fetch: a
+            // page of nothing but <video src=*.m3u8> tags
+            // otherwise fetches a manifest per tag, unbounded
+            // in total.
             M3u8Opts mo;
             mo.ext = "mp4";
             mo.entry_protocol = opts.m3u8_entry_protocol;
@@ -3045,8 +3083,6 @@ std::vector<Value> parse_html5_media_entries(
             return std::make_pair(false, std::move(f));
         }
         if (ext && *ext == "mpd") {
-            if (!budget->take_hop(deps.warn))
-                return std::make_pair(false, std::vector<Value>{});
             ManifestOpts sub = sub_opts(opts);
             // NOTE: _headers are not forwarded to the MPD download (the
             // extract_mpd_* API has no headers parameter); the fetcher

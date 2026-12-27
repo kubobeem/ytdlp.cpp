@@ -200,9 +200,9 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   they actually received instead of refunding the budget. A
   negative `media_budget` can no longer invert a size check.
 - Child processes run in their own process group (Job Object
-  on Windows) and the whole tree -- including `setsid`
-  grandchildren and double-forked daemons on Linux -- is
-  killed on watchdog, timeout, output-cap and normal exit.
+  on Windows) and the tree is killed on watchdog, timeout,
+  output-cap and normal exit, subject to the daemon limits
+  below.
   Ctrl-C/SIGTERM/SIGHUP are forwarded to the child's group
   before re-raising. Sidecar ffmpeg no longer runs from the
   caller's cwd, child stdin is `/dev/null` unless explicitly
@@ -246,9 +246,12 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   mass deletions against the embedded list, so a planted
   exception or a gutted list cannot be embedded. The ffmpeg
   scoped-cookie gate now also requires a libavformat runtime
-  minor floor (63.16 / 62.3) and treats a missing or
-  unparseable runtime as not verified, staying on the safe
-  cookie form.
+  floor and treats a missing or unparseable runtime as not
+  verified, staying on the safe cookie form. The floor is a
+  full (major, minor, micro) tuple -- 62.12.104 for the 8.1.4
+  line, 63.16.100 for 9.1 -- because a minor-only floor let
+  8.1.0-8.1.3 runtimes (62.12.100-103) through; a runtime
+  string without a micro component is not verified.
 - Nested counted repeats (`((a{2}){2})...`) compile through
   counter frames or fail with a typed error; expanded pattern
   size is counted with saturation, `std::regex` compile
@@ -267,6 +270,47 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   `v=0`, sidecar/postprocessor temp names share one
   sanitisation (including `%` and length caps), and image
   pattern checks scan every path component.
+- Manifest and validation fetches share one hop + byte pool
+  per extraction item: SMIL `is_valid_url` probes, XML
+  sub-manifests (F4M/SMIL/ISM/MPD) and HLS master/variant
+  playlists charge the hop before fetching and the received
+  bytes (including error bodies) against the pool, so
+  branching manifests stop at 256 fetches / 64 MiB instead
+  of fanning out unbounded. JWPlayer plain/audio/subtitle
+  entries count against the format cap like other formats,
+  and the m3u8 discontinuity index is counted, not
+  materialised per variant. The PSL update script also
+  validates the previous list it compares against (planted
+  exceptions, gradual deletions and VERSION rollbacks are
+  refused).
+- `--max-filesize` accounting covers the bytes that used to
+  slip past it: a restarted fragment download truncates the
+  stale `.part` instead of appending to uncharged bytes,
+  external-downloader retries are charged from file
+  snapshots even when a tool rewrites the same size with a
+  fixed mtime, resume credit is tied to bytes actually on
+  disk (no double claim from `keep_fragments` or a
+  no-limit retry), and unread HTTP error/overflow bodies
+  are charged. A capture cap of 0 is now literal zero
+  (first byte exceeds and kills), not unlimited.
+- SDP disguise detection scans the whole 1 MiB head instead
+  of 32 lines, so field-line padding, junk/comment/blank
+  padding before `c=IN IP`, or an `a=rtpmap` line cannot
+  hide an RTP SDP from the ffmpeg input check; undecided
+  heads at the cap are refused. Long subtitles and TTML
+  are not refused for containing SDP-shaped lines.
+- Regex single matches on the Pike VM have a step and
+  capture-pool budget (fail-closed no-match), the
+  `std::regex` fallback size estimate charges empty groups
+  and branches and has an absolute cap with slack for
+  legitimate long alternations, fallback compilation has a
+  deadline, and possessive counted repeats follow Python
+  semantics. Image2 pattern checks cover every image2
+  extension (including `dpx`/`exr`/`jls`), private temp
+  directories and claimed temps keep owner access under
+  restrictive umasks, and an ffmpeg `-bsfs` probe without
+  a libavformat line falls back to `-version` instead of
+  misjudging the build.
 
 ### Known limits
 
@@ -278,22 +322,42 @@ becomes the GitHub Release notes when its tag is pushed, so add a
 - A grandchild that calls `setsid` and double-forks is
   captured on native Windows (Job Object) and, on Linux,
   when a writable cgroup v2 delegation is available
-  (per-run cgroup, killed as a unit). Without cgroup
-  delegation the Linux fallback (subreaper + session/group
-  and environment-token scan) still misses a daemon that
-  also scrubs its environment; on macOS and the MSYS2
-  runtime such a daemon can likewise escape the group kill
-  and outlive the child. A same-uid process that can write
-  to the parent cgroup can move itself out of the per-run
-  cgroup; unprivileged containment cannot prevent that.
+  (per-run cgroup, killed as a unit; `YTDLP_CPP_NO_CGROUP`
+  opts out). Without cgroup delegation the Linux fallback
+  identifies leftovers by ppid descent, by
+  session/process-group membership recorded (pid +
+  starttime) before the direct child is reaped, and by a
+  per-run environment token; a daemon that setsids and
+  scrubs its environment before any of those record it --
+  roughly, within the first second or between the periodic
+  recordings and the child's exit -- can still escape, as
+  it can on macOS and the MSYS2 runtime, where only the
+  process-group kill applies. A same-uid process that can
+  write to the parent cgroup can move itself out of the
+  per-run cgroup; unprivileged containment cannot prevent
+  that. Cgroup placement failure is warned about once per
+  episode and retried with backoff rather than disabling
+  containment for the process lifetime.
+- StreamingChild deadlines (total timeout, optional idle
+  timeout, watchdog) are enforced by a background thread
+  even when the caller neither writes nor waits. The idle
+  timeout is opt-in (`stream_idle_timeout`, default off)
+  and does not apply after stdin is closed; with both
+  timeouts disabled a blocked stdin write can still wait
+  indefinitely. On Windows a single blocked `WriteFile`
+  chunk is bounded by terminating the job object and
+  cancelling the write, which is best-effort when no job
+  object could be created and a grandchild holds the stdin
+  pipe. Windows behaviour is not verified on real Windows.
 - Under `--max-filesize`, unknown-size parallel downloads
   serialise on the shared budget (one holds the remaining
   allowance, others wait; no FIFO fairness guarantee), and
   a failed transfer's received bytes stay charged, so a
   later successful resume can count some bytes twice. Both
-  are deliberate fail-closed choices. The libavformat minor
-  floors are the lowest known shipped minors, not measured
-  from every point release.
+  are deliberate fail-closed choices. The libavformat
+  tuple floors are the lowest known shipped builds for the
+  verified lines, not measured from every point release;
+  a future 64.x runtime is accepted on generation alone.
 - Local-attacker TOCTOU is only partly covered. Swapping an
   intermediate directory during a download is out of scope.
   The final component is protected on the temp-file + rename

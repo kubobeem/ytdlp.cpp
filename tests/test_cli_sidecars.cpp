@@ -570,6 +570,95 @@ int main() {
 
         setenv("PATH", saved_path.c_str(), 1);
     }
+
+    // ---- image2 extensions + restrictive umask ----
+    {
+        // Fake ffmpeg records argv and creates its output.
+        fs::path fakebin = dir / "fakebin2";
+        fs::create_directories(fakebin);
+        std::string log = (dir / "ffmpeg-args2.log").string();
+        {
+            std::ofstream fp(fakebin / "ffmpeg");
+            fp << "#!/bin/sh\necho \"$@\" >> \"" << log
+               << "\"\nfor a in \"$@\"; do last=\"$a\"; done\n"
+                  "printf converted > \"$last\"\n";
+        }
+        fs::permissions(fakebin / "ffmpeg", fs::perms::owner_all,
+                        fs::perm_options::add);
+        const char* old_path = std::getenv("PATH");
+        std::string saved_path = old_path ? old_path : "";
+        setenv("PATH", (fakebin.string() + ":" + saved_path).c_str(), 1);
+        std::ostringstream out, err;
+
+        // Converting a thumbnail to .exr: the image2 muxer
+        // must get -update 1, or a pattern directory in the
+        // output path expands ("frame%03d/out.exr") and
+        // multi-frame inputs spawn siblings. dpx/jls and
+        // the rest of the image2 list behave the same.
+        for (const char* ext : {"exr", "dpx", "jls"}) {
+            fs::remove(log, ec);
+            CliOptions topts;
+            topts.write_thumbnail = true;
+            topts.convert_thumbnails = ext;
+            topts.force_overwrites = true;
+            SidecarFiles tfiles;
+            std::string media_name =
+                (dir / (std::string("conv-") + ext + ".mp4")).string();
+            CHECK_EQ(write_sidecars(info, media_name, topts,
+                                    fixture_deps(), out, err, &tfiles),
+                     0);
+            CHECK(tfiles.thumbnail.size() > 4 &&
+                  tfiles.thumbnail.substr(
+                      tfiles.thumbnail.size() - 4) ==
+                      std::string(".") + ext);
+            CHECK(read_file(log).find("-update 1") !=
+                  std::string::npos);
+        }
+
+        // Embedding an .exr thumbnail: forced image2 with
+        // -pattern_type none, like .jpg.
+        {
+            fs::remove(log, ec);
+            std::string media2 = (dir / "exrembed.mkv").string();
+            { std::ofstream fp(media2); fp << "original"; }
+            std::string thumb2 = (dir / "img%03d.exr").string();
+            { std::ofstream fp(thumb2); fp << "exr"; }
+            CliOptions eopts;
+            eopts.embed_thumbnail = true;
+            SidecarFiles efiles;
+            efiles.thumbnail = thumb2;
+            CHECK_EQ(embed_sidecars(media2, efiles, eopts, out, err),
+                     0);
+            CHECK(read_file(log).find("-pattern_type none -i") !=
+                  std::string::npos);
+        }
+
+        // Restrictive umask: mkdir(0700) alone leaves the
+        // private temp dir at 0500 (0277) or 0000 (0777),
+        // which the exact-mode check refused, failing every
+        // conversion; the claimed temp likewise lost owner
+        // write. Both are chmod-ed back, so embedding still
+        // succeeds. Inputs are created before the umask is
+        // tightened, as a download would have been.
+        for (mode_t mask : {mode_t(0277), mode_t(0777)}) {
+            std::string media2 =
+                (dir / ("umask" + std::to_string(mask) + ".mkv"))
+                    .string();
+            { std::ofstream fp(media2); fp << "original"; }
+            CliOptions eopts;
+            eopts.embed_subs = true;
+            SidecarFiles efiles;
+            efiles.subtitles.push_back(
+                {"en", "vtt", (dir / "sec.en.vtt").string()});
+            mode_t old_mask = ::umask(mask);
+            int rc = embed_sidecars(media2, efiles, eopts, out, err);
+            ::umask(old_mask);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(read_file(media2), "converted");
+        }
+
+        setenv("PATH", saved_path.c_str(), 1);
+    }
 #endif
 
     // Pattern-named media is refused for embedding (image2

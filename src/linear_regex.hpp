@@ -26,8 +26,13 @@
 // accepts backreferences, repeats of nullable bodies, atomic
 // groups ((?>...)), and possessive quantifiers (a++, [^x]*+,
 // (ab)++, .{2,3}+ -- a possessive repeat over a single character
-// class compiles to one maximal-run instruction, any other
-// possessive repeat is wrapped in an atomic group), and runs
+// class compiles to one maximal-run instruction; any other
+// possessive repeat runs as a committed-iteration loop: each
+// iteration takes the body's first match and is never revisited,
+// which is not the same as an atomic group around the repeat --
+// (?:a|ab){2,}+ does not match "aba" in Python, while
+// (?>(?:a|ab){2,}) does, because the atomic group may still
+// backtrack inside itself to reach the minimum count), and runs
 // them on an explicit-stack backtracking VM with a hard step
 // budget, so nested quantifiers plus a backreference
 // (((a+)+)b\1 on a run of a's) stop after a bounded number of
@@ -122,6 +127,14 @@ public:
     // kRepeatChar), and anything still exceeding this cap fails
     // closed with no match instead of growing without bound.
     static constexpr size_t kBacktrackStackLimit = size_t(1) << 20;
+    // Hard cap on capture-slot memory one run may allocate
+    // (live sets plus the pool's free list). The step budget
+    // charges a slot copy by its slot count, but the copies
+    // alive at once are what RSS sees: thousands of capture
+    // branches each hold a slot set sized by the total group
+    // count, so live capture memory grows with branches x
+    // groups. Past the cap the run fails closed with no match.
+    static constexpr size_t kCapsMemoryLimit = size_t(16) << 20;
     static size_t step_budget(size_t input_size) {
         size_t scaled = input_size > (size_t(1) << 26)
                             ? (size_t(1) << 30)
@@ -130,13 +143,47 @@ public:
         return scaled > kBacktrackStepBudget ? scaled
                                              : kBacktrackStepBudget;
     }
+    // Step allowance for one Pike VM call with no shared
+    // budget. It cannot be step_budget(): a Pike search
+    // legitimately spends O(program) charged steps per byte
+    // (injection, epsilon closure, live threads), so 16
+    // steps/byte refused ordinary matches -- eight nested
+    // groups over a 1 MiB run charge ~36M steps, and an
+    // expanded counted repeat (((ab){50}){50}, a ~10k
+    // program) charges ~1000 steps/byte over its 10k text.
+    // Scaling the per-byte allowance with the program size
+    // keeps those, while the capture-copy charge (slot count
+    // per copy, quadratic in a wide capture alternation) and
+    // the capture-memory cap still stop the shapes that
+    // burned seconds and hundreds of MiB: 1000 capture
+    // branches over 2000 bytes charge ~2M steps per position
+    // against an allowance of ~24M total. The floor and the
+    // absolute cap match step_budget()'s.
+    static size_t pike_step_budget(size_t input_size,
+                                   size_t program_size) {
+        const size_t cap = size_t(1) << 30;
+        size_t per_byte = 64 + 2 * program_size;
+        if (input_size > (cap - kBacktrackStepBudget) / per_byte)
+            return cap;
+        size_t total = kBacktrackStepBudget + input_size * per_byte;
+        return total > cap ? cap : total;
+    }
 
     // Leftmost-first search starting at byte offset `start`
     // (anchors and \b still see the whole text, like Python's
     // re.search with pos). Fills `m` and returns true on a match.
     // budget, when given, is a step allowance shared across
     // calls (a findall/subn loop): the call deducts the steps
-    // it used and stops when the allowance is exhausted. Both
+    // it used and stops when the allowance is exhausted. When
+    // no shared allowance is given, one call still runs under
+    // its own allowance (pike_step_budget / step_budget): a wide
+    // alternation of capture groups keeps a thread and a
+    // capture-slot copy per branch per position, so an
+    // unbudgeted single search over a short text could burn
+    // seconds and hundreds of MiB (4500 branches over one
+    // character measured 2.6 s / 324 MiB) even though the Pike
+    // VM is linear in the text for a fixed program. Exhausting
+    // either allowance reports no match. Both
     // engines charge it for the work they actually do -- the
     // Pike VM per live thread per position, per epsilon-closure
     // visit and per capture-slot copy, the backtracking VM per
@@ -174,7 +221,7 @@ public:
     struct Inst {
         enum Op { kChar, kSplit, kJmp, kSave, kAssert, kMatch, kBackref,
                   kPossessiveChar, kAtomicBegin, kAtomicEnd,
-                  kRepeatChar, kRepBegin, kRepEnd } op;
+                  kRepeatChar, kRepBegin, kRepEnd, kPossBegin, kPossEnd } op;
         std::bitset<256> cls;  // kChar: accepted bytes
         int x = -1;            // kSplit/kJmp: target; kSave: slot;
                                // kBackref: capture group (1-based)
@@ -188,6 +235,9 @@ public:
         bool nullable_body = false;  // kRepBegin: body may match empty
         // kRepBegin: x = body start, y = after the repeat.
         // kRepEnd: x = the kRepBegin pc, y = after the repeat.
+        // kPossBegin/kPossEnd: the same layout for a possessive
+        // repeat whose body is not a single character class;
+        // the VM commits each iteration (see run_backtrack).
         // A counted repeat whose expansion would blow the
         // program cap ((ab){50000}) compiles to this counter
         // pair on the backtracking VM instead of tens of

@@ -132,7 +132,12 @@ bool unsafe_existing_output(const std::string& path) {
 // its temp in a different directory) and left a pattern
 // extension ("img.%03d") in place, so the temp itself stayed
 // an image2 pattern.  On POSIX a backslash is a filename
-// character, not a separator.
+// character, not a separator; on Windows, Cygwin and MSYS2
+// it does separate (native ffmpeg resolves it that way),
+// so "shots%03d\out.mp4" must keep its directory there --
+// MSYS2/Cygwin were missing here, unlike pp_ffmpeg, so
+// their temps were claimed under a '%'-stripped, usually
+// nonexistent directory.
 std::string random_temp_sibling(const std::string& path) {
     static std::atomic<unsigned long long> counter{0};
     std::random_device rd;
@@ -140,7 +145,7 @@ std::string random_temp_sibling(const std::string& path) {
     std::snprintf(buf, sizeof buf, ".tmp-%016llx%llu",
                   (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   counter.fetch_add(1, std::memory_order_relaxed));
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
     size_t slash = path.find_last_of("/\\");
 #else
     size_t slash = path.find_last_of('/');
@@ -170,8 +175,11 @@ std::string random_temp_sibling(const std::string& path) {
     if (clean_ext.size() > 32) clean_ext.clear();
     size_t suffix_len = std::strlen(buf) + clean_ext.size();
     if (clean.size() + suffix_len > 240) {
-        size_t cut = 240 - suffix_len;
-        while (cut > 0 &&
+        // Bounded well under 240 by buf; guard anyway so
+        // the cut can never underflow.
+        size_t cut = suffix_len < 240 ? 240 - suffix_len : 0;
+        if (cut > clean.size()) cut = clean.size();
+        while (cut > 0 && cut < clean.size() &&
                (static_cast<unsigned char>(clean[cut]) & 0xC0) == 0x80)
             --cut;
         clean.resize(cut);
@@ -215,6 +223,13 @@ bool create_temp_output(const std::string& dest, TempOutput& tmp) {
         struct stat st {};
         bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
                   st.st_nlink == 1;
+        // Restrictive umask (0277/0777) strips owner write
+        // from the claimed temp, and ffmpeg reopening it is
+        // refused: restore owner rw on the inode, keeping
+        // group/other bits umask-derived (see pp_ffmpeg).
+        if (ok && (st.st_mode & 0600) != 0600 &&
+            ::fchmod(fd, (st.st_mode & 0777) | 0600) != 0)
+            ok = false;
         if (::close(fd) != 0) ok = false;
         if (!ok) {
             remove_quiet(cand);
@@ -526,13 +541,24 @@ struct PrivateTempDir {
             std::filesystem::path cand = base / name;
 #if defined(__unix__) || defined(__APPLE__)
             // mkdir with 0700 directly: create-then-chmod
-            // leaves a window where the directory is
-            // world-traversable under a permissive umask and
+            // from a permissive mode would leave a window
+            // where the directory is world-traversable and
             // another user can plant files in ffmpeg's cwd.
             // EEXIST (pre-planted name) retries with a fresh
             // random name, never uses the planted directory.
             if (::mkdir(cand.c_str(), 0700) == 0) {
                 struct stat st {};
+                // The umask can only strip bits from 0700,
+                // never add group/other access, so chmod-ing
+                // back to exactly 0700 opens no permissive
+                // window -- it only restores owner bits a
+                // restrictive umask removed (0277 leaves
+                // 0500, 0777 leaves 0000). Without it the
+                // exact-0700 check below refused every
+                // directory under such a umask, and with it
+                // every ffmpeg conversion. On MSYS2 this is
+                // best effort (see below).
+                ::chmod(cand.c_str(), 0700);
 #if defined(__CYGWIN__) || defined(__MSYS__)
                 // MSYS2 mounts are noacl by default: mode bits
                 // are synthesised (0755/0777 whatever mkdir
@@ -543,9 +569,6 @@ struct PrivateTempDir {
                 // directory's ACL inheritance, as on native
                 // Windows; the exclusive mkdir under a random
                 // name is what keeps a planted directory out.
-                // Best effort: tighten the ACL where the
-                // mount does honour it.
-                ::chmod(cand.c_str(), 0700);
                 if (::lstat(cand.c_str(), &st) == 0 &&
                     S_ISDIR(st.st_mode)) {
 #else
@@ -652,9 +675,16 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
     // rejected by the webp/gif demuxers; GIF/AVIF use their own
     // demuxers, which do not expand sequences.)
     std::string in_ext = ext_of(in_path);
+    // Every extension ffmpeg's image2 demuxer/muxer claims
+    // (dpx/exr/jls included -- "frame%03d.exr" expanded
+    // like .jpg), not just the common thumbnail formats.
     static const std::set<std::string> kImageExts = {
         "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff",
-        "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga"};
+        "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga",
+        "dpx", "exr", "jls", "jxs", "ljpg", "pcx", "pfm",
+        "pgmyuv", "phm", "sgi", "jp2", "j2c", "j2k", "xwd",
+        "sun", "ras", "rs", "im1", "im8", "im24", "sunras",
+        "vbn", "xbm", "xface", "pix", "y", "hdr", "wbmp"};
     if (kImageExts.count(in_ext)) {
         args.insert(args.end(), {"-f", "image2", "-pattern_type", "none"});
     } else if (in_ext != "gif" && in_ext != "avif") {
@@ -681,12 +711,18 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
     args.insert(args.end(), extra.begin(), extra.end());
     // Image output: -update 1 writes exactly one file. Without
     // it the image2 muxer treats the output as a sequence
-    // (pattern names spawn siblings; multi-frame inputs write
-    // frame after frame into the claimed temp).
+    // (pattern names spawn siblings -- a pattern directory
+    // like "frame%03d/out.exr" expands to frame001/... --
+    // and multi-frame inputs write frame after frame into
+    // the claimed temp). Same full image2 extension list
+    // as the input side, plus the own-muxer still formats.
     static const std::set<std::string> kImageOutExts = {
         "jpg", "jpeg", "png", "webp", "bmp", "avif", "tiff", "tif",
         "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga", "heic",
-        "heif", "jxl"};
+        "heif", "jxl", "dpx", "exr", "jls", "jxs", "ljpg", "pcx",
+        "pfm", "pgmyuv", "phm", "sgi", "jp2", "j2c", "j2k", "xwd",
+        "sun", "ras", "rs", "im1", "im8", "im24", "sunras", "vbn",
+        "xbm", "xface", "pix", "y", "hdr", "wbmp"};
     if (kImageOutExts.count(ext_of(out_path)))
         args.insert(args.end(), {"-update", "1"});
     // Negative cap = budget already spent: clamp to 0 (-fs 1)
@@ -1275,11 +1311,19 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
             // -f image2 -pattern_type none: an img%03d.jpg
             // thumbnail must not pull in the whole image
             // sequence. (GIF/AVIF demuxers reject pattern_type
-            // and do not expand sequences.)
+            // and do not expand sequences.) A converted
+            // thumbnail can carry any image2 extension
+            // (dpx/exr/jls/...), so list them all, as in
+            // ffmpeg_convert.
             std::string thumb_ext = ext_of(thumb_path);
-            if (thumb_ext == "jpg" || thumb_ext == "jpeg" ||
-                thumb_ext == "png" || thumb_ext == "webp" ||
-                thumb_ext == "bmp")
+            static const std::set<std::string> kThumbImageExts = {
+                "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff",
+                "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga",
+                "dpx", "exr", "jls", "jxs", "ljpg", "pcx", "pfm",
+                "pgmyuv", "phm", "sgi", "jp2", "j2c", "j2k", "xwd",
+                "sun", "ras", "rs", "im1", "im8", "im24", "sunras",
+                "vbn", "xbm", "xface", "pix", "y", "hdr", "wbmp"};
+            if (kThumbImageExts.count(thumb_ext))
                 args.insert(args.end(),
                             {"-f", "image2", "-pattern_type", "none"});
             args.insert(args.end(),

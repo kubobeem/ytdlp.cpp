@@ -231,13 +231,34 @@ std::string make_temp_sibling(const std::string& final_path,
                               ClaimedTemp* claimed) {
     (void)claimed;  // identity is only captured on POSIX
     namespace fs = std::filesystem;
-    fs::path p(final_path);
-    std::string stem = p.stem().string();
+    // Split directory / basename by hand, as in pp_ffmpeg
+    // and cli_sidecars: fs::path on MSYS2/Cygwin does not
+    // treat '\\' as a separator, so "shots%03d\out.mp4"
+    // would lose its directory to the '%' strip below and
+    // claim its temp somewhere else. On POSIX only '/'
+    // separates; a backslash there is a filename character.
+#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
+    size_t slash = final_path.find_last_of("/\\");
+#else
+    size_t slash = final_path.find_last_of('/');
+#endif
+    std::string dir = slash == std::string::npos
+                          ? ""
+                          : final_path.substr(0, slash + 1);
+    std::string base = slash == std::string::npos
+                           ? final_path
+                           : final_path.substr(slash + 1);
+    size_t dot = base.find_last_of('.');
+    std::string stem = dot == std::string::npos || dot == 0
+                           ? base
+                           : base.substr(0, dot);
+    std::string ext = dot == std::string::npos || dot == 0
+                          ? ""
+                          : base.substr(dot);
     // '%' would make the temp an image2 pattern ("img%03d..."),
     // in the extension ("img.%03d") as much as in the stem.
     stem.erase(std::remove(stem.begin(), stem.end(), '%'), stem.end());
     if (stem.empty()) stem = "video";
-    std::string ext = p.extension().string();
     ext.erase(std::remove(ext.begin(), ext.end(), '%'), ext.end());
     // Keep the temp basename inside NAME_MAX: a stem near 255
     // bytes plus the suffix fails ENAMETOOLONG and no temp can
@@ -261,9 +282,8 @@ std::string make_temp_sibling(const std::string& final_path,
                               std::chrono::steady_clock::now()
                                   .time_since_epoch()
                                   .count())));
-        fs::path cand = p.parent_path() /
-                        (stem + ".tmp-" + suffix + ext);
-        std::string cand_str = cand.string();
+        std::string cand_str = dir + stem + ".tmp-" + suffix + ext;
+        fs::path cand(cand_str);
 #if defined(__unix__) || defined(__APPLE__)
         int fd = ::open(cand_str.c_str(),
                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
@@ -274,6 +294,13 @@ std::string make_temp_sibling(const std::string& final_path,
             struct stat st {};
             bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
                       st.st_nlink == 1;
+            // Restrictive umask strips owner write from the
+            // claimed temp and ffmpeg reopening it is
+            // refused: restore owner rw on the inode (see
+            // pp_ffmpeg).
+            if (ok && (st.st_mode & 0600) != 0600 &&
+                ::fchmod(fd, (st.st_mode & 0777) | 0600) != 0)
+                ok = false;
             if (ok && claimed) {
                 claimed->path = cand_str;
                 claimed->dev = static_cast<unsigned long long>(st.st_dev);

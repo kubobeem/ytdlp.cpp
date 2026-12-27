@@ -91,10 +91,23 @@ struct ManifestOpts {
 // fatal is false. Throws ExtractorError when fatal. When fix_ampersands
 // is true, fix_xml_ampersands + strip is applied first (Python: the f4m
 // default transform_source).
+//
+// The fetch is charged to the shared manifest budget -- one
+// hop plus the downloaded bytes -- when a budget is supplied
+// or one is ambient for the extraction. The manifest
+// extract_* entry points below always pass their deps
+// budget, so F4M/SMIL/MPD/ISM documents and every nested
+// sub-manifest draw from the one hop/byte pool; previously
+// only the hop count was charged (by each caller, for some
+// branches) and the document bytes never were, so a few
+// hundred multi-megabyte sub-manifests downloaded gigabytes
+// inside the hop cap. Budget refusal returns nullopt even
+// when fatal (truncation, not a fetch failure).
 std::optional<std::pair<XmlNode, std::string>> download_xml_doc(
     const WebpageFetcher& fetch, const std::string& url,
     const std::optional<std::string>& video_id = std::nullopt,
-    bool fatal = true, bool fix_ampersands = false);
+    bool fatal = true, bool fix_ampersands = false,
+    ManifestBudgetPtr budget = nullptr, WarnFn2 warn = nullptr);
 
 // ---- F4M ----
 

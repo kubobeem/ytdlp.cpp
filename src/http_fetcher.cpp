@@ -64,8 +64,38 @@ WebpageFetcher HttpSession::fetcher() {
         if (!p) return std::nullopt;
         std::int64_t cap =
             opts.max_webpage_bytes > 0 ? opts.max_webpage_bytes : -1;
+        // A budgeted manifest fetch caps this one body at the
+        // byte pool left; the tighter cap wins, so the
+        // transfer aborts at the pool instead of buffering a
+        // whole document to charge afterwards.
+        if (req.max_bytes >= 0 && (cap < 0 || req.max_bytes < cap))
+            cap = req.max_bytes;
         auto resp =
             raw_fetch(*p, opts, nullptr, "", nullptr, jar.get(), nullptr, cap);
+        if (req.max_bytes >= 0) {
+            // Report what was downloaded even on failure, so
+            // the caller's byte pool is charged for an error
+            // or over-cap body instead of it being free to
+            // repeat. An overflow downloaded at least the
+            // cap; a network failure's partial body is not
+            // counted here (raw_fetch drops it).
+            FetchResult out;
+            out.final_url = resp ? resp->final_url : req.url;
+            if (!resp) {
+                out.failed = true;
+                return out;
+            }
+            out.downloaded_bytes =
+                resp->body_overflow
+                    ? cap
+                    : static_cast<long long>(resp->body.size());
+            if (resp->body_overflow || resp->status >= 400) {
+                out.failed = true;
+                return out;
+            }
+            out.content = resp->body;
+            return out;
+        }
         if (!resp || resp->body_overflow) return std::nullopt;
         if (resp->status >= 400) return std::nullopt;
         return FetchResult{resp->body, resp->final_url};

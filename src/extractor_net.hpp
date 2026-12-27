@@ -32,11 +32,32 @@ struct FetchRequest {
     std::optional<std::string> data;  // POST body (Python: data)
     std::map<std::string, std::string> headers;
     std::map<std::string, std::string> query;
+    // Cap on the response body for this one request, in bytes
+    // (-1 = the fetcher's own webpage cap). Budgeted manifest
+    // fetches set it to the byte pool left, so the transfer is
+    // aborted at the pool instead of buffered whole and only
+    // charged afterwards. A fetcher that honours it reports
+    // the outcome through FetchResult::failed /
+    // downloaded_bytes below instead of returning nullopt, so
+    // the caller can charge what was actually downloaded --
+    // an over-cap or error body is not free just because it
+    // was discarded.
+    long long max_bytes = -1;
 };
 
 struct FetchResult {
     std::string content;   // response body as text (UTF-8 assumed)
     std::string final_url; // URL after redirects (Python: response.url)
+    // Bytes actually downloaded for this request, when the
+    // fetcher knows (-1 = unknown; content.size() is charged
+    // instead). Set on capped requests, including failures.
+    long long downloaded_bytes = -1;
+    // The fetch failed (HTTP error, body over the request's
+    // max_bytes cap, ...). Only set when the request carried
+    // a cap, so the downloaded byte count above survives;
+    // uncapped fetches keep reporting failure as nullopt.
+    // request_webpage treats a failed result as a failure.
+    bool failed = false;
 };
 
 // Returns nullopt on failure (HTTP error, network error, ...).
@@ -53,6 +74,29 @@ std::optional<FetchResult> request_webpage(
     bool fatal = true, const std::optional<std::string>& data = std::nullopt,
     const std::map<std::string, std::string>& headers = {},
     const std::map<std::string, std::string>& query = {});
+// request_webpage charged to a manifest budget: one
+// sub-manifest hop before the fetch and the downloaded bytes
+// against the shared byte pool after it, with the pool left
+// passed as the request's body cap. Every manifest document
+// fetch goes through here (XML manifests via
+// download_xml_doc, HLS masters and variant playlists, SMIL
+// plain-entry validation), so the total hop count and byte
+// pool bound them all together instead of each parser
+// charging -- or forgetting to charge -- its own fetches.
+// Budget refusal (hop pool spent, or a document that alone
+// overruns the byte pool) returns nullopt with one warning
+// even when fatal: that is truncation, like the format
+// budget, not a fetch failure. A fetch failure itself still
+// throws when fatal. A null budget is a plain
+// request_webpage.
+std::optional<FetchResult> request_webpage_budgeted(
+    const WebpageFetcher& fetch, const std::string& url,
+    const std::optional<std::string>& video_id,
+    const std::optional<std::string>& errnote, bool fatal,
+    const std::optional<std::string>& data,
+    const std::map<std::string, std::string>& headers,
+    const std::map<std::string, std::string>& query,
+    const ManifestBudgetPtr& budget, WarnFn2 warn = nullptr);
 std::optional<std::string> download_webpage(
     const WebpageFetcher& fetch, const std::string& url,
     const std::optional<std::string>& video_id = std::nullopt,
@@ -88,11 +132,20 @@ std::optional<std::string> download_xml(
 std::optional<std::string> xml_find_text(const std::string& xml, const std::string& tag);
 
 // Python: _is_valid_url (HEAD/GET via the fetcher; non-HTTP(S) always valid).
+// The validation fetch downloads the whole body, so when a
+// budget is supplied -- or one is ambient for the extraction
+// -- it is charged as a sub-manifest hop plus its bytes:
+// a manifest of nothing but plain entries otherwise fetched
+// every entry at full size, unbounded in total, before the
+// format budget ever saw them. Refused a hop, the URL is
+// reported invalid (the entry is skipped).
 bool is_valid_url(const WebpageFetcher& fetch, const std::string& url,
                   const std::optional<std::string>& video_id = std::nullopt,
                   const std::string& item = "video",
                   const std::map<std::string, std::string>& headers = {},
-                  ScreenFn screen = nullptr);
+                  ScreenFn screen = nullptr,
+                  ManifestBudgetPtr budget = nullptr,
+                  WarnFn2 warn = nullptr);
 
 // Python re.findall: all non-overlapping matches of the pattern; each
 // inner vector holds group 0..n as strings (unmatched groups are "").
@@ -208,15 +261,19 @@ struct M3u8Opts {
 };
 
 // Python: _parse_m3u8_formats_and_subtitles (pure part, no fetching).
-// Returns {formats, subtitles}. `split_indices` overrides the
+// Returns {formats, subtitles}. `split_count` overrides the
 // _extract_m3u8_playlist_indices computation for a sub-manifest URL:
-// when non-null it is called with the manifest URL and must return the
-// index list (used by the fetcher wrapper for hls_split_discontinuity).
+// when non-null it is called with the manifest URL and returns the
+// index count (discontinuities + 1), or nullopt when the variant
+// playlist could not be fetched / was refused a hop. It returns a
+// count, not the index list: materialising up to a format-budget
+// of indices per variant made a master with many variants sharing
+// one discontinuity count quadratic in the variant count.
 std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
     const std::string& m3u8_doc,
     const std::optional<std::string>& m3u8_url = std::nullopt,
     const M3u8Opts& opts = {},
-    const std::function<std::vector<std::optional<long long>>(const std::string&)>& split_indices = nullptr,
+    const std::function<std::optional<long long>(const std::string&)>& split_count = nullptr,
     WarnFn2 warn = nullptr);
 // Python: _extract_m3u8_formats_and_subtitles (fetches the manifest).
 std::pair<std::vector<Value>, Value> extract_m3u8_formats_and_subtitles(

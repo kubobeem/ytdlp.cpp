@@ -908,8 +908,9 @@ int main() {
     {
         // Version gate: patch parsed, 8.1.4+ backport line,
         // pre-releases and distro suffixes, runtime veto.
-        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "62.3.100"));
-        CHECK(ffmpeg_supports_scoped_cookies("8.1.5", "62.3.100"));
+        // 8.1.4 ships libavformat 62.12.104.
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "62.12.104"));
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.5", "62.12.104"));
         CHECK(!ffmpeg_supports_scoped_cookies("8.1.3"));
         CHECK(!ffmpeg_supports_scoped_cookies("8.1"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.0.3"));
@@ -951,38 +952,63 @@ int main() {
         CHECK(!ffmpeg_supports_scoped_cookies("9.1~cr1"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1~trunk20260101"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1rc1"));
-        // Runtime check, generation and minor floor: 8.x
+        // Runtime check, generation and tuple floor: 8.x
         // ships libavformat 62, 9.x ships 63, 10.x ships 64.
         // A runtime from an older generation than the banner
         // vetoes, and so does a same-generation downgrade
-        // below the minor that first carried the fix (63.16
-        // for the 63 line -- what 9.1 ships -- 62.3 for the
-        // 8.1.4 backport line).
-        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "62.3.100"));
+        // below the release that first carried the fix,
+        // compared as (major, minor, micro): 62.12.104 for
+        // the 62 line, 63.16.100 for the 63 line. Real
+        // shipped tuples: 8.0=62.3.100, 8.1=62.12.100,
+        // 8.1.3=62.12.103, 8.1.4=62.12.104, 9.0=63.1.100,
+        // 9.1=63.16.100 -- a minor-only floor waved every
+        // pre-fix 8.x runtime through.
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "62.12.104"));
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "62.12.105"));
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "62.13.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "62.3.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "62.12.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "62.12.103"));
         CHECK(ffmpeg_supports_scoped_cookies("9.1", "63.16.100"));
-        CHECK(ffmpeg_supports_scoped_cookies("9.1", "63.16"));
+        CHECK(ffmpeg_supports_scoped_cookies("9.1", "63.17.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.1.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.16.99"));
+        // A micro-less runtime cannot prove the tuple
+        // floor (62.12 could be 8.1.0 or 8.1.4): unscoped.
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "62.12"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.16"));
+        CHECK(!ffmpeg_supports_scoped_cookies("10.0", "64.0"));
         CHECK(ffmpeg_supports_scoped_cookies("9.2", "63.20.100"));
+        // Future generations branched after the fix and
+        // restart their minor numbering: no floor beyond
+        // the major (but the full tuple is still required).
         CHECK(ffmpeg_supports_scoped_cookies("9.1", "64.0.100"));
         CHECK(ffmpeg_supports_scoped_cookies("10.0", "64.0.100"));
+        CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "64.0.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.0.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "63.15.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.2", "63.15.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "62.0.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "62.2.100"));
-        // The pre-fix 63.0 does not become acceptable just
-        // because it is a newer generation than an 8.1.4
-        // banner; the fixed 63.16 does.
+        // The pre-fix 63.1.100 does not become acceptable
+        // just because it is a newer generation than an
+        // 8.1.4 banner; the fixed 63.16.100 does. The
+        // runtime never promotes an unscoped banner either.
         CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "63.0.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "63.1.100"));
         CHECK(ffmpeg_supports_scoped_cookies("8.1.4", "63.16.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("8.1.3", "62.12.104"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.0", "63.16.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "62.3.100"));
+        CHECK(!ffmpeg_supports_scoped_cookies("9.1", "62.12.104"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.2", "62.99.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("10.0", "63.16.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", "60.16.100"));
         CHECK(!ffmpeg_supports_scoped_cookies("8.1.4", "61.7.100"));
         // Missing runtime is unscoped, not a pass: no
         // libavformat line in the probe, a failed -bsfs
-        // probe, empty, unparseable, or a bare major with
-        // no minor to check against the floor.
+        // probe, empty, unparseable, or an incomplete
+        // tuple with no minor/micro to check.
         CHECK(!ffmpeg_supports_scoped_cookies("9.1"));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", std::nullopt));
         CHECK(!ffmpeg_supports_scoped_cookies("9.1", ""));
@@ -1887,6 +1913,256 @@ int main() {
         CHECK(!fd2.real_download(dir + "/v.mp4", info));
         CHECK_EQ(calls, 2);
         CHECK_EQ(read_file(dir + "/v.mp4.part-Frag0").size(), 9999u);
+    }
+
+    {
+        // Same-size rewrite with the mtime reset to a fixed
+        // value: size and mtime both look unchanged, so
+        // only the ctime/inode stamp sees the rewrite.
+        // 11 attempts used to charge 9999 once and then
+        // assemble as a skipped success; now the second
+        // attempt spends the allowance and stops.
+        std::string dir = tmpdir("ext_shared_budget_fixed_mtime");
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("fragments",
+                 Value::array({Value::object(
+                     {{"url", Value("https://example.com/f0")}})}));
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({
+            {"max_filesize", Value(10000)},
+            {"fragment_retries", Value(10)},
+        });
+        int calls = 0;
+        std::optional<fs::file_time_type> fixed_mtime;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions&) {
+                ++calls;
+                // Let the ctime tick move (coarse
+                // timestamp granularity on Windows).
+                if (calls > 1)
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(25));
+                std::string frag = dir + "/v.mp4.part-Frag0";
+                write_file(frag, std::string(9999, 'y'));
+                std::error_code ec;
+                if (!fixed_mtime)
+                    fixed_mtime = fs::last_write_time(frag, ec);
+                if (fixed_mtime)
+                    fs::last_write_time(frag, *fixed_mtime, ec);
+                ProcessResult r;
+                r.returncode = 1;
+                return r;
+            };
+        WgetFD fd(YdlHooks(), params, nullptr, runner);
+        fd.set_download_budget(budget);
+        CHECK(!fd.real_download(dir + "/v.mp4", info));
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 19998);
+        CHECK(!fs::exists(dir + "/v.mp4"));
+    }
+    {
+        // Alternating shrink/regrow (9999, 9998, ...): the
+        // shrink is a rewrite of the whole output, not a
+        // 1-byte regrowth.  The second attempt charges its
+        // 9998 bytes and stops.
+        std::string dir = tmpdir("ext_shared_budget_alternating");
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("fragments",
+                 Value::array({Value::object(
+                     {{"url", Value("https://example.com/f0")}})}));
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({
+            {"max_filesize", Value(10000)},
+            {"fragment_retries", Value(10)},
+        });
+        int calls = 0;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions&) {
+                ++calls;
+                write_file(dir + "/v.mp4.part-Frag0",
+                           std::string(calls % 2 ? 9999 : 9998, 'y'));
+                ProcessResult r;
+                r.returncode = 1;
+                return r;
+            };
+        WgetFD fd(YdlHooks(), params, nullptr, runner);
+        fd.set_download_budget(budget);
+        CHECK(!fd.real_download(dir + "/v.mp4", info));
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 19997);
+        CHECK(!fs::exists(dir + "/v.mp4"));
+    }
+    {
+        // Non-fragment failed rewrite: 600 bytes rewritten
+        // at the same size with a fixed mtime on every
+        // retry used to settle 0 against its resume credit
+        // without bound.  The second attempt charges its
+        // 600 bytes; a third is refused before the tool
+        // runs.  An untouched early failure in between
+        // would charge nothing (see the resume block).
+        std::string dir = tmpdir("ext_shared_budget_nonfrag_rewrite");
+        Value info = base_info("https://example.com/v.mp4");
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({{"max_filesize", Value(1000)}});
+        int calls = 0;
+        std::optional<fs::file_time_type> fixed_mtime;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions&) {
+                ++calls;
+                // Let the ctime tick move (coarse
+                // timestamp granularity on Windows).
+                if (calls > 1)
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(25));
+                std::string part = dir + "/v.mp4.part";
+                write_file(part, std::string(600, 'x'));
+                std::error_code ec;
+                if (!fixed_mtime)
+                    fixed_mtime = fs::last_write_time(part, ec);
+                if (fixed_mtime)
+                    fs::last_write_time(part, *fixed_mtime, ec);
+                ProcessResult r;
+                r.returncode = 1;
+                return r;
+            };
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            WgetFD fd(YdlHooks(), params, nullptr, runner);
+            fd.set_download_budget(budget);
+            CHECK(!fd.real_download(dir + "/v.mp4", info));
+            if (attempt == 0)
+                CHECK_EQ(budget->committed.load(), 600);
+            if (attempt == 1)
+                CHECK_EQ(budget->committed.load(), 1200);
+        }
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 1200);
+    }
+    {
+        // Untouched early failure charges nothing, and the
+        // resume still completes: 600 cut, a failure that
+        // does not touch the .part, then append 100.
+        std::string dir = tmpdir("ext_shared_budget_untouched");
+        Value info = base_info("https://example.com/v.mp4");
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({{"max_filesize", Value(1000)}});
+        int calls = 0;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions&) {
+                ++calls;
+                std::string part = dir + "/v.mp4.part";
+                ProcessResult r;
+                if (calls == 1) {
+                    write_file(part, std::string(600, 'x'));
+                    r.returncode = 1;
+                } else if (calls == 2) {
+                    r.returncode = 1;  // .part untouched
+                } else {
+                    std::ofstream f(part,
+                                    std::ios::binary | std::ios::app);
+                    f << std::string(100, 'x');
+                    r.returncode = 0;
+                }
+                return r;
+            };
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            WgetFD fd(YdlHooks(), params, nullptr, runner);
+            fd.set_download_budget(budget);
+            bool ok = fd.real_download(dir + "/v.mp4", info);
+            CHECK(ok == (attempt == 2));
+            if (attempt < 2)
+                CHECK_EQ(budget->committed.load(), 600);
+        }
+        CHECK_EQ(calls, 3);
+        CHECK_EQ(budget->committed.load(), 700);
+        CHECK_EQ(read_file(dir + "/v.mp4").size(), 700u);
+    }
+    {
+        // No-limit download under a shared budget runs
+        // charge-only: 600 charged under a 1000 limit, the
+        // no-limit retry appends 100 and completes the
+        // 700-byte file, committed ends at 700, and no
+        // credit is left claimable on the .part path.
+        std::string dir = tmpdir("ext_shared_budget_no_limit");
+        Value info = base_info("https://example.com/v.mp4");
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        int calls = 0;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>& argv,
+                const ProcessOptions&) {
+                ++calls;
+                std::string out;
+                for (size_t i = 0; i + 1 < argv.size(); ++i)
+                    if (argv[i] == "-o") out = argv[i + 1];
+                ProcessResult r;
+                if (calls == 1) {
+                    write_file(out, std::string(600, 'x'));
+                    r.returncode = 1;
+                } else {
+                    std::ofstream f(out,
+                                    std::ios::binary | std::ios::app);
+                    f << std::string(100, 'x');
+                    r.returncode = 0;
+                }
+                return r;
+            };
+        {
+            CurlFD fd(YdlHooks(),
+                      Value::object({{"max_filesize", Value(1000)}}),
+                      nullptr, runner);
+            fd.set_download_budget(budget);
+            CHECK(!fd.real_download(dir + "/v.mp4", info));
+            CHECK_EQ(budget->committed.load(), 600);
+        }
+        {
+            CurlFD fd(YdlHooks(), Value::object({}), nullptr,
+                      runner);
+            fd.set_download_budget(budget);
+            CHECK(fd.real_download(dir + "/v.mp4", info));
+        }
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 700);
+        CHECK_EQ(read_file(dir + "/v.mp4").size(), 700u);
+        CHECK_EQ(budget->take_charged_resume(dir + "/v.mp4.part",
+                                             600),
+                 0);
+    }
+    {
+        // keep_fragments assembly moves the claim to the
+        // assembled file: the kept 700-byte fragment carries
+        // no second claim after a successful download.
+        std::string dir = tmpdir("ext_keep_fragments_claim");
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("fragments",
+                 Value::array({Value::object(
+                     {{"url", Value("https://example.com/f0")}})}));
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({
+            {"max_filesize", Value(1000)},
+            {"keep_fragments", Value(true)},
+        });
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions&) {
+                write_file(dir + "/v.mp4.part-Frag0",
+                           std::string(700, 'k'));
+                return ProcessResult{};
+            };
+        WgetFD fd(YdlHooks(), params, nullptr, runner);
+        fd.set_download_budget(budget);
+        CHECK(fd.real_download(dir + "/v.mp4", info));
+        CHECK_EQ(budget->committed.load(), 700);
+        CHECK_EQ(read_file(dir + "/v.mp4").size(), 700u);
+        CHECK_EQ(read_file(dir + "/v.mp4.part-Frag0").size(), 700u);
+        CHECK_EQ(budget->take_charged_resume(
+                     dir + "/v.mp4.part-Frag0", 700),
+                 0);
+        CHECK_EQ(budget->take_charged_resume(dir + "/v.mp4.part",
+                                             700),
+                 0);
     }
 
     return test_finish("downloader_external");

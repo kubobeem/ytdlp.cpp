@@ -361,6 +361,52 @@ int main() {
         CHECK(!pp.features().lavf_runtime.has_value());
     }
     {
+        // -bsfs carries the banner version but no
+        // libavformat line: -version is still asked for the
+        // runtime. Gating the fallback on the version alone
+        // left the runtime missing and scoped cookies
+        // refused for a build that does carry the fix.
+        std::string dir = tmpdir("bsfsnolavffmpeg");
+        std::string bindir = dir + "/bsfsnolavfbin";
+        fs::create_directories(bindir);
+        write_file(bindir + "/ffmpeg", "x");
+        write_file(bindir + "/ffprobe", "x");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.ffmpeg_bsfs =
+            "ffmpeg version 9.1 Copyright\n"
+            "Bitstream filters:\n setts\n";
+        fake.ffmpeg_version =
+            "ffmpeg version 9.1 Copyright\n"
+            "  libavformat    63. 16.100 /  63. 16.100\n";
+        FFmpegPostProcessor pp(&ydl, fake.as_runner(), bindir + "/ffmpeg");
+        CHECK_EQ(pp.version().value_or(""), "9.1");
+        CHECK_EQ(pp.features().lavf_runtime.value_or(""), "63.16.100");
+        CHECK(pp.features().setts);
+    }
+    {
+        // -bsfs libavformat line without a micro: the
+        // complete tuple from -version wins (the gate
+        // refuses a micro-less runtime).
+        std::string dir = tmpdir("bsfsmicroffmpeg");
+        std::string bindir = dir + "/bsfsmicrobin";
+        fs::create_directories(bindir);
+        write_file(bindir + "/ffmpeg", "x");
+        write_file(bindir + "/ffprobe", "x");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.ffmpeg_bsfs =
+            "ffmpeg version 8.1.4 Copyright\n"
+            "  libavformat    62. 12 /  62. 12\n"
+            "Bitstream filters:\n setts\n";
+        fake.ffmpeg_version =
+            "ffmpeg version 8.1.4 Copyright\n"
+            "  libavformat    62. 12.104 /  62. 12.104\n";
+        FFmpegPostProcessor pp(&ydl, fake.as_runner(), bindir + "/ffmpeg");
+        CHECK_EQ(pp.version().value_or(""), "8.1.4");
+        CHECK_EQ(pp.features().lavf_runtime.value_or(""), "62.12.104");
+    }
+    {
         // Missing ffmpeg: location does not exist -> available() false.
         PpYdl ydl = make_ydl();
         FakeRunner fake;
@@ -901,10 +947,11 @@ int main() {
             CHECK(base.size() <= 255);
             fs::remove(tmp4.path, ec);
         }
-#if !defined(_WIN32) && !defined(__CYGWIN__)
+#if !defined(_WIN32) && !defined(__CYGWIN__) && !defined(__MSYS__)
         // A backslash is a filename character on POSIX:
         // "img%03d\\out.jpg" is one pattern basename and the
-        // temp must not carry the pattern.
+        // temp must not carry the pattern. (On Windows,
+        // Cygwin and MSYS2 it separates instead.)
         {
             ClaimedTempFile tmp5 =
                 claim_temp_file(dir + "/img%03d\\out.jpg", "tmp");
@@ -928,6 +975,54 @@ int main() {
         write_file(plain, "jpegdata");
         CHECK_THROWS(pp.run_ffmpeg(plain, pct_dir + "/out.jpg",
                                    {"-c", "copy"}));
+        // Every image2 extension expands a pattern
+        // directory, not just .jpg: dpx/exr/jls (and the
+        // rest of the muxer's list) were missing and
+        // "frame%03d/out.exr" passed through.
+        for (const char* ext :
+             {"exr", "dpx", "jls", "pcx", "sgi", "jp2", "hdr",
+              "wbmp", "pfm", "xwd", "EXR"}) {
+            CHECK_THROWS(pp.run_ffmpeg(
+                plain, pct_dir + "/out." + ext, {"-c", "copy"}));
+        }
+        // An over-long or pattern-bearing marker must not
+        // push the random suffix out of the temp name or
+        // claim it in another directory: the marker is
+        // capped/sanitised, the temp stays a sibling.
+        {
+            ClaimedTempFile tmp6 = claim_temp_file(
+                dir + "/" + std::string(250, 'b') + ".mp4",
+                std::string(300, 'm'));
+            CHECK(!tmp6.path.empty());
+            std::string base =
+                tmp6.path.substr(tmp6.path.rfind('/') + 1);
+            CHECK(base.size() <= 240);
+            fs::remove(tmp6.path, ec);
+            ClaimedTempFile tmp7 =
+                claim_temp_file(dir + "/out.mp4", "a/b%03d");
+            CHECK(!tmp7.path.empty());
+            CHECK(tmp7.path.rfind(dir + "/", 0) == 0);
+            CHECK(tmp7.path.find('%', dir.size()) ==
+                  std::string::npos);
+            fs::remove(tmp7.path, ec);
+        }
+#if defined(__unix__) || defined(__APPLE__)
+        // Restrictive umask must not leave the claimed temp
+        // without owner write (ffmpeg reopening it would be
+        // refused): 0277/0777 still claim a usable temp.
+        for (mode_t mask : {mode_t(0277), mode_t(0777)}) {
+            mode_t old_mask = ::umask(mask);
+            ClaimedTempFile tmp8 =
+                claim_temp_file(dir + "/out.mp4", "tmp");
+            ::umask(old_mask);
+            CHECK(!tmp8.path.empty());
+            struct stat st {};
+            CHECK(::stat(tmp8.path.c_str(), &st) == 0);
+            CHECK((st.st_mode & 0600) == 0600);
+            CHECK((st.st_mode & 0077) == 0);
+            fs::remove(tmp8.path, ec);
+        }
+#endif
     }
 #if !defined(_WIN32)
     {
@@ -1436,6 +1531,127 @@ int main() {
         // Ordinary text starting with a field-like line is not
         // SDP without the m=/c= combination.
         check("field_text.mp4", "s=hello\nplain text\n", false);
+        // SDP padding: the probe scans its whole 1 MiB
+        // buffer, so a= lines must not hide the m=/c= body
+        // however many of them there are (40 hid it from the
+        // old 32-line scan), a single long a= line must not
+        // hide it across a chunk boundary, and an SDP-shaped
+        // head still undecided at the cap is refused.
+        for (int pad_lines : {31, 32, 33, 40, 1000}) {
+            std::string content;
+            for (int i = 0; i < pad_lines; ++i) content += "a=x:y\n";
+            content += "m=video 5004 RTP/AVP 96\n"
+                       "c=IN IP4 127.0.0.1\n";
+            check("sdp_pad" + std::to_string(pad_lines) + ".mp4",
+                  content, true);
+        }
+        check("sdp_pad_chunk.mp4",
+              [] {
+                  std::string content;
+                  for (int i = 0; i < 2048; ++i) content += "a=x\n";
+                  return content;  // exactly one 8192-byte chunk
+              }() +
+                  "m=video 5004 RTP/AVP 96\nc=IN IP4 127.0.0.1\n",
+              true);
+        check("sdp_long_a.mp4",
+              "a=" + std::string(100000, 'x') +
+                  "\nm=video 5004 RTP/AVP 96\nc=IN IP4 127.0.0.1\n",
+              true);
+        check("sdp_pad_v.mp4",
+              [] {
+                  std::string content;
+                  for (int i = 0; i < 40; ++i) content += "a=x:y\n";
+                  return content;
+              }() +
+                  "v=0\nm=video 5004 RTP/AVP 96\n",
+              true);
+        {
+            std::string content;
+            for (int i = 0; i < 200000; ++i) content += "a=x:y\n";
+            check("sdp_pad_over_cap.mp4",
+                  content +
+                      "m=video 5004 RTP/AVP 96\nc=IN IP4 127.0.0.1\n",
+                  true);
+            check("sdp_run_over_cap.mp4", content, true);
+        }
+        // Padding without an SDP body is not SDP: m= alone,
+        // a= lines ending in junk, one-letter lines.
+        check("sdp_pad_m_only.mp4",
+              [] {
+                  std::string content;
+                  for (int i = 0; i < 40; ++i) content += "a=x:y\n";
+                  return content;
+              }() +
+                  "m=video 5004 RTP/AVP 96\n",
+              false);
+        check("field_then_junk.mp4",
+              [] {
+                  std::string content;
+                  for (int i = 0; i < 100; ++i) content += "a=x\n";
+                  return content;
+              }() +
+                  "hello\n",
+              false);
+        check("one_letter_lines.mp4", "a\nb\nc\nplain text\n", false);
+        // The probe also fires on c=IN IP / a=rtpmap behind
+        // junk, comment or blank padding anywhere in its
+        // buffer; other c= values and an indented c= do not
+        // fire it (measured against ffmpeg).
+        check("junk_c.mp4", "hello world\nc=IN IP4 127.0.0.1\n", true);
+        check("comment_c.mp4",
+              [] {
+                  std::string content;
+                  for (int i = 0; i < 40; ++i) content += "# note\n";
+                  return content;
+              }() +
+                  "c=IN IP4 127.0.0.1\n",
+              true);
+        check("blank_c.mp4", "\n\n\nc=IN IP6 ::1\n", true);
+        check("junk_pad_c.mp4",
+              [] {
+                  std::string content;
+                  for (int i = 0; i < 50000; ++i) content += "x\n";
+                  return content;
+              }() +
+                  "c=IN IP4 127.0.0.1\n",
+              true);
+        check("junk_rtpmap.mp4",
+              "hello\na=rtpmap:96 H264/90000\n", true);
+        check("junk_c_junk.mp4", "hello\nc=zzz\n", false);
+        check("indented_c.mp4", "hello\n c=IN IP4 127.0.0.1\n",
+              false);
+        // Long ordinary text stays allowed: a subtitle past
+        // the cap with no SDP shape in the head, and field-
+        // like lines that break into plain text early.
+        check("big_subtitle.srt",
+              [] {
+                  std::string content;
+                  for (int i = 0; i < 40000; ++i)
+                      content += "1\n00:00:01,000 --> 00:00:02,000\n"
+                                 "hello world\n\n";
+                  return content;
+              }(),
+              false);
+        check("big_field_text.mp4",
+              "s=hello\n" +
+                  [] {
+                      std::string content;
+                      for (int i = 0; i < 60000; ++i)
+                          content += "plain subtitle text\n";
+                      return content;
+                  }(),
+              false);
+        check("utf8_subtitle.srt",
+              "1\n00:00:01,000 --> 00:00:02,000\n"
+              "\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1"
+              "\xe3\x81\xaf\n",
+              false);
+        // A TTML root decides the file even when its text
+        // mentions an SDP connection line.
+        check("ttml_c_text.ttml",
+              "<?xml version=\"1.0\"?>\n<tt><body><p>\n"
+              "c=IN IP4 127.0.0.1\n</p></body></tt>",
+              false);
         // Padding past the cap is undecidable and refused, even
         // with nothing after it; a short all-whitespace file and
         // padded ordinary content are not playlists.
