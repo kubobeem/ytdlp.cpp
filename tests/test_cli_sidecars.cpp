@@ -681,6 +681,24 @@ int main() {
         CHECK_EQ(embed_sidecars(pmedia, pfiles, popts, out, err), 1);
         CHECK(err.str().find("image-sequence pattern") !=
               std::string::npos);
+        // Pattern thumbnail in a format not forced through
+        // image2 (jxl/heic into mkv, no conversion first)
+        // is refused the same way.
+        for (const char* ext : {"jxl", "heic", "heif"}) {
+            std::string media2 = (dir / "plain.mkv").string();
+            { std::ofstream fp(media2); fp << "x"; }
+            std::string thumb2 =
+                (dir / (std::string("img%03d.") + ext)).string();
+            { std::ofstream fp(thumb2); fp << "x"; }
+            SidecarFiles efiles;
+            efiles.thumbnail = thumb2;
+            std::ostringstream out2, err2;
+            CHECK_EQ(embed_sidecars(media2, efiles, popts, out2,
+                                    err2),
+                     1);
+            CHECK(err2.str().find("image-sequence pattern") !=
+                  std::string::npos);
+        }
     }
 
     fs::remove_all(dir, ec);

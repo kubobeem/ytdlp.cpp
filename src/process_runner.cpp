@@ -2645,8 +2645,17 @@ void StreamingChild::kill_tree_now(Impl& impl) {
     std::lock_guard<std::mutex> lock(impl.stdin_mutex);
     if (impl.stdin_write) CancelIoEx(impl.stdin_write, nullptr);
 #else
+    // The probe may already have reaped the root (no
+    // WNOWAIT): then the pid can be recycled and the group
+    // kill must not run -- snapshot/token identification
+    // only, as in wait()'s post-reap pass.
+    bool root_reaped = false;
+    {
+        std::lock_guard<std::mutex> lock(impl.probe_mutex);
+        root_reaped = impl.probe_reaped;
+    }
     kill_process_tree(impl.pid, impl.root_start, impl.child_token,
-                      false, impl.cgroup_dir, &impl.snapshot);
+                      root_reaped, impl.cgroup_dir, &impl.snapshot);
 #endif
 }
 
@@ -3032,10 +3041,16 @@ int StreamingChild::wait() {
             status = impl_->probe_status;
         }
     }
-    if (impl_->pid > 0 && !reaped) {
+    // Teardown runs even when the probe already reaped the
+    // root (MSYS2): skipping it here left grandchildren
+    // alive whenever probe_root_exited() won the race
+    // against the watchdog (22/30 in the audit). The loop
+    // and pre-reap kill below are no-ops then; the
+    // post-reap pass and unregisters still run.
+    if (impl_->pid > 0) {
         std::optional<std::chrono::steady_clock::time_point>
             interrupt_deadline;
-        bool exited = impl_->root_exited.load();
+        bool exited = impl_->root_exited.load() || reaped;
         while (!exited) {
             int probe = child_exited(impl_->pid);
             if (probe > 0) {
@@ -3054,7 +3069,7 @@ int StreamingChild::wait() {
                     w = ::waitpid(impl_->pid, &status, WNOHANG);
                 } while (w < 0 && errno == EINTR);
                 if (w == impl_->pid || w < 0) {
-                    reaped = w == impl_->pid;
+                    reaped = reaped || w == impl_->pid;
                     exited = true;
                     break;
                 }

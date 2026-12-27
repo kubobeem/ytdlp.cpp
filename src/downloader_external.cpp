@@ -399,7 +399,7 @@ std::vector<OutputSnapshotEntry> output_snapshot(
     }
     return snap;
 }
-// New bytes one failed attempt must have produced, from
+// New bytes one attempt must have produced, from
 // its before/after snapshots: growth of files that only
 // grew, plus the full after-size of files that shrank or
 // were rewritten at the same size (alternating 9999/9998
@@ -407,7 +407,7 @@ std::vector<OutputSnapshotEntry> output_snapshot(
 // resume (600 -> 650, stamp moved, size grew) charges
 // only its 50 new bytes, so multi-failure resumes still
 // complete inside the limit.
-std::uintmax_t failed_attempt_production(
+std::uintmax_t attempt_production(
     const std::vector<OutputSnapshotEntry>& before,
     const std::vector<OutputSnapshotEntry>& after) {
     std::uintmax_t target = 0;
@@ -1451,15 +1451,17 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         if (tmpfilename != "-") {
             std::uintmax_t after_total =
                 output_bytes_on_disk(tmpfilename, info_dict);
-            if (r.returncode)
-                note_budget_attempt(
-                    produced_before,
-                    failed_attempt_production(
-                        before,
-                        output_snapshot(tmpfilename, info_dict)),
-                    after_total);
-            else
-                note_budget_output(after_total);
+            // Success charges through the same snapshot
+            // accounting as failure: a same-size rewrite
+            // that ends in exit 0 used to settle only the
+            // growth increment (zero), however often the
+            // tool rewrote the file inside one attempt.
+            note_budget_attempt(
+                produced_before,
+                attempt_production(
+                    before,
+                    output_snapshot(tmpfilename, info_dict)),
+                after_total);
         }
         if (stdout_over_limit(r)) {
             auto limit = max_filesize_from_params(params_);
@@ -1520,14 +1522,11 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         ProcessResult r = call_process(cmd, info_dict);
         std::uintmax_t after_total =
             output_bytes_on_disk(tmpfilename, info_dict);
-        if (r.returncode)
-            note_budget_attempt(
-                produced_before,
-                failed_attempt_production(
-                    before, output_snapshot(tmpfilename, info_dict)),
-                after_total);
-        else
-            note_budget_output(after_total);
+        note_budget_attempt(
+            produced_before,
+            attempt_production(
+                before, output_snapshot(tmpfilename, info_dict)),
+            after_total);
         if (stdout_over_limit(r)) {
             auto limit = max_filesize_from_params(params_);
             report_error("File is larger than max-filesize (" +
@@ -1925,6 +1924,15 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
     cmd.insert(cmd.end(), insecure.begin(), insecure.end());
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
+    if (max_filesize_from_params(params_)) {
+        // Internal retries rewrite the output inside one
+        // attempt, where snapshot accounting can charge at
+        // most one full rewrite; under a size limit the
+        // outer retry loop (charged per attempt) owns
+        // retries instead. After configuration_args so a
+        // configured --retry cannot re-enable it.
+        cmd += {"--retry", "0"};
+    }
     cmd += {"--", info_dict.get_string("url")};
     return cmd;
 }
@@ -2023,6 +2031,8 @@ std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
     cmd.insert(cmd.end(), insecure.begin(), insecure.end());
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
+    if (max_filesize_from_params(params_))
+        cmd += {"--tries=1"};  // see CurlFD: outer loop retries
     cmd += {"--", info_dict.get_string("url")};
     return cmd;
 }
@@ -2073,6 +2083,8 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
     cmd.insert(cmd.end(), cont.begin(), cont.end());
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
+    if (max_filesize_from_params(params_))
+        cmd += {"--max-tries=1"};  // see CurlFD
     cmd += {"--allow-overwrite=true"};
     cmd += {"--always-resume=false"};
     cmd += {"--auto-file-renaming=false"};
@@ -2766,14 +2778,11 @@ int FFmpegFD::call_downloader(const std::string& tmpfilename, const Value& info_
     if (tmpfilename != "-") {
         std::uintmax_t after_total =
             output_bytes_on_disk(tmpfilename, info_dict);
-        if (r.returncode)
-            note_budget_attempt(
-                produced_before,
-                failed_attempt_production(
-                    before, output_snapshot(tmpfilename, info_dict)),
-                after_total);
-        else
-            note_budget_output(after_total);
+        note_budget_attempt(
+            produced_before,
+            attempt_production(
+                before, output_snapshot(tmpfilename, info_dict)),
+            after_total);
     }
     if (stdout_over_limit(r)) {
         auto limit = max_filesize_from_params(params_);

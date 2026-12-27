@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -125,9 +126,17 @@ struct XmlElement {
 struct XmlParser {
     const std::string& s;
     size_t pos = 0;
+    // Tree budget (see xml_mini): charged per element,
+    // attribute and text chunk so a small manifest cannot
+    // amplify into an unbounded tree.
+    std::int64_t budget_left = 64 << 20;
     explicit XmlParser(const std::string& text) : s(text) {}
 
     [[noreturn]] void fail(const std::string& msg) { throw DownloadError("XML parse error: " + msg); }
+    void charge(std::int64_t n) {
+        budget_left -= n;
+        if (budget_left < 0) fail("XML tree budget exceeded");
+    }
 
     void skip_misc() {
         while (true) {
@@ -179,11 +188,14 @@ struct XmlParser {
         // Deeply nested manifests would otherwise overflow the stack
         // through this recursion (and XmlElement destruction).
         if (depth > 256) fail("element nesting too deep");
+        charge(512);
         // s[pos] == '<'
         ++pos;
         std::string qname = parse_name();
         XmlElement el;
         std::tie(el.ns, el.local) = resolve_name(qname, *scope);
+        charge(static_cast<std::int64_t>(el.ns.size() +
+                                         el.local.size()));
         // Attributes (xmlns declarations update the scope for children).
         // The scope map is shared until an xmlns declaration forces a
         // copy, instead of copying it for every element.
@@ -219,6 +231,8 @@ struct XmlParser {
             size_t end = s.find(quote, pos);
             if (end == std::string::npos) fail("unterminated attribute value");
             std::string aval = decode_entities_local(s.substr(start, end - start));
+            charge(128 + static_cast<std::int64_t>(aname.size() +
+                                                   aval.size()));
             pos = end + 1;
             if (aname == "xmlns") {
                 mutable_child_scope()[""] = std::move(aval);
@@ -252,6 +266,7 @@ struct XmlParser {
             if (s.compare(pos, 9, "<![CDATA[") == 0) {
                 size_t e = s.find("]]>", pos);
                 if (e == std::string::npos) fail("unterminated CDATA");
+                charge(static_cast<std::int64_t>(e - (pos + 9)));
                 el.text += s.substr(pos + 9, e - (pos + 9));
                 pos = e + 3;
                 continue;
@@ -262,6 +277,7 @@ struct XmlParser {
             }
             size_t lt = s.find('<', pos);
             std::string chunk = s.substr(pos, lt == std::string::npos ? std::string::npos : lt - pos);
+            charge(static_cast<std::int64_t>(chunk.size()));
             el.text += decode_entities_local(chunk);
             pos = lt == std::string::npos ? s.size() : lt;
         }

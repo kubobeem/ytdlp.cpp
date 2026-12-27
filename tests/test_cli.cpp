@@ -1709,6 +1709,7 @@ int main() {
         struct SecServer {
             std::atomic<bool> stop{false};
             std::atomic<std::int64_t> endless_sent{0};
+            std::atomic<int> flaky_hits{0};
             std::mutex mu;
             std::vector<std::string> requests;  // raw request heads
             int listen_fd = -1;
@@ -1806,6 +1807,24 @@ int main() {
                                std::string::npos) {
                         respond("302 Found",
                                 "Location: file:///etc/passwd\r\n", "");
+                    } else if (req.find(" /redir-body ") !=
+                               std::string::npos) {
+                        respond("302 Found", "Location: /echo\r\n",
+                                std::string(900, 'r'));
+                    } else if (req.find(" /flaky500 ") !=
+                               std::string::npos) {
+                        if (srv->flaky_hits.fetch_add(1) == 0)
+                            respond("500 Internal Server Error", "",
+                                    std::string(900, 'e'));
+                        else
+                            respond("200 OK", "", "echo");
+                    } else if (req.find(" /cut ") !=
+                               std::string::npos) {
+                        // Declares 1000, sends 100, disconnects.
+                        send_all("HTTP/1.1 200 OK\r\n"
+                                 "Content-Length: 1000\r\n"
+                                 "Connection: close\r\n\r\n" +
+                                 std::string(100, 'c'));
                     } else if (req.find(" /big ") != std::string::npos) {
                         respond("200 OK", "", big);
                     } else if (req.find(" /gzipbig ") !=
@@ -1994,6 +2013,35 @@ int main() {
             // Server may have a few chunks in flight, but far
             // less than the 4 MiB it offered.
             CHECK(srv->endless_sent.load() < (1 << 20));
+        }
+        {
+            // Cumulative charging: redirect/retry intermediate
+            // bodies and a partial body cut by disconnect are
+            // downloaded bytes, not free. The cap binds the
+            // whole chain.
+            HttpSession session;
+            auto fetch = session.fetcher();
+            FetchRequest req;
+            req.max_bytes = 100000;
+            req.url = base + "/redir-body";  // 900 + "echo"
+            auto r = fetch(req);
+            CHECK(r && !r->failed && r->content == "echo");
+            CHECK_EQ(r->downloaded_bytes, 904LL);
+            req.max_bytes = 500;  // chain spent before /echo
+            r = fetch(req);
+            CHECK(r && r->failed);
+            CHECK(r->downloaded_bytes >= 500);
+            req.max_bytes = 100000;
+            req.url = base + "/flaky500";  // 900 (500) + "echo"
+            r = fetch(req);
+            CHECK(r && !r->failed && r->content == "echo");
+            CHECK_EQ(r->downloaded_bytes, 904LL);
+            req.url = base + "/cut";  // 100 of 1000, per attempt
+            HttpOptions one_try;
+            one_try.retries = 1;
+            r = HttpSession(one_try).fetcher()(req);
+            CHECK(r && r->failed);
+            CHECK(r->downloaded_bytes >= 100);
         }
         srv->stop = true;
         accept_thread.join();

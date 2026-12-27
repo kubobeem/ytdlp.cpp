@@ -82,6 +82,18 @@ struct RawResponse {
     std::string content_range;  // "bytes start-end/total" when present
     bool body_overflow = false;  // body exceeded the caller's cap
                                  // and was dropped (hedge racers)
+    // Body bytes actually received for this response,
+    // including a dropped overflow chunk and a partial body
+    // cut by a network error (-1 = unknown). Redirect/retry
+    // layers accumulate it so intermediate bodies are
+    // charged, not just the final one.
+    std::int64_t downloaded_bytes = -1;
+    // Transfer failed mid-body (disconnect, timeout): the
+    // partial body above was still downloaded. Reported
+    // instead of nullopt when a body cap is in play, so the
+    // caller can charge it; retry layers treat it as a
+    // network error.
+    bool network_error = false;
 };
 
 UrlOrigin url_origin(const std::string& url);
@@ -123,7 +135,8 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
                                      const DownloadProgress& progress,
                                      SessionJar* jar = nullptr,
                                      std::atomic<bool>* abort_flag = nullptr,
-                                     std::int64_t body_cap = -1);
+                                     std::int64_t body_cap = -1,
+                                     bool cumulative_cap = false);
 
 // Defined in http_curl_backend.cpp (POSIX only).
 struct CurlApi;

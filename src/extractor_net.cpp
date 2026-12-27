@@ -276,10 +276,16 @@ std::optional<std::string> download_xml(
     const std::optional<std::string>& errnote, bool fatal,
     const std::optional<std::string>& data,
     const std::map<std::string, std::string>& headers,
-    const std::map<std::string, std::string>& query) {
+    const std::map<std::string, std::string>& query,
+    ManifestBudgetPtr budget, WarnFn2 warn) {
     // Python parses with ElementTree here; the C++ port returns the raw
     // text and leaves element lookup to xml_find_text (see header).
-    return download_webpage(fetch, url, video_id, errnote, fatal, data, headers, query);
+    if (!budget) budget = ambient_manifest_budget();
+    auto res = request_webpage_budgeted(fetch, url, video_id, errnote,
+                                        fatal, data, headers, query,
+                                        budget, warn);
+    if (!res) return std::nullopt;
+    return res->content;
 }
 
 std::optional<std::string> xml_find_text(const std::string& xml, const std::string& tag) {

@@ -1192,6 +1192,19 @@ bool LinearRegex::run(const std::string& text, size_t start,
     // wide program can meet.
     const size_t step_limit =
         budget ? *budget : pike_step_budget(n, prog_.size());
+    // A single unbudgeted call also gets a wall-clock bound:
+    // the step allowance alone reaches 1<<30 for a wide
+    // program over a short text, and a non-capture wide
+    // alternation charges inside its per-byte allowance, so
+    // it spent the whole allowance (measured 11.46 s) with
+    // no deadline anywhere. Shared-budget loops keep their
+    // own deadline; this only covers calls with neither.
+    Deadline own_deadline;
+    if (!budget && !deadline) {
+        own_deadline = std::chrono::steady_clock::now() +
+                       std::chrono::seconds(4);
+        deadline = &own_deadline;
+    }
     size_t steps = 0;
     size_t deadline_checked_at = 0;
     auto finish = [&](bool result) {
@@ -1422,6 +1435,12 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
     // to the input (see step_budget). Steps used are deducted
     // from a shared allowance on every exit path.
     const size_t step_limit = budget ? *budget : step_budget(n);
+    Deadline own_deadline;
+    if (!budget && !deadline) {
+        own_deadline = std::chrono::steady_clock::now() +
+                       std::chrono::seconds(4);
+        deadline = &own_deadline;
+    }
     size_t steps = 0;
     size_t deadline_checked_at = 0;
     auto finish = [&](bool result) {

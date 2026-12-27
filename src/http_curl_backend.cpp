@@ -221,6 +221,7 @@ struct StringSink {
                             // Range-ignoring server cannot make each
                             // racer buffer the whole file
     bool overflow = false;
+    std::int64_t received = 0;  // incl. dropped overflow chunk
 };
 // These callbacks run inside libcurl's C frames: an exception
 // (bad_alloc from append, a throwing progress closure) must
@@ -228,6 +229,7 @@ struct StringSink {
 size_t write_to_string(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* sink = static_cast<StringSink*>(userdata);
     size_t n = size * nmemb;
+    sink->received += static_cast<std::int64_t>(n);
     try {
         if (sink->abort_flag && sink->abort_flag->load()) {
             // Loser/cancelled: free the partial body now instead
@@ -262,11 +264,13 @@ struct FileSink {
                             // afterwards
     std::int64_t written = 0;
     bool overflow = false;
+    std::int64_t received = 0;  // incl. dropped overflow chunk
 };
 size_t write_to_file(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* sink = static_cast<FileSink*>(userdata);
-    if (sink->abort_flag && sink->abort_flag->load()) return 0;
     size_t n = size * nmemb;
+    sink->received += static_cast<std::int64_t>(n);
+    if (sink->abort_flag && sink->abort_flag->load()) return 0;
     if (sink->cap >= 0 &&
         sink->written + static_cast<std::int64_t>(n) > sink->cap) {
         // Write nothing of the excess chunk: the file never
@@ -349,8 +353,8 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     } guard{api};
 
     RawResponse resp;
-    FileSink sink{file_out, false, abort_flag, body_cap, 0, false};
-    StringSink ssink{&resp.body, abort_flag, body_cap, false};
+    FileSink sink{file_out, false, abort_flag, body_cap, 0, false, 0};
+    StringSink ssink{&resp.body, abort_flag, body_cap, false, 0};
     ProgressCtx pctx{progress, abort_flag};
 
     api.easy_setopt(curl, kOptUrl, p.url.c_str());
@@ -438,11 +442,20 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     resp.status = status;
     resp.final_url = eff ? eff : p.url;
     resp.body_overflow = ssink.overflow || sink.overflow;
+    resp.downloaded_bytes =
+        file_out ? sink.received : ssink.received;
     // Overflow is a deliberate abort by the sink, not a network
     // failure: hand the response (status/headers, body dropped)
     // back so redirect/retry/range-ignored handling can decide.
-    if ((rc != 0 && !resp.body_overflow) || sink.failed)
-        return std::nullopt;
+    if ((rc != 0 && !resp.body_overflow) || sink.failed) {
+        // With a cap in play the partial body must be
+        // charged, so report it instead of dropping it into
+        // nullopt (a disconnect after 90k of a 100k body was
+        // free to repeat). Uncapped callers keep nullopt.
+        if (body_cap < 0) return std::nullopt;
+        resp.network_error = true;
+        resp.body.clear();
+    }
     return resp;
 }
 #endif  // YTDLP_POSIX
@@ -639,19 +652,40 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         if (sp != std::string::npos)
             resp.status = std::atol(headers.c_str() + sp + 1);
     }
+    auto received_bytes = [&]() -> std::int64_t {
+        if (capped_stream)
+            return static_cast<std::int64_t>(
+                proc.stdout_text.size());
+        std::error_code ec;
+        auto size = std::filesystem::file_size(meta_path, ec);
+        return ec ? 0 : static_cast<std::int64_t>(size);
+    };
+    resp.downloaded_bytes = received_bytes();
     if (capped_overflow) {
         resp.body_overflow = true;
+        // The runner killed curl at the cap; at least the
+        // cap was downloaded.
+        if (body_cap > resp.downloaded_bytes)
+            resp.downloaded_bytes = body_cap;
         cleanup_temps();
         return resp;
     }
     if (exit_code != 0) {
-        cleanup_temps();  // partial body discarded, target intact
         // Exit 63 is --max-filesize: report it as body overflow
         // (like the libcurl sink) so a redirect hop can still be
         // followed and a capped webpage fails as overflow, not as
         // a network error worth retrying.
         if (body_cap >= 0 && exit_code == 63 && resp.status != 0) {
             resp.body_overflow = true;
+            cleanup_temps();
+            return resp;
+        }
+        cleanup_temps();  // partial body discarded, target intact
+        // With a cap in play, report the partial body for
+        // charging instead of dropping it into nullopt.
+        if (body_cap >= 0) {
+            resp.network_error = true;
+            resp.body.clear();
             return resp;
         }
         return std::nullopt;

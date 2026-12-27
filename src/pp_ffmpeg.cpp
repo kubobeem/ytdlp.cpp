@@ -183,7 +183,7 @@ int create_exclusive_file(const std::string& path,
     // MSYS2/Cygwin synthesise st_mode (noacl), so the
     // mode check cannot see a read-only claimed temp
     // left by a restrictive umask: fchmod always there.
-    #if (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+    #if (defined(__CYGWIN__) || defined(__MSYS__))
     if (ok && ::fchmod(fd, 0600) != 0)
     #else
     if (ok && (st.st_mode & 0600) != 0600 &&
@@ -275,7 +275,7 @@ std::string random_temp_sibling(const std::string& path,
     // so "shots%03d\out.mp4" must keep its directory --
     // MSYS2 was missing here, so its temps were claimed
     // under a '%'-stripped, usually nonexistent directory.
-#if defined(_WIN32) || (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+#if defined(_WIN32) || (defined(__CYGWIN__) || defined(__MSYS__))
     size_t slash = path.find_last_of("/\\");
 #else
     size_t slash = path.find_last_of('/');
@@ -794,9 +794,11 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
         }
     }
 #endif
-    // Read the head in chunks. Only an XML-looking file is read
-    // further (up to the prolog cap), so probing ordinary media
-    // stays a single small read.
+    // Read the head up to the prolog cap. ffmpeg's SDP probe
+    // scans its whole 1 MiB buffer, so a binary prefix used
+    // to hide an SDP body behind the first chunk (the old
+    // binary early-exit decided from 8192 bytes): the raw
+    // scan below needs the same window the probe gets.
     const size_t kPrologCap = 1 << 20;
     std::string head;
     bool eof = false;
@@ -835,6 +837,8 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
     };
 #endif
     read_more(8192);
+    while (!eof && head.size() < kPrologCap)
+        read_more(std::min<size_t>(65536, kPrologCap - head.size()));
     if (head.empty()) {
 #ifndef _WIN32
         ::close(fd);
@@ -884,6 +888,58 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
     // file needs a megabyte of leading whitespace/prolog.
     bool result = false;
     while (true) {
+        // Raw SDP scan over the unnormalised head: a binary
+        // prefix, a '<' first byte, or a UTF-16 BOM used to
+        // route around the text checks below while ffmpeg's
+        // probe still found the SDP body in its buffer and
+        // reached the RTP endpoints. Field lines count
+        // wherever they sit, not only in a leading run. A
+        // decided non-playlist XML document (TTML) whose
+        // text merely mentions an SDP line stays allowed:
+        // the '<' branch below only applies this when the
+        // head is binary, not text-like XML.
+        auto raw_sdp = [&]() {
+            bool have_v = false, have_o = false, have_s = false,
+                 have_c = false, have_m = false;
+            size_t pos = 0;
+            while (pos < head.size()) {
+                size_t eol = head.find('\n', pos);
+                size_t line_end =
+                    eol == std::string::npos ? head.size() : eol;
+                if (line_end - pos >= 2 && head[pos] >= 'a' &&
+                    head[pos] <= 'z' && head[pos + 1] == '=') {
+                    char field = head[pos];
+                    if (field == 'v' && line_end - pos >= 3 &&
+                        head[pos + 2] == '0' &&
+                        (line_end - pos == 3 ||
+                         head[pos + 3] == ' ' ||
+                         head[pos + 3] == '\t' ||
+                         head[pos + 3] == '\r'))
+                        have_v = true;
+                    have_o |= field == 'o';
+                    have_s |= field == 's';
+                    have_c |= field == 'c';
+                    have_m |= field == 'm';
+                    if (head.compare(pos, 7, "c=IN IP") == 0)
+                        return true;
+                }
+                if (eol == std::string::npos) break;
+                pos = eol + 1;
+            }
+            return head.find("a=rtpmap") != std::string::npos ||
+                   have_v ||
+                   (have_m && (have_o || have_s || have_c)) ||
+                   (have_o && have_s && have_c);
+        };
+        auto head_binary = [&]() {
+            for (unsigned char c : head) {
+                if ((c < 0x20 && c != '\t' && c != '\n' &&
+                     c != '\v' && c != '\f' && c != '\r') ||
+                    c == 0x7F)
+                    return true;
+            }
+            return false;
+        };
         std::string s = normalize(head);
         // Skip whitespace and any UTF-8 BOMs interleaved with it.
         size_t first = 0;
@@ -902,7 +958,12 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
         } else if (stripped[0] == '<') {
             XmlRoot kind = xml_root_kind(stripped, eof);
             if (kind == XmlRoot::kPlaylist) { result = true; break; }
-            if (kind != XmlRoot::kUndecided) { result = false; break; }
+            if (kind != XmlRoot::kUndecided) {
+                // '<' + binary + SDP body: not XML at all,
+                // whatever the first byte suggested.
+                result = head_binary() && raw_sdp();
+                break;
+            }
             if (eof || head.size() >= kPrologCap) {
                 result = true;
                 break;
@@ -1000,7 +1061,8 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
             // shapes wherever they sit.
             if (starts_with(stripped, "c=IN IP") ||
                 stripped.find("\nc=IN IP") != std::string::npos ||
-                stripped.find("a=rtpmap") != std::string::npos)
+                stripped.find("a=rtpmap") != std::string::npos ||
+                raw_sdp())
                 marker = true;
             // A distinctive prefix of either shape split by
             // the head tail is undecided, like a split
@@ -1892,7 +1954,7 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
         // would report no parent directory (and a dotted
         // directory would leak into the extension), hiding
         // the pattern directory checked below.
-#if defined(_WIN32) || (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+#if defined(_WIN32) || (defined(__CYGWIN__) || defined(__MSYS__))
         size_t slash = path->find_last_of("/\\");
 #else
         size_t slash = path->find_last_of('/');

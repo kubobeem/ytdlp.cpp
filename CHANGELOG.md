@@ -312,7 +312,49 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   a libavformat line falls back to `-version` instead of
   misjudging the build.
 
+- Redirect, retry and disconnect bodies are charged
+  cumulatively against the manifest byte pool and the cap
+  binds the whole chain (302 hops with large bodies used to
+  transfer ~900 KB against a 100-byte charge); raw
+  `download_xml` draws on the ambient pool like the parsed
+  form. XML trees (manifest, F4M, TTML) are built under a
+  64 MiB construction budget with interned element and
+  attribute names, so tiny elements or a long namespace URI
+  cannot amplify a small document into hundreds of MiB.
+  SDP disguise detection raw-scans the full 1 MiB head, so
+  a binary prefix, a leading `<`, or a UTF-16 BOM cannot
+  hide an SDP body from the ffmpeg input check. External
+  downloader snapshot accounting applies to successful
+  attempts too (a same-size rewrite ending in exit 0 is
+  charged), and tool-internal retries are disabled under
+  `--max-filesize` so the charged outer loop owns retries.
+  The MSYS2/Cygwin temp/umask handling no longer applies
+  to BSD/Solaris. The PSL update script refuses
+  future-dated VERSION stamps (which would lock out later
+  genuine updates) and budgets rule additions and wildcard
+  additions like deletions, so a substitution-plus-padding
+  list cannot be embedded. A single unbudgeted regex match
+  carries a 4 s deadline in addition to its step budget.
+  Pattern-named `jxl`/`heic`/`heif` thumbnails are refused
+  for embedding like other image-sequence patterns, and
+  streaming-child teardown runs even when the exit probe
+  already reaped the root (MSYS2), so grandchildren are
+  not left behind.
+
 ### Known limits
+
+- The XML tree budget and the 4 s single-match regex
+  deadline are fail-closed: a legitimate document or match
+  past either bound is refused / reported as no match
+  rather than processed. The SDP raw scan can refuse a
+  binary file that happens to contain SDP-shaped lines in
+  its first MiB. A genuine PSL update adding more rules
+  than the addition budget needs `--allow-large-delta`
+  after review, like a mass deletion. External-downloader
+  snapshot accounting charges at most one full rewrite per
+  attempt; rewrites inside one attempt beyond that are
+  bounded by disabling tool-internal retries under a size
+  limit, not counted individually.
 
 - Some extractor regexes still run on the large worker stack
   or the capped/time-budgeted `std::regex` fallback. When all

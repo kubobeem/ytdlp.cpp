@@ -19,19 +19,79 @@
 #pragma once
 
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ytdlp {
 
+// Interned string for element/attribute names. A manifest
+// with a 10k namespace URI and thousands of children used to
+// copy that URI into every node's tag and ns (34 KB in,
+// ~143 MiB of tree); names are now shared, so a repeated
+// name costs one copy per document. Behaves like the
+// std::string it replaces for comparison/conversion.
+class XmlSharedString {
+public:
+    XmlSharedString() : p_(empty_ptr()) {}
+    XmlSharedString(const std::string& s)
+        : p_(std::make_shared<const std::string>(s)) {}
+    XmlSharedString(const char* s)
+        : p_(std::make_shared<const std::string>(s ? s : "")) {}
+    explicit XmlSharedString(
+        std::shared_ptr<const std::string> p)
+        : p_(p ? std::move(p) : empty_ptr()) {}
+    const std::string& str() const { return *p_; }
+    operator const std::string&() const { return *p_; }
+    const char* c_str() const { return p_->c_str(); }
+    size_t size() const { return p_->size(); }
+    bool empty() const { return p_->empty(); }
+    char operator[](size_t i) const { return (*p_)[i]; }
+    auto begin() const { return p_->begin(); }
+    auto end() const { return p_->end(); }
+    // Identity: true when both share one interned copy.
+    bool same_copy(const XmlSharedString& o) const {
+        return p_ == o.p_;
+    }
+    friend bool operator==(const XmlSharedString& a,
+                           const XmlSharedString& b) {
+        return a.p_ == b.p_ || *a.p_ == *b.p_;
+    }
+    friend bool operator!=(const XmlSharedString& a,
+                           const XmlSharedString& b) {
+        return !(a == b);
+    }
+    friend bool operator<(const XmlSharedString& a,
+                          const XmlSharedString& b) {
+        return *a.p_ < *b.p_;
+    }
+    friend std::string operator+(const std::string& a,
+                                 const XmlSharedString& b) {
+        return a + *b.p_;
+    }
+    friend std::string operator+(const XmlSharedString& a,
+                                 const std::string& b) {
+        return *a.p_ + b;
+    }
+
+private:
+    static std::shared_ptr<const std::string> empty_ptr() {
+        static auto e =
+            std::make_shared<const std::string>();
+        return e;
+    }
+    std::shared_ptr<const std::string> p_;
+};
+
 struct XmlNode {
     // Expanded tag: "{uri}local" when namespaced, else the plain name.
-    std::string tag;
-    std::string ns;     // namespace URI ("" when none)
-    std::string local;  // local name without prefix
+    XmlSharedString tag;
+    XmlSharedString ns;     // namespace URI ("" when none)
+    XmlSharedString local;  // local name without prefix
     // Attribute map: keys are expanded the same way as tags.
-    std::map<std::string, std::string> attrib;
+    std::map<XmlSharedString, std::string> attrib;
     std::vector<XmlNode> children;
     // Direct text content (concatenated, entity-unescaped). Whitespace
     // is kept verbatim; callers strip when Python does (.strip()).
@@ -62,7 +122,11 @@ struct XmlNode {
     std::optional<std::string> xpath_text(const std::vector<std::string>& paths) const;
 };
 
-// Parse an XML document. Returns nullopt on malformed input.
+// Parse an XML document. Returns nullopt on malformed input,
+// and on a tree whose charged size exceeds the budget
+// (elements, attributes and text are charged as they are
+// built, so a small input cannot amplify into an unbounded
+// tree: 1M "<a/>" is 4 MB in and ~246 MiB of nodes).
 std::optional<XmlNode> parse_xml(const std::string& text);
 
 // Unescape the five predefined XML entities + numeric references.

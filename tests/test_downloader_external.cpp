@@ -2041,6 +2041,49 @@ int main() {
         CHECK_EQ(budget->committed.load(), 1200);
     }
     {
+        // Success same-size rewrite: exit 0 used to settle
+        // only the growth increment (zero), so a tool could
+        // rewrite its output inside a successful attempt
+        // for free. Snapshot accounting now applies to
+        // success too, and internal tool retries are off
+        // under the limit (outer loop owns retries).
+        std::string dir = tmpdir("ext_shared_budget_success_rewrite");
+        Value info = base_info("https://example.com/v.mp4");
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({{"max_filesize", Value(1000)}});
+        int calls = 0;
+        std::optional<fs::file_time_type> fixed_mtime;
+        std::vector<std::string> last_cmd;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>& cmd,
+                const ProcessOptions&) {
+                ++calls;
+                last_cmd = cmd;
+                if (calls > 1)
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(25));
+                std::string part = dir + "/v.mp4.part";
+                write_file(part, std::string(600, 'x'));
+                std::error_code ec;
+                if (!fixed_mtime)
+                    fixed_mtime = fs::last_write_time(part, ec);
+                if (fixed_mtime)
+                    fs::last_write_time(part, *fixed_mtime, ec);
+                ProcessResult r;
+                r.returncode = calls == 1 ? 1 : 0;
+                return r;
+            };
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            WgetFD fd(YdlHooks(), params, nullptr, runner);
+            fd.set_download_budget(budget);
+            CHECK(!fd.real_download(dir + "/v.mp4", info));
+        }
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 1200);
+        CHECK(std::find(last_cmd.begin(), last_cmd.end(),
+                        "--tries=1") != last_cmd.end());
+    }
+    {
         // Untouched early failure charges nothing, and the
         // resume still completes: 600 cut, a failure that
         // does not touch the .part, then append 100.

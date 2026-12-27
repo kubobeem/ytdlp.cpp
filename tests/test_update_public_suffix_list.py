@@ -5,6 +5,7 @@ Run with: python3 -m unittest tests.test_update_public_suffix_list
 or directly: python3 tests/test_update_public_suffix_list.py
 """
 
+import datetime
 import importlib.util
 import pathlib
 import unittest
@@ -145,6 +146,29 @@ class ValidateRulesTest(unittest.TestCase):
         validate(icann, private, previous_rules=previous,
                  allow_large_delta=True)
 
+    def test_mass_addition_padding_rejected(self):
+        # Padding half of a substitution: thousands of junk
+        # additions against the embedded list.
+        icann, private = make_list(
+            private_extra=["pad%d.example.org" % i
+                           for i in range(1000)])
+        base_icann, base_private = make_list()
+        previous = base_icann + base_private
+        with self.assertRaisesRegex(ValueError, "padding"):
+            validate(icann, private, previous_rules=previous)
+        validate(icann, private, previous_rules=previous,
+                 allow_large_delta=True)
+
+    def test_wildcard_padding_rejected(self):
+        icann, private = make_list(
+            icann_extra=["*.pad%d.example" % i
+                         for i in range(11)])
+        base_icann, base_private = make_list()
+        previous = base_icann + base_private
+        with self.assertRaisesRegex(ValueError,
+                                    "wildcard rules added"):
+            validate(icann, private, previous_rules=previous)
+
     def test_small_deletion_passes(self):
         icann, private = make_list()
         previous = (icann + private
@@ -279,6 +303,36 @@ class ValidatePreviousTest(unittest.TestCase):
         psl.check_version("2025-12-31_23-59-59_UTC",
                           "2026-01-01_00-00-00_UTC",
                           allow_large_delta=True)
+
+    def test_future_version_rejected_even_with_override(self):
+        now = datetime.datetime(2026, 1, 1,
+                                tzinfo=datetime.timezone.utc)
+        with self.assertRaisesRegex(ValueError, "future"):
+            psl.check_version("9999-12-31_00-00-00_UTC",
+                              "2026-01-01_00-00-00_UTC",
+                              now=now)
+        with self.assertRaisesRegex(ValueError, "future"):
+            psl.check_version("9999-12-31_00-00-00_UTC",
+                              "2026-01-01_00-00-00_UTC",
+                              allow_large_delta=True, now=now)
+        # Inside the 48h skew allowance passes.
+        psl.check_version("2026-01-02_00-00-00_UTC",
+                          "2026-01-01_00-00-00_UTC", now=now)
+
+    def test_calendar_invalid_version_rejected(self):
+        with self.assertRaisesRegex(ValueError, "real date"):
+            psl.check_version("2026-02-30_00-00-00_UTC",
+                              "2026-01-01_00-00-00_UTC")
+
+    def test_future_baseline_recovery_needs_override(self):
+        now = datetime.datetime(2026, 1, 1,
+                                tzinfo=datetime.timezone.utc)
+        with self.assertRaisesRegex(ValueError, "lock-in"):
+            psl.check_version("2026-01-01_00-00-00_UTC",
+                              "9999-12-31_00-00-00_UTC", now=now)
+        psl.check_version("2026-01-01_00-00-00_UTC",
+                          "9999-12-31_00-00-00_UTC",
+                          allow_large_delta=True, now=now)
 
 
 class ParseRulesTest(unittest.TestCase):

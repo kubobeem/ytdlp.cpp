@@ -603,5 +603,30 @@ int main() {
                  ManifestBudget::kMaxSubManifestBytes - 2000);
     }
 
+    // ---- raw download_xml is charged to the ambient budget
+    // like download_xml_doc (it used to fetch outside the pool).
+    {
+        int fetches = 0;
+        WebpageFetcher fetch =
+            [&](const FetchRequest& req) -> std::optional<FetchResult> {
+            ++fetches;
+            CHECK(req.max_bytes >= 0);
+            return FetchResult{std::string(1000, 'x'), req.url};
+        };
+        auto budget = std::make_shared<ManifestBudget>();
+        budget->hops_left = 2;
+        {
+            ScopedManifestBudget scoped(budget);
+            CHECK(download_xml(fetch, "https://example.com/a.xml", "x"));
+            CHECK(download_xml(fetch, "https://example.com/b.xml", "x"));
+            // Hop pool spent: refused, not fetched, no throw
+            // even though fatal defaults to true.
+            CHECK(!download_xml(fetch, "https://example.com/c.xml", "x"));
+        }
+        CHECK_EQ(fetches, 2);
+        CHECK_EQ(budget->hop_bytes_left,
+                 ManifestBudget::kMaxSubManifestBytes - 2000);
+    }
+
     return test_finish("extractor_net");
 }

@@ -237,7 +237,7 @@ std::string make_temp_sibling(const std::string& final_path,
     // would lose its directory to the '%' strip below and
     // claim its temp somewhere else. On POSIX only '/'
     // separates; a backslash there is a filename character.
-#if defined(_WIN32) || (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+#if defined(_WIN32) || (defined(__CYGWIN__) || defined(__MSYS__))
     size_t slash = final_path.find_last_of("/\\");
 #else
     size_t slash = final_path.find_last_of('/');
@@ -300,7 +300,7 @@ std::string make_temp_sibling(const std::string& final_path,
             // pp_ffmpeg).
             // MSYS2/Cygwin synthesise st_mode (noacl): fchmod
             // always there (see pp_ffmpeg).
-            #if (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+            #if (defined(__CYGWIN__) || defined(__MSYS__))
             if (ok && ::fchmod(fd, 0600) != 0)
             #else
             if (ok && (st.st_mode & 0600) != 0600 &&

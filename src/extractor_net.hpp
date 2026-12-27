@@ -116,14 +116,20 @@ std::optional<Value> download_json(
     const std::function<std::string(const std::string&)>& transform = nullptr,
     WarnFn2 warn = nullptr);
 // Python: _download_xml (returns the raw XML text; element lookup is
-// xml_find_text below — there is no ElementTree port).
+// xml_find_text below — there is no ElementTree port). Charged to
+// the supplied budget, or the ambient extraction budget when one
+// is installed, like download_xml_doc: the raw form used to fetch
+// outside the pool entirely, so an extractor looping over XML
+// documents spent hops and bytes unbounded. Budget refusal
+// returns nullopt even when fatal (truncation, not failure).
 std::optional<std::string> download_xml(
     const WebpageFetcher& fetch, const std::string& url,
     const std::optional<std::string>& video_id = std::nullopt,
     const std::optional<std::string>& errnote = std::nullopt,
     bool fatal = true, const std::optional<std::string>& data = std::nullopt,
     const std::map<std::string, std::string>& headers = {},
-    const std::map<std::string, std::string>& query = {});
+    const std::map<std::string, std::string>& query = {},
+    ManifestBudgetPtr budget = nullptr, WarnFn2 warn = nullptr);
 
 // Minimal XML helper for the flat config files _download_xml callers read
 // (e.g. ebaumsworld's <file>/<title>/...). Returns the text of the first

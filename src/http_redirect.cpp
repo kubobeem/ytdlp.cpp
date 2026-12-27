@@ -547,26 +547,44 @@ std::optional<RawResponse> raw_fetch_redirects(
     const PreparedRequest& p, const HttpOptions& opts, std::FILE* file_out,
     const std::string& file_path, const DownloadProgress& progress,
     SessionJar* jar, std::atomic<bool>* abort_flag,
-    std::int64_t body_cap) {
+    std::int64_t body_cap, bool cumulative_cap) {
     PreparedRequest cur = p;
     std::int64_t file_start = -1;
     if (file_out) file_start = file_tell64(file_out);
+    // Cumulative cap (budgeted webpage fetches): the cap
+    // binds the whole redirect chain, not each hop. Every
+    // hop used to get the full cap and only the final body
+    // was charged, so 302x10 with 90k bodies transferred
+    // 900100 bytes against a charge of 100.
+    std::int64_t spent = 0;
     for (long hop = 0;; ++hop) {
         // Every hop, including headers added after prepare()
         // (Range), must stay a valid http/https request.
         if (!is_http_or_https_url(cur.url) ||
             !valid_http_headers(cur.headers))
             return std::nullopt;
+        std::int64_t hop_cap = body_cap;
+        if (cumulative_cap && body_cap >= 0)
+            hop_cap = body_cap > spent ? body_cap - spent : 0;
         auto resp = raw_fetch_once(cur, opts, file_out, file_path, progress,
-                                   abort_flag, body_cap);
+                                   abort_flag, hop_cap);
         if (!resp) return resp;
+        std::int64_t hop_bytes =
+            resp->downloaded_bytes >= 0
+                ? resp->downloaded_bytes
+                : static_cast<std::int64_t>(resp->body.size());
+        spent += hop_bytes;
+        resp->downloaded_bytes = spent;
+        if (cumulative_cap && body_cap >= 0 && spent > body_cap)
+            resp->body_overflow = true;
         resp->final_url = cur.url;
         if (jar)
             for (const auto& sc : resp->set_cookies)
                 jar->store_from_header(cur.url, sc);
-        bool redirect = resp->status == 301 || resp->status == 302 ||
-                        resp->status == 303 || resp->status == 307 ||
-                        resp->status == 308;
+        bool redirect = !resp->network_error &&
+                        (resp->status == 301 || resp->status == 302 ||
+                         resp->status == 303 || resp->status == 307 ||
+                         resp->status == 308);
         if (!redirect || resp->location.empty()) {
             // Whole-file target actually written by this hop:
             // drop a longer previous file's tail. The tell>start
@@ -582,7 +600,17 @@ std::optional<RawResponse> raw_fetch_redirects(
             }
             return resp;
         }
-        if (hop >= opts.max_redirects) return std::nullopt;
+        if (hop >= opts.max_redirects) {
+            if (cumulative_cap) return resp;
+            return std::nullopt;
+        }
+        if (cumulative_cap && body_cap >= 0 && spent >= body_cap) {
+            // Chain already spent the cap on intermediate
+            // bodies; following would transfer more for free.
+            resp->body_overflow = true;
+            resp->body.clear();
+            return resp;
+        }
         std::string next_url = resolve_url(cur.url, resp->location);
         // A redirect must not bounce the client to file:/ftp:/...
         if (!is_http_or_https_url(next_url)) return std::nullopt;
@@ -674,7 +702,8 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
                                      const DownloadProgress& progress,
                                      SessionJar* jar,
                                      std::atomic<bool>* abort_flag,
-                                     std::int64_t body_cap) {
+                                     std::int64_t body_cap,
+                                     bool cumulative_cap) {
     int attempts = opts.retries;
     if (attempts < 1) attempts = 1;
     std::int64_t file_start = file_out ? file_tell64(file_out) : -1;
@@ -682,6 +711,7 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
         return abort_flag && abort_flag->load();
     };
     std::optional<RawResponse> resp;
+    std::int64_t spent = 0;  // cumulative_cap: across retries
     for (int attempt = 0; attempt < attempts; ++attempt) {
         if (aborted()) break;
         if (attempt > 0) {
@@ -706,8 +736,19 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
                 }
             }
         }
+        std::int64_t attempt_cap = body_cap;
+        if (cumulative_cap && body_cap >= 0)
+            attempt_cap = body_cap > spent ? body_cap - spent : 0;
         resp = raw_fetch_redirects(p, opts, file_out, file_path, progress,
-                                   jar, abort_flag, body_cap);
+                                   jar, abort_flag, attempt_cap,
+                                   cumulative_cap);
+        if (resp && resp->downloaded_bytes >= 0) {
+            spent += resp->downloaded_bytes;
+            resp->downloaded_bytes = spent;
+            if (cumulative_cap && body_cap >= 0 &&
+                spent > body_cap)
+                resp->body_overflow = true;
+        }
         if (http_debug()) {
             std::fprintf(stderr, "[http] %s %s -> %s%ld (%zu bytes)\n",
                          p.data ? "POST" : "GET",
@@ -717,7 +758,11 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
                          resp ? resp->body.size() : size_t(0));
         }
         if (aborted()) break;
-        if (resp && resp->status != 429 && resp->status < 500) break;
+        if (resp && !resp->network_error &&
+            resp->status != 429 && resp->status < 500)
+            break;
+        if (cumulative_cap && body_cap >= 0 && spent >= body_cap)
+            break;  // retrying would transfer past the cap
     }
     return resp;
 }

@@ -311,8 +311,16 @@ def validate_rules(icann, private, icann_rules, private_rules,
     for rule in plain:
         if "." in rule and rule.split(".", 1)[1] in wild_parents:
             raise ValueError("plain rule under a wildcard: %r" % rule)
-    # Delta against the embedded list. Additions only make
-    # scoping stricter, but every deletion makes a suffix
+    # Delta against the embedded list. Additions make
+    # scoping stricter, but unbounded additions are the
+    # padding half of a substitution attack: delete rules
+    # inside the deletion budget, pad with thousands of
+    # junk rules (and wildcards) so the count floors look
+    # healthy, stamp a far-future VERSION, and every later
+    # genuine update is refused as a rollback / mass
+    # deletion of the padding. Additions are therefore
+    # budgeted like deletions, wildcards tighter still.
+    # Every deletion makes a suffix
     # registrable again, so deletions are budgeted: at most
     # 2% of the previous list (and never more than the count
     # floors above would already catch), and no wildcard
@@ -339,6 +347,19 @@ def validate_rules(icann, private, icann_rules, private_rules,
                 "(limit %d); refusing a mass deletion "
                 "without --allow-large-delta"
                 % (len(deleted), limit))
+        added = set(rules) - previous
+        if len(added) > limit:
+            raise ValueError(
+                "%d rules added vs the embedded list "
+                "(limit %d); refusing padding without "
+                "--allow-large-delta" % (len(added), limit))
+        added_wild = sorted(r for r in added
+                            if r.startswith("*."))
+        if len(added_wild) > 10:
+            raise ValueError(
+                "%d wildcard rules added vs the embedded "
+                "list (limit 10); refusing padding without "
+                "--allow-large-delta" % len(added_wild))
 
 
 def to_alabel(rule):
@@ -457,7 +478,9 @@ def validate_previous(previous_rules, metadata,
             "embedded PSL section counts %d + %d do not add "
             "up to the blob's %d rules"
             % (metadata["icann"], metadata["private"], len(rules)))
-    if not VERSION_RE.match(metadata["version"]):
+    try:
+        parse_version(metadata["version"])
+    except ValueError:
         raise ValueError("embedded PSL VERSION is malformed: %r"
                          % metadata["version"])
     for rule in rules:
@@ -504,9 +527,33 @@ def validate_previous(previous_rules, metadata,
                 % (wildcards, BASELINE_WILDCARDS))
 
 
+# How far ahead of the local clock an input VERSION may be
+# (upstream clock / timezone skew) before it counts as a
+# future stamp planted to lock out later genuine updates.
+VERSION_FUTURE_SKEW = datetime.timedelta(hours=48)
+
+
+def parse_version(version):
+    """VERSION stamp as an aware datetime, or ValueError.
+
+    The regex alone accepted 9999-99-99_99-99-99_UTC; a
+    stamp that is not a real calendar time is malformed,
+    not merely new.
+    """
+    if not VERSION_RE.match(version or ""):
+        raise ValueError("VERSION is malformed: %r" % version)
+    try:
+        return datetime.datetime.strptime(
+            version, "%Y-%m-%d_%H-%M-%S_UTC").replace(
+                tzinfo=datetime.timezone.utc)
+    except ValueError:
+        raise ValueError(
+            "VERSION is not a real date/time: %r" % version)
+
+
 def check_version(version, previous_version,
-                  allow_large_delta=False):
-    """Refuse an input older than the embedded list.
+                  allow_large_delta=False, now=None):
+    """Refuse a rollback, and refuse a future VERSION.
 
     VERSION stamps sort lexicographically (date_time_UTC), so
     a plain string compare is the monotonicity check. Rolling
@@ -514,8 +561,34 @@ def check_version(version, previous_version,
     a deletion by another name; a reviewed rollback uses
     --allow-large-delta like any other large delta. Equal is
     the same list again (a --check or a re-run) and passes.
+
+    A stamp far in the future is refused unconditionally,
+    override included: one accepted future stamp makes every
+    later genuine list a "rollback", locking the embedded
+    list to the planted one. The one recovery path is the
+    mirror image -- the embedded stamp is already future
+    (lock-in already happened) and the input is present-day:
+    that rollback is allowed only with the explicit override,
+    so recovery stays possible but never silent.
     """
+    stamp = parse_version(version)
+    previous_stamp = parse_version(previous_version)
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    horizon = now + VERSION_FUTURE_SKEW
+    if stamp > horizon:
+        raise ValueError(
+            "input VERSION %s is in the future; refusing a "
+            "stamp that would lock out later genuine updates"
+            % version)
     if version < previous_version and not allow_large_delta:
+        if previous_stamp > horizon:
+            raise ValueError(
+                "embedded VERSION %s is in the future and "
+                "input %s is older; refusing without "
+                "--allow-large-delta (reviewed recovery from "
+                "a future-stamp lock-in)"
+                % (previous_version, version))
         raise ValueError(
             "input VERSION %s is older than the embedded %s; "
             "refusing a rollback without --allow-large-delta"

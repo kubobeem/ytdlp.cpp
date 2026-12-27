@@ -93,6 +93,55 @@ std::string ext_of(const std::string& path) {
     return lower(path.substr(dot + 1));
 }
 
+// Image extension handling, shared by ffmpeg_convert and the
+// embed path so the lists cannot drift apart again (the
+// embed thumbnail list lacked the pattern-refusal fallback
+// the convert input had, so img%03d.jxl embedded into mkv
+// expanded the sequence). Every extension ffmpeg's image2
+// demuxer claims (dpx/exr/jls included -- "frame%03d.exr"
+// expanded like .jpg), not just common thumbnail formats.
+bool is_image2_ext(const std::string& ext) {
+    static const std::set<std::string> kImageExts = {
+        "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff",
+        "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga",
+        "dpx", "exr", "jls", "jxs", "ljpg", "pcx", "pfm",
+        "pgmyuv", "phm", "sgi", "jp2", "j2c", "j2k", "xwd",
+        "sun", "ras", "rs", "im1", "im8", "im24", "sunras",
+        "vbn", "xbm", "xface", "pix", "y", "hdr", "wbmp"};
+    return kImageExts.count(ext) != 0;
+}
+// Still-image output extensions: image2 plus the own-muxer
+// formats. -update 1 writes exactly one file for these.
+bool is_image_out_ext(const std::string& ext) {
+    if (is_image2_ext(ext)) return true;
+    return ext == "avif" || ext == "heic" || ext == "heif" ||
+           ext == "jxl";
+}
+// True when an image input must be refused: its extension is
+// not forced through image2 -pattern_type none and is not a
+// GIF/AVIF own demuxer (those reject pattern_type and do not
+// expand sequences), yet the path carries a %<digits>d
+// sequence pattern ffmpeg would expand (heic/jxl/...).
+// "%%" is a literal percent.
+bool image_pattern_refused(const std::string& path) {
+    std::string ext = ext_of(path);
+    if (is_image2_ext(ext) || ext == "gif" || ext == "avif")
+        return false;
+    for (size_t k = 0; k < path.size(); ++k) {
+        if (path[k] != '%') continue;
+        if (k + 1 < path.size() && path[k + 1] == '%') {
+            ++k;
+            continue;
+        }
+        size_t j = k + 1;
+        while (j < path.size() &&
+               std::isdigit(static_cast<unsigned char>(path[j])))
+            ++j;
+        if (j < path.size() && path[j] == 'd') return true;
+    }
+    return false;
+}
+
 bool exists_path(const std::string& path) {
     std::error_code ec;
     return std::filesystem::exists(path, ec);
@@ -145,7 +194,7 @@ std::string random_temp_sibling(const std::string& path) {
     std::snprintf(buf, sizeof buf, ".tmp-%016llx%llu",
                   (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   counter.fetch_add(1, std::memory_order_relaxed));
-#if defined(_WIN32) || (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+#if defined(_WIN32) || (defined(__CYGWIN__) || defined(__MSYS__))
     size_t slash = path.find_last_of("/\\");
 #else
     size_t slash = path.find_last_of('/');
@@ -215,7 +264,7 @@ struct TempOutput {
 // sane umask there instead; mode bits are synthesised
 // (noacl) anyway, privacy is the directory ACL.
 struct MsysUmaskGuard {
-#if (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+#if (defined(__CYGWIN__) || defined(__MSYS__))
     mode_t old = ::umask(0077);
     ~MsysUmaskGuard() { ::umask(old); }
 #endif
@@ -244,7 +293,7 @@ bool create_temp_output(const std::string& dest, TempOutput& tmp) {
         // MSYS2/Cygwin synthesise st_mode (noacl), so the
         // mode check cannot see a read-only claimed temp
         // left by a restrictive umask: fchmod always there.
-        #if (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+        #if (defined(__CYGWIN__) || defined(__MSYS__))
         if (ok && ::fchmod(fd, 0600) != 0)
         #else
         if (ok && (st.st_mode & 0600) != 0600 &&
@@ -581,7 +630,7 @@ struct PrivateTempDir {
                 // every ffmpeg conversion. On MSYS2 this is
                 // best effort (see below).
                 ::chmod(cand.c_str(), 0700);
-#if (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+#if (defined(__CYGWIN__) || defined(__MSYS__))
                 // MSYS2 mounts are noacl by default: mode bits
                 // are synthesised (0755/0777 whatever mkdir
                 // asked for) and chmod does not touch the
@@ -720,38 +769,10 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
     // not read the whole sequence. (pattern_type alone is
     // rejected by the webp/gif demuxers; GIF/AVIF use their own
     // demuxers, which do not expand sequences.)
-    std::string in_ext = ext_of(in_path);
-    // Every extension ffmpeg's image2 demuxer/muxer claims
-    // (dpx/exr/jls included -- "frame%03d.exr" expanded
-    // like .jpg), not just the common thumbnail formats.
-    static const std::set<std::string> kImageExts = {
-        "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff",
-        "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga",
-        "dpx", "exr", "jls", "jxs", "ljpg", "pcx", "pfm",
-        "pgmyuv", "phm", "sgi", "jp2", "j2c", "j2k", "xwd",
-        "sun", "ras", "rs", "im1", "im8", "im24", "sunras",
-        "vbn", "xbm", "xface", "pix", "y", "hdr", "wbmp"};
-    if (kImageExts.count(in_ext)) {
+    if (is_image2_ext(ext_of(in_path))) {
         args.insert(args.end(), {"-f", "image2", "-pattern_type", "none"});
-    } else if (in_ext != "gif" && in_ext != "avif") {
-        // A pattern anywhere in the input path ("frame%03d.mp4",
-        // or a "frame%03d/" directory -- the demuxer expands
-        // any component) would be probed as an image sequence
-        // for image formats not forced above (heic/jxl/...);
-        // refuse it.  GIF/AVIF demuxers do not expand
-        // sequences.  "%%" is a literal percent.
-        for (size_t k = 0; k < in_path.size(); ++k) {
-            if (in_path[k] != '%') continue;
-            if (k + 1 < in_path.size() && in_path[k + 1] == '%') {
-                ++k;
-                continue;
-            }
-            size_t j = k + 1;
-            while (j < in_path.size() &&
-                   std::isdigit(static_cast<unsigned char>(in_path[j])))
-                ++j;
-            if (j < in_path.size() && in_path[j] == 'd') return false;
-        }
+    } else if (image_pattern_refused(in_path)) {
+        return false;
     }
     args.insert(args.end(), {"-i", ffmpeg_local_path(in_path)});
     args.insert(args.end(), extra.begin(), extra.end());
@@ -762,14 +783,7 @@ bool ffmpeg_convert(const std::string& in_path, const std::string& out_path,
     // and multi-frame inputs write frame after frame into
     // the claimed temp). Same full image2 extension list
     // as the input side, plus the own-muxer still formats.
-    static const std::set<std::string> kImageOutExts = {
-        "jpg", "jpeg", "png", "webp", "bmp", "avif", "tiff", "tif",
-        "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga", "heic",
-        "heif", "jxl", "dpx", "exr", "jls", "jxs", "ljpg", "pcx",
-        "pfm", "pgmyuv", "phm", "sgi", "jp2", "j2c", "j2k", "xwd",
-        "sun", "ras", "rs", "im1", "im8", "im24", "sunras", "vbn",
-        "xbm", "xface", "pix", "y", "hdr", "wbmp"};
-    if (kImageOutExts.count(ext_of(out_path)))
+    if (is_image_out_ext(ext_of(out_path)))
         args.insert(args.end(), {"-update", "1"});
     // Negative cap = budget already spent: clamp to 0 (-fs 1)
     // instead of leaving ffmpeg uncapped; the size check
@@ -1343,6 +1357,16 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
         }
     }
 
+    // A pattern thumbnail in a format not forced through
+    // image2 (jxl/heic/heif embedded into mkv, where no
+    // conversion runs first) would expand the sequence.
+    if (want_thumb && image_pattern_refused(thumb_path)) {
+        err << "ERROR: refusing image-sequence pattern "
+               "thumbnail file: "
+            << thumb_path << "\n";
+        return 1;
+    }
+
     auto build_args = [&](const std::string& tmp_path,
                           bool with_disposition) {
         // Every input is a local file: file-only whitelist on each.
@@ -1361,15 +1385,7 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
             // thumbnail can carry any image2 extension
             // (dpx/exr/jls/...), so list them all, as in
             // ffmpeg_convert.
-            std::string thumb_ext = ext_of(thumb_path);
-            static const std::set<std::string> kThumbImageExts = {
-                "jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff",
-                "ppm", "pgm", "pbm", "pam", "pnm", "qoi", "tga",
-                "dpx", "exr", "jls", "jxs", "ljpg", "pcx", "pfm",
-                "pgmyuv", "phm", "sgi", "jp2", "j2c", "j2k", "xwd",
-                "sun", "ras", "rs", "im1", "im8", "im24", "sunras",
-                "vbn", "xbm", "xface", "pix", "y", "hdr", "wbmp"};
-            if (kThumbImageExts.count(thumb_ext))
+            if (is_image2_ext(ext_of(thumb_path)))
                 args.insert(args.end(),
                             {"-f", "image2", "-pattern_type", "none"});
             args.insert(args.end(),

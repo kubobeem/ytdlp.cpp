@@ -70,33 +70,38 @@ WebpageFetcher HttpSession::fetcher() {
         // whole document to charge afterwards.
         if (req.max_bytes >= 0 && (cap < 0 || req.max_bytes < cap))
             cap = req.max_bytes;
-        auto resp =
-            raw_fetch(*p, opts, nullptr, "", nullptr, jar.get(), nullptr, cap);
+        auto resp = raw_fetch(*p, opts, nullptr, "", nullptr,
+                              jar.get(), nullptr, cap, true);
         if (req.max_bytes >= 0) {
             // Report what was downloaded even on failure, so
             // the caller's byte pool is charged for an error
             // or over-cap body instead of it being free to
-            // repeat. An overflow downloaded at least the
-            // cap; a network failure's partial body is not
-            // counted here (raw_fetch drops it).
+            // repeat. downloaded_bytes is cumulative across
+            // redirect hops, retries and a partial body cut
+            // by a disconnect, and the cap bound the whole
+            // chain, so intermediate bodies are not free.
             FetchResult out;
             out.final_url = resp ? resp->final_url : req.url;
             if (!resp) {
                 out.failed = true;
+                out.downloaded_bytes = 0;
                 return out;
             }
             out.downloaded_bytes =
-                resp->body_overflow
-                    ? cap
+                resp->downloaded_bytes >= 0
+                    ? static_cast<long long>(
+                          resp->downloaded_bytes)
                     : static_cast<long long>(resp->body.size());
-            if (resp->body_overflow || resp->status >= 400) {
+            if (resp->body_overflow || resp->network_error ||
+                resp->status >= 400) {
                 out.failed = true;
                 return out;
             }
             out.content = resp->body;
             return out;
         }
-        if (!resp || resp->body_overflow) return std::nullopt;
+        if (!resp || resp->body_overflow || resp->network_error)
+            return std::nullopt;
         if (resp->status >= 400) return std::nullopt;
         return FetchResult{resp->body, resp->final_url};
     };
@@ -115,9 +120,10 @@ std::optional<std::string> HttpSession::get_bytes(
     if (o.timeout_sec == 30) o.timeout_sec = 60;
     std::int64_t cap = o.max_get_bytes > 0 ? o.max_get_bytes : -1;
     if (max_bytes >= 0 && (cap < 0 || max_bytes < cap)) cap = max_bytes;
-    auto resp =
-        raw_fetch(*p, o, nullptr, "", nullptr, impl_->jar.get(), nullptr, cap);
-    if (!resp || resp->body_overflow) return std::nullopt;
+    auto resp = raw_fetch(*p, o, nullptr, "", nullptr,
+                          impl_->jar.get(), nullptr, cap, true);
+    if (!resp || resp->body_overflow || resp->network_error)
+        return std::nullopt;
     if (resp->status >= 400) return std::nullopt;
     return resp->body;
 }

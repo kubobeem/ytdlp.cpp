@@ -8,6 +8,7 @@
 #include <cmath>
 #include <charconv>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <climits>
 #include <random>
@@ -724,6 +725,15 @@ std::string xml_decode_entities(const std::string& s) {
 struct XmlParser {
     std::string s;
     size_t pos = 0;
+    // Tree budget (see xml_mini): charged per element,
+    // attribute and text item.
+    std::int64_t budget_left = 64 << 20;
+    void charge(std::int64_t n) {
+        budget_left -= n;
+        if (budget_left < 0)
+            throw std::invalid_argument(
+                "Invalid dfxp/TTML subtitle: tree budget");
+    }
     // namespace scope stack: prefix -> uri ("" = default)
     std::vector<std::map<std::string, std::string>> ns_stack;
     std::string lookup_ns(const std::string& prefix) const {
@@ -770,6 +780,7 @@ struct XmlParser {
             explicit DepthGuard(XmlParser& parser) : p(parser) { ++p.depth; }
             ~DepthGuard() { --p.depth; }
         } depth_guard(*this);
+        charge(512);
         // pos at '<'
         ++pos;
         if (depth > 512) {
@@ -808,6 +819,8 @@ struct XmlParser {
                     pos = e == std::string::npos ? s.size() : e + 1;
                 }
             }
+            charge(128 + static_cast<std::int64_t>(aname.size() +
+                                                   aval.size()));
             raw_attrib.emplace_back(aname, xml_decode_entities(aval));
         }
         // namespace scope for this element
@@ -819,6 +832,7 @@ struct XmlParser {
         ns_stack.push_back(decls);
         XmlNode node;
         node.tag = expand(qname, false);
+        charge(static_cast<std::int64_t>(node.tag.size()));
         for (auto& kv : raw_attrib) {
             if (kv.first == "xmlns" || kv.first.rfind("xmlns:", 0) == 0) continue;
             node.attrib[expand(kv.first, true)] = kv.second;
@@ -834,6 +848,7 @@ struct XmlParser {
                 if (s.compare(pos, 9, "<![CDATA[") == 0) {
                     size_t e = s.find("]]>", pos + 9);
                     std::string t = e == std::string::npos ? s.substr(pos + 9) : s.substr(pos + 9, e - pos - 9);
+                    charge(static_cast<std::int64_t>(t.size()));
                     pos = e == std::string::npos ? s.size() : e + 3;
                     node.items.push_back(XmlNode::Item{true, t, nullptr});
                     continue;
@@ -847,6 +862,7 @@ struct XmlParser {
                 }
                 size_t lt = s.find('<', pos);
                 std::string t = s.substr(pos, lt == std::string::npos ? std::string::npos : lt - pos);
+                charge(static_cast<std::int64_t>(t.size()));
                 pos = lt == std::string::npos ? s.size() : lt;
                 node.items.push_back(XmlNode::Item{true, xml_decode_entities(t), nullptr});
             }

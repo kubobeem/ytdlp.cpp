@@ -911,6 +911,24 @@ int main() {
         CHECK(provisional.search_match(
             std::string(20000, 'a') + "b", m));
         CHECK_EQ(m.length(), 20001L);
+        // Non-capture wide alternation: charges inside its
+        // per-byte step allowance, so the 1<<30 single-call
+        // cap alone let it run ~11 s. A single unbudgeted
+        // call now carries its own 4 s deadline and fails
+        // closed with no match.
+        std::string wide = "(?:";
+        for (int i = 0; i < 4000; ++i) {
+            if (i) wide += '|';
+            wide += 'a';
+        }
+        wide += ")b";
+        t0 = std::chrono::steady_clock::now();
+        CHECK(!PyRegex(wide).search_match(
+            std::string(100000, 'a'), m));
+        secs = std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+        CHECK(secs < 6.0);
     }
 
     // ---- Possessive repeat commits each iteration ----

@@ -947,7 +947,7 @@ int main() {
             CHECK(base.size() <= 255);
             fs::remove(tmp4.path, ec);
         }
-#if !defined(_WIN32) && !(defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+#if !defined(_WIN32) && !(defined(__CYGWIN__) || defined(__MSYS__))
         // A backslash is a filename character on POSIX:
         // "img%03d\\out.jpg" is one pattern basename and the
         // temp must not carry the pattern. (On Windows,
@@ -1019,7 +1019,7 @@ int main() {
             struct stat st {};
             CHECK(::stat(tmp8.path.c_str(), &st) == 0);
             CHECK((st.st_mode & 0600) == 0600);
-#if !(defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
+#if !(defined(__CYGWIN__) || defined(__MSYS__))
             // noacl mounts synthesise mode bits; group/other
             // bits there say nothing about the ACL.
             CHECK((st.st_mode & 0077) == 0);
@@ -1721,6 +1721,25 @@ int main() {
         check("bare_lt_eof.mp4", std::string(8191, ' ') + "<", false);
         check("bare_lt_only.mp4", "<", false);
         check("lt_space.mp4", "< not-xml", false);
+        // Binary prefix hiding an SDP body from the text
+        // checks: ffmpeg's probe scans 1 MiB and reaches
+        // the RTP endpoints, so the raw scan must too.
+        {
+            std::string sdp =
+                "\nv=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\n"
+                "c=IN IP4 127.0.0.1\nm=video 5004 RTP/AVP 96\n";
+            std::string bin(9000, '\x01');
+            check("bin_sdp.mp4", bin + sdp, true);
+            check("bin_sdp_far.mp4",
+                  std::string(512 * 1024, '\x02') + sdp, true);
+            check("lt_bin_sdp.mp4", "<" + bin + sdp, true);
+            check("bom_bin_sdp.mp4",
+                  std::string("\xff\xfe", 2) + bin + sdp, true);
+            check("bin_no_sdp.mp4", std::string(200000, '\x03'),
+                  false);
+            check("bin_m_only.mp4",
+                  bin + "\nm=video 5004 RTP/AVP 96\n", false);
+        }
 
         PpYdl ydl = make_ydl();
         FakeRunner fake;

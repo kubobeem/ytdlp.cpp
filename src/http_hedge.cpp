@@ -421,7 +421,8 @@ struct ChunkedDownload {
             }
             if (on_bytes && written > 0)
                 on_bytes(std::min(written, size));
-            if (!resp || resp->status >= 400 || written < 0) {
+            if (!resp || resp->network_error ||
+                resp->status >= 400 || written < 0) {
                 if (resp && resp->status == 416 && offset > 0) {
                     r.ok = true;
                     r.status = 416;
@@ -982,7 +983,8 @@ struct ChunkedDownload {
             std::fclose(fp);
             if (resp && resp->body_overflow && max_bytes >= 0)
                 over_limit = true;
-            if (!resp || resp->status >= 400 || resp->body_overflow)
+            if (!resp || resp->status >= 400 ||
+                resp->body_overflow || resp->network_error)
                 return std::nullopt;
             std::int64_t size = -1;
             if (std::FILE* in = std::fopen(path.c_str(), "rb")) {

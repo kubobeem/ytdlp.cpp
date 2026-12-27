@@ -221,6 +221,42 @@ int main() {
         CHECK(!parse_xml("<root><unclosed>"));
         CHECK(!parse_xml("not xml at all"));
         CHECK_EQ(xml_unescape("a &lt; b &quot;q&quot; &#x41;"), "a < b \"q\" A");
+        // Tree budget: 1M tiny elements amplify ~60x; the
+        // parse must refuse instead of building the tree.
+        {
+            std::string big = "<root>";
+            for (int i = 0; i < 1000000; ++i) big += "<a/>";
+            big += "</root>";
+            CHECK(!parse_xml(big));
+            std::string ok = "<root>";
+            for (int i = 0; i < 10000; ++i) ok += "<a/>";
+            ok += "</root>";
+            auto doc_ok = parse_xml(ok);
+            CHECK(doc_ok && doc_ok->children.size() == 10000u);
+        }
+        // Interned names: a long namespace URI is stored
+        // once, however many children carry it, and the
+        // parse succeeds inside the budget.
+        {
+            std::string uri = "urn:" + std::string(10000, 'u');
+            std::string doc_text = "<root xmlns=\"" + uri + "\">";
+            for (int i = 0; i < 10000; ++i) doc_text += "<a/>";
+            doc_text += "</root>";
+            auto doc_ns = parse_xml(doc_text);
+            CHECK(doc_ns && doc_ns->children.size() == 10000u);
+            CHECK(doc_ns->children[0].tag.same_copy(
+                doc_ns->children[1].tag));
+            CHECK(doc_ns->children[0].ns.same_copy(
+                doc_ns->children[9999].ns));
+        }
+        // Attribute flood is charged too.
+        {
+            std::string doc_text = "<root";
+            for (int i = 0; i < 500000; ++i)
+                doc_text += " a" + std::to_string(i) + "=\"x\"";
+            doc_text += "/>";
+            CHECK(!parse_xml(doc_text));
+        }
     }
     // ---- F4M (pure parse) ----
     {

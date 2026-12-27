@@ -1,6 +1,7 @@
 #include "xml_mini.hpp"
 
 #include <cctype>
+#include <cstdint>
 
 namespace ytdlp {
 namespace {
@@ -34,6 +35,27 @@ void append_utf8(std::string& out, unsigned long cp) {
 struct Parser {
     const std::string& s;
     size_t pos = 0;
+    // Tree budget, charged before allocation: one element
+    // node (with vector capacity slack and reallocation
+    // peak), one attribute entry, text held twice
+    // (text + text_before), and each distinct interned
+    // name once. 64 MiB matches the manifest byte pool;
+    // exceeding it is malformed-input nullopt, not OOM.
+    static constexpr std::int64_t kTreeBudget = 64 << 20;
+    std::int64_t budget_left = kTreeBudget;
+    bool charge(std::int64_t n) {
+        budget_left -= n;
+        return budget_left >= 0;
+    }
+    std::map<std::string, XmlSharedString> interned;
+    XmlSharedString intern(const std::string& name) {
+        auto it = interned.find(name);
+        if (it != interned.end()) return it->second;
+        charge(static_cast<std::int64_t>(name.size()) + 128);
+        XmlSharedString shared(name);
+        interned.emplace(name, shared);
+        return shared;
+    }
     // Namespace scope stack: each level holds only the prefixes
     // declared on that element ("" = default); lookup walks the
     // stack. Copying the whole inherited map per element made a
@@ -81,7 +103,7 @@ struct Parser {
         return false;
     }
 
-    std::string expand_name(const std::string& raw, bool is_attr) {
+    XmlSharedString expand_name(const std::string& raw, bool is_attr) {
         size_t colon = raw.find(':');
         std::string prefix, local;
         if (colon == std::string::npos) {
@@ -107,8 +129,43 @@ struct Parser {
                 if (f != it->end()) { uri = f->second; break; }
             }
         }
-        if (uri.empty()) return local;
-        return "{" + uri + "}" + local;
+        if (uri.empty()) return intern(local);
+        return intern("{" + uri + "}" + local);
+    }
+    // Element name parts, each interned once per document:
+    // the URI is not copied per child.
+    void expand_element_name(const std::string& raw, XmlNode& out) {
+        size_t colon = raw.find(':');
+        std::string prefix, local;
+        if (colon == std::string::npos) {
+            local = raw;
+        } else {
+            prefix = raw.substr(0, colon);
+            local = raw.substr(colon + 1);
+        }
+        std::string uri;
+        if (!prefix.empty()) {
+            if (prefix == "xml")
+                uri = "http://www.w3.org/XML/1998/namespace";
+            else {
+                for (auto it = ns_stack.rbegin();
+                     it != ns_stack.rend(); ++it) {
+                    auto f = it->find(prefix);
+                    if (f != it->end()) { uri = f->second; break; }
+                }
+            }
+        } else {
+            for (auto it = ns_stack.rbegin();
+                 it != ns_stack.rend(); ++it) {
+                auto f = it->find("");
+                if (f != it->end()) { uri = f->second; break; }
+            }
+        }
+        out.ns = intern(uri);
+        out.local = intern(local);
+        out.tag = uri.empty()
+                      ? out.local
+                      : intern("{" + uri + "}" + local);
     }
 
     // Parse one element starting at '<'. Returns false on malformed input.
@@ -118,6 +175,7 @@ struct Parser {
     // stack / blow up quadratically. 512 is far above real manifests.
     static constexpr size_t kMaxDepth = 512;
     bool parse_element(XmlNode& out) {
+        if (!charge(512)) return false;  // node + slack/peak
         if (ns_stack.size() > kMaxDepth) return false;
         if (eof() || s[pos] != '<') return false;
         ++pos;  // '<'
@@ -162,6 +220,10 @@ struct Parser {
                 a_val = xml_unescape(s.substr(v_beg, v_end - v_beg));
                 pos = v_end + 1;
             }
+            if (!charge(128 +
+                        static_cast<std::int64_t>(a_name.size()) +
+                        static_cast<std::int64_t>(a_val.size())))
+                return false;
             raw_attrs.emplace_back(a_name, a_val);
         }
 
@@ -171,13 +233,12 @@ struct Parser {
             if (k == "xmlns") ns_stack.back()[""] = v;
             else if (k.rfind("xmlns:", 0) == 0) ns_stack.back()[k.substr(6)] = v;
         }
-        auto [uri, local] = split_expanded_tag(expand_name(raw_tag, false));
-        out.tag = expand_name(raw_tag, false);
-        out.ns = uri;
-        out.local = local;
+        expand_element_name(raw_tag, out);
+        if (budget_left < 0) return false;
         for (const auto& [k, v] : raw_attrs) {
             if (k == "xmlns" || k.rfind("xmlns:", 0) == 0) continue;
             out.attrib[expand_name(k, true)] = v;
+            if (budget_left < 0) return false;
         }
 
         if (self_closing) {
@@ -209,6 +270,11 @@ struct Parser {
                 size_t e = s.find("]]>", pos + 9);
                 if (e == std::string::npos) { ns_stack.pop_back(); return false; }
                 std::string cdata = s.substr(pos + 9, e - (pos + 9));
+                if (!charge(2 * static_cast<std::int64_t>(
+                                    cdata.size()))) {
+                    ns_stack.pop_back();
+                    return false;
+                }
                 out.text += cdata;
                 if (out.children.empty()) out.text_before += cdata;
                 pos = e + 3;
@@ -229,6 +295,11 @@ struct Parser {
             size_t lt = s.find('<', pos);
             if (lt == std::string::npos) lt = s.size();
             std::string chunk = xml_unescape(s.substr(pos, lt - pos));
+            if (!charge(2 * static_cast<std::int64_t>(
+                                chunk.size()))) {
+                ns_stack.pop_back();
+                return false;
+            }
             out.text += chunk;
             if (out.children.empty()) out.text_before += chunk;
             pos = lt;
@@ -349,7 +420,7 @@ std::string xml_unescape(const std::string& s) {
 }
 
 std::optional<std::string> XmlNode::attr(const std::string& name) const {
-    auto it = attrib.find(name);
+    auto it = attrib.find(XmlSharedString(name));
     if (it == attrib.end()) return std::nullopt;
     return it->second;
 }
