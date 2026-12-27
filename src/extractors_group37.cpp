@@ -493,7 +493,7 @@ std::pair<std::vector<Value>, Value> twitter_vmap_formats(
     if (!vmap_url_in) return {{}, Value::object({})};
     auto vmap_url = url_or_none(*vmap_url_in);
     if (!vmap_url) return {{}, Value::object({})};
-    auto doc = download_xml_doc(ctx.fetch, *vmap_url, video_id, true, false);
+    auto doc = download_xml_doc(ctx.fetch, *vmap_url, video_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Unable to download VMAP data");
     std::vector<Value> formats;
     Value subtitles = Value::object({});
@@ -1409,7 +1409,7 @@ std::pair<std::vector<Value>, Value> theplatform_smil(ExtractContext& ctx,
                                                       const std::string& smil_url,
                                                       const std::string& video_id) {
     auto doc = download_xml_doc(ctx.fetch, with_query_tp(smil_url, "format=SMIL"),
-                                video_id, true, false);
+                                video_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Unable to download SMIL data");
     const XmlNode& meta = doc->first;
     std::function<const XmlNode*(const XmlNode&)> find_ref =
@@ -1942,7 +1942,7 @@ std::vector<std::string> bbc_extract_asx(ExtractContext& ctx, const Value& conne
                                          const std::optional<std::string>& programme_id) {
     auto href = jstr(connection, "href");
     if (!href) return {};
-    auto doc = download_xml_doc(ctx.fetch, *href, programme_id, true, false);
+    auto doc = download_xml_doc(ctx.fetch, *href, programme_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Unable to download ASX playlist");
     std::vector<std::string> out;
     for (const XmlNode* ref : doc->first.findall_path("./Entry/ref")) {
@@ -1960,7 +1960,7 @@ Value bbc_get_subtitles(ExtractContext& ctx, const Value& media,
     for (const auto& connection : connections->as_array()) {
         auto href = jstr(connection, "href");
         if (!href || !url_or_none(*href)) continue;
-        auto captions = download_xml_doc(ctx.fetch, *href, programme_id, false, false);
+        auto captions = download_xml_doc(ctx.fetch, *href, programme_id, false, false, ctx.shared_manifest_budget(), ctx.warn);
         if (!captions) continue;
         return Value::object({{"en", Value::array({Value::object(
                                           {{"url", Value(*href)},
@@ -2131,7 +2131,7 @@ BbcPlaylistInfo bbc_extract_from_legacy_playlist(ExtractContext& ctx,
 BbcPlaylistInfo bbc_process_legacy_playlist_url(
     ExtractContext& ctx, const std::string& url, const std::string& display_id,
     const std::vector<std::string>& media_sets, const std::string& ie_name) {
-    auto doc = download_xml_doc(ctx.fetch, url, display_id, true, false);
+    auto doc = download_xml_doc(ctx.fetch, url, display_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Unable to download legacy playlist XML");
     return bbc_extract_from_legacy_playlist(ctx, doc->first, display_id, media_sets,
                                             ie_name);

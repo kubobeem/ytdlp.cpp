@@ -524,7 +524,7 @@ struct NBCUniversalBase {
             sep = '&';
         }
         auto doc = download_xml_doc(ctx.fetch, url, video_id, true,
-                                    false);
+                                    false, ctx.shared_manifest_budget(), ctx.warn);
         if (!doc)
             throw ExtractorError("Failed to download SMIL manifest",
                                  false, "", video_id);
@@ -1445,7 +1445,7 @@ public:
             // smil=None there, here download_xml_doc returns nullopt
             // (or throws when fatal).
             auto doc = download_xml_doc(ctx.fetch, smil_url, video_id,
-                                        is_live, false);
+                                        is_live, false, ctx.shared_manifest_budget(), ctx.warn);
             if (doc) {
                 subtitles = parse_smil_subtitles(
                     doc->first,

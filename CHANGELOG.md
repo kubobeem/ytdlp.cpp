@@ -372,7 +372,7 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   `--max-filesize` with a charged 1-byte Range probe and
   hand the tool the final URL (ffmpeg gets
   `-max_redirects 0` too); a same-inode truncate+rewrite
-  that grows is charged in full via prefix/tail hashes.
+  that grows is charged in full via a whole-file hash.
   `run_process` kills the process group immediately when
   its exit probe reaps the root (MSYS2, no WNOWAIT), the
   backtracking step cap drops from 1G to 128M, `mng`
@@ -383,6 +383,19 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   shared budget and warn sink explicitly. An F4M root's
   own `xmlns` now applies to itself, and a lone
   `m=...RTP` line is refused as SDP.
+
+- Redirect resolution under `--max-filesize` is
+  fail-closed and credential-safe: sensitive headers are
+  stripped when the resolved origin differs (Referer is
+  reduced to the origin), probe bytes are always charged
+  and deducted from the tool's allowance, the probe cap
+  is the remaining allowance, only a 200/206 final
+  response resolves, and fragments / requested formats /
+  ffmpeg inputs are resolved too. TTML style values are
+  shared and capped at 1 KiB, XML namespace URI copies
+  are charged to the tree
+  budget, and direct `download_xml_doc` callers pass
+  their shared budget explicitly.
 
 ### Known limits
 

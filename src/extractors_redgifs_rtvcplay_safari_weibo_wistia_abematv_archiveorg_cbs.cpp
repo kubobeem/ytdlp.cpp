@@ -4817,7 +4817,7 @@ std::pair<std::vector<Value>, Value> c_theplatform_smil(
     std::string url = update_url_query(
         smil_url, {{"format", {"SMIL"}}});
     auto doc = download_xml_doc(ctx.fetch, url, video_id, true,
-                                false);
+                                false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc)
         throw ExtractorError("Unable to download SMIL data", false,
                              "", video_id);

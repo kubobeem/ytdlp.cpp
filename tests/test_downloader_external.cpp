@@ -5,6 +5,7 @@
 // (one watchdog check runs `sh` through the real runner).
 #include "test_common.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <chrono>
 #include <thread>
 
@@ -152,6 +153,8 @@ std::shared_ptr<YoutubeDLCookieJar> jar_with_cookie() {
 }  // namespace
 
 int main() {
+    // Fake-runner tests must not probe example.com.
+    setenv("YTDLP_CPP_NO_REDIRECT_PROBE", "1", 1);
     {
         // Registry helpers.
         auto names = list_external_downloaders();

@@ -913,21 +913,34 @@ const XmlNode* find_first_desc(const XmlNode& node, const std::string& tag) {
     return all.empty() ? nullptr : all[0];
 }
 
+// Style values are shared, never copied per element or
+// per inheritance level: a 100k color inherited through
+// 5000 styles / applied to 5000 spans copied its way to
+// ~500 MiB. Values past 1 KiB are not style values.
+using TtmlStyleMap =
+    std::map<std::string, std::shared_ptr<const std::string>>;
+inline std::shared_ptr<const std::string> ttml_style_value(
+    const std::string& v) {
+    if (v.size() > 1024) return nullptr;
+    return std::make_shared<const std::string>(v);
+}
+
 struct TtmlParser {
     std::string out;
     std::vector<std::vector<std::string>> unclosed_stack;
+    std::vector<bool> applied_pushed;
     // Shared across all <p> parses in one dfxp2srt call: Python keeps
     // _applied_styles as a class attribute, so pushes that are not popped
     // (elements whose style produced no tags) leak into the next paragraph.
-    std::vector<std::map<std::string, std::string>>* applied_shared = nullptr;
-    std::vector<std::map<std::string, std::string>>& applied() { return *applied_shared; }
-    const std::map<std::string, std::map<std::string, std::string>>* styles;
-    const std::map<std::string, std::string>* default_style;
+    std::vector<TtmlStyleMap>* applied_shared = nullptr;
+    std::vector<TtmlStyleMap>& applied() { return *applied_shared; }
+    const std::map<std::string, TtmlStyleMap>* styles;
+    const TtmlStyleMap* default_style;
     void start(const std::string& tag, const std::map<std::string, std::string>& attrib) {
         static const std::string TTML = "{http://www.w3.org/ns/ttml}";
         if (tag == TTML + "br" || tag == "br") { out += '\n'; return; }
         std::vector<std::string> unclosed;
-        std::map<std::string, std::string> style;
+        TtmlStyleMap style;
         auto it = attrib.find("style");
         std::string style_id = it == attrib.end() ? "" : it->second;
         if (default_style) style = *default_style;
@@ -938,27 +951,33 @@ struct TtmlParser {
         static const char* PROPS[] = {"color", "fontFamily", "fontSize", "fontStyle", "fontWeight", "textDecoration"};
         for (auto prop : PROPS) {
             auto pit = attrib.find("{http://www.w3.org/ns/ttml#styling}" + std::string(prop));
-            if (pit != attrib.end() && !pit->second.empty()) style[prop] = pit->second;
+            if (pit != attrib.end() && !pit->second.empty())
+                if (auto v = ttml_style_value(pit->second))
+                    style[prop] = v;
         }
         if (!style.empty()) {
             std::string font;
             for (auto& kv : style) {  // std::map iterates in sorted key order
                 if (!applied().empty()) {
                     auto ait = applied().back().find(kv.first);
-                    if (ait != applied().back().end() && ait->second == kv.second) continue;
+                    if (ait != applied().back().end() && *ait->second == *kv.second) continue;
                 }
-                if (kv.first == "color") font += " color=\"" + kv.second + "\"";
-                else if (kv.first == "fontSize") font += " size=\"" + kv.second + "\"";
-                else if (kv.first == "fontFamily") font += " face=\"" + kv.second + "\"";
-                else if (kv.first == "fontWeight" && kv.second == "bold") { out += "<b>"; unclosed.push_back("b"); }
-                else if (kv.first == "fontStyle" && kv.second == "italic") { out += "<i>"; unclosed.push_back("i"); }
-                else if (kv.first == "textDecoration" && kv.second == "underline") { out += "<u>"; unclosed.push_back("u"); }
+                if (kv.first == "color") font += " color=\"" + *kv.second + "\"";
+                else if (kv.first == "fontSize") font += " size=\"" + *kv.second + "\"";
+                else if (kv.first == "fontFamily") font += " face=\"" + *kv.second + "\"";
+                else if (kv.first == "fontWeight" && *kv.second == "bold") { out += "<b>"; unclosed.push_back("b"); }
+                else if (kv.first == "fontStyle" && *kv.second == "italic") { out += "<i>"; unclosed.push_back("i"); }
+                else if (kv.first == "textDecoration" && *kv.second == "underline") { out += "<u>"; unclosed.push_back("u"); }
             }
             if (!font.empty()) { out += "<font" + font + ">"; unclosed.push_back("font"); }
-            std::map<std::string, std::string> applied_style;
+            TtmlStyleMap applied_style;
             if (!applied().empty()) applied_style = applied().back();
             for (auto& kv : style) applied_style[kv.first] = kv.second;
-            applied().push_back(applied_style);
+            if (applied().size() < 4096)
+                applied().push_back(applied_style);
+            applied_pushed.push_back(true);
+        } else {
+            applied_pushed.push_back(false);
         }
         unclosed_stack.push_back(unclosed);
     }
@@ -969,7 +988,13 @@ struct TtmlParser {
         auto unclosed = unclosed_stack.back();
         unclosed_stack.pop_back();
         for (auto it = unclosed.rbegin(); it != unclosed.rend(); ++it) out += "</" + *it + ">";
-        if (!unclosed.empty() && !applied().empty()) applied().pop_back();
+        // Python leaks applied pushes whose style emitted
+        // no tags into later cues; keep that semantics.
+        // The leak is bounded by shared values (no per-span
+        // copy) and the stack cap in start().
+        if (!applied_pushed.empty()) applied_pushed.pop_back();
+        if (!unclosed.empty() && !applied().empty())
+            applied().pop_back();
     }
     // Output cap: nested <p> elements are each emitted as
     // their own cue with the whole subtree, so depth-200
@@ -1056,7 +1081,7 @@ std::string dfxp2srt(const std::string& dfxp_data) {
     if (paras.empty()) find_all(dfxp, "p", paras);
     if (paras.empty()) throw std::invalid_argument("Invalid dfxp/TTML subtitle");
 
-    std::map<std::string, std::map<std::string, std::string>> styles;
+    std::map<std::string, TtmlStyleMap> styles;
     static const char* PROPS[] = {"color", "fontFamily", "fontSize", "fontStyle", "fontWeight", "textDecoration"};
     {
         // Resolve style parents by DFS with memoisation.
@@ -1075,17 +1100,16 @@ std::string dfxp2srt(const std::string& dfxp_data) {
             if (sid && !sid->empty()) by_id[*sid] = style;
         }
         std::set<std::string> resolving;
-        std::function<const std::map<std::string, std::string>*(
-            const std::string&)>
+        std::function<const TtmlStyleMap*(const std::string&)>
             resolve = [&](const std::string& sid)
-            -> const std::map<std::string, std::string>* {
+            -> const TtmlStyleMap* {
             auto done = styles.find(sid);
             if (done != styles.end()) return &done->second;
             auto ele_it = by_id.find(sid);
             if (ele_it == by_id.end()) return nullptr;
             if (!resolving.insert(sid).second) return nullptr;
             const XmlNode* style = ele_it->second;
-            std::map<std::string, std::string> merged;
+            TtmlStyleMap merged;
             const std::string* parent = style->get("style");
             if (parent && !parent->empty() && *parent != sid) {
                 if (const auto* inherited = resolve(*parent))
@@ -1094,7 +1118,9 @@ std::string dfxp2srt(const std::string& dfxp_data) {
             for (auto prop : PROPS) {
                 const std::string* pv =
                     style->get(x(std::string("tts:") + prop));
-                if (pv && !pv->empty()) merged[prop] = *pv;
+                if (pv && !pv->empty())
+                    if (auto v = ttml_style_value(*pv))
+                        merged[prop] = v;
             }
             resolving.erase(sid);
             return &styles.emplace(sid, std::move(merged))
@@ -1103,7 +1129,7 @@ std::string dfxp2srt(const std::string& dfxp_data) {
         for (auto& kv : by_id) resolve(kv.first);
     }
 
-    std::map<std::string, std::string> default_style;
+    TtmlStyleMap default_style;
     for (const char* p : {"body", "div"}) {
         const XmlNode* ele = find_first_desc(dfxp, x(std::string("ttml:") + p));
         if (!ele) ele = find_first_desc(dfxp, p);
@@ -1116,7 +1142,7 @@ std::string dfxp2srt(const std::string& dfxp_data) {
     }
 
     std::string out;
-    std::vector<std::map<std::string, std::string>> applied_shared;
+    std::vector<TtmlStyleMap> applied_shared;
     int index = 1;
     for (auto* para : paras) {
         auto begin = parse_dfxp_time_expr(para->get("begin") ? *para->get("begin") : "");

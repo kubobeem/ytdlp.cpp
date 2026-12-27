@@ -348,7 +348,7 @@ std::pair<std::vector<Value>, Value> theplatform_smil(ExtractContext& ctx,
                                                       const std::string& smil_url,
                                                       const std::string& video_id) {
     auto doc = download_xml_doc(ctx.fetch, with_query(smil_url, "format=SMIL"),
-                                video_id, true, false);
+                                video_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Unable to download SMIL data");
     const XmlNode& meta = doc->first;
     std::function<const XmlNode*(const XmlNode&)> find_ref = [&](const XmlNode& n) -> const XmlNode* {

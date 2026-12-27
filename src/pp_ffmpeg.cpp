@@ -930,6 +930,7 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
             // one line, no line starts to anchor on):
             // ffmpeg's probe still parses it.
             if (head.find("v=0 ") != std::string::npos &&
+                head.find("o=") != std::string::npos &&
                 head.find("m=") != std::string::npos &&
                 head.find("RTP") != std::string::npos)
                 return true;

@@ -735,6 +735,16 @@ def main():
         # reset a partially-spent churn counter (424 of
         # 1000 reset for free, repeatable).
         churn = 0
+        if (len(icann_rules) < BASELINE_ICANN - BASELINE_ALLOWANCE
+                or len(private_rules)
+                < BASELINE_PRIVATE - BASELINE_ALLOWANCE
+                or wildcards
+                < BASELINE_WILDCARDS - BASELINE_ALLOWANCE):
+            print("warning: re-anchoring below the BASELINE_* "
+                  "floors; update the constants in this "
+                  "script in the same commit or the next "
+                  "update will be refused as a broken "
+                  "baseline", file=sys.stderr)
     new_src = BLOB_RE.sub(lambda m: render_blob(rules), src, count=1)
     comment = (
         "// Embedded public suffix list: the complete list (ICANN + private\n"

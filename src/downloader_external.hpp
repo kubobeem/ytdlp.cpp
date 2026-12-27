@@ -208,6 +208,14 @@ protected:
     // polled and the tool is killed past the limit.  Callers
     // that build their own ProcessOptions (curl, ffmpeg) pass
     // them through apply_size_limits().
+    // Outer Location resolution under --max-filesize:
+    // probe each http(s) URL (main, fragments, requested
+    // formats) with a charged 1-byte Range GET, replace it
+    // with the final URL, strip sensitive headers when the
+    // origin changed, and deduct the probe bytes from the
+    // tool's allowance. Fail-closed: false when a probe
+    // fails or the allowance is spent.
+    bool resolve_redirects(Value& info_dict);
     void arm_size_watchdog(const std::string& tmpfilename,
                            const Value& info_dict);
     void apply_size_limits(ProcessOptions& opts) const;

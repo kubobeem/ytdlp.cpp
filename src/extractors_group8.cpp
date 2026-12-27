@@ -168,7 +168,7 @@ IE_CLASS(DHMIE, "DHM",
     if (!webpage) throw ExtractorError("Unable to download webpage");
     std::string playlist_url =
         rx_fatal(ctx, {R"RE(file\s*:\s*'([^']+)')RE"}, *webpage, "playlist url");
-    auto xspf_doc = download_xml_doc(ctx.fetch, playlist_url, playlist_id);
+    auto xspf_doc = download_xml_doc(ctx.fetch, playlist_url, playlist_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!xspf_doc) throw ExtractorError("Unable to download xspf manifest");
     const XmlNode& root = xspf_doc->first;
     std::string xspf_base = dir_url(xspf_doc->second);
@@ -1065,7 +1065,7 @@ IE_CLASS(WallaIE, "Walla",
     std::string video_id = mv.first["id"];
     std::string display_id = mv.first["display_id"];
     auto doc = download_xml_doc(ctx.fetch,
-        "http://video2.walla.co.il/?w=null/null/" + video_id + "/@@/video/flv_pl", display_id);
+        "http://video2.walla.co.il/?w=null/null/" + video_id + "/@@/video/flv_pl", display_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Unable to download XML");
     const XmlNode* item = doc->first.find_path("./items/item");
     if (!item) throw ExtractorError("Unable to extract item");

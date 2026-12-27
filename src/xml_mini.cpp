@@ -131,6 +131,10 @@ struct Parser {
             }
         }
         if (uri.empty()) return intern(local);
+        // Charge the URI copy+hash an intern hit still
+        // costs: a 1 MiB URI over 20000 children ran 60 s+
+        // uncharged. Legit URIs are tens of bytes.
+        charge(static_cast<std::int64_t>(uri.size() / 8 + 16));
         return intern("{" + uri + "}" + local);
     }
     // Element name parts, each interned once per document:
@@ -162,6 +166,8 @@ struct Parser {
                 if (f != it->end()) { uri = f->second; break; }
             }
         }
+        if (!uri.empty())
+            charge(static_cast<std::int64_t>(uri.size() / 8 + 16));
         out.ns = intern(uri);
         out.local = intern(local);
         out.tag = uri.empty()

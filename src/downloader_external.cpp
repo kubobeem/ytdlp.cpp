@@ -7,6 +7,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -331,13 +332,12 @@ struct OutputSnapshotEntry {
     // the whole output, not a resume append.
     std::string identity;
     std::string path;
-    // Hash of the first min(size, 1 MiB) bytes and of the
-    // last min(size, 64 KiB) bytes: a same-inode
+    // Hash of the whole file: a same-inode
     // truncate+rewrite that grows (600 -> 650, charged 50
-    // while 1250 moved) changes the prefix a resume append
-    // would have kept.
+    // while 1250 moved) changes bytes a resume append
+    // would have kept. A prefix/tail sample left the
+    // middle rewritable for a 1-byte growth charge.
     std::uint64_t prefix_hash = 0;
-    std::uint64_t tail_hash = 0;
 };
 std::uint64_t hash_file_range(const std::string& path,
                               std::uintmax_t offset,
@@ -435,15 +435,9 @@ std::vector<OutputSnapshotEntry> output_snapshot(
         }
 #endif
         entry.path = path;
-        if (entry.exists && entry.size > 0) {
-            entry.prefix_hash = hash_file_range(
-                path, 0, std::min<std::uintmax_t>(entry.size,
-                                                  1u << 20));
-            std::uintmax_t tail_len =
-                std::min<std::uintmax_t>(entry.size, 64u << 10);
-            entry.tail_hash = hash_file_range(
-                path, entry.size - tail_len, tail_len);
-        }
+        if (entry.exists && entry.size > 0)
+            entry.prefix_hash =
+                hash_file_range(path, 0, entry.size);
         snap.push_back(std::move(entry));
     }
     return snap;
@@ -477,18 +471,8 @@ std::uintmax_t attempt_production(
             // 50-byte growth while 1250 bytes moved).
             target += a.size;
         } else if (b.size > 0 && a.stamp != b.stamp &&
-                   (hash_file_range(
-                        a.path, 0,
-                        std::min<std::uintmax_t>(b.size,
-                                                 1u << 20)) !=
-                        b.prefix_hash ||
-                    hash_file_range(
-                        a.path,
-                        b.size - std::min<std::uintmax_t>(
-                                     b.size, 64u << 10),
-                        std::min<std::uintmax_t>(b.size,
-                                                 64u << 10)) !=
-                        b.tail_hash)) {
+                   hash_file_range(a.path, 0, b.size) !=
+                       b.prefix_hash) {
             // Same inode, grew, but the bytes a resume
             // would have kept changed: a truncate+rewrite,
             // charged in full.
@@ -1328,6 +1312,129 @@ struct ExternalBudgetGuard {
 };
 }  // namespace
 
+
+bool ExternalFD::resolve_redirects(Value& info_dict) {
+    // Test seam: unit tests fake the tool runner and must
+    // not probe example.com; production never sets this.
+    if (const char* off =
+            std::getenv("YTDLP_CPP_NO_REDIRECT_PROBE");
+        off && *off && std::string(off) != "0")
+        return true;
+    auto limit = max_filesize_from_params(params_);
+    if (!limit) return true;
+    long long allowance = *limit;
+    auto lower = [](std::string v) {
+        for (char& c : v) c = (char)std::tolower((unsigned char)c);
+        return v;
+    };
+    std::function<bool(Value&)> resolve_one = [&](Value& fmt) {
+        std::string url = fmt.get_string("url");
+        std::string low = lower(url.substr(0, 8));
+        if (low.rfind("http://", 0) != 0 &&
+            low.rfind("https://", 0) != 0)
+            return true;  // pipe/file/rtmp: not a redirect chain
+        if (allowance <= 0) return false;
+        FetchRequest req;
+        req.url = url;
+        const Value* headers = fmt.find("http_headers");
+        if (!headers) headers = info_dict.find("http_headers");
+        if (headers && headers->is_object()) {
+            for (const auto& kv : headers->as_object())
+                if (kv.second.is_string())
+                    req.headers[kv.first] = kv.second.as_string();
+        }
+        req.headers["Range"] = "bytes=0-0";
+        HttpOptions opts;
+        opts.retries = 0;
+        opts.timeout_sec = 10;
+        opts.connect_timeout_sec = 5;
+        opts.cookie_jar = cookiejar_;
+        auto prepared = http_detail::prepare(req, opts, nullptr);
+        if (!prepared) return false;
+        auto resp = http_detail::raw_fetch(
+            *prepared, opts, nullptr, "", nullptr, nullptr,
+            nullptr, /*body_cap=*/allowance,
+            /*cumulative_cap=*/true);
+        if (!resp) return false;
+        std::int64_t charged = resp->downloaded_bytes > 0
+                                   ? resp->downloaded_bytes
+                                   : 0;
+        if (download_budget_ && charged > 0)
+            download_budget_->charge(
+                static_cast<std::uintmax_t>(charged));
+        allowance -= charged;
+        // Fail-closed: only a 200/206 final response is a
+        // resolved URL. A 403 after hops, an overflowed
+        // Range-ignored body, or a network error must not
+        // hand the tool an unresolved or error URL (the
+        // hop bodies are charged above either way).
+        if (resp->network_error || resp->body_overflow ||
+            (resp->status != 200 && resp->status != 206) ||
+            resp->final_url.empty())
+            return false;
+        if (resp->final_url != url) {
+            // Credentials must not cross origins: the probe
+            // strips them per hop, but the tool would
+            // re-attach the original headers to the final
+            // URL (Authorization/Cookie in argv to another
+            // origin, https downgrade included).
+            if (http_detail::url_origin(url) !=
+                http_detail::url_origin(resp->final_url)) {
+                for (Value* holder : {&fmt, &info_dict}) {
+                    const Value* h = holder->find("http_headers");
+                    if (!h || !h->is_object()) continue;
+                    Value cleaned = Value::object({});
+                    for (const auto& kv : h->as_object()) {
+                        std::string name = lower(kv.first);
+                        if (sensitive_header_name(kv.first))
+                            continue;
+                        if (name == "referer" ||
+                            name == "referrer") {
+                            auto origin =
+                                http_detail::url_origin(
+                                    resp->final_url);
+                            cleaned.set(
+                                kv.first,
+                                Value(origin.scheme + "://" +
+                                      origin.host + "/"));
+                            continue;
+                        }
+                        cleaned.set(kv.first, kv.second);
+                    }
+                    holder->set("http_headers", cleaned);
+                }
+            }
+            fmt.set("url", Value(resp->final_url));
+        }
+        return allowance > 0;
+    };
+    if (!resolve_one(info_dict)) return false;
+    if (const Value* frags = info_dict.find("fragments");
+        frags && frags->is_array()) {
+        Value cleaned = Value::array({});
+        for (const auto& frag : frags->as_array()) {
+            Value f = frag;
+            if (!resolve_one(f)) return false;
+            cleaned.as_array().push_back(f);
+        }
+        info_dict.set("fragments", cleaned);
+    }
+    if (const Value* rf = info_dict.find("requested_formats");
+        rf && rf->is_array()) {
+        Value cleaned = Value::array({});
+        for (const auto& fmt : rf->as_array()) {
+            Value f = fmt;
+            if (!resolve_one(f)) return false;
+            cleaned.as_array().push_back(f);
+        }
+        info_dict.set("requested_formats", cleaned);
+    }
+    // The tool's allowance shrinks by what the probes
+    // transferred, budget or no budget.
+    params_.set("max_filesize", Value((double)allowance));
+    return allowance > 0;
+}
+
 bool ExternalFD::real_download(const std::string& filename, const Value& info_dict) {
     report_destination(filename);
     std::string tmpfilename = temp_name(filename);
@@ -1504,61 +1611,11 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         }
     }
     arm_size_watchdog(tmpfilename, info_dict);
-    // Outer Location resolution under a size limit: the
-    // tools no longer follow redirects themselves (hop
-    // bodies are invisible to snapshot accounting), so a
-    // 302 would otherwise be saved as a successful body
-    // (curl) or fail uncharged on every retry (wget).
-    // Resolve here with a 1-byte Range GET through the
-    // redirect layer, which charges every hop body; the
-    // tool then gets the final URL. Fragments keep their
-    // own URLs (each is a segment, not a redirect chain).
     Value resolved_info = info_dict;
-    if (max_filesize_from_params(params_) &&
-        !info_dict.find("fragments")) {
-        std::string url = info_dict.get_string("url");
-        if (url.rfind("http://", 0) == 0 ||
-            url.rfind("https://", 0) == 0) {
-            FetchRequest req;
-            req.url = url;
-            if (const Value* headers =
-                    info_dict.find("http_headers");
-                headers && headers->is_object()) {
-                for (const auto& kv : headers->as_object())
-                    if (kv.second.is_string())
-                        req.headers[kv.first] =
-                            kv.second.as_string();
-            }
-            req.headers["Range"] = "bytes=0-0";
-            HttpOptions opts;
-            opts.retries = 0;
-            opts.timeout_sec = 10;
-            opts.connect_timeout_sec = 5;
-            if (auto prepared =
-                    http_detail::prepare(req, opts, nullptr)) {
-                auto resp = http_detail::raw_fetch(
-                    *prepared, opts, nullptr, "",
-                    nullptr, nullptr, nullptr,
-                    /*body_cap=*/65536,
-                    /*cumulative_cap=*/true);
-                if (resp && !resp->final_url.empty() &&
-                    resp->final_url != url &&
-                    (resp->status == 200 ||
-                     resp->status == 206 ||
-                     resp->body_overflow)) {
-                    // Charge the hop bodies only when a
-                    // redirect actually happened; a plain
-                    // 1-byte range probe is not output.
-                    if (download_budget_ &&
-                        resp->downloaded_bytes > 0)
-                        download_budget_->charge(
-                            static_cast<std::uintmax_t>(
-                                resp->downloaded_bytes));
-                    resolved_info.set(
-                        "url", Value(resp->final_url));
-                }
-            }
-        }
+    if (!resolve_redirects(resolved_info)) {
+        report_error(
+            "redirect resolution failed under max-filesize");
+        return -1;
     }
     std::vector<std::string> cmd =
         make_cmd(tmpfilename, resolved_info);
@@ -2904,7 +2961,14 @@ int FFmpegFD::call_downloader(const std::string& tmpfilename, const Value& info_
     ffpp.check_version();
 
     arm_size_watchdog(tmpfilename, info_dict);
-    std::vector<std::string> args = ffmpeg_args(tmpfilename, info_dict, ffpp);
+    Value resolved_info = info_dict;
+    if (!resolve_redirects(resolved_info)) {
+        report_error(
+            "redirect resolution failed under max-filesize");
+        return -1;
+    }
+    std::vector<std::string> args =
+        ffmpeg_args(tmpfilename, resolved_info, ffpp);
     debug_cmd(args);
 
     std::string proxy = params_.get_string("proxy");

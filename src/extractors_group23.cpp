@@ -887,7 +887,7 @@ std::pair<std::vector<Value>, Value> theplatform_smil(ExtractContext& ctx,
                                                       const std::string& smil_url,
                                                       const std::string& video_id) {
     auto doc = download_xml_doc(ctx.fetch, with_query(smil_url, "format=SMIL"),
-                                video_id, true, false);
+                                video_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Unable to download SMIL data");
     const XmlNode& meta = doc->first;
     // Error <ref>: check for a GeoLocationBlocked / Unavailable param.
@@ -1175,7 +1175,7 @@ std::string nbcu_smil_m3u8_url(ExtractContext& ctx, const std::string& tp_path,
     for (const auto& kv : query) q += "&" + kv.first + "=" + kv.second;
     auto doc = download_xml_doc(ctx.fetch,
                                 with_query("https://link.theplatform.com/s/" + tp_path, q),
-                                video_id, true, false);
+                                video_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Failed to download SMIL manifest");
     const XmlNode& smil = doc->first;
     std::function<const XmlNode*(const XmlNode&)> find_video = [&](const XmlNode& n) -> const XmlNode* {
@@ -1661,7 +1661,7 @@ IE_END
 // else-branch emits {format_id: 'http-sources', url: '\n', ...}.
 Value hbo_extract_info(ExtractContext& ctx, const std::string& url,
                        const std::string& display_id) {
-    auto doc = download_xml_doc(ctx.fetch, url, display_id, true, false);
+    auto doc = download_xml_doc(ctx.fetch, url, display_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Unable to download video info");
     const XmlNode& video_data = doc->first;
     auto video_id = video_data.xpath_text({"id"});
@@ -2885,7 +2885,7 @@ IE_CLASS(SapoIE, "Sapo",
          R"RE(https?://(?:(?:v2|www)\.)?videos\.sapo\.(?:pt|cv|ao|mz|tl)/(?P<id>[\da-zA-Z]{20}))RE")
     std::string video_id = match_id(url).value_or("");
     auto doc = download_xml_doc(ctx.fetch, "http://rd3.videos.sapo.pt/" + video_id + "/rss2",
-                                video_id, true, false);
+                                video_id, true, false, ctx.shared_manifest_budget(), ctx.warn);
     if (!doc) throw ExtractorError("Unable to download RSS");
     const XmlNode* item = doc->first.find_path("channel/item");
     if (!item) throw ExtractorError("Unable to extract RSS item");
