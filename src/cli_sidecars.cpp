@@ -208,10 +208,24 @@ struct TempOutput {
     void dismiss() { path.clear(); }
 };
 
+// MSYS2/Cygwin: a restrictive umask makes the claimed temp
+// (and the private temp dir) read-only at creation, and
+// fchmod on the read-only inode does not reliably clear it,
+// so ffmpeg reopening the temp is refused.  Create with a
+// sane umask there instead; mode bits are synthesised
+// (noacl) anyway, privacy is the directory ACL.
+struct MsysUmaskGuard {
+#if defined(__CYGWIN__) || defined(__MSYS__)
+    mode_t old = ::umask(0077);
+    ~MsysUmaskGuard() { ::umask(old); }
+#endif
+};
+
 bool create_temp_output(const std::string& dest, TempOutput& tmp) {
     for (int attempt = 0; attempt < 100; ++attempt) {
         std::string cand = random_temp_sibling(dest);
 #if defined(__unix__) || defined(__APPLE__)
+        MsysUmaskGuard umask_guard;
         // 0666: same umask-derived mode ffmpeg would create.
         int fd = ::open(cand.c_str(),
                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
@@ -553,6 +567,7 @@ struct PrivateTempDir {
             // another user can plant files in ffmpeg's cwd.
             // EEXIST (pre-planted name) retries with a fresh
             // random name, never uses the planted directory.
+            MsysUmaskGuard umask_guard;
             if (::mkdir(cand.c_str(), 0700) == 0) {
                 struct stat st {};
                 // The umask can only strip bits from 0700,

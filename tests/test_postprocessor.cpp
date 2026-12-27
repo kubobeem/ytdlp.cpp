@@ -875,13 +875,13 @@ int main() {
         // latency on MSYS2 can straddle 300 ms, which would
         // make the timeout legitimate rather than a race.
         ProcessOptions clean_opts;
-        clean_opts.timeout = std::chrono::milliseconds(1500);
+        clean_opts.timeout = std::chrono::milliseconds(4000);
         auto clean =
             spawn_streaming_child({"/bin/true"}, clean_opts);
         CHECK(clean.has_value());
         if (clean) {
             std::this_thread::sleep_for(
-                std::chrono::milliseconds(2100));
+                std::chrono::milliseconds(4600));
             CHECK_EQ(clean->wait(), 0);
             CHECK(!clean->timed_out());
             CHECK(!clean->write_stdin("x", 1));
