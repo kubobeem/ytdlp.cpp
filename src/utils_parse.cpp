@@ -826,8 +826,17 @@ struct XmlParser {
         // namespace scope for this element
         std::map<std::string, std::string> decls;
         for (auto& kv : raw_attrib) {
-            if (kv.first == "xmlns") decls[""] = kv.second;
-            else if (kv.first.rfind("xmlns:", 0) == 0) decls[kv.first.substr(6)] = kv.second;
+            // The decl copy duplicates the URI string; charge
+            // it, or 10000 declarations are retained for the
+            // price of the raw attributes alone.
+            if (kv.first == "xmlns") {
+                charge(128 + static_cast<std::int64_t>(kv.second.size()));
+                decls[""] = kv.second;
+            } else if (kv.first.rfind("xmlns:", 0) == 0) {
+                charge(128 + static_cast<std::int64_t>(kv.first.size() +
+                                                       kv.second.size()));
+                decls[kv.first.substr(6)] = kv.second;
+            }
         }
         ns_stack.push_back(decls);
         XmlNode node;
@@ -835,7 +844,13 @@ struct XmlParser {
         charge(static_cast<std::int64_t>(node.tag.size()));
         for (auto& kv : raw_attrib) {
             if (kv.first == "xmlns" || kv.first.rfind("xmlns:", 0) == 0) continue;
-            node.attrib[expand(kv.first, true)] = kv.second;
+            // The expanded "{uri}local" key copies the whole
+            // namespace URI per attribute: charge it before
+            // inserting, or a 10k-char URI on 20000 elements
+            // amplifies far past the raw-attribute charge.
+            std::string key = expand(kv.first, true);
+            charge(128 + static_cast<std::int64_t>(key.size()));
+            node.attrib[std::move(key)] = kv.second;
         }
         if (!self_close) {
             while (true) {
@@ -848,7 +863,7 @@ struct XmlParser {
                 if (s.compare(pos, 9, "<![CDATA[") == 0) {
                     size_t e = s.find("]]>", pos + 9);
                     std::string t = e == std::string::npos ? s.substr(pos + 9) : s.substr(pos + 9, e - pos - 9);
-                    charge(static_cast<std::int64_t>(t.size()));
+                    charge(128 + static_cast<std::int64_t>(t.size()));
                     pos = e == std::string::npos ? s.size() : e + 3;
                     node.items.push_back(XmlNode::Item{true, t, nullptr});
                     continue;
@@ -856,13 +871,17 @@ struct XmlParser {
                 if (s.compare(pos, 4, "<!--") == 0) { size_t e = s.find("-->", pos + 4); pos = e == std::string::npos ? s.size() : e + 3; continue; }
                 if (s.compare(pos, 2, "<?") == 0) { size_t e = s.find("?>", pos + 2); pos = e == std::string::npos ? s.size() : e + 2; continue; }
                 if (s[pos] == '<') {
+                    charge(128);  // Item + shared_ptr node
                     XmlNode child = parse_element();
                     node.items.push_back(XmlNode::Item{false, "", std::make_shared<XmlNode>(std::move(child))});
                     continue;
                 }
                 size_t lt = s.find('<', pos);
                 std::string t = s.substr(pos, lt == std::string::npos ? std::string::npos : lt - pos);
-                charge(static_cast<std::int64_t>(t.size()));
+                // Per-item fixed cost: millions of tiny text
+                // items otherwise cost the budget ~nothing
+                // each while allocating an Item + string.
+                charge(128 + static_cast<std::int64_t>(t.size()));
                 pos = lt == std::string::npos ? s.size() : lt;
                 node.items.push_back(XmlNode::Item{true, xml_decode_entities(t), nullptr});
             }

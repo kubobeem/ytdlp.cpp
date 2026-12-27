@@ -929,6 +929,17 @@ int main() {
                    std::chrono::steady_clock::now() - t0)
                    .count();
         CHECK(secs < 6.0);
+        // Few splits but a large program over a long text
+        // evaded the split-count deadline gate (2 branches,
+        // prog ~10k, 200k text ran ~22 s). The gate is now
+        // program size x text length, deadline capped 8 s.
+        t0 = std::chrono::steady_clock::now();
+        CHECK(!PyRegex(R"((?:a{5000}|a{5000})b)")
+                   .search_match(std::string(200000, 'a'), m));
+        secs = std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - t0)
+                   .count();
+        CHECK(secs < 9.0);
     }
 
     // ---- Possessive repeat commits each iteration ----

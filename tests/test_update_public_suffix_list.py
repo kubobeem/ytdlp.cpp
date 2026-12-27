@@ -40,13 +40,14 @@ def make_list(icann_extra=(), private_extra=()):
 
 
 def validate(icann, private, previous_rules=None,
-             allow_large_delta=False):
+             allow_large_delta=False, previous_churn=0):
     psl.validate_rules(
         icann, private,
         [psl.to_alabel(r) for r in icann],
         [psl.to_alabel(r) for r in private],
         previous_rules=previous_rules,
-        allow_large_delta=allow_large_delta)
+        allow_large_delta=allow_large_delta,
+        previous_churn=previous_churn)
 
 
 def make_text(icann_lines, private_lines):
@@ -168,6 +169,31 @@ class ValidateRulesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,
                                     "wildcard rules added"):
             validate(icann, private, previous_rules=previous)
+
+    def test_gradual_substitution_hits_anchored_churn(self):
+        # Delete 212 private rules, pad 212 junk, repeat:
+        # counts stay healthy while the real list drains.
+        # Cumulative churn since the anchor refuses it.
+        icann, private = make_list()
+        previous = icann + private
+        churn = 0
+        for step in range(17):
+            private = (private[212:]
+                       + ["junk%d-%d.example.net" % (step, i)
+                          for i in range(212)])
+            if churn + 424 > psl.BASELINE_CHURN_LIMIT:
+                with self.assertRaisesRegex(
+                        ValueError, "cumulative churn"):
+                    validate(icann, private,
+                             previous_rules=previous,
+                             previous_churn=churn)
+                break
+            validate(icann, private, previous_rules=previous,
+                     previous_churn=churn)
+            churn += 424
+            previous = icann + private
+        else:
+            self.fail("substitution never hit the churn limit")
 
     def test_small_deletion_passes(self):
         icann, private = make_list()

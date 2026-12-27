@@ -931,15 +931,6 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
                    (have_m && (have_o || have_s || have_c)) ||
                    (have_o && have_s && have_c);
         };
-        auto head_binary = [&]() {
-            for (unsigned char c : head) {
-                if ((c < 0x20 && c != '\t' && c != '\n' &&
-                     c != '\v' && c != '\f' && c != '\r') ||
-                    c == 0x7F)
-                    return true;
-            }
-            return false;
-        };
         std::string s = normalize(head);
         // Skip whitespace and any UTF-8 BOMs interleaved with it.
         size_t first = 0;
@@ -959,9 +950,15 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
             XmlRoot kind = xml_root_kind(stripped, eof);
             if (kind == XmlRoot::kPlaylist) { result = true; break; }
             if (kind != XmlRoot::kUndecided) {
-                // '<' + binary + SDP body: not XML at all,
-                // whatever the first byte suggested.
-                result = head_binary() && raw_sdp();
+                // SDP shape anywhere in the probe window,
+                // whatever the first byte suggested: '<'
+                // plus plain text (a fake <tt> root) routed
+                // around the raw scan while ffmpeg's probe
+                // still found the SDP body and reached the
+                // RTP endpoints. A genuine TTML whose text
+                // mentions an SDP line is refused too --
+                // the probe cannot tell them apart either.
+                result = raw_sdp();
                 break;
             }
             if (eof || head.size() >= kPrologCap) {

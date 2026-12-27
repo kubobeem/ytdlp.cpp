@@ -2082,6 +2082,48 @@ int main() {
         CHECK_EQ(budget->committed.load(), 1200);
         CHECK(std::find(last_cmd.begin(), last_cmd.end(),
                         "--tries=1") != last_cmd.end());
+        // Internal redirects are off under the limit too:
+        // hop bodies overwrite at one plateau, invisible to
+        // snapshot accounting (302x10 x 90k vs a 100k limit
+        // transferred ~900k and succeeded).
+        CHECK(std::find(last_cmd.begin(), last_cmd.end(),
+                        "--max-redirect=0") != last_cmd.end());
+    }
+    {
+        // Growth by replacement: 600 charged, then the tool
+        // replaces the .part by rename with 650. Charging
+        // only the 50-byte growth let 1250 bytes move
+        // against a 1000 limit; an identity change charges
+        // the full after-size.
+        std::string dir = tmpdir("ext_shared_budget_replace_grow");
+        Value info = base_info("https://example.com/v.mp4");
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({{"max_filesize", Value(1000)}});
+        int calls = 0;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions&) {
+                ++calls;
+                std::string part = dir + "/v.mp4.part";
+                ProcessResult r;
+                if (calls == 1) {
+                    write_file(part, std::string(600, 'x'));
+                    r.returncode = 1;
+                } else {
+                    write_file(dir + "/repl", std::string(650, 'y'));
+                    std::error_code ec;
+                    fs::rename(dir + "/repl", part, ec);
+                    r.returncode = 0;
+                }
+                return r;
+            };
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            WgetFD fd(YdlHooks(), params, nullptr, runner);
+            fd.set_download_budget(budget);
+            CHECK(!fd.real_download(dir + "/v.mp4", info));
+        }
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 1250);
     }
     {
         // Untouched early failure charges nothing, and the

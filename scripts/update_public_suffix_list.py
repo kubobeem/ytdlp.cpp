@@ -120,6 +120,15 @@ BASELINE_ICANN = 6953
 BASELINE_PRIVATE = 3684
 BASELINE_WILDCARDS = 326
 BASELINE_ALLOWANCE = 50
+# Cumulative churn (deletions + additions) since the anchor,
+# recorded in the embedded comment and carried across
+# updates. Count floors alone are spendable by substitution:
+# delete 212 private rules, pad 212 junk, repeat 17 times
+# and the private list is 80 real rules at a healthy count.
+# The churn counter makes that cumulative too; a reviewed
+# re-anchor (--allow-large-delta, with BASELINE_* updated in
+# the same commit) resets it.
+BASELINE_CHURN_LIMIT = 1000
 
 
 def parse_rules(text):
@@ -192,7 +201,8 @@ def parse_rules(text):
 
 
 def validate_rules(icann, private, icann_rules, private_rules,
-                   previous_rules=None, allow_large_delta=False):
+                   previous_rules=None, allow_large_delta=False,
+                   previous_churn=0):
     """Sanity-check counts and shape before anything is written.
 
     An empty file, an HTML error page, or a truncated download
@@ -360,6 +370,14 @@ def validate_rules(icann, private, icann_rules, private_rules,
                 "%d wildcard rules added vs the embedded "
                 "list (limit 10); refusing padding without "
                 "--allow-large-delta" % len(added_wild))
+        churn = previous_churn + len(deleted) + len(added)
+        if churn > BASELINE_CHURN_LIMIT:
+            raise ValueError(
+                "cumulative churn since the anchored "
+                "baseline would reach %d (limit %d); "
+                "refusing gradual substitution without "
+                "--allow-large-delta" % (churn,
+                                         BASELINE_CHURN_LIMIT))
 
 
 def to_alabel(rule):
@@ -410,7 +428,8 @@ METADATA_RE = re.compile(
     r"rules\) from\n"
     r"// https://publicsuffix\.org/list/public_suffix_list\.dat\n"
     r"// \(VERSION: ([^,]+), retrieved [^,]+,\n"
-    r"// SHA256 of the \.dat file: ([0-9a-f]{64})\)\.")
+    r"// SHA256 of the \.dat file: ([0-9a-f]{64})"
+    r"(?:, anchored churn (\d+))?\)\.")
 
 
 def embedded_rules(src):
@@ -435,6 +454,7 @@ def embedded_metadata(src):
         "total": total, "icann": icann, "private": private,
         "wildcards": wildcards, "exceptions": exceptions,
         "version": m.group(6), "sha256": m.group(7),
+        "churn": int(m.group(8)) if m.group(8) else 0,
     }
 
 
@@ -525,6 +545,12 @@ def validate_previous(previous_rules, metadata,
                 "anchored floor %d; the baseline has already "
                 "been cut down gradually"
                 % (wildcards, BASELINE_WILDCARDS))
+        if metadata.get("churn", 0) > BASELINE_CHURN_LIMIT:
+            raise ValueError(
+                "embedded anchored churn %d exceeds the "
+                "limit %d; the baseline has already been "
+                "substituted gradually"
+                % (metadata["churn"], BASELINE_CHURN_LIMIT))
 
 
 # How far ahead of the local clock an input VERSION may be
@@ -687,7 +713,9 @@ def main():
                       allow_large_delta=args.allow_large_delta)
         validate_rules(icann, private, icann_rules, private_rules,
                        previous_rules=previous_rules,
-                       allow_large_delta=args.allow_large_delta)
+                       allow_large_delta=args.allow_large_delta,
+                       previous_churn=previous_metadata.get(
+                           "churn", 0))
         rules = icann_rules + private_rules
     except (ValueError, UnicodeError) as e:
         sys.exit("invalid public suffix list input: %s" % e)
@@ -696,6 +724,13 @@ def main():
     non_ascii = sum(any(ord(c) > 127 for c in r) for r in icann + private)
     today = datetime.date.today().isoformat()
 
+    if args.allow_large_delta:
+        churn = 0  # reviewed re-anchor
+    else:
+        previous_set = set(previous_rules)
+        churn = (previous_metadata.get("churn", 0)
+                 + len(previous_set - set(rules))
+                 + len(set(rules) - previous_set))
     new_src = BLOB_RE.sub(lambda m: render_blob(rules), src, count=1)
     comment = (
         "// Embedded public suffix list: the complete list (ICANN + private\n"
@@ -703,7 +738,7 @@ def main():
         "// wildcard rules and %d exception rules) from\n"
         "// https://publicsuffix.org/list/public_suffix_list.dat\n"
         "// (VERSION: %s, retrieved %s,\n"
-        "// SHA256 of the .dat file: %s).\n"
+        "// SHA256 of the .dat file: %s, anchored churn %d).\n"
         "// Regenerate with scripts/update_public_suffix_list.py.\n"
         "// Non-ASCII rules (%d) are stored in punycode (A-label) form,\n"
         "// matching the IDNA-encoded request host; a Unicode domain is\n"
@@ -715,7 +750,7 @@ def main():
         "// would reach every *.co.uk); a domain equal to the request host\n"
         "// itself is still allowed by the callers (host-only)."
         % (len(rules), len(icann), len(private), wildcards, exceptions,
-           version, today, digest, non_ascii))
+           version, today, digest, churn, non_ascii))
     if not COMMENT_RE.search(new_src):
         sys.exit("PSL comment block not found in %s" % TARGET)
     new_src = COMMENT_RE.sub(lambda m: comment, new_src, count=1)

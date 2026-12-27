@@ -557,18 +557,35 @@ std::optional<RawResponse> raw_fetch_redirects(
     // was charged, so 302x10 with 90k bodies transferred
     // 900100 bytes against a charge of 100.
     std::int64_t spent = 0;
+    // A failure after intermediate bodies were downloaded
+    // must still report them: returning nullopt here (bad
+    // redirect target, prepare failure, ...) erased the
+    // spent bytes, so a 302x10 chain ending in file://
+    // transferred 90000 bytes charged as 0, repeatable
+    // against the byte pool. Report a network-error
+    // response carrying the cumulative count instead.
+    auto fail_spent = [&]() -> std::optional<RawResponse> {
+        if (spent <= 0) return std::nullopt;
+        RawResponse out;
+        out.network_error = true;
+        out.downloaded_bytes = spent;
+        out.final_url = cur.url;
+        if (cumulative_cap && body_cap >= 0 && spent >= body_cap)
+            out.body_overflow = true;
+        return out;
+    };
     for (long hop = 0;; ++hop) {
         // Every hop, including headers added after prepare()
         // (Range), must stay a valid http/https request.
         if (!is_http_or_https_url(cur.url) ||
             !valid_http_headers(cur.headers))
-            return std::nullopt;
+            return fail_spent();
         std::int64_t hop_cap = body_cap;
         if (cumulative_cap && body_cap >= 0)
             hop_cap = body_cap > spent ? body_cap - spent : 0;
         auto resp = raw_fetch_once(cur, opts, file_out, file_path, progress,
                                    abort_flag, hop_cap);
-        if (!resp) return resp;
+        if (!resp) return fail_spent();
         std::int64_t hop_bytes =
             resp->downloaded_bytes >= 0
                 ? resp->downloaded_bytes
@@ -602,7 +619,9 @@ std::optional<RawResponse> raw_fetch_redirects(
         }
         if (hop >= opts.max_redirects) {
             if (cumulative_cap) return resp;
-            return std::nullopt;
+            resp->network_error = true;
+            resp->body.clear();
+            return resp;
         }
         if (cumulative_cap && body_cap >= 0 && spent >= body_cap) {
             // Chain already spent the cap on intermediate
@@ -613,7 +632,7 @@ std::optional<RawResponse> raw_fetch_redirects(
         }
         std::string next_url = resolve_url(cur.url, resp->location);
         // A redirect must not bounce the client to file:/ftp:/...
-        if (!is_http_or_https_url(next_url)) return std::nullopt;
+        if (!is_http_or_https_url(next_url)) return fail_spent();
         // Discard the redirect body if this hop actually wrote
         // one to the file (libcurl path). The curl-CLI path
         // commits only kept responses, so its file position is
@@ -632,7 +651,7 @@ std::optional<RawResponse> raw_fetch_redirects(
                 // overwrites the redirect body in place.
                 if (file_start == 0 && !tls_chunk_download &&
                     ftruncate(fileno(file_out), 0) != 0)
-                    return std::nullopt;
+                    return fail_spent();
                 file_seek64(file_out, file_start, SEEK_SET);
             }
         }
@@ -681,7 +700,7 @@ std::optional<RawResponse> raw_fetch_redirects(
         auto next = prepare_hop(next_url, data, std::move(base),
                                 cur.explicit_cookie,
                                 cur.explicit_cookie_origin, opts, jar);
-        if (!next) return std::nullopt;
+        if (!next) return fail_spent();
         cur = std::move(*next);
     }
 }
@@ -763,6 +782,15 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
             break;
         if (cumulative_cap && body_cap >= 0 && spent >= body_cap)
             break;  // retrying would transfer past the cap
+    }
+    if (!resp && spent > 0) {
+        // Earlier attempts downloaded bytes a later nullopt
+        // would erase from the caller's accounting.
+        RawResponse out;
+        out.network_error = true;
+        out.downloaded_bytes = spent;
+        out.final_url = p.url;
+        return out;
     }
     return resp;
 }

@@ -1650,12 +1650,19 @@ int main() {
               "\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1"
               "\xe3\x81\xaf\n",
               false);
-        // A TTML root decides the file even when its text
-        // mentions an SDP connection line.
+        // '<' + text + SDP body: a fake <tt> root routed
+        // around the raw SDP scan while ffmpeg's probe
+        // still reached the RTP endpoints, so the raw scan
+        // now applies unconditionally (a genuine TTML
+        // mentioning an SDP line is refused too).
         check("ttml_c_text.ttml",
               "<?xml version=\"1.0\"?>\n<tt><body><p>\n"
               "c=IN IP4 127.0.0.1\n</p></body></tt>",
-              false);
+              true);
+        check("fake_tt_sdp.mp4",
+              "<tt>\nv=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\n"
+              "c=IN IP4 127.0.0.1\nm=video 5004 RTP/AVP 96\n",
+              true);
         // Padding past the cap is undecidable and refused, even
         // with nothing after it; a short all-whitespace file and
         // padded ordinary content are not playlists.

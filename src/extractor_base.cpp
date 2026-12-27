@@ -59,7 +59,12 @@ std::optional<Value> ExtractContext::json(
 std::optional<std::string> ExtractContext::xml(
     const std::string& url, const std::optional<std::string>& video_id,
     bool fatal, const std::optional<std::string>& errnote) const {
-    return download_xml(fetch, url, video_id, errnote, fatal);
+    // Explicit shared budget + warn: without them this
+    // depended on an ambient budget being installed, and
+    // with none the fetch was uncharged and unwarned.
+    return download_xml(fetch, url, video_id, errnote, fatal,
+                        std::nullopt, {}, {},
+                        shared_manifest_budget(), warn);
 }
 
 std::vector<Value> ExtractContext::m3u8_formats(

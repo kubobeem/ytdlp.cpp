@@ -1198,7 +1198,7 @@ struct ProcInfo {
     unsigned long long start = 0;  // starttime; guards pid reuse
 };
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__CYGWIN__) || defined(__MSYS__)
 std::map<pid_t, ProcInfo> scan_processes() {
     std::map<pid_t, ProcInfo> out;
     DIR* dir = ::opendir("/proc");
@@ -1295,7 +1295,7 @@ bool environ_has_token(pid_t, const std::string&) { return false; }
 #endif
 
 unsigned long long process_start(pid_t pid) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__CYGWIN__) || defined(__MSYS__)
     std::string path = "/proc/" + std::to_string(pid) + "/stat";
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
@@ -2148,6 +2148,12 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
         // setsid is async-signal-safe; failure (already a group
         // leader) just leaves the parent's kill(pid) fallback.
         (void)::setsid();
+#if defined(__CYGWIN__) || defined(__MSYS__)
+        // Restrictive umask (0777) makes execve of a script
+        // fail ENOENT there; set a sane one in the child
+        // only, never process-globally in the parent.
+        ::umask(0077);
+#endif
         child_join_cgroup(cgroup_procs.c_str());
 
         auto dup_to = [&](int src, int dst) {
@@ -2692,8 +2698,22 @@ bool StreamingChild::probe_root_exited(Impl& impl) {
                 impl.probe_reaped = true;
                 impl.probe_status = status;
                 exited = true;
+                // Reap just happened: unregister the
+                // forwarding slot before the pgid can be
+                // recycled, and kill the group now while
+                // it is still this run's group (members
+                // keep the pgid alive; an empty group is
+                // ESRCH). Waiting for wait()'s post-reap
+                // pass left grandchildren alive whenever
+                // the scan could not identify them.
+                unregister_group(impl.pid);
+                ::kill(-impl.pid, SIGKILL);
             } else if (w < 0 && errno == ECHILD) {
+                // Already reaped elsewhere: root is gone,
+                // same immediate group teardown.
                 exited = true;
+                unregister_group(impl.pid);
+                ::kill(-impl.pid, SIGKILL);
             }
         }
     }
@@ -3071,6 +3091,8 @@ int StreamingChild::wait() {
                 if (w == impl_->pid || w < 0) {
                     reaped = reaped || w == impl_->pid;
                     exited = true;
+                    unregister_group(impl_->pid);
+                    ::kill(-impl_->pid, SIGKILL);
                     break;
                 }
             }
@@ -3241,7 +3263,13 @@ std::optional<StreamingChild> spawn_streaming_child(
             if (interrupt_guard->took_over[i])
                 ::sigaction(kInterruptSignals[i], &dfl, nullptr);
         ::sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
-        (void)::setsid();  // own group; see run_process_posix
+        (void)::setsid();
+#if defined(__CYGWIN__) || defined(__MSYS__)
+        // Restrictive umask (0777) makes execve of a script
+        // fail ENOENT there; set a sane one in the child
+        // only, never process-globally in the parent.
+        ::umask(0077);
+#endif  // own group; see run_process_posix
         child_join_cgroup(cgroup_procs.c_str());
         if (in_pipe[0] == STDIN_FILENO) {
             ::fcntl(STDIN_FILENO, F_SETFD, 0);

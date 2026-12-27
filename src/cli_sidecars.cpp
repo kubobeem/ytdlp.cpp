@@ -107,7 +107,10 @@ bool is_image2_ext(const std::string& ext) {
         "dpx", "exr", "jls", "jxs", "ljpg", "pcx", "pfm",
         "pgmyuv", "phm", "sgi", "jp2", "j2c", "j2k", "xwd",
         "sun", "ras", "rs", "im1", "im8", "im24", "sunras",
-        "vbn", "xbm", "xface", "pix", "y", "hdr", "wbmp"};
+        "vbn", "xbm", "xface", "pix", "y", "hdr", "wbmp",
+        // mng was in neither list: frame%03d -> out.mng
+        // expanded the sequence outside the claimed temp.
+        "mng"};
     return kImageExts.count(ext) != 0;
 }
 // Still-image output extensions: image2 plus the own-muxer
@@ -698,12 +701,11 @@ struct PrivateTempDir {
 bool run_ffmpeg(const std::vector<std::string>& args,
                 std::chrono::milliseconds timeout,
                 std::string* diag = nullptr) {
-    // MSYS2 execve of a script (and PATH resolution via
-    // access(X_OK)) fails ENOENT under a restrictive umask
-    // (0777) even though the file is executable; run the
-    // child with a sane umask there.  Mode bits are
-    // synthesised (noacl) anyway.
-    MsysUmaskGuard umask_guard;
+    // No process-global umask guard here: holding 0077 for
+    // the whole run (up to 30 min) leaked into unrelated
+    // threads creating files meanwhile. The child gets a
+    // sane umask child-side at spawn (process_runner), and
+    // PrivateTempDir guards only its own mkdir.
     PrivateTempDir workdir;
     if (workdir.path.empty()) {
         if (diag) *diag = "private temp dir unavailable";

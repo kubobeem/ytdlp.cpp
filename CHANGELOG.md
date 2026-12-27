@@ -297,8 +297,9 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   of 32 lines, so field-line padding, junk/comment/blank
   padding before `c=IN IP`, or an `a=rtpmap` line cannot
   hide an RTP SDP from the ffmpeg input check; undecided
-  heads at the cap are refused. Long subtitles and TTML
-  are not refused for containing SDP-shaped lines.
+  heads at the cap are refused. Long subtitles are not
+  refused for containing SDP-shaped lines; a `<`-rooted
+  document is (see below).
 - Regex single matches on the Pike VM have a step and
   capture-pool budget (fail-closed no-match), the
   `std::regex` fallback size estimate charges empty groups
@@ -333,15 +334,36 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   future-dated VERSION stamps (which would lock out later
   genuine updates) and budgets rule additions and wildcard
   additions like deletions, so a substitution-plus-padding
-  list cannot be embedded. A single unbudgeted regex match with a wide
-  alternation carries a wall-clock deadline (4 s plus a
-  per-byte allowance for long texts) in addition to its
-  step budget.
+  list cannot be embedded. A single unbudgeted regex match
+  whose program size times text length is large carries a
+  wall-clock deadline (4 s plus a per-byte allowance, 8 s
+  total at most) in addition to its step budget.
   Pattern-named `jxl`/`heic`/`heif` thumbnails are refused
   for embedding like other image-sequence patterns, and
   streaming-child teardown runs even when the exit probe
   already reaped the root (MSYS2), so grandchildren are
   not left behind.
+
+- F4M namespace scopes are a persistent chain (own
+  declarations only) instead of a copied map per nesting
+  level, and TTML charges expanded `{uri}local` attribute
+  keys, namespace-declaration copies and per-text-item
+  fixed costs, so neither amplifies past the tree budget.
+  A redirect chain ending in a refused target still
+  reports its intermediate bodies to the byte pool.
+  External downloaders do not follow redirects under
+  `--max-filesize` (hop bodies overwrite at one plateau,
+  invisible to snapshot accounting; hand over the resolved
+  URL), and a growth that replaced the output file is
+  charged in full. The SDP raw scan applies to
+  `<`-rooted text too, `mng` joins the image2 extension
+  list, MSYS2/Cygwin children get a sane umask child-side
+  at spawn instead of a process-global guard held for a
+  whole ffmpeg run, and the PSL script carries cumulative
+  anchored churn across updates so gradual substitution
+  (delete real rules, pad junk, repeat) is refused.
+  `ExtractContext::xml` passes its shared budget and warn
+  sink explicitly instead of depending on an ambient one.
 
 ### Known limits
 
@@ -355,8 +377,12 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   after review, like a mass deletion. External-downloader
   snapshot accounting charges at most one full rewrite per
   attempt; rewrites inside one attempt beyond that are
-  bounded by disabling tool-internal retries under a size
-  limit, not counted individually.
+  bounded by disabling tool-internal retries and internal
+  redirects under a size limit, not counted individually.
+  A genuine TTML mentioning an SDP-shaped line is refused
+  like a disguised SDP. A genuine PSL update whose
+  cumulative churn since the anchor exceeds the limit
+  needs a reviewed re-anchor (`--allow-large-delta`).
 
 - Some extractor regexes still run on the large worker stack
   or the capped/time-budgeted `std::regex` fallback. When all

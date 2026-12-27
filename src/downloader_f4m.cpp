@@ -169,21 +169,39 @@ struct XmlParser {
         return s.substr(start, pos - start);
     }
 
-    // Split prefix:local; resolve the namespace from the scope map.
+    // Namespace scope as a persistent chain: each element
+    // records only its own xmlns declarations and points at
+    // its parent scope. Copying the whole inherited map per
+    // nesting level (the old copy-on-write) let 20000
+    // declarations on the root amplify through 200 nested
+    // elements that each redeclared one prefix: every level
+    // copied all 20000 entries, charged once at declaration.
+    struct NsScope {
+        std::shared_ptr<const NsScope> parent;
+        std::map<std::string, std::string> decls;
+        const std::string* lookup(const std::string& prefix) const {
+            for (const NsScope* cur = this; cur; cur = cur->parent.get()) {
+                auto it = cur->decls.find(prefix);
+                if (it != cur->decls.end()) return &it->second;
+            }
+            return nullptr;
+        }
+    };
+
+    // Split prefix:local; resolve the namespace from the scope.
     std::pair<std::string, std::string> resolve_name(
-        const std::string& name, const std::map<std::string, std::string>& scope) {
+        const std::string& name, const NsScope& scope) {
         size_t colon = name.find(':');
         if (colon == std::string::npos) {
-            auto it = scope.find("");
-            return {it == scope.end() ? "" : it->second, name};
+            const std::string* uri = scope.lookup("");
+            return {uri ? *uri : "", name};
         }
-        std::string prefix = name.substr(0, colon);
-        auto it = scope.find(prefix);
-        return {it == scope.end() ? "" : it->second, name.substr(colon + 1)};
+        const std::string* uri = scope.lookup(name.substr(0, colon));
+        return {uri ? *uri : "", name.substr(colon + 1)};
     }
 
     XmlElement parse_element(
-        std::shared_ptr<const std::map<std::string, std::string>> scope,
+        std::shared_ptr<const NsScope> scope,
         int depth = 0) {
         // Deeply nested manifests would otherwise overflow the stack
         // through this recursion (and XmlElement destruction).
@@ -196,16 +214,16 @@ struct XmlParser {
         std::tie(el.ns, el.local) = resolve_name(qname, *scope);
         charge(static_cast<std::int64_t>(el.ns.size() +
                                          el.local.size()));
-        // Attributes (xmlns declarations update the scope for children).
-        // The scope map is shared until an xmlns declaration forces a
-        // copy, instead of copying it for every element.
-        auto child_scope = scope;
+        // Attributes (xmlns declarations update the scope for
+        // children). Own declarations go in a fresh chain link;
+        // inherited ones are never copied.
+        std::shared_ptr<NsScope> own_scope;
         auto mutable_child_scope = [&]() -> std::map<std::string, std::string>& {
-            if (child_scope == scope)
-                child_scope = std::make_shared<std::map<std::string, std::string>>(
-                    *scope);
-            return const_cast<std::map<std::string, std::string>&>(
-                *child_scope);
+            if (!own_scope) {
+                own_scope = std::make_shared<NsScope>();
+                own_scope->parent = scope;
+            }
+            return own_scope->decls;
         };
         bool self_closing = false;
         while (true) {
@@ -235,8 +253,10 @@ struct XmlParser {
                                                    aval.size()));
             pos = end + 1;
             if (aname == "xmlns") {
+                charge(128);  // scope-chain node, beyond the attr
                 mutable_child_scope()[""] = std::move(aval);
             } else if (aname.rfind("xmlns:", 0) == 0) {
+                charge(128);
                 mutable_child_scope()[aname.substr(6)] = std::move(aval);
             } else {
                 size_t colon = aname.find(':');
@@ -272,7 +292,10 @@ struct XmlParser {
                 continue;
             }
             if (s[pos] == '<') {
-                el.children.push_back(parse_element(child_scope, depth + 1));
+                el.children.push_back(parse_element(
+                    own_scope ? std::shared_ptr<const NsScope>(own_scope)
+                              : scope,
+                    depth + 1));
                 continue;
             }
             size_t lt = s.find('<', pos);
@@ -289,7 +312,7 @@ XmlElement parse_xml_document(const std::string& text) {
     p.skip_misc();
     if (p.pos >= text.size() || text[p.pos] != '<') p.fail("no root element");
     return p.parse_element(
-        std::make_shared<const std::map<std::string, std::string>>());
+        std::make_shared<const XmlParser::NsScope>());
 }
 
 // xpath_text(doc, path): text of the first matching child (1.0 or 2.0 ns).

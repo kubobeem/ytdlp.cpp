@@ -1200,17 +1200,19 @@ bool LinearRegex::run(const std::string& text, size_t start,
     // no deadline anywhere. Shared-budget loops keep their
     // own deadline; this only covers calls with neither.
     Deadline own_deadline;
-    if (!budget && !deadline && wide_alternation()) {
-        // Only wide alternations get the wall-clock bound:
-        // a narrow pattern walking a long input is legitimate
-        // linear work (a possessive search over 9 MB needs
-        // many seconds under a sanitizer) and its step budget
-        // already binds it. The bound also grows with the
-        // text, so the wide-program/short-text shape this
-        // guards stays near the 4 s base.
+    if (!budget && !deadline && large_program_work(n)) {
+        // Only large-program/long-text work gets the
+        // wall-clock bound: a narrow pattern walking a long
+        // input is legitimate linear work (a possessive
+        // search over 9 MB needs many seconds under a
+        // sanitizer) and its step budget already binds it.
+        // The bound grows with the text but is capped at
+        // 8 s total: padding the text used to stretch it
+        // to 14-17 s.
         own_deadline = std::chrono::steady_clock::now() +
                        std::chrono::seconds(4) +
-                       std::chrono::milliseconds(n / 2000);
+                       std::chrono::milliseconds(
+                           std::min<size_t>(n / 2000, 4000));
         deadline = &own_deadline;
     }
     size_t steps = 0;
@@ -1325,7 +1327,11 @@ bool LinearRegex::run(const std::string& text, size_t start,
     auto give_up = [&]() { return finish(false); };
     ++generation;
     for (size_t pos = start;; ++pos) {
-        ++steps;  // the position itself (injection/prefilter)
+        // The position itself, plus a share of the
+        // prog-sized seen/thread bookkeeping every position
+        // touches: charging 1 let a ~10k program over 200k
+        // text run ~22 s inside its allowance.
+        steps += 1 + prog_.size() / 64;
         if (steps > step_limit) return give_up();
         if (deadline && steps - deadline_checked_at >= 0x10000) {
             deadline_checked_at = steps;
@@ -1444,17 +1450,19 @@ bool LinearRegex::run_backtrack(const std::string& text, size_t start,
     // from a shared allowance on every exit path.
     const size_t step_limit = budget ? *budget : step_budget(n);
     Deadline own_deadline;
-    if (!budget && !deadline && wide_alternation()) {
-        // Only wide alternations get the wall-clock bound:
-        // a narrow pattern walking a long input is legitimate
-        // linear work (a possessive search over 9 MB needs
-        // many seconds under a sanitizer) and its step budget
-        // already binds it. The bound also grows with the
-        // text, so the wide-program/short-text shape this
-        // guards stays near the 4 s base.
+    if (!budget && !deadline && large_program_work(n)) {
+        // Only large-program/long-text work gets the
+        // wall-clock bound: a narrow pattern walking a long
+        // input is legitimate linear work (a possessive
+        // search over 9 MB needs many seconds under a
+        // sanitizer) and its step budget already binds it.
+        // The bound grows with the text but is capped at
+        // 8 s total: padding the text used to stretch it
+        // to 14-17 s.
         own_deadline = std::chrono::steady_clock::now() +
                        std::chrono::seconds(4) +
-                       std::chrono::milliseconds(n / 2000);
+                       std::chrono::milliseconds(
+                           std::min<size_t>(n / 2000, 4000));
         deadline = &own_deadline;
     }
     size_t steps = 0;

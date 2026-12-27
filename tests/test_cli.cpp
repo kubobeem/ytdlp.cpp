@@ -1811,6 +1811,11 @@ int main() {
                                std::string::npos) {
                         respond("302 Found", "Location: /echo\r\n",
                                 std::string(900, 'r'));
+                    } else if (req.find(" /redir-body-file ") !=
+                               std::string::npos) {
+                        respond("302 Found",
+                                "Location: file:///etc/passwd\r\n",
+                                std::string(900, 'r'));
                     } else if (req.find(" /flaky500 ") !=
                                std::string::npos) {
                         if (srv->flaky_hits.fetch_add(1) == 0)
@@ -2036,9 +2041,16 @@ int main() {
             r = fetch(req);
             CHECK(r && !r->failed && r->content == "echo");
             CHECK_EQ(r->downloaded_bytes, 904LL);
-            req.url = base + "/cut";  // 100 of 1000, per attempt
+            // A chain ending in a refused redirect target
+            // still reports the intermediate body: nullopt
+            // there charged 900 downloaded bytes as 0.
+            req.url = base + "/redir-body-file";
             HttpOptions one_try;
             one_try.retries = 1;
+            r = HttpSession(one_try).fetcher()(req);
+            CHECK(r && r->failed);
+            CHECK_EQ(r->downloaded_bytes, 900LL);
+            req.url = base + "/cut";  // 100 of 1000, per attempt
             r = HttpSession(one_try).fetcher()(req);
             CHECK(r && r->failed);
             CHECK(r->downloaded_bytes >= 100);

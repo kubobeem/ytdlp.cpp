@@ -325,6 +325,10 @@ struct OutputSnapshotEntry {
     std::uintmax_t size = 0;
     bool exists = false;
     std::string stamp;
+    // File identity alone (dev:inode / volume:file-index):
+    // a growth that also replaced the file is a rewrite of
+    // the whole output, not a resume append.
+    std::string identity;
 };
 std::vector<OutputSnapshotEntry> output_snapshot(
     const std::string& tmpfilename, const Value& info_dict) {
@@ -369,9 +373,8 @@ std::vector<OutputSnapshotEntry> output_snapshot(
                         std::to_string(
                             (long long)basic.LastWriteTime.QuadPart);
                 BY_HANDLE_FILE_INFORMATION info{};
-                if (GetFileInformationByHandle(h, &info))
-                    entry.stamp +=
-                        "/" +
+                if (GetFileInformationByHandle(h, &info)) {
+                    entry.identity =
                         std::to_string(
                             (unsigned long long)
                                 info.dwVolumeSerialNumber) +
@@ -380,19 +383,23 @@ std::vector<OutputSnapshotEntry> output_snapshot(
                             ((unsigned long long)info.nFileIndexHigh
                              << 32) |
                             info.nFileIndexLow);
+                    entry.stamp += "/" + entry.identity;
+                }
                 CloseHandle(h);
             }
         }
 #else
         if (::lstat(path.c_str(), &st) == 0) {
             entry.exists = true;
+            entry.identity =
+                std::to_string((unsigned long long)st.st_dev) + ":" +
+                std::to_string((unsigned long long)st.st_ino);
             entry.stamp =
                 std::to_string((long long)st.st_mtim.tv_sec) + "." +
                 std::to_string((long long)st.st_mtim.tv_nsec) + "/" +
                 std::to_string((long long)st.st_ctim.tv_sec) + "." +
                 std::to_string((long long)st.st_ctim.tv_nsec) + "/" +
-                std::to_string((unsigned long long)st.st_dev) + ":" +
-                std::to_string((unsigned long long)st.st_ino);
+                entry.identity;
         }
 #endif
         snap.push_back(std::move(entry));
@@ -421,6 +428,12 @@ std::uintmax_t attempt_production(
             target += a.size;
         } else if (a.size == b.size) {
             if (a.size > 0 && a.stamp != b.stamp) target += a.size;
+        } else if (!a.identity.empty() && !b.identity.empty() &&
+                   a.identity != b.identity) {
+            // Replaced by rename and grew: the tool rewrote
+            // the whole file (600 -> 650 charged only the
+            // 50-byte growth while 1250 bytes moved).
+            target += a.size;
         } else {
             target += a.size - b.size;
         }
@@ -1876,7 +1889,16 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
     // redirect, even cross-origin. With sensitive headers present,
     // do not follow redirects at all; jar cookies are domain
     // scoped by curl itself, so they may still redirect.
-    if (!has_sensitive_headers(info_dict)) cmd.insert(cmd.begin() + 1, "--location");
+    // Under a size limit, internal redirects are not
+    // followed either: each hop body overwrites the output
+    // at the same plateau, so snapshot/watchdog accounting
+    // sees only the final file while 302x10 with 90k bodies
+    // transferred ~900k against a 100k limit and succeeded.
+    // Same tradeoff as sensitive headers above; a caller
+    // under a limit must hand over the resolved URL.
+    if (!has_sensitive_headers(info_dict) &&
+        !max_filesize_from_params(params_))
+        cmd.insert(cmd.begin() + 1, "--location");
 
     if (curl_version_ >= kMinVersionForStdinCookies) {
         cmd += {"--cookie", "-"};
@@ -1932,6 +1954,7 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
         // retries instead. After configuration_args so a
         // configured --retry cannot re-enable it.
         cmd += {"--retry", "0"};
+        cmd += {"--max-redirs", "0"};
     }
     cmd += {"--", info_dict.get_string("url")};
     return cmd;
@@ -1978,11 +2001,15 @@ std::vector<std::string> AxelFD::make_cmd(const std::string& tmpfilename,
     }
     // axel resends -H headers on redirect; never follow one when
     // credentials ride along.
-    if (ch || has_sensitive_headers(info_dict)) cmd += {"--max-redirect=0"};
+    if (ch || has_sensitive_headers(info_dict) ||
+        max_filesize_from_params(params_))
+        cmd += {"--max-redirect=0"};
     // axel only takes headers via -H argv (no file/stdin channel).
     if (argv_credentials) warn_argv_credentials("axel");
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
+    if (max_filesize_from_params(params_))
+        cmd += {"--max-redirect=0"};  // see CurlFD
     cmd += {"--", info_dict.get_string("url")};
     return cmd;
 }
@@ -2002,7 +2029,8 @@ std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
     // Restrict schemes, and do not follow redirects when sensitive
     // headers or jar cookies are present.
     if (has_sensitive_headers(info_dict) ||
-        cookie_header(info_dict.get_string("url")))
+        cookie_header(info_dict.get_string("url")) ||
+        max_filesize_from_params(params_))
         cmd += {"--max-redirect=0"};
     cmd += {"--load-cookies", write_cookies(info_dict.get_string("url"))};
     const Value* headers = info_dict.find("http_headers");
@@ -2031,8 +2059,10 @@ std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
     cmd.insert(cmd.end(), insecure.begin(), insecure.end());
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
-    if (max_filesize_from_params(params_))
+    if (max_filesize_from_params(params_)) {
         cmd += {"--tries=1"};  // see CurlFD: outer loop retries
+        cmd += {"--max-redirect=0"};
+    }
     cmd += {"--", info_dict.get_string("url")};
     return cmd;
 }
@@ -2057,7 +2087,8 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
                                     "--min-split-size", "1M"};
     cmd += {"--load-cookies=" + write_cookies(info_dict.get_string("url"))};
     if (has_sensitive_headers(info_dict) ||
-        cookie_header(info_dict.get_string("url")))
+        cookie_header(info_dict.get_string("url")) ||
+        max_filesize_from_params(params_))
         cmd += {"--max-redirect=0"};
     const Value* headers = info_dict.find("http_headers");
     if (headers && headers->is_object()) {
@@ -2083,8 +2114,10 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
     cmd.insert(cmd.end(), cont.begin(), cont.end());
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
-    if (max_filesize_from_params(params_))
+    if (max_filesize_from_params(params_)) {
         cmd += {"--max-tries=1"};  // see CurlFD
+        cmd += {"--max-redirect=0"};
+    }
     cmd += {"--allow-overwrite=true"};
     cmd += {"--always-resume=false"};
     cmd += {"--auto-file-renaming=false"};
@@ -2134,7 +2167,8 @@ std::vector<std::string> HttpieFD::make_cmd(const std::string& tmpfilename,
     if (max_filesize_from_params(params_))
         items.push_back("Accept-Encoding:identity");
     std::vector<std::string> cmd = {exe(), "--download", "--output", tmpfilename};
-    if (!sensitive.empty()) cmd.push_back("--max-redirects=0");
+    if (!sensitive.empty() || max_filesize_from_params(params_))
+        cmd.push_back("--max-redirects=0");  // see CurlFD
     if (!sensitive.empty())
         cmd.push_back("--session-read-only=" + write_httpie_session(sensitive));
     // '--' so a URL starting with '-' is never parsed as an option;

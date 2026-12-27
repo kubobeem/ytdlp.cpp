@@ -161,7 +161,10 @@ public:
     // absolute cap match step_budget()'s.
     static size_t pike_step_budget(size_t input_size,
                                    size_t program_size) {
-        const size_t cap = size_t(1) << 30;
+        // 128M, not 1G: a large program over a long text
+        // (100 branches, prog ~10k, 200k text) charged
+        // inside the old cap while running ~22 s.
+        const size_t cap = size_t(128) << 20;
         size_t per_byte = 64 + 2 * program_size;
         if (input_size > (cap - kBacktrackStepBudget) / per_byte)
             return cap;
@@ -263,17 +266,20 @@ public:
     bool backtrack_ = false;
     bool icase_ = false;
 
-    // A program with many alternation branches: the shape
-    // whose per-position thread/capture work can spend a
-    // whole step allowance in seconds. Counted-repeat
-    // expansion also makes a large program, but with few
-    // splits, and walking it is legitimate linear work.
-    bool wide_alternation() const {
-        size_t splits = 0;
-        for (const Inst& inst : prog_)
-            if (inst.op == Inst::kSplit && ++splits > 512)
-                return true;
-        return false;
+    // A large program over a long text: the shape whose
+    // per-position thread work can spend a whole step
+    // allowance in seconds. Gating on split count alone
+    // was evadable -- 513 branches (512 splits), 100
+    // branches with a ~10k program, even 2 branches with a
+    // ~10k program all ran 10-22 s with no deadline -- so
+    // the gate is program size times text length. A
+    // counted-repeat expansion over a short text
+    // (((ab){50}){50}, prog ~10k over 10k text, product
+    // ~1e8) stays exempt: walking it is legitimate work
+    // that a sanitizer build needs seconds for.
+    bool large_program_work(size_t text_size) const {
+        return prog_.size() > 512 &&
+               prog_.size() > (size_t(1) << 28) / (text_size + 1);
     }
 
     enum Mode { kSearch, kFull, kAt };
