@@ -903,6 +903,19 @@ std::string executable_dir() {
 }
 #endif
 
+// MSYS2/Cygwin: access(X_OK) fails ENOENT under a
+// restrictive umask (0777) even for an executable file, so
+// PATH resolution must run with a sane umask. Scoped to the
+// resolution only (microseconds), unlike a guard held for a
+// whole ffmpeg run; the child also gets a sane umask
+// child-side at spawn for the execve itself.
+struct ResolveUmaskGuard {
+#if defined(__CYGWIN__) || defined(__MSYS__)
+    mode_t old = ::umask(0077);
+    ~ResolveUmaskGuard() { ::umask(old); }
+#endif
+};
+
 bool executable_file(const std::string& candidate) {
     struct stat st {};
     return ::stat(candidate.c_str(), &st) == 0 && !S_ISDIR(st.st_mode) &&
@@ -917,6 +930,7 @@ bool executable_file(const std::string& candidate) {
 // yt-dlp.exe), then PATH, trying an ".exe" suffix in each
 // directory; the cwd is only searched when PATH contains it.
 std::string resolve_executable(const std::string& prog, const std::string& path_env) {
+    [[maybe_unused]] ResolveUmaskGuard umask_guard;
     if (prog.find('/') != std::string::npos) return prog;
 #if defined(__CYGWIN__)
     if (prog.find('\\') != std::string::npos) return prog;
@@ -1200,7 +1214,12 @@ struct ProcInfo {
     unsigned long long start = 0;  // starttime; guards pid reuse
 };
 
-#if defined(__linux__) || defined(__CYGWIN__) || defined(__MSYS__)
+// The /proc scan stays Linux-only: MSYS2/Cygwin /proc stat
+// reads proved unreliable there, and enabling the scan
+// broke tree teardown (the watchdog kill no longer landed
+// on the root). MSYS2 teardown relies on the group kill
+// while the root is unreaped and at reap time instead.
+#if defined(__linux__)
 std::map<pid_t, ProcInfo> scan_processes() {
     std::map<pid_t, ProcInfo> out;
     DIR* dir = ::opendir("/proc");
@@ -1297,7 +1316,7 @@ bool environ_has_token(pid_t, const std::string&) { return false; }
 #endif
 
 unsigned long long process_start(pid_t pid) {
-#if defined(__linux__) || defined(__CYGWIN__) || defined(__MSYS__)
+#if defined(__linux__)
     std::string path = "/proc/" + std::to_string(pid) + "/stat";
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
