@@ -2585,6 +2585,12 @@ struct StreamingChild::Impl {
     std::atomic<bool> write_broken{false};
     std::atomic<bool> stdin_open{true};
     std::atomic<bool> root_exited{false};
+    // waitid(WNOWAIT) unsupported (MSYS2): the probe reaps
+    // with waitpid(WNOHANG) instead and stashes the status
+    // for wait().  Guarded by probe_mutex.
+    std::mutex probe_mutex;
+    bool probe_reaped = false;
+    int probe_status = 0;
     std::atomic<bool> timed_out{false};
     std::atomic<bool> watchdog_killed{false};
     std::atomic<bool> limit_killed{false};
@@ -2655,29 +2661,29 @@ bool StreamingChild::probe_root_exited(Impl& impl) {
              WaitForSingleObject(impl.process, 0) == WAIT_OBJECT_0;
 #else
     if (impl.pid > 0) {
+        std::lock_guard<std::mutex> lock(impl.probe_mutex);
+        if (impl.root_exited.load()) return true;
         int probe = child_exited(impl.pid);
         if (probe > 0) {
             exited = true;
         } else if (probe < 0) {
-            // waitid(WNOWAIT) unsupported (MSYS2): a zombie
-            // still answers kill(pid, 0), so read the state
-            // from /proc instead.  Missing entry = gone.
-            char proc_path[64];
-            std::snprintf(proc_path, sizeof proc_path,
-                          "/proc/%lld/stat",
-                          static_cast<long long>(impl.pid));
-            std::FILE* fp = std::fopen(proc_path, "r");
-            if (!fp) {
-                exited = errno == ENOENT;
-            } else {
-                char buf[512];
-                size_t n = std::fread(buf, 1, sizeof buf - 1, fp);
-                std::fclose(fp);
-                buf[n] = '\0';
-                const char* close = std::strrchr(buf, ')');
-                exited = close && close[1] == ' ' &&
-                         (close[2] == 'Z' || close[2] == 'X' ||
-                          close[2] == 'x');
+            // No WNOWAIT: reap as soon as it exits (snapshot
+            // first, while the zombie still pins the pid)
+            // and stash the status for wait().  A /proc
+            // state read proved unreliable on MSYS2.
+            capture_snapshot(impl.pid, impl.root_start,
+                             impl.child_token, impl.snapshot);
+            int status = 0;
+            pid_t w;
+            do {
+                w = ::waitpid(impl.pid, &status, WNOHANG);
+            } while (w < 0 && errno == EINTR);
+            if (w == impl.pid) {
+                impl.probe_reaped = true;
+                impl.probe_status = status;
+                exited = true;
+            } else if (w < 0 && errno == ECHILD) {
+                exited = true;
             }
         }
     }
@@ -3018,7 +3024,14 @@ int StreamingChild::wait() {
 #else
     int status = 0;
     bool reaped = false;
-    if (impl_->pid > 0) {
+    {
+        std::lock_guard<std::mutex> lock(impl_->probe_mutex);
+        if (impl_->probe_reaped) {
+            reaped = true;
+            status = impl_->probe_status;
+        }
+    }
+    if (impl_->pid > 0 && !reaped) {
         std::optional<std::chrono::steady_clock::time_point>
             interrupt_deadline;
         bool exited = impl_->root_exited.load();

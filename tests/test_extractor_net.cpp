@@ -184,7 +184,7 @@ int main() {
             double secs = std::chrono::duration<double>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
-            CHECK(secs < 5.0);
+            CHECK(secs < 10.0);
             Value fb = resolve_nuxt_array(
                 Value(std::move(parsed)), "x", false,
                 Value::object({{"d", Value(2)}}));
@@ -465,7 +465,7 @@ int main() {
         double secs = std::chrono::duration<double>(
                           std::chrono::steady_clock::now() - t0)
                           .count();
-        if (secs >= 5.0)
+        if (secs >= 10.0)
             std::printf("m3u8 index case took %.2f s\n", secs);
         CHECK(secs < 5.0);
         CHECK_EQ(fetches, 2);

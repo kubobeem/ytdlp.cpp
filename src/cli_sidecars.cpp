@@ -647,9 +647,13 @@ struct PrivateTempDir {
 };
 
 bool run_ffmpeg(const std::vector<std::string>& args,
-                std::chrono::milliseconds timeout) {
+                std::chrono::milliseconds timeout,
+                std::string* diag = nullptr) {
     PrivateTempDir workdir;
-    if (workdir.path.empty()) return false;
+    if (workdir.path.empty()) {
+        if (diag) *diag = "private temp dir unavailable";
+        return false;
+    }
     std::vector<std::string> full = {"ffmpeg", "-nostdin", "-y",
                                      "-loglevel", "error"};
     full.insert(full.end(), args.begin(), args.end());
@@ -659,6 +663,12 @@ bool run_ffmpeg(const std::vector<std::string>& args,
     opts.max_stderr_bytes = 1u << 20;
     opts.timeout = timeout;
     ProcessResult r = run_process(full, opts);
+    if (diag && (r.returncode != 0 || r.timed_out))
+        *diag = "ffmpeg exit " + std::to_string(r.returncode) +
+                (r.timed_out ? " (timed out)" : "") +
+                (r.stderr_text.empty()
+                     ? ""
+                     : ": " + r.stderr_text.substr(0, 200));
     return r.returncode == 0 && !r.timed_out;
 }
 
@@ -1413,6 +1423,7 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     // claimed staging file with the same destination checks.
     bool ok = false;
     const char* fail_stage = "create temp output";
+    std::string diag;
     for (bool with_disposition : {true, false}) {
         TempOutput tmp;
         if (!create_temp_output(media_path, tmp)) break;
@@ -1420,7 +1431,7 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
         // Embedding is a stream-copy remux of the whole media
         // file, so the bound is generous -- but finite.
         if (!run_ffmpeg(build_args(tmp.path, with_disposition),
-                        std::chrono::hours(6)) ||
+                        std::chrono::hours(6), &diag) ||
             !temp_output_intact(tmp) ||
             (opts.max_filesize &&
              file_size_or_zero(tmp.path) >
@@ -1436,6 +1447,7 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     if (!thumb_tmp.empty()) remove_quiet(thumb_tmp);
     if (!ok) {
         err << "ERROR: embedding failed at " << fail_stage
+            << (diag.empty() ? "" : " (" + diag + ")")
             << " (is ffmpeg installed?); original "
                "file and sidecars kept\n";
         return 1;
