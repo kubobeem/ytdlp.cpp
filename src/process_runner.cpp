@@ -69,8 +69,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__CYGWIN__) || defined(__MSYS__)
 #include <dirent.h>
+#endif
+#if defined(__linux__)
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
