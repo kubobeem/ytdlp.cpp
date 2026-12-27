@@ -649,6 +649,12 @@ struct PrivateTempDir {
 bool run_ffmpeg(const std::vector<std::string>& args,
                 std::chrono::milliseconds timeout,
                 std::string* diag = nullptr) {
+    // MSYS2 execve of a script (and PATH resolution via
+    // access(X_OK)) fails ENOENT under a restrictive umask
+    // (0777) even though the file is executable; run the
+    // child with a sane umask there.  Mode bits are
+    // synthesised (noacl) anyway.
+    MsysUmaskGuard umask_guard;
     PrivateTempDir workdir;
     if (workdir.path.empty()) {
         if (diag) *diag = "private temp dir unavailable";
