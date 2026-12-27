@@ -4972,7 +4972,8 @@ private:
             "https://can.cbs.com/thunder/player/"
             "videoPlayerService.php",
             content_id, std::nullopt, true, std::nullopt, {},
-            {{"partner", "cbs"}, {"contentId", content_id}});
+            {{"partner", "cbs"}, {"contentId", content_id}},
+            ctx.shared_manifest_budget(), ctx.warn);
         if (!items_xml)
             throw ExtractorError("Unable to download XML", false, "",
                                  content_id);

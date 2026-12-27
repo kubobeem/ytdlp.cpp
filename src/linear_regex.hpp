@@ -136,10 +136,14 @@ public:
     // groups. Past the cap the run fails closed with no match.
     static constexpr size_t kCapsMemoryLimit = size_t(16) << 20;
     static size_t step_budget(size_t input_size) {
-        size_t scaled = input_size > (size_t(1) << 26)
-                            ? (size_t(1) << 30)
-                            : input_size * 16;
-        if (scaled > (size_t(1) << 30)) scaled = size_t(1) << 30;
+        // Cap 128M like the Pike allowance, not 1G: a
+        // 474-instruction backtracking program over 9M a's
+        // ran 22.7 s inside the old cap with no deadline.
+        // Legitimate long-run matches spend a few steps per
+        // character, far under the cap.
+        const size_t cap = size_t(128) << 20;
+        size_t scaled = input_size > cap / 16 ? cap
+                                               : input_size * 16;
         return scaled > kBacktrackStepBudget ? scaled
                                              : kBacktrackStepBudget;
     }
@@ -279,7 +283,7 @@ public:
     // that a sanitizer build needs seconds for.
     bool large_program_work(size_t text_size) const {
         return prog_.size() > 512 &&
-               prog_.size() > (size_t(1) << 28) / (text_size + 1);
+               prog_.size() > (size_t(1) << 27) / (text_size + 1);
     }
 
     enum Mode { kSearch, kFull, kAt };

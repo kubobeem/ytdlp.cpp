@@ -981,7 +981,7 @@ int main() {
         // "frame%03d/out.exr" passed through.
         for (const char* ext :
              {"exr", "dpx", "jls", "pcx", "sgi", "jp2", "hdr",
-              "wbmp", "pfm", "xwd", "EXR"}) {
+              "wbmp", "pfm", "xwd", "EXR", "mng"}) {
             CHECK_THROWS(pp.run_ffmpeg(
                 plain, pct_dir + "/out." + ext, {"-c", "copy"}));
         }

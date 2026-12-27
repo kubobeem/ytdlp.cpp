@@ -432,7 +432,8 @@ struct TNAFlixNetworkBase {
             auto cfg_text = download_xml(
                 ctx.fetch, *cfg_url, display_id,
                 "Downloading metadata", true, std::nullopt,
-                {{"Referer", url}}, query);
+                {{"Referer", url}}, query,
+                ctx.shared_manifest_budget(), ctx.warn);
             if (!cfg_text)
                 throw ExtractorError("Unable to download XML",
                                      false, "", display_id);

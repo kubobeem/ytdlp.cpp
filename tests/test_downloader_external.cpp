@@ -2126,6 +2126,40 @@ int main() {
         CHECK_EQ(budget->committed.load(), 1250);
     }
     {
+        // Same-inode truncate+rewrite that grows: 600 of
+        // 'x', then 650 of 'y' in place. Identity is
+        // unchanged, so only the prefix/tail hash sees the
+        // rewrite; charging the 50-byte growth let 1250
+        // bytes move against a 1000 limit.
+        std::string dir = tmpdir("ext_shared_budget_truncate_grow");
+        Value info = base_info("https://example.com/v.mp4");
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        Value params = Value::object({{"max_filesize", Value(1000)}});
+        int calls = 0;
+        ProcessRunner runner =
+            [&](const std::vector<std::string>&,
+                const ProcessOptions&) {
+                ++calls;
+                std::string part = dir + "/v.mp4.part";
+                ProcessResult r;
+                if (calls == 1) {
+                    write_file(part, std::string(600, 'x'));
+                    r.returncode = 1;
+                } else {
+                    write_file(part, std::string(650, 'y'));
+                    r.returncode = 0;
+                }
+                return r;
+            };
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            WgetFD fd(YdlHooks(), params, nullptr, runner);
+            fd.set_download_budget(budget);
+            CHECK(!fd.real_download(dir + "/v.mp4", info));
+        }
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(budget->committed.load(), 1250);
+    }
+    {
         // Untouched early failure charges nothing, and the
         // resume still completes: 600 cut, a failure that
         // does not touch the .part, then append 100.

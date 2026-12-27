@@ -1,5 +1,7 @@
 #include "utils_parse.hpp"
 #include "safe_parse.hpp"
+#include <set>
+#include <functional>
 #include <memory>
 #include "utils_date.hpp"
 #include "utils_str.hpp"
@@ -969,11 +971,22 @@ struct TtmlParser {
         for (auto it = unclosed.rbegin(); it != unclosed.rend(); ++it) out += "</" + *it + ">";
         if (!unclosed.empty() && !applied().empty()) applied().pop_back();
     }
+    // Output cap: nested <p> elements are each emitted as
+    // their own cue with the whole subtree, so depth-200
+    // nesting turned 2 MiB of input into 201 MiB of SRT.
+    static constexpr size_t kMaxOut = 32u << 20;
     void walk(const XmlNode& node) {
+        if (out.size() > kMaxOut)
+            throw std::invalid_argument(
+                "Invalid dfxp/TTML subtitle: output budget");
         start(node.tag, node.attrib);
         for (auto& it : node.items) {
-            if (it.is_text) out += it.text;
-            else walk(*it.node);
+            if (it.is_text) {
+                if (it.text.size() > kMaxOut - std::min(out.size(), kMaxOut))
+                    throw std::invalid_argument(
+                        "Invalid dfxp/TTML subtitle: output budget");
+                out += it.text;
+            } else walk(*it.node);
         }
         end(node.tag);
     }
@@ -1045,33 +1058,49 @@ std::string dfxp2srt(const std::string& dfxp_data) {
 
     std::map<std::string, std::map<std::string, std::string>> styles;
     static const char* PROPS[] = {"color", "fontFamily", "fontSize", "fontStyle", "fontWeight", "textDecoration"};
-    bool repeat = false;
-    // Bound the fixpoint passes: a style whose parent is never
-    // defined (or a parent cycle) sets repeat forever and hung
-    // dfxp2srt on malformed TTML. Each productive pass resolves at
-    // least one more style in a parent chain, so n+1 passes (n =
-    // style elements) always suffice for legitimate input.
-    size_t style_passes = 0;
-    while (true) {
+    {
+        // Resolve style parents by DFS with memoisation.
+        // The old fixpoint re-scanned every style element
+        // per pass and a reverse-ordered parent chain needed
+        // one pass per link: 10000 styles in 328 KiB took
+        // ~49 s (quadratic). A parent cycle or a missing
+        // parent resolves to no inherited style, as the
+        // bounded fixpoint left it.
         std::vector<const XmlNode*> style_eles;
         find_all(dfxp, x("ttml:style"), style_eles);
+        std::map<std::string, const XmlNode*> by_id;
         for (auto* style : style_eles) {
             const std::string* sid = style->get("id");
             if (!sid) sid = style->get(x("xml:id"));
-            if (!sid || sid->empty()) continue;
+            if (sid && !sid->empty()) by_id[*sid] = style;
+        }
+        std::set<std::string> resolving;
+        std::function<const std::map<std::string, std::string>*(
+            const std::string&)>
+            resolve = [&](const std::string& sid)
+            -> const std::map<std::string, std::string>* {
+            auto done = styles.find(sid);
+            if (done != styles.end()) return &done->second;
+            auto ele_it = by_id.find(sid);
+            if (ele_it == by_id.end()) return nullptr;
+            if (!resolving.insert(sid).second) return nullptr;
+            const XmlNode* style = ele_it->second;
+            std::map<std::string, std::string> merged;
             const std::string* parent = style->get("style");
-            if (parent && !parent->empty()) {
-                auto pit = styles.find(*parent);
-                if (pit == styles.end()) { repeat = true; continue; }
-                styles[*sid] = pit->second;
+            if (parent && !parent->empty() && *parent != sid) {
+                if (const auto* inherited = resolve(*parent))
+                    merged = *inherited;
             }
             for (auto prop : PROPS) {
-                const std::string* pv = style->get(x(std::string("tts:") + prop));
-                if (pv && !pv->empty()) styles[*sid][prop] = *pv;
+                const std::string* pv =
+                    style->get(x(std::string("tts:") + prop));
+                if (pv && !pv->empty()) merged[prop] = *pv;
             }
-        }
-        if (repeat && ++style_passes <= style_eles.size()) repeat = false;
-        else break;
+            resolving.erase(sid);
+            return &styles.emplace(sid, std::move(merged))
+                        .first->second;
+        };
+        for (auto& kv : by_id) resolve(kv.first);
     }
 
     std::map<std::string, std::string> default_style;
@@ -1107,6 +1136,10 @@ std::string dfxp2srt(const std::string& dfxp_data) {
         // Python close(): strip()
         size_t a = text.find_first_not_of(" \t\r\n"), b = text.find_last_not_of(" \t\r\n");
         text = a == std::string::npos ? "" : text.substr(a, b - a + 1);
+        if (text.size() > (32u << 20) ||
+            out.size() > (32u << 20) - text.size())
+            throw std::invalid_argument(
+                "Invalid dfxp/TTML subtitle: output budget");
         out += std::to_string(index) + "\n" + srt_subtitles_timecode(*begin) + " --> " +
                srt_subtitles_timecode(*end_t) + "\n" + text + "\n\n";
         ++index;

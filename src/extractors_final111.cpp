@@ -1770,7 +1770,8 @@ std::pair<std::vector<Value>, Value> g111_tp_smil(ExtractContext& ctx,
         const std::string& smil_url, const std::string& video_id) {
     auto xml = download_xml(ctx.fetch, smil_url, video_id, std::nullopt,
                             true, std::nullopt, {},
-                            {{"format", "SMIL"}});
+                            {{"format", "SMIL"}},
+                            ctx.shared_manifest_budget(), ctx.warn);
     if (!xml) throw ExtractorError("Unable to download XML metadata");
     // error ref check (theplatform)
     auto refs = findall_regex(R"(<ref[^>]+src=["']([^"']+)["'][^>]*>)", *xml);
@@ -1825,7 +1826,8 @@ public:
         auto xml = download_xml(ctx.fetch,
             "https://can.cbs.com/thunder/player/videoPlayerService.php",
             content_id, std::nullopt, true, std::nullopt, {},
-            {{"partner", "cbs"}, {"contentId", *content_id}});
+            {{"partner", "cbs"}, {"contentId", *content_id}},
+            ctx.shared_manifest_budget(), ctx.warn);
         if (!xml) throw ExtractorError("Unable to download XML metadata");
         auto items = findall_regex(R"((?s)<item>(.*?)</item>)", *xml);
         std::string first_item = items.empty() ? "" : items[0][1];

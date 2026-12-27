@@ -94,6 +94,10 @@ extern char** environ;
 #endif  // _WIN32
 
 namespace ytdlp {
+std::mutex& umask_guard_mutex() {
+    static std::mutex m;
+    return m;
+}
 
 std::string windows_quote_arg(const std::string& arg) {
     if (!arg.empty() &&
@@ -911,6 +915,7 @@ std::string executable_dir() {
 // child-side at spawn for the execve itself.
 struct ResolveUmaskGuard {
 #if defined(__CYGWIN__) || defined(__MSYS__)
+    std::unique_lock<std::mutex> lock{umask_guard_mutex()};
     mode_t old = ::umask(0077);
     ~ResolveUmaskGuard() { ::umask(old); }
 #endif
@@ -2361,6 +2366,17 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
             } else if (w < 0) {
                 child_done = true;  // ECHILD
                 reaped = true;
+            }
+            if (reaped) {
+                // No WNOWAIT (MSYS2): the reap already
+                // happened, so kill the group right now --
+                // the post-reap teardown below cannot (scan
+                // is Linux-only and targets come back empty
+                // there, leaving grandchildren 10/10 alive).
+                // Unregister first so a recycled pgid is
+                // never forwarded a signal.
+                unregister_group(pid);
+                ::kill(-pid, SIGKILL);
             }
         } else if (std::chrono::steady_clock::now() - last_snapshot >=
                    std::chrono::seconds(1)) {

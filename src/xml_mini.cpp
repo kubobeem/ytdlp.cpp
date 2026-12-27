@@ -1,5 +1,6 @@
 #include "xml_mini.hpp"
 
+#include <unordered_map>
 #include <cctype>
 #include <cstdint>
 
@@ -47,7 +48,7 @@ struct Parser {
         budget_left -= n;
         return budget_left >= 0;
     }
-    std::map<std::string, XmlSharedString> interned;
+    std::unordered_map<std::string, XmlSharedString> interned;
     XmlSharedString intern(const std::string& name) {
         auto it = interned.find(name);
         if (it != interned.end()) return it->second;

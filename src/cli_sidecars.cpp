@@ -268,6 +268,7 @@ struct TempOutput {
 // (noacl) anyway, privacy is the directory ACL.
 struct MsysUmaskGuard {
 #if (defined(__CYGWIN__) || defined(__MSYS__))
+    std::unique_lock<std::mutex> lock{umask_guard_mutex()};
     mode_t old = ::umask(0077);
     ~MsysUmaskGuard() { ::umask(old); }
 #endif

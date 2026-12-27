@@ -269,6 +269,36 @@ int main() {
                  "2\n00:00:01,000 --> 00:00:02,000\n第二行\n\n");
     }
     CHECK_THROWS(dfxp2srt("<tt></tt>"));
+    {
+        // Reverse-ordered style parent chain: the old
+        // fixpoint needed one pass per link (10000 styles
+        // ~49 s). DFS resolves in linear time.
+        std::string dfxp =
+            "<tt xmlns=\"http://www.w3.org/ns/ttml\" "
+            "xmlns:tts=\"http://www.w3.org/ns/ttml#styling\">"
+            "<head><styling>";
+        for (int i = 2000; i >= 1; --i) {
+            dfxp += "<style xml:id=\"s" + std::to_string(i) +
+                    "\" style=\"s" + std::to_string(i - 1) +
+                    "\" tts:color=\"red\"/>";
+        }
+        dfxp += "<style xml:id=\"s0\" tts:color=\"blue\"/>"
+                "</styling></head><body><div>"
+                "<p begin=\"0\" end=\"1\" style=\"s2000\">x</p>"
+                "</div></body></tt>";
+        CHECK(dfxp2srt(dfxp).find("x") != std::string::npos);
+        // Nested <p>: each cue emits its subtree, depth
+        // amplifies output quadratically; the 32 MiB cap
+        // refuses instead of producing hundreds of MiB.
+        std::string nested =
+            "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div>";
+        for (int i = 0; i < 200; ++i)
+            nested += "<p begin=\"0\" end=\"1\">";
+        nested += std::string(200000, 'a');
+        for (int i = 0; i < 200; ++i) nested += "</p>";
+        nested += "</div></body></tt>";
+        CHECK_THROWS(dfxp2srt(nested));
+    }
 
     // --- ohdave_rsa_encrypt / pkcs1pad ---
     {

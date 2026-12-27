@@ -30,6 +30,7 @@
 #include "utils_networking.hpp"
 #include "utils_str.hpp"
 #include "utils_url.hpp"
+#include "http_internal.hpp"
 
 namespace ytdlp {
 namespace fs = std::filesystem;
@@ -329,7 +330,38 @@ struct OutputSnapshotEntry {
     // a growth that also replaced the file is a rewrite of
     // the whole output, not a resume append.
     std::string identity;
+    std::string path;
+    // Hash of the first min(size, 1 MiB) bytes and of the
+    // last min(size, 64 KiB) bytes: a same-inode
+    // truncate+rewrite that grows (600 -> 650, charged 50
+    // while 1250 moved) changes the prefix a resume append
+    // would have kept.
+    std::uint64_t prefix_hash = 0;
+    std::uint64_t tail_hash = 0;
 };
+std::uint64_t hash_file_range(const std::string& path,
+                              std::uintmax_t offset,
+                              std::uintmax_t length) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return 0;
+    in.seekg(static_cast<std::streamoff>(offset));
+    std::uint64_t h = 1469598103934665603ull;
+    char buf[65536];
+    std::uintmax_t left = length;
+    while (left > 0 && in) {
+        std::streamsize want = static_cast<std::streamsize>(
+            std::min<std::uintmax_t>(left, sizeof(buf)));
+        in.read(buf, want);
+        std::streamsize got = in.gcount();
+        if (got <= 0) break;
+        for (std::streamsize i = 0; i < got; ++i) {
+            h ^= static_cast<unsigned char>(buf[i]);
+            h *= 1099511628211ull;
+        }
+        left -= static_cast<std::uintmax_t>(got);
+    }
+    return left == 0 ? h : 0;
+}
 std::vector<OutputSnapshotEntry> output_snapshot(
     const std::string& tmpfilename, const Value& info_dict) {
     std::vector<std::string> paths = {tmpfilename};
@@ -402,6 +434,16 @@ std::vector<OutputSnapshotEntry> output_snapshot(
                 entry.identity;
         }
 #endif
+        entry.path = path;
+        if (entry.exists && entry.size > 0) {
+            entry.prefix_hash = hash_file_range(
+                path, 0, std::min<std::uintmax_t>(entry.size,
+                                                  1u << 20));
+            std::uintmax_t tail_len =
+                std::min<std::uintmax_t>(entry.size, 64u << 10);
+            entry.tail_hash = hash_file_range(
+                path, entry.size - tail_len, tail_len);
+        }
         snap.push_back(std::move(entry));
     }
     return snap;
@@ -433,6 +475,23 @@ std::uintmax_t attempt_production(
             // Replaced by rename and grew: the tool rewrote
             // the whole file (600 -> 650 charged only the
             // 50-byte growth while 1250 bytes moved).
+            target += a.size;
+        } else if (b.size > 0 && a.stamp != b.stamp &&
+                   (hash_file_range(
+                        a.path, 0,
+                        std::min<std::uintmax_t>(b.size,
+                                                 1u << 20)) !=
+                        b.prefix_hash ||
+                    hash_file_range(
+                        a.path,
+                        b.size - std::min<std::uintmax_t>(
+                                     b.size, 64u << 10),
+                        std::min<std::uintmax_t>(b.size,
+                                                 64u << 10)) !=
+                        b.tail_hash)) {
+            // Same inode, grew, but the bytes a resume
+            // would have kept changed: a truncate+rewrite,
+            // charged in full.
             target += a.size;
         } else {
             target += a.size - b.size;
@@ -1445,7 +1504,64 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         }
     }
     arm_size_watchdog(tmpfilename, info_dict);
-    std::vector<std::string> cmd = make_cmd(tmpfilename, info_dict);
+    // Outer Location resolution under a size limit: the
+    // tools no longer follow redirects themselves (hop
+    // bodies are invisible to snapshot accounting), so a
+    // 302 would otherwise be saved as a successful body
+    // (curl) or fail uncharged on every retry (wget).
+    // Resolve here with a 1-byte Range GET through the
+    // redirect layer, which charges every hop body; the
+    // tool then gets the final URL. Fragments keep their
+    // own URLs (each is a segment, not a redirect chain).
+    Value resolved_info = info_dict;
+    if (max_filesize_from_params(params_) &&
+        !info_dict.find("fragments")) {
+        std::string url = info_dict.get_string("url");
+        if (url.rfind("http://", 0) == 0 ||
+            url.rfind("https://", 0) == 0) {
+            FetchRequest req;
+            req.url = url;
+            if (const Value* headers =
+                    info_dict.find("http_headers");
+                headers && headers->is_object()) {
+                for (const auto& kv : headers->as_object())
+                    if (kv.second.is_string())
+                        req.headers[kv.first] =
+                            kv.second.as_string();
+            }
+            req.headers["Range"] = "bytes=0-0";
+            HttpOptions opts;
+            opts.retries = 0;
+            opts.timeout_sec = 10;
+            opts.connect_timeout_sec = 5;
+            if (auto prepared =
+                    http_detail::prepare(req, opts, nullptr)) {
+                auto resp = http_detail::raw_fetch(
+                    *prepared, opts, nullptr, "",
+                    nullptr, nullptr, nullptr,
+                    /*body_cap=*/65536,
+                    /*cumulative_cap=*/true);
+                if (resp && !resp->final_url.empty() &&
+                    resp->final_url != url &&
+                    (resp->status == 200 ||
+                     resp->status == 206 ||
+                     resp->body_overflow)) {
+                    // Charge the hop bodies only when a
+                    // redirect actually happened; a plain
+                    // 1-byte range probe is not output.
+                    if (download_budget_ &&
+                        resp->downloaded_bytes > 0)
+                        download_budget_->charge(
+                            static_cast<std::uintmax_t>(
+                                resp->downloaded_bytes));
+                    resolved_info.set(
+                        "url", Value(resp->final_url));
+                }
+            }
+        }
+    }
+    std::vector<std::string> cmd =
+        make_cmd(tmpfilename, resolved_info);
     debug_cmd(cmd);
 
     const Value* fragments = info_dict.find("fragments");
@@ -2636,6 +2752,15 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             whitelist = "http,https,tcp,tls,crypto";
         }
         args += {"-protocol_whitelist", whitelist};
+        if (max_filesize_from_params(params_) &&
+            (url.rfind("http://", 0) == 0 ||
+             url.rfind("https://", 0) == 0)) {
+            // Internal redirects under a limit, like the
+            // other external tools: hop bodies are invisible
+            // to snapshot accounting (limit 100k transferred
+            // 458078, committed 8078).
+            args += {"-max_redirects", "0"};
+        }
         args += {"-i", url};
     }
 

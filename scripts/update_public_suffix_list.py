@@ -724,13 +724,17 @@ def main():
     non_ascii = sum(any(ord(c) > 127 for c in r) for r in icann + private)
     today = datetime.date.today().isoformat()
 
-    if args.allow_large_delta:
-        churn = 0  # reviewed re-anchor
-    else:
-        previous_set = set(previous_rules)
-        churn = (previous_metadata.get("churn", 0)
-                 + len(previous_set - set(rules))
-                 + len(set(rules) - previous_set))
+    previous_set = set(previous_rules)
+    churn = (previous_metadata.get("churn", 0)
+             + len(previous_set - set(rules))
+             + len(set(rules) - previous_set))
+    if args.allow_large_delta and churn > BASELINE_CHURN_LIMIT:
+        # Reviewed re-anchor, only when the cumulative
+        # churn actually exceeds the limit: passing the
+        # flag on an ordinary update must not silently
+        # reset a partially-spent churn counter (424 of
+        # 1000 reset for free, repeatable).
+        churn = 0
     new_src = BLOB_RE.sub(lambda m: render_blob(rules), src, count=1)
     comment = (
         "// Embedded public suffix list: the complete list (ICANN + private\n"

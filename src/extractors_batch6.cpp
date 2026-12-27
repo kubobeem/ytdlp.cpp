@@ -1823,7 +1823,9 @@ struct TeamcocoBase {
                 query["videoId"] = content_id;
             auto auth = download_xml(ctx.fetch, tokenizer_src, content_id,
                                      std::nullopt, true, std::nullopt,
-                                     {}, query);
+                                     {}, query,
+                                     ctx.shared_manifest_budget(),
+                                     ctx.warn);
             if (!auth)
                 throw ExtractorError("Unable to download tokenizer XML",
                                      false, "", content_id);

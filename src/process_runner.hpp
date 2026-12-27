@@ -24,11 +24,19 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace ytdlp {
+
+// umask() is process-global: every short MSYS2/Cygwin umask
+// guard (temp creation, PATH resolution) holds this mutex
+// for its whole lifetime, so two guards on different
+// threads cannot restore each other's value and leak 0077
+// into unrelated file creation.
+std::mutex& umask_guard_mutex();
 
 struct ProcessResult {
     std::string stdout_text;

@@ -1349,7 +1349,9 @@ struct RaiBase {
                                      std::string("Downloading XML metadata"),
                                      true, std::nullopt,
                                      {{"User-Agent", "Rai"}},
-                                     {{"output", "64"}});
+                                     {{"output", "64"}},
+                                     ctx.shared_manifest_budget(),
+                                     ctx.warn);
         if (!xml_text)
             throw ExtractorError("Unable to download XML metadata", false,
                                  "", video_id);

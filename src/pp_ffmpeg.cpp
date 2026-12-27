@@ -926,6 +926,13 @@ bool looks_like_ffmpeg_playlist(const std::string& path) {
                 if (eol == std::string::npos) break;
                 pos = eol + 1;
             }
+            // Single-line SDP (fields space-separated on
+            // one line, no line starts to anchor on):
+            // ffmpeg's probe still parses it.
+            if (head.find("v=0 ") != std::string::npos &&
+                head.find("m=") != std::string::npos &&
+                head.find("RTP") != std::string::npos)
+                return true;
             return head.find("a=rtpmap") != std::string::npos ||
                    have_v ||
                    (have_m && (have_o || have_s || have_c)) ||
@@ -1992,7 +1999,7 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
             "jls", "jxs", "ljpg", "pcx", "pfm", "pgmyuv", "phm",
             "sgi", "jp2", "j2c", "j2k", "xwd", "sun", "ras",
             "rs", "im1", "im8", "im24", "sunras", "vbn", "xbm",
-            "xface", "pix", "y", "hdr", "wbmp",
+            "xface", "pix", "y", "hdr", "wbmp", "mng",
         };
         std::string dir = slash == std::string::npos
                               ? ""

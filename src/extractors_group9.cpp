@@ -581,7 +581,9 @@ IE_CLASS(ScreenRecIE, "ScreenRec",
         {"version", "5"}, {"preview", "0"}, {"timezone_offset", "0"}, {"init", "true"},
     };
     auto info_xml = download_xml(ctx.fetch, "https://service.webvideocore.net/", video_id,
-                                 std::nullopt, true, std::nullopt, {}, query);
+                                 std::nullopt, true, std::nullopt, {}, query,
+                                 ctx.shared_manifest_budget(),
+                                 ctx.warn);
     if (!info_xml) throw ExtractorError("Unable to download info XML");
     auto doc = parse_xml(*info_xml);
     if (!doc) throw ExtractorError("Unable to parse info XML");

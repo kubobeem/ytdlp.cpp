@@ -707,7 +707,11 @@ Value damtomo_extract(ExtractContext& ctx, const std::string& video_id,
     std::string xml_url = xml_url_tmpl;
     p = xml_url.find("%s");
     if (p != std::string::npos) xml_url.replace(p, 2, video_id);
-    auto xml_text = download_xml(ctx.fetch, xml_url, video_id);
+    auto xml_text = download_xml(ctx.fetch, xml_url, video_id,
+                                 std::nullopt, true, std::nullopt,
+                                 {}, {},
+                                 ctx.shared_manifest_budget(),
+                                 ctx.warn);
     if (!xml_text) throw ExtractorError("Unable to download stream XML", false, "", video_id);
     // Python strips the encoding="..." declaration; the C++ parser
     // tolerates it, so no transform is needed.

@@ -353,9 +353,8 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   reports its intermediate bodies to the byte pool.
   External downloaders do not follow redirects under
   `--max-filesize` (hop bodies overwrite at one plateau,
-  invisible to snapshot accounting; hand over the resolved
-  URL), and a growth that replaced the output file is
-  charged in full. The SDP raw scan applies to
+  invisible to snapshot accounting), and a growth that
+  replaced the output file is charged in full. The SDP raw scan applies to
   `<`-rooted text too, `mng` joins the image2 extension
   list, MSYS2/Cygwin children get a sane umask child-side
   at spawn instead of a process-global guard held for a
@@ -364,6 +363,26 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   (delete real rules, pad junk, repeat) is refused.
   `ExtractContext::xml` passes its shared budget and warn
   sink explicitly instead of depending on an ambient one.
+
+- TTML style parents resolve by memoised DFS instead of a
+  quadratic fixpoint (10000 reverse-ordered styles took
+  ~49 s), and SRT output is capped at 32 MiB so nested
+  `<p>` cues cannot amplify a 2 MiB input into 201 MiB.
+  External downloaders resolve redirects themselves under
+  `--max-filesize` with a charged 1-byte Range probe and
+  hand the tool the final URL (ffmpeg gets
+  `-max_redirects 0` too); a same-inode truncate+rewrite
+  that grows is charged in full via prefix/tail hashes.
+  `run_process` kills the process group immediately when
+  its exit probe reaps the root (MSYS2, no WNOWAIT), the
+  backtracking step cap drops from 1G to 128M, `mng`
+  joins the postprocessor image list, MSYS2 umask guards
+  serialise on one mutex, the PSL churn counter only
+  re-anchors when it actually exceeds the limit, and the
+  remaining direct `download_xml` callers pass their
+  shared budget and warn sink explicitly. An F4M root's
+  own `xmlns` now applies to itself, and a lone
+  `m=...RTP` line is refused as SDP.
 
 ### Known limits
 

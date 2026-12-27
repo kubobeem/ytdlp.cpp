@@ -3438,7 +3438,10 @@ IE_CLASS(MySpassIE, "MySpass",
     auto metadata_opt = download_xml(ctx.fetch,
                                      "http://www.myspass.de/myspass/includes/apps/video/"
                                      "getvideometadataxml.php?id=" + video_id,
-                                     video_id);
+                                     video_id, std::nullopt, true,
+                                     std::nullopt, {}, {},
+                                     ctx.shared_manifest_budget(),
+                                     ctx.warn);
     if (!metadata_opt) throw ExtractorError("Unable to extract metadata");
     std::string metadata = *metadata_opt;
     auto title_opt = xml_find_text(metadata, "title");

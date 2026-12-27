@@ -1,6 +1,7 @@
 // Port of yt_dlp/downloader/f4m.py (F4mFD + FlvReader).
 #include "downloader_f4m.hpp"
 
+#include <unordered_map>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -178,7 +179,7 @@ struct XmlParser {
     // copied all 20000 entries, charged once at declaration.
     struct NsScope {
         std::shared_ptr<const NsScope> parent;
-        std::map<std::string, std::string> decls;
+        std::unordered_map<std::string, std::string> decls;
         const std::string* lookup(const std::string& prefix) const {
             for (const NsScope* cur = this; cur; cur = cur->parent.get()) {
                 auto it = cur->decls.find(prefix);
@@ -218,7 +219,7 @@ struct XmlParser {
         // children). Own declarations go in a fresh chain link;
         // inherited ones are never copied.
         std::shared_ptr<NsScope> own_scope;
-        auto mutable_child_scope = [&]() -> std::map<std::string, std::string>& {
+        auto mutable_child_scope = [&]() -> std::unordered_map<std::string, std::string>& {
             if (!own_scope) {
                 own_scope = std::make_shared<NsScope>();
                 own_scope->parent = scope;
@@ -264,6 +265,13 @@ struct XmlParser {
                 el.attrib[local] = std::move(aval);
             }
         }
+        // Own xmlns declarations apply to this element too
+        // (XML namespaces), not only to its children: a root
+        // <manifest xmlns="..."> resolved against the empty
+        // parent scope before.
+        if (own_scope)
+            std::tie(el.ns, el.local) =
+                resolve_name(qname, *own_scope);
         if (self_closing) return el;
         // Children / text.
         while (true) {
