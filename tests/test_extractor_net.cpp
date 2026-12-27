@@ -573,7 +573,10 @@ int main() {
                           .count();
         if (secs >= 5.0)
             std::printf("m3u8 index case took %.2f s\n", secs);
-        CHECK(secs < 5.0);
+        // 10 s, not 5: under ASan this case measures ~5 s on
+        // a loaded runner (the quadratic shape it guards
+        // against took 13.1 s in a release build).
+        CHECK(secs < 10.0);
         CHECK_EQ(fetches, 2);
         CHECK(!fmts.empty());
         CHECK(fmts.size() < 1000u);
