@@ -145,7 +145,7 @@ std::string random_temp_sibling(const std::string& path) {
     std::snprintf(buf, sizeof buf, ".tmp-%016llx%llu",
                   (unsigned long long)(((uint64_t)rd() << 32) | rd()),
                   counter.fetch_add(1, std::memory_order_relaxed));
-#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
+#if defined(_WIN32) || (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
     size_t slash = path.find_last_of("/\\");
 #else
     size_t slash = path.find_last_of('/');
@@ -215,7 +215,7 @@ struct TempOutput {
 // sane umask there instead; mode bits are synthesised
 // (noacl) anyway, privacy is the directory ACL.
 struct MsysUmaskGuard {
-#if defined(__CYGWIN__) || defined(__MSYS__)
+#if (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
     mode_t old = ::umask(0077);
     ~MsysUmaskGuard() { ::umask(old); }
 #endif
@@ -244,7 +244,7 @@ bool create_temp_output(const std::string& dest, TempOutput& tmp) {
         // MSYS2/Cygwin synthesise st_mode (noacl), so the
         // mode check cannot see a read-only claimed temp
         // left by a restrictive umask: fchmod always there.
-        #if defined(__CYGWIN__) || defined(__MSYS__)
+        #if (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
         if (ok && ::fchmod(fd, 0600) != 0)
         #else
         if (ok && (st.st_mode & 0600) != 0600 &&
@@ -581,7 +581,7 @@ struct PrivateTempDir {
                 // every ffmpeg conversion. On MSYS2 this is
                 // best effort (see below).
                 ::chmod(cand.c_str(), 0700);
-#if defined(__CYGWIN__) || defined(__MSYS__)
+#if (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
                 // MSYS2 mounts are noacl by default: mode bits
                 // are synthesised (0755/0777 whatever mkdir
                 // asked for) and chmod does not touch the

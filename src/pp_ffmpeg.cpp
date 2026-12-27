@@ -183,7 +183,7 @@ int create_exclusive_file(const std::string& path,
     // MSYS2/Cygwin synthesise st_mode (noacl), so the
     // mode check cannot see a read-only claimed temp
     // left by a restrictive umask: fchmod always there.
-    #if defined(__CYGWIN__) || defined(__MSYS__)
+    #if (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
     if (ok && ::fchmod(fd, 0600) != 0)
     #else
     if (ok && (st.st_mode & 0600) != 0600 &&
@@ -275,7 +275,7 @@ std::string random_temp_sibling(const std::string& path,
     // so "shots%03d\out.mp4" must keep its directory --
     // MSYS2 was missing here, so its temps were claimed
     // under a '%'-stripped, usually nonexistent directory.
-#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
+#if defined(_WIN32) || (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
     size_t slash = path.find_last_of("/\\");
 #else
     size_t slash = path.find_last_of('/');
@@ -1892,7 +1892,7 @@ std::string FFmpegPostProcessor::real_run_ffmpeg_trusted(
         // would report no parent directory (and a dotted
         // directory would leak into the extension), hiding
         // the pattern directory checked below.
-#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
+#if defined(_WIN32) || (defined(__unix__) && !defined(__linux__) && !defined(__APPLE__))
         size_t slash = path->find_last_of("/\\");
 #else
         size_t slash = path->find_last_of('/');
