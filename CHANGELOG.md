@@ -4,7 +4,7 @@ Notable changes to ytdlp.cpp, newest first. The section for a version
 becomes the GitHub Release notes when its tag is pushed, so add a
 `## vX.Y.Z` section here before tagging a release.
 
-## Unreleased
+## v0.1.4 - 2026-12-28
 
 ### Fixed
 
@@ -402,19 +402,35 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   and is capped at 64 probes / 30 s per download; its
   bytes come out of the reserved allowance, not resume
   credit, and the size watchdog arms after resolution.
-  Interned-name and namespace-declaration maps use a
-  randomly seeded hash, namespace URIs over 4 KiB are
-  refused, and `xml:id` expands to the XML namespace.
+  The interned-name map and the F4M namespace-declaration
+  map use a randomly seeded hash (a few other maps still
+  hash deterministically; see Known limits), namespace
+  URIs over 4 KiB are refused, and `xml:id` expands to
+  the XML namespace.
 
 ### Known limits
 
 - Redirect probing under `--max-filesize` does not carry
-  the configured proxy or user-agent (the probe layer has
+  the configured proxy or `--user-agent` (the probe layer has
   no channel for them), so a proxied setup's probe can
   expose the direct IP and a one-time signed URL can be
   consumed by the probe. `YTDLP_CPP_NO_REDIRECT_PROBE=1`
   disables probing entirely (test seam; redirects then
   fail or save the hop body as before).
+- Redirect probing retains at most 64 KiB of body, but
+  response headers and Set-Cookie are not capped; a
+  hostile server can grow the cookie jar in proportion
+  to the header bytes it sends within the probe timeout.
+- The 30 s probe budget bounds when probes may start; a
+  single probe already running can take longer (per-hop
+  timeouts), and more than 64 distinct fragment/format
+  URLs fail closed under `--max-filesize`.
+- Hostile manifests/subtitles can still cost seconds of
+  CPU within the tree budget (deep namespace scopes with
+  long prefixes, 4 KiB namespace URIs repeated per
+  element, and a few remaining deterministic-hash maps);
+  memory stays within budget, time does not have a hard
+  cap on those paths.
 
 - The XML tree budget and the single-match regex
   deadline are fail-closed: a legitimate document or match
