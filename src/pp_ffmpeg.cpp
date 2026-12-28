@@ -1,5 +1,6 @@
 // Port of yt_dlp/postprocessor/ffmpeg.py (1,182 lines). See the header.
 #include "pp_ffmpeg.hpp"
+#include "process_runner.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -361,6 +362,7 @@ bool path_lexists(const std::string& path) {
 
 ClaimedTempFile claim_temp_file_impl(const std::string& dest_like,
                                      const std::string& marker) {
+    MsysUmaskGuard umask_guard;
     for (int attempt = 0; attempt < 100; ++attempt) {
         std::string cand = random_temp_sibling(dest_like, marker);
         ClaimedTempFile tmp;

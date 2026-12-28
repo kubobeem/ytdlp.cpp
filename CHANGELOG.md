@@ -397,7 +397,24 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   budget, and direct `download_xml_doc` callers pass
   their shared budget explicitly.
 
+- The redirect probe retains at most 64 KiB in memory,
+  carries the cookie jar across hops, deduplicates URLs,
+  and is capped at 64 probes / 30 s per download; its
+  bytes come out of the reserved allowance, not resume
+  credit, and the size watchdog arms after resolution.
+  Interned-name and namespace-declaration maps use a
+  randomly seeded hash, namespace URIs over 4 KiB are
+  refused, and `xml:id` expands to the XML namespace.
+
 ### Known limits
+
+- Redirect probing under `--max-filesize` does not carry
+  the configured proxy or user-agent (the probe layer has
+  no channel for them), so a proxied setup's probe can
+  expose the direct IP and a one-time signed URL can be
+  consumed by the probe. `YTDLP_CPP_NO_REDIRECT_PROBE=1`
+  disables probing entirely (test seam; redirects then
+  fail or save the hop body as before).
 
 - The XML tree budget and the single-match regex
   deadline are fail-closed: a legitimate document or match

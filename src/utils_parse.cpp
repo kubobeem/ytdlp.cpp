@@ -753,7 +753,12 @@ struct XmlParser {
             return d.empty() ? qname : "{" + d + "}" + qname;
         }
         std::string prefix = qname.substr(0, colon), local = qname.substr(colon + 1);
-        std::string uri = lookup_ns(prefix);
+        // The xml prefix is bound by definition; without
+        // this xml:id never expanded and styles keyed by
+        // it silently did not apply.
+        std::string uri = prefix == "xml"
+                              ? "http://www.w3.org/XML/1998/namespace"
+                              : lookup_ns(prefix);
         if (uri.empty()) return qname;
         return "{" + uri + "}" + local;
     }
@@ -832,9 +837,11 @@ struct XmlParser {
             // it, or 10000 declarations are retained for the
             // price of the raw attributes alone.
             if (kv.first == "xmlns") {
+                if (kv.second.size() > 4096) charge(1 << 30);
                 charge(128 + static_cast<std::int64_t>(kv.second.size()));
                 decls[""] = kv.second;
             } else if (kv.first.rfind("xmlns:", 0) == 0) {
+                if (kv.second.size() > 4096) charge(1 << 30);
                 charge(128 + static_cast<std::int64_t>(kv.first.size() +
                                                        kv.second.size()));
                 decls[kv.first.substr(6)] = kv.second;

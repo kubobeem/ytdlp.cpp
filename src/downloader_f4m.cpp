@@ -2,6 +2,7 @@
 #include "downloader_f4m.hpp"
 
 #include <unordered_map>
+#include <random>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +20,25 @@
 
 namespace ytdlp {
 namespace {
+// Randomly seeded string hash: std::hash<string> is
+// deterministic, so crafted names flood one bucket
+// (393 KiB / 30000 names took 10.7 s vs 0.024 s random).
+struct SeededStringHash {
+    size_t operator()(const std::string& s) const {
+        static const size_t seed = [] {
+            std::random_device rd;
+            return (static_cast<size_t>(rd()) << 32) ^ rd();
+        }();
+        size_t h = seed ^ s.size();
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ull;
+            h ^= h >> 29;
+        }
+        return h;
+    }
+};
+
 
 // ---- FlvReader helpers ----
 uint32_t be32(const uint8_t* p) {
@@ -179,7 +199,8 @@ struct XmlParser {
     // copied all 20000 entries, charged once at declaration.
     struct NsScope {
         std::shared_ptr<const NsScope> parent;
-        std::unordered_map<std::string, std::string> decls;
+        std::unordered_map<std::string, std::string,
+                           SeededStringHash> decls;
         const std::string* lookup(const std::string& prefix) const {
             for (const NsScope* cur = this; cur; cur = cur->parent.get()) {
                 auto it = cur->decls.find(prefix);
@@ -219,7 +240,7 @@ struct XmlParser {
         // children). Own declarations go in a fresh chain link;
         // inherited ones are never copied.
         std::shared_ptr<NsScope> own_scope;
-        auto mutable_child_scope = [&]() -> std::unordered_map<std::string, std::string>& {
+        auto mutable_child_scope = [&]() -> decltype(own_scope->decls)& {
             if (!own_scope) {
                 own_scope = std::make_shared<NsScope>();
                 own_scope->parent = scope;
@@ -253,6 +274,10 @@ struct XmlParser {
             charge(128 + static_cast<std::int64_t>(aname.size() +
                                                    aval.size()));
             pos = end + 1;
+            if ((aname == "xmlns" ||
+                 aname.rfind("xmlns:", 0) == 0) &&
+                aval.size() > 4096)
+                fail("namespace URI too long");
             if (aname == "xmlns") {
                 charge(128);  // scope-chain node, beyond the attr
                 mutable_child_scope()[""] = std::move(aval);

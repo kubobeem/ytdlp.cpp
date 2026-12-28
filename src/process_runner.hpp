@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sys/stat.h>
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,6 +38,16 @@ namespace ytdlp {
 // threads cannot restore each other's value and leak 0077
 // into unrelated file creation.
 std::mutex& umask_guard_mutex();
+
+// Short MSYS2/Cygwin umask guard for temp-file creation
+// and PATH resolution, serialised on umask_guard_mutex().
+struct MsysUmaskGuard {
+#if defined(__CYGWIN__) || defined(__MSYS__)
+    std::unique_lock<std::mutex> lock{umask_guard_mutex()};
+    mode_t old = ::umask(0077);
+    ~MsysUmaskGuard() { ::umask(old); }
+#endif
+};
 
 struct ProcessResult {
     std::string stdout_text;

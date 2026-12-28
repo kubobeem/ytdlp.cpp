@@ -1,11 +1,31 @@
 #include "xml_mini.hpp"
 
 #include <unordered_map>
+#include <random>
 #include <cctype>
 #include <cstdint>
 
 namespace ytdlp {
 namespace {
+// Randomly seeded string hash: std::hash<string> is
+// deterministic, so crafted names flood one bucket
+// (393 KiB / 30000 names took 10.7 s vs 0.024 s random).
+struct SeededStringHash {
+    size_t operator()(const std::string& s) const {
+        static const size_t seed = [] {
+            std::random_device rd;
+            return (static_cast<size_t>(rd()) << 32) ^ rd();
+        }();
+        size_t h = seed ^ s.size();
+        for (unsigned char c : s) {
+            h ^= c;
+            h *= 1099511628211ull;
+            h ^= h >> 29;
+        }
+        return h;
+    }
+};
+
 
 std::string trim_ws(const std::string& s) {
     size_t b = s.find_first_not_of(" \t\r\n");
@@ -48,7 +68,8 @@ struct Parser {
         budget_left -= n;
         return budget_left >= 0;
     }
-    std::unordered_map<std::string, XmlSharedString> interned;
+    std::unordered_map<std::string, XmlSharedString,
+                       SeededStringHash> interned;
     XmlSharedString intern(const std::string& name) {
         auto it = interned.find(name);
         if (it != interned.end()) return it->second;
@@ -237,6 +258,12 @@ struct Parser {
         // New namespace scope from xmlns declarations on this element.
         ns_stack.emplace_back();
         for (const auto& [k, v] : raw_attrs) {
+            // Namespace URIs are tens of bytes; a MiB-long
+            // one is retained and copied per lookup before
+            // any charge can stop it.
+            if ((k == "xmlns" || k.rfind("xmlns:", 0) == 0) &&
+                v.size() > 4096)
+                return false;
             if (k == "xmlns") ns_stack.back()[""] = v;
             else if (k.rfind("xmlns:", 0) == 0) ns_stack.back()[k.substr(6)] = v;
         }

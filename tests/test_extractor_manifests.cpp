@@ -238,7 +238,7 @@ int main() {
         // once, however many children carry it, and the
         // parse succeeds inside the budget.
         {
-            std::string uri = "urn:" + std::string(10000, 'u');
+            std::string uri = "urn:" + std::string(1000, 'u');
             std::string doc_text = "<root xmlns=\"" + uri + "\">";
             for (int i = 0; i < 10000; ++i) doc_text += "<a/>";
             doc_text += "</root>";
@@ -248,6 +248,13 @@ int main() {
                 doc_ns->children[1].tag));
             CHECK(doc_ns->children[0].ns.same_copy(
                 doc_ns->children[9999].ns));
+            // A namespace URI past 4 KiB is refused: it is
+            // retained and copied per lookup before any
+            // charge can stop it.
+            std::string huge_uri =
+                "urn:" + std::string(5000, 'u');
+            CHECK(!parse_xml("<root xmlns=\"" + huge_uri +
+                             "\"><a/></root>"));
         }
         // Attribute flood is charged too.
         {

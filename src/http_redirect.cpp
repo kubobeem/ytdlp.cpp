@@ -2,6 +2,7 @@
 // Real HTTP fetching: libcurl via dlopen, `curl` CLI fallback.
 // See http_fetcher.hpp for the contract.
 #include "http_fetcher.hpp"
+#include "process_runner.hpp"
 #include "http_internal.hpp"
 #include "utils_networking.hpp"
 
@@ -372,6 +373,7 @@ const std::string& ca_bundle_path() {
 // mkstemp is O_EXCL, so even the cwd fallback cannot be
 // pre-planted as a symlink.
 std::string make_temp_file(const char* name) {
+    MsysUmaskGuard umask_guard;
     std::vector<std::string> dirs;
     for (const char* var : {"TMPDIR", "TMP", "TEMP"}) {
         if (const char* v = std::getenv(var); v && *v) dirs.emplace_back(v);

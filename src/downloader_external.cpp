@@ -1322,7 +1322,15 @@ bool ExternalFD::resolve_redirects(Value& info_dict) {
         return true;
     auto limit = max_filesize_from_params(params_);
     if (!limit) return true;
-    long long allowance = *limit;
+    // Probe bytes come out of the reserved allowance,
+    // not the resume credit already charged for the
+    // .part on disk (hop 900 against credit 600 deleted
+    // the part and committed 1500 against a 1000 limit).
+    long long allowance = *limit - budget_resume_credit_;
+    std::map<std::string, std::string> resolved_cache;
+    int probes = 0;
+    auto probe_deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(30);
     auto lower = [](std::string v) {
         for (char& c : v) c = (char)std::tolower((unsigned char)c);
         return v;
@@ -1334,6 +1342,14 @@ bool ExternalFD::resolve_redirects(Value& info_dict) {
             low.rfind("https://", 0) != 0)
             return true;  // pipe/file/rtmp: not a redirect chain
         if (allowance <= 0) return false;
+        auto cached = resolved_cache.find(url);
+        if (cached != resolved_cache.end()) {
+            fmt.set("url", Value(cached->second));
+            return true;
+        }
+        if (++probes > 64 ||
+            std::chrono::steady_clock::now() > probe_deadline)
+            return false;
         FetchRequest req;
         req.url = url;
         const Value* headers = fmt.find("http_headers");
@@ -1349,11 +1365,21 @@ bool ExternalFD::resolve_redirects(Value& info_dict) {
         opts.timeout_sec = 10;
         opts.connect_timeout_sec = 5;
         opts.cookie_jar = cookiejar_;
-        auto prepared = http_detail::prepare(req, opts, nullptr);
+        // SessionJar so hop Set-Cookie is stored and jar
+        // cookies are sent per hop (opts.cookie_jar alone
+        // was never read by prepare/raw_fetch).
+        http_detail::SessionJar jar(cookiejar_);
+        auto prepared = http_detail::prepare(req, opts, &jar);
         if (!prepared) return false;
+        // Retain at most 64 KiB in memory however large
+        // the allowance: a Range-ignored 2 GiB body was
+        // buffered whole. Overflow past the retain cap on
+        // a 200/206 final is a resolved URL; the bytes
+        // transferred are charged either way.
         auto resp = http_detail::raw_fetch(
-            *prepared, opts, nullptr, "", nullptr, nullptr,
-            nullptr, /*body_cap=*/allowance,
+            *prepared, opts, nullptr, "", nullptr, &jar,
+            nullptr,
+            /*body_cap=*/std::min<long long>(allowance, 65536),
             /*cumulative_cap=*/true);
         if (!resp) return false;
         std::int64_t charged = resp->downloaded_bytes > 0
@@ -1368,10 +1394,11 @@ bool ExternalFD::resolve_redirects(Value& info_dict) {
         // Range-ignored body, or a network error must not
         // hand the tool an unresolved or error URL (the
         // hop bodies are charged above either way).
-        if (resp->network_error || resp->body_overflow ||
+        if (resp->network_error ||
             (resp->status != 200 && resp->status != 206) ||
-            resp->final_url.empty())
+            resp->final_url.empty() || allowance < 0)
             return false;
+        resolved_cache[url] = resp->final_url;
         if (resp->final_url != url) {
             // Credentials must not cross origins: the probe
             // strips them per hop, but the tool would
@@ -1431,7 +1458,9 @@ bool ExternalFD::resolve_redirects(Value& info_dict) {
     }
     // The tool's allowance shrinks by what the probes
     // transferred, budget or no budget.
-    params_.set("max_filesize", Value((double)allowance));
+    params_.set("max_filesize",
+                Value((double)(allowance +
+                               budget_resume_credit_)));
     return allowance > 0;
 }
 
@@ -1610,13 +1639,15 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
             }
         }
     }
-    arm_size_watchdog(tmpfilename, info_dict);
     Value resolved_info = info_dict;
     if (!resolve_redirects(resolved_info)) {
         report_error(
             "redirect resolution failed under max-filesize");
         return -1;
     }
+    // Arm after resolution so the watchdog sees the
+    // reduced allowance, not the pre-probe limit.
+    arm_size_watchdog(tmpfilename, resolved_info);
     std::vector<std::string> cmd =
         make_cmd(tmpfilename, resolved_info);
     debug_cmd(cmd);
@@ -2960,13 +2991,13 @@ int FFmpegFD::call_downloader(const std::string& tmpfilename, const Value& info_
     }
     ffpp.check_version();
 
-    arm_size_watchdog(tmpfilename, info_dict);
     Value resolved_info = info_dict;
     if (!resolve_redirects(resolved_info)) {
         report_error(
             "redirect resolution failed under max-filesize");
         return -1;
     }
+    arm_size_watchdog(tmpfilename, resolved_info);
     std::vector<std::string> args =
         ffmpeg_args(tmpfilename, resolved_info, ffpp);
     debug_cmd(args);
