@@ -67,4 +67,21 @@ std::optional<long long> youtube_extract_relative_time(
     const std::string& text, long long now);
 std::optional<long long> youtube_parse_time_text(const std::string& text,
                                                  long long now);
+// _extract_visitor_data / _extract_data_sync_id /
+// _parse_data_sync_id / _extract_delegated_session_id /
+// _extract_user_session_id (args = response and/or ytcfg
+// values, searched in order). The extractor-args override
+// (youtube:visitor_data= / data_sync_id=) is the caller's
+// job, like the configuration lookup upstream.
+std::optional<std::string> youtube_extract_visitor_data(
+    const std::vector<Value>& args);
+std::optional<std::string> youtube_extract_data_sync_id(
+    const std::vector<Value>& args);
+std::pair<std::optional<std::string>, std::optional<std::string>>
+youtube_parse_data_sync_id(
+    const std::optional<std::string>& data_sync_id);
+std::optional<std::string> youtube_extract_delegated_session_id(
+    const std::vector<Value>& args);
+std::optional<std::string> youtube_extract_user_session_id(
+    const std::vector<Value>& args);
 }  // namespace ytdlp

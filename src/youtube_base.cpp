@@ -393,4 +393,87 @@ std::optional<long long> youtube_parse_time_text(const std::string& text,
     if (auto ts = unified_timestamp(m[1].str())) return ts;
   return std::nullopt;
 }
+namespace {
+// traverse_obj(args, (..., KEY, {str}, any)): first string
+// found under KEY in any arg (top level only, like the
+// ytcfg/response shapes upstream passes).
+std::optional<std::string> first_str_key(
+    const std::vector<Value>& args, const std::string& key) {
+  for (const auto& a : args)
+    if (const Value* v = a.find(key))
+      if (v->is_string() && !v->as_string().empty())
+        return v->as_string();
+  return std::nullopt;
+}
+std::optional<std::string> nested_str(
+    const Value& v, const std::vector<std::string>& path) {
+  const Value* cur = &v;
+  for (const auto& k : path) {
+    cur = cur->find(k);
+    if (!cur) return std::nullopt;
+  }
+  if (cur->is_string() && !cur->as_string().empty())
+    return cur->as_string();
+  return std::nullopt;
+}
+}  // namespace
+
+std::optional<std::string> youtube_extract_visitor_data(
+    const std::vector<Value>& args) {
+  // get_first(args, [VISITOR_DATA,
+  //   INNERTUBE_CONTEXT.client.visitorData,
+  //   responseContext.visitorData])
+  for (const auto& a : args) {
+    if (auto v = nested_str(a, {"VISITOR_DATA"})) return v;
+    if (auto v = nested_str(
+            a, {"INNERTUBE_CONTEXT", "client", "visitorData"}))
+      return v;
+    if (auto v = nested_str(a, {"responseContext", "visitorData"}))
+      return v;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> youtube_extract_data_sync_id(
+    const std::vector<Value>& args) {
+  for (const auto& a : args) {
+    if (auto v = nested_str(a, {"DATASYNC_ID"})) return v;
+    if (auto v = nested_str(a, {"responseContext",
+                                "mainAppWebResponseContext",
+                                "datasyncId"}))
+      return v;
+  }
+  return std::nullopt;
+}
+
+std::pair<std::optional<std::string>, std::optional<std::string>>
+youtube_parse_data_sync_id(
+    const std::optional<std::string>& data_sync_id) {
+  if (!data_sync_id || data_sync_id->empty())
+    return {std::nullopt, std::nullopt};
+  size_t pos = data_sync_id->find("||");
+  if (pos == std::string::npos)
+    return {std::nullopt, *data_sync_id};
+  std::string first = data_sync_id->substr(0, pos);
+  std::string second = data_sync_id->substr(pos + 2);
+  if (!second.empty()) return {first, second};
+  return {std::nullopt, first};
+}
+
+std::optional<std::string> youtube_extract_delegated_session_id(
+    const std::vector<Value>& args) {
+  if (auto v = first_str_key(args, "DELEGATED_SESSION_ID"))
+    return v;
+  return youtube_parse_data_sync_id(
+             youtube_extract_data_sync_id(args))
+      .first;
+}
+
+std::optional<std::string> youtube_extract_user_session_id(
+    const std::vector<Value>& args) {
+  if (auto v = first_str_key(args, "USER_SESSION_ID")) return v;
+  return youtube_parse_data_sync_id(
+             youtube_extract_data_sync_id(args))
+      .second;
+}
 }  // namespace ytdlp

@@ -114,5 +114,51 @@ int main() {
            1704412800LL);
   CHECK_EQ(youtube_parse_time_text("2 hours ago", now).value_or(-1),
            now - 7200);
+  // visitorData / dataSyncId (oracle: yt-dlp 2026.12.12
+  // _base.py, 13 cases executed against the pinned tree)
+  {
+    Value vd1 = obj({{"VISITOR_DATA", Value("vd1")}});
+    CHECK_EQ(youtube_extract_visitor_data({vd1}).value_or(""),
+             "vd1");
+    Value vd2 = obj({{"INNERTUBE_CONTEXT",
+        obj({{"client", obj(
+            {{"visitorData", Value("vd2")}})}})}});
+    CHECK_EQ(youtube_extract_visitor_data({vd2}).value_or(""),
+             "vd2");
+    Value vd3 = obj({{"responseContext", obj(
+        {{"visitorData", Value("vd3")}})}});
+    CHECK_EQ(youtube_extract_visitor_data({vd3}).value_or(""),
+             "vd3");
+    Value empty = obj({});
+    Value vd4 = obj({{"VISITOR_DATA", Value("vd4")}});
+    CHECK_EQ(
+        youtube_extract_visitor_data({empty, vd4}).value_or(""),
+        "vd4");
+    CHECK(!youtube_extract_visitor_data({empty}).has_value());
+    Value ds1 = obj({{"DATASYNC_ID", Value("a||b")}});
+    CHECK_EQ(youtube_extract_data_sync_id({ds1}).value_or(""),
+             "a||b");
+    auto p1 = youtube_parse_data_sync_id("a||b");
+    CHECK_EQ(p1.first.value_or(""), "a");
+    CHECK_EQ(p1.second.value_or(""), "b");
+    auto p2 = youtube_parse_data_sync_id("a||");
+    CHECK(!p2.first.has_value());
+    CHECK_EQ(p2.second.value_or(""), "a");
+    auto p3 = youtube_parse_data_sync_id(std::nullopt);
+    CHECK(!p3.first.has_value() && !p3.second.has_value());
+    Value d1 = obj(
+        {{"DELEGATED_SESSION_ID", Value("d1")}});
+    CHECK_EQ(
+        youtube_extract_delegated_session_id({d1}).value_or(""),
+        "d1");
+    Value u1 = obj({{"USER_SESSION_ID", Value("u1")}});
+    CHECK_EQ(youtube_extract_user_session_id({u1}).value_or(""),
+             "u1");
+    CHECK_EQ(
+        youtube_extract_delegated_session_id({ds1}).value_or(""),
+        "a");
+    CHECK_EQ(youtube_extract_user_session_id({ds1}).value_or(""),
+             "b");
+  }
   return test_finish("test_youtube_base");
 }
