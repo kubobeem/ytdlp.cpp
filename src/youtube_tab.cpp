@@ -1325,4 +1325,11 @@ std::string youtube_tab_endpoint_name(const Value& resolve_response) {
   if (endpoint->find("watchEndpoint")) return "next";
   return {};
 }
+
+int youtube_inline_playlist_start(
+    const std::vector<std::string>& ids, const std::string& last_id) {
+  for (size_t i = 0; i < ids.size(); ++i)
+    if (ids[i] == last_id) return static_cast<int>(i) + 1;
+  return 0;
+}
 }  // namespace ytdlp

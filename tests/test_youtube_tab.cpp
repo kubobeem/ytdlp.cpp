@@ -330,5 +330,7 @@ int main() {
                  "{\"endpoint\":{\"watchEndpoint\":{}}}")),
              "next");
   }
+  CHECK_EQ(youtube_inline_playlist_start({"a", "b", "c"}, "a"), 1);
+  CHECK_EQ(youtube_inline_playlist_start({"a", "b"}, "x"), 0);
   return test_finish("test_youtube_tab");
 }

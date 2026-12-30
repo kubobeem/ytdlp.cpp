@@ -123,4 +123,6 @@ std::string youtube_playlist_authcheck_message(bool has_ytcfg,
 std::string youtube_tabs_title(const Value& metadata,
                                const Value& selected_tab);
 std::string youtube_tab_endpoint_name(const Value& resolve_response);
+int youtube_inline_playlist_start(
+    const std::vector<std::string>& ids, const std::string& last_id);
 }  // namespace ytdlp
