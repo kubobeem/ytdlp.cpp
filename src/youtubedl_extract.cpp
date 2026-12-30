@@ -1722,8 +1722,22 @@ std::optional<std::string> YoutubeDL::check_filter_body(const Value& info_dict,
         return match_filter_fn_(info_dict, incomplete);
     }
     const Value* mf = params.find("match_filter");
-    if (mf && mf->is_string() && !mf->as_string().empty()) {
-        auto func = match_filter_func({mf->as_string()});
+    std::vector<std::string> breaking_filters;
+    if (const Value* bf = params.find("breaking_match_filter");
+        bf && bf->is_array()) {
+        for (const auto& item : bf->as_array())
+            if (item.is_string()) breaking_filters.push_back(item.as_string());
+    }
+    if ((mf && mf->is_string() && !mf->as_string().empty()) ||
+        !breaking_filters.empty()) {
+        auto func = match_filter_func(
+            mf && mf->is_string() && !mf->as_string().empty()
+                ? std::vector<std::string>{mf->as_string()}
+                : std::vector<std::string>{},
+            breaking_filters.empty()
+                ? std::nullopt
+                : std::optional<std::vector<std::string>>(
+                      breaking_filters));
         if (func) {
             auto res = (*func)(info_dict, incomplete);
             if (res.outcome == MatchFilterOutcome::Reject) return res.reason;
