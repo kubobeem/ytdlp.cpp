@@ -273,5 +273,9 @@ int main() {
     test_instance_helpers();
     test_report_and_hooks();
     test_download_and_progress();
+    CHECK_EQ(console_title_sequence("yt-dlp 50%"),
+             std::string("\033]0;yt-dlp 50%\007"));
+    CHECK_EQ(console_title_sequence("a\033[31mb\007c"),
+             std::string("\033]0;a[31mbc\007"));
     return test_finish("downloader_common");
 }

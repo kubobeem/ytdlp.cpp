@@ -654,4 +654,63 @@ std::optional<long long> youtube_extract_signature_timestamp(
   }
   return std::nullopt;
 }
+
+Value youtube_extract_ytcfg(const std::string& webpage) {
+  if (webpage.empty()) return Value::object({});
+  Value v = search_json(R"(ytcfg\.set\s*\(\s*)", webpage, "ytcfg",
+                        std::nullopt, R"(\s*\)\s*;)",
+                        R"({(?s:.+)})", false,
+                        Value::object({}));
+  return v.is_object() ? v : Value::object({});
+}
+
+std::optional<Value> youtube_extract_yt_initial_data(
+    const std::string& webpage) {
+  Value alt = search_json(
+      R"(<script[^>]+\bid=["']yt-initial-data["'][^>]*>)",
+      webpage, "data", std::nullopt, "", R"({(?s:.+)})", false,
+      Value());
+  if (alt.is_object() && !alt.as_object().empty()) return alt;
+  Value v = search_json(
+      R"((?:window\s*\[\s*["']ytInitialData["']\s*\]|ytInitialData)\s*=)",
+      webpage, "yt initial data", std::nullopt, "",
+      R"({(?s:.+)})", false, Value());
+  if (v.is_object()) return v;
+  return std::nullopt;
+}
+
+Value youtube_build_innertube_client(const std::string& client,
+                                     Value ytcfg) {
+  auto set_default = [&](const char* k, Value v) {
+    if (!ytcfg.find(k)) ytcfg.set(k, v);
+  };
+  set_default("INNERTUBE_HOST", Value("www.youtube.com"));
+  set_default("REQUIRE_JS_PLAYER", Value(true));
+  set_default("FORCE_STS_SUFFIX", Value(false));
+  set_default("DISCARD_FETCHED_CONFIG", Value(false));
+  set_default("REQUIRE_AUTH", Value(false));
+  set_default("SUPPORTS_COOKIES", Value(false));
+  set_default("SUPPORTS_AD_PLAYBACK_CONTEXT", Value(false));
+  set_default("PLAYER_PARAMS", Value());
+  Value context = Value::object({});
+  if (const Value* c = ytcfg.find("INNERTUBE_CONTEXT");
+      c && c->is_object())
+    context = c->deep_copy();
+  Value client_obj = Value::object({});
+  if (const Value* c = context.find("client"); c && c->is_object())
+    client_obj = c->deep_copy();
+  if (!client_obj.find("hl")) client_obj.set("hl", Value("en"));
+  context.set("client", client_obj);
+  ytcfg.set("INNERTUBE_CONTEXT", context);
+  static const std::vector<std::string> kBase = {
+      "ios", "android", "mweb", "web", "tv"};
+  auto split = youtube_split_innertube_client(client);
+  int priority = 0;
+  for (size_t i = 0; i < kBase.size(); ++i)
+    if (kBase[i] == split.base) priority = static_cast<int>(i) + 1;
+  ytcfg.set("priority", Value(10 * priority));
+  if (split.variant && *split.variant == "embedded")
+    ytcfg = youtube_fix_embedded_ytcfg(ytcfg);
+  return ytcfg;
+}
 }  // namespace ytdlp

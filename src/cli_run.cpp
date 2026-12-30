@@ -262,9 +262,11 @@ std::optional<std::int64_t> download_hls(
             total + static_cast<std::int64_t>(seg->size()) > *max_filesize)
             return fail(max_filesize_error(*max_filesize));
         if (!write(*seg)) return fail("failed writing to " + path);
-        err << "\r[download] HLS segment " << (i + 1) << "/"
+        err << (deps.progress_with_newline ? "" : "\r")
+            << "[download] HLS segment " << (i + 1) << "/"
             << pl.segments.size() << " (" << human_bytes(static_cast<double>(total))
-            << ")   " << std::flush;
+            << ")   " << (deps.progress_with_newline ? "\n" : "")
+            << std::flush;
     }
     err << "\n";
     if (std::fclose(fp.release()) != 0)
@@ -481,7 +483,9 @@ std::optional<std::int64_t> download_format_to(
                 break;
             }
             total += static_cast<std::int64_t>(data->size());
-            err << "\r[download] fragment " << (i + 1) << "/" << n << "   "
+            err << (deps.progress_with_newline ? "" : "\r")
+                << "[download] fragment " << (i + 1) << "/" << n << "   "
+                << (deps.progress_with_newline ? "\n" : "")
                 << std::flush;
         }
         if (fp && dl_error.empty()) {
@@ -497,7 +501,8 @@ std::optional<std::int64_t> download_format_to(
                 done - last_shown < 256 * 1024)
                 return;
             last_shown = done;
-            err << "\r[download] "
+            err << (deps.progress_with_newline ? "" : "\r")
+                << "[download] "
                 << (done == 0 ? std::string("0B")
                               : human_bytes(static_cast<double>(done)));
             if (total > 0) {
@@ -508,7 +513,7 @@ std::optional<std::int64_t> download_format_to(
                 err << " / " << human_bytes(static_cast<double>(total))
                     << " (" << pct << "%)";
             }
-            err << "   " << std::flush;
+            err << "   " << (deps.progress_with_newline ? "\n" : "") << std::flush;
         };
         std::int64_t expected =
             static_cast<std::int64_t>(fnum(fmt, "filesize"));
@@ -824,7 +829,8 @@ std::string download_and_convert_audio(
             done - last_shown < 256 * 1024)
             return;
         last_shown = done;
-        err << "\r[download] "
+        err << (deps.progress_with_newline ? "" : "\r")
+            << "[download] "
             << (done == 0 ? std::string("0B")
                           : human_bytes(static_cast<double>(done)));
         if (total > 0) {
@@ -835,7 +841,7 @@ std::string download_and_convert_audio(
             err << " / " << human_bytes(static_cast<double>(total))
                 << " (" << pct << "%)";
         }
-        err << "   " << std::flush;
+        err << "   " << (deps.progress_with_newline ? "\n" : "") << std::flush;
     };
     std::int64_t expected = static_cast<std::int64_t>(fnum(fmt, "filesize"));
     std::optional<std::int64_t> bytes;
@@ -1401,7 +1407,7 @@ CliDeps make_default_cli_deps(
     const std::string& user_agent,
     std::shared_ptr<YoutubeDLCookieJar> cookie_jar,
     std::optional<double> socket_timeout,
-    double sleep_interval_requests) {
+    double sleep_interval_requests, bool progress_with_newline) {
     HttpOptions http_opts;
     http_opts.sleep_interval_requests = sleep_interval_requests;
     http_opts.user_agent = user_agent;
@@ -1414,6 +1420,7 @@ CliDeps make_default_cli_deps(
     // One session so cookies set during extraction reach downloads.
     auto session = std::make_shared<HttpSession>(http_opts);
     CliDeps deps;
+    deps.progress_with_newline = progress_with_newline;
     deps.cookie_jar = session->cookie_jar();
     deps.fetch = session->fetcher();
     if (sleep_interval_requests > 0) {

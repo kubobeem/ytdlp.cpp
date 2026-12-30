@@ -695,7 +695,8 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             else if (name == "--force-overwrites") o.force_overwrites = true;
             else if (name == "--console-title") o.consoletitle = true;
             else if (name == "--no-console-title") o.consoletitle = false;
-            else if (name == "--progress-with-newline")
+            else if (name == "--progress-with-newline" ||
+                     name == "--newline")
                 o.progress_with_newline = true;
             else if (name == "--continue") o.continue_dl = true;
             else if (name == "--no-continue") o.continue_dl = false;

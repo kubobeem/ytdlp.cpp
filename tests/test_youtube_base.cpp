@@ -266,5 +266,36 @@ int main() {
                  .value_or(0),
              20000LL);
   }
+  {
+    Value cfg = youtube_extract_ytcfg(
+        "ytcfg.set({\"INNERTUBE_API_KEY\":\"k\",\"STS\":123});");
+    CHECK_EQ(cfg.get_string("INNERTUBE_API_KEY"), "k");
+    CHECK(youtube_extract_ytcfg("").as_object().empty());
+    CHECK(youtube_extract_ytcfg("nope").as_object().empty());
+    auto data = youtube_extract_yt_initial_data(
+        "var ytInitialData = {\"contents\":{\"a\":1}};");
+    CHECK(data && data->find("contents"));
+    auto alt = youtube_extract_yt_initial_data(
+        "<script id=\"yt-initial-data\">{\"x\":2}</script>");
+    CHECK(alt && alt->find("x")->as_number() == 2);
+    CHECK(!youtube_extract_yt_initial_data("nope").has_value());
+  }
+  {
+    Value built = youtube_build_innertube_client(
+        "web", parse_json("{\"INNERTUBE_CONTEXT\":{\"client\":{}}}"));
+    CHECK_EQ(built.get_string("INNERTUBE_HOST"),
+             "www.youtube.com");
+    CHECK(built.get_bool("REQUIRE_JS_PLAYER"));
+    CHECK_EQ(built.find("priority")->as_number(), 40.0);
+    CHECK_EQ(built.find("INNERTUBE_CONTEXT")
+                 ->find("client")
+                 ->get_string("hl"),
+             "en");
+    Value tv = youtube_build_innertube_client(
+        "tv_embedded", parse_json("{}"));
+    CHECK_EQ(tv.find("priority")->as_number(), 50.0);
+    CHECK(tv.find("INNERTUBE_CONTEXT")
+              ->find("thirdParty"));
+  }
   return test_finish("test_youtube_base");
 }

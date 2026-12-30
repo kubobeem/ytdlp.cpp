@@ -55,6 +55,10 @@
 
 namespace ytdlp {
 
+// OSC console-title sequence with terminal controls stripped
+// from the message (upstream to_console_title).
+std::string console_title_sequence(const std::string& message);
+
 // All YoutubeDL-facing calls, injected. Defaults are no-ops.
 struct YdlHooks {
     std::function<void(const std::string&)> to_screen = [](const std::string&) {};

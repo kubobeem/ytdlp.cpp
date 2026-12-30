@@ -287,6 +287,9 @@ struct CliDeps {
         const std::map<std::string, std::string>& headers,
         std::int64_t max_bytes)>
         get_bytes_capped;
+    // --newline / --progress-with-newline: progress lines end
+    // with a newline instead of carriage-return overwrite.
+    bool progress_with_newline = false;
 };
 // Real-HTTP deps (libcurl/curl via http_fetcher). cookie_jar, when
 // given, seeds the session and receives Set-Cookie updates.
@@ -294,7 +297,8 @@ CliDeps make_default_cli_deps(
     const std::string& user_agent = "",
     std::shared_ptr<YoutubeDLCookieJar> cookie_jar = nullptr,
     std::optional<double> socket_timeout = std::nullopt,
-    double sleep_interval_requests = 0);
+    double sleep_interval_requests = 0,
+    bool progress_with_newline = false);
 
 // Load cookies for --cookies / --cookies-from-browser into one jar.
 // --cookies: an existing file is loaded (Netscape format); a missing

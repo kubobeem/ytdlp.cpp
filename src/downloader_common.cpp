@@ -22,6 +22,16 @@
 #include "utils_str.hpp"
 
 namespace ytdlp {
+std::string console_title_sequence(const std::string& message) {
+    std::string clean;
+    for (char c : message) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7f) continue;
+        clean += c;
+    }
+    return "\033]0;" + clean + "\007";
+}
+
 namespace fs = std::filesystem;
 
 // ---- minimal %(key)s substitution ----

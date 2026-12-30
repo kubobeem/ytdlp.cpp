@@ -3524,7 +3524,13 @@ std::pair<bool, bool> YoutubeDL::dl(const std::string& name, Value info, bool su
     hooks.report_error = [this](const std::string& s) { report_error(s); };
     hooks.report_warning = [this](const std::string& s) { report_warning(s); };
     hooks.write_debug = [this](const std::string& s, bool o) { write_debug(s, o); };
-    hooks.to_console_title = [](const std::string&) {};
+    if (param_bool("consoletitle", false)) {
+        hooks.to_console_title = [this](const std::string& title) {
+            to_stderr(console_title_sequence(title));
+        };
+    } else {
+        hooks.to_console_title = [](const std::string&) {};
+    }
     hooks.to_stderr = [this](const std::string& s) { to_stderr(s); };
     hooks.trouble = [this](const std::string& s) { trouble(s); };
     hooks.deprecation_warning = [this](const std::string& s) { deprecation_warning(s); };

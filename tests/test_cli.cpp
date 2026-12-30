@@ -2335,5 +2335,12 @@ int main() {
         CHECK_NEAR(off.delay_for_next(0), 0.0, 1e-9);
         CHECK_NEAR(off.delay_for_next(0), 0.0, 1e-9);
     }
+    {
+        CliDeps deps;
+        CHECK(!deps.progress_with_newline);
+        auto parsed = parse_cli_args({"--newline", "x"});
+        CHECK(parsed.options &&
+              parsed.options->progress_with_newline);
+    }
     return test_finish("cli");
 }

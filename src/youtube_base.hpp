@@ -128,4 +128,12 @@ std::set<std::string> youtube_skipped_webpage_data(
 std::optional<long long> youtube_extract_signature_timestamp(
     const Value& ytcfg,
     const std::optional<std::string>& sts_override);
+// extract_ytcfg / extract_yt_initial_data.
+Value youtube_extract_ytcfg(const std::string& webpage);
+std::optional<Value> youtube_extract_yt_initial_data(
+    const std::string& webpage);
+// build_innertube_clients defaults/priority for one client
+// config (PO token policy objects are not modelled; divergence).
+Value youtube_build_innertube_client(const std::string& client,
+                                     Value ytcfg);
 }  // namespace ytdlp
