@@ -239,6 +239,26 @@ int main() {
         CHECK(!parse_cli_args({"--max-filesize"}).options);
         auto r4 = parse_cli_args({"https://a.example/"});
         CHECK(r4.options && !r4.options->max_filesize);
+        // --download-sections values are regex/time-ranges, not
+        // numbers; they must not fall into the sleep parser.
+        auto r5 = parse_cli_args({"--download-sections", "*10:15-inf",
+                                  "--download-sections", "intro",
+                                  "https://a.example/"});
+        CHECK(r5.options &&
+              r5.options->download_sections.size() == 2 &&
+              r5.options->download_sections[0] == "*10:15-inf");
+        auto r6 = parse_cli_args({"--sleep-requests", "0.75",
+                                  "--console-title",
+                                  "--progress-with-newline",
+                                  "--no-continue",
+                                  "https://a.example/"});
+        CHECK(r6.options &&
+              r6.options->sleep_interval_requests == 0.75 &&
+              r6.options->consoletitle &&
+              r6.options->progress_with_newline &&
+              !r6.options->continue_dl);
+        CHECK(!parse_cli_args({"--sleep-requests", "soon",
+                               "https://a.example/"}).options);
     }
     {
         // parse_url_authority fail-closed on over-long labels:

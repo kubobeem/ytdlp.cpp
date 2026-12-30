@@ -24,7 +24,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    ytdlp::CliDeps deps = ytdlp::make_default_cli_deps(opts.user_agent, jar);
+    ytdlp::CliDeps deps = ytdlp::make_default_cli_deps(opts.user_agent, jar, opts.socket_timeout);
     int rc = ytdlp::run_cli(args, deps, std::cout, std::cerr);
     // yt-dlp --cookies: dump the (possibly updated) jar back to file.
     if (jar && !opts.cookies_file.empty()) {

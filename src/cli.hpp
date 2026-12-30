@@ -57,6 +57,32 @@ struct CliOptions {
     bool dump_json = false;
     bool simulate = false;
     bool get_url = false;
+    // --get-title/-id/-thumbnail/-description/-duration/
+    // -filename/-format (deprecated upstream, still wired):
+    // print the field and exit without downloading.
+    bool get_title = false;
+    bool get_id = false;
+    bool get_thumbnail = false;
+    bool get_description = false;
+    bool get_duration = false;
+    bool get_filename = false;
+    bool get_format = false;
+    bool playlist_reverse = false;  // --playlist-reverse
+    bool playlist_random = false;   // --playlist-random
+    std::string date;               // --date
+    std::string dateafter;          // --dateafter
+    std::string datebefore;         // --datebefore
+    std::string batch_file;         // --batch-file
+    bool list_extractors = false;   // --list-extractors
+    bool print_json = false;        // --print-json
+    bool dump_single_json = false;  // --dump-single-json
+    double sleep_interval = 0;      // --sleep-interval
+    double max_sleep_interval = 0;  // --max-sleep-interval
+    std::vector<std::string> download_sections;  // --download-sections
+    double sleep_interval_requests = 0;  // --sleep-requests
+    bool consoletitle = false;           // --console-title
+    bool progress_with_newline = false;  // --progress-with-newline
+    bool continue_dl = true;             // --continue/--no-continue
     bool force_overwrites = false;
     bool extract_audio = false;  // -x
     std::string audio_format;    // --audio-format (mp3/wav/...; empty=best)
@@ -91,6 +117,11 @@ struct CliOptions {
     // is per item (yt-dlp semantics): sidecars and both merge
     // parts of one item share it, playlist items each get it.
     std::optional<std::int64_t> max_filesize;
+    // --socket-timeout SECONDS; nullopt = default (30s whole
+    // request). Applied to the HTTP session timeouts; it
+    // never widens the probe/security deadlines, which keep
+    // their own caps.
+    std::optional<double> socket_timeout;
 };
 
 struct CliParseResult {
@@ -232,7 +263,8 @@ struct CliDeps {
 // given, seeds the session and receives Set-Cookie updates.
 CliDeps make_default_cli_deps(
     const std::string& user_agent = "",
-    std::shared_ptr<YoutubeDLCookieJar> cookie_jar = nullptr);
+    std::shared_ptr<YoutubeDLCookieJar> cookie_jar = nullptr,
+    std::optional<double> socket_timeout = std::nullopt);
 
 // Load cookies for --cookies / --cookies-from-browser into one jar.
 // --cookies: an existing file is loaded (Netscape format); a missing

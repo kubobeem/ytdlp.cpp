@@ -531,6 +531,30 @@ int main() {
     CHECK_EQ(fmts4[0].get_string("language"), std::string("yue"));
   }
 
+    // comment continuation + live_chat (oracle 2026.12.12)
+  CHECK_EQ(youtube_generate_comment_continuation("dQw4w9WgXcQ"),
+           std::string("Eg0SC2RRdzR3OVdnWGNRGAYyIhEiC2RRdzR3OVdn"
+                       "WGNRMAB4AjAAQhBjb21tZW50cy1zZWN0aW9u"));
+  CHECK_EQ(youtube_generate_comment_continuation("abc"),
+           std::string("Eg0SC2FiYxgGMiIRIgthYmMwAHgCMABCEGNvbW1l"
+                       "bnRzLXNlY3Rpb24="));
+  {
+    Value init = parse_json(
+        "{\"contents\":{\"twoColumnWatchNextResults\":"
+        "{\"conversationBar\":{\"liveChatRenderer\":"
+        "{\"continuations\":[{\"reloadContinuationData\":"
+        "{\"continuation\":\"tok\"}}]}}}}}");
+    auto sub = youtube_live_chat_subtitle(init, "vid1", "is_live");
+    CHECK(sub.has_value());
+    CHECK_EQ(sub->find("protocol")->as_string(),
+             std::string("youtube_live_chat"));
+    auto sub2 = youtube_live_chat_subtitle(init, "vid1", "was_live");
+    CHECK_EQ(sub2->find("protocol")->as_string(),
+             std::string("youtube_live_chat_replay"));
+    CHECK(!youtube_live_chat_subtitle(Value::object({}), "v",
+                                       "is_live")
+               .has_value());
+  }
   return test_finish("youtube_video");
 
 }

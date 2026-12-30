@@ -669,7 +669,36 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             else if (name == "--dump-json") o.dump_json = true;
             else if (name == "--simulate") o.simulate = true;
             else if (name == "--get-url") o.get_url = true;
+            else if (name == "--get-title") o.get_title = true;
+            else if (name == "--get-id") o.get_id = true;
+            else if (name == "--get-thumbnail") o.get_thumbnail = true;
+            else if (name == "--get-description")
+                o.get_description = true;
+            else if (name == "--get-duration") o.get_duration = true;
+            else if (name == "--get-filename") o.get_filename = true;
+            else if (name == "--get-format") o.get_format = true;
+            else if (name == "--playlist-reverse")
+                o.playlist_reverse = true;
+            else if (name == "--no-playlist-reverse")
+                o.playlist_reverse = false;
+            else if (name == "--playlist-random")
+                o.playlist_random = true;
+            else if (name == "--no-playlist-random")
+                o.playlist_random = false;
+            else if (name == "--no-batch-file")
+                o.batch_file.clear();
+            else if (name == "--list-extractors")
+                o.list_extractors = true;
+            else if (name == "--print-json") o.print_json = true;
+            else if (name == "--dump-single-json")
+                o.dump_single_json = true;
             else if (name == "--force-overwrites") o.force_overwrites = true;
+            else if (name == "--console-title") o.consoletitle = true;
+            else if (name == "--no-console-title") o.consoletitle = false;
+            else if (name == "--progress-with-newline")
+                o.progress_with_newline = true;
+            else if (name == "--continue") o.continue_dl = true;
+            else if (name == "--no-continue") o.continue_dl = false;
             else if (name == "--extract-audio") o.extract_audio = true;
             else if (name == "--write-subs" || name == "--write-srt")
                 o.write_subs = true;
@@ -716,7 +745,16 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                      name == "--convert-subs" || name == "--convert-sub" ||
                      name == "--convert-subtitles" ||
                      name == "--convert-thumbnails" ||
-                     name == "--max-filesize") {
+                     name == "--max-filesize" ||
+                     name == "--socket-timeout" ||
+                     name == "--date" || name == "--dateafter" ||
+                     name == "--datebefore" ||
+                     name == "--batch-file" ||
+                     name == "--sleep-interval" ||
+                     name == "--min-sleep-interval" ||
+                     name == "--max-sleep-interval" ||
+                     name == "--sleep-requests" ||
+                     name == "--download-sections") {
                 auto v = take_value(name, inline_val);
                 if (!v) return {std::nullopt, "option " + name + " requires a value"};
                 if (name == "--format") o.format_spec = *v;
@@ -755,6 +793,37 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                                     " (expected e.g. 50k or 44.6M)"};
                     o.max_filesize = static_cast<std::int64_t>(*parsed);
                 }
+                else if (name == "--socket-timeout") {
+                    char* end = nullptr;
+                    double secs = std::strtod(v->c_str(), &end);
+                    if (!end || *end != '\0' || secs < 0)
+                        return {std::nullopt,
+                                "invalid --socket-timeout value: " +
+                                    *v};
+                    o.socket_timeout = secs;
+                }
+                else if (name == "--date") o.date = *v;
+                else if (name == "--dateafter") o.dateafter = *v;
+                else if (name == "--datebefore") o.datebefore = *v;
+                else if (name == "--batch-file") o.batch_file = *v;
+                else if (name == "--sleep-interval" ||
+                         name == "--min-sleep-interval" ||
+                         name == "--max-sleep-interval" ||
+                         name == "--sleep-requests") {
+                    char* end = nullptr;
+                    double secs = std::strtod(v->c_str(), &end);
+                    if (!end || *end != '\0' || secs < 0)
+                        return {std::nullopt,
+                                "invalid " + name + " value: " + *v};
+                    if (name == "--max-sleep-interval")
+                        o.max_sleep_interval = secs;
+                    else if (name == "--sleep-requests")
+                        o.sleep_interval_requests = secs;
+                    else
+                        o.sleep_interval = secs;
+                }
+                else if (name == "--download-sections")
+                    o.download_sections.push_back(*v);
                 else o.user_agent = *v;
             } else {
                 return {std::nullopt, "unknown option: " + name};
@@ -770,6 +839,7 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             else if (c == 'j') o.dump_json = true;
             else if (c == 's') o.simulate = true;
             else if (c == 'g') o.get_url = true;
+            else if (c == 'e') o.get_title = true;
             else if (c == 'x') o.extract_audio = true;
             else if (c == 'u' || c == 'p' || c == 'n')
                 return {std::nullopt,

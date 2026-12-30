@@ -907,16 +907,38 @@ int process_video(const Value& info_in, const std::string& extractor,
             << "' (mp3, wav, m4a, opus, flac, best)\n";
         return 1;
     }
-    if (opts.dump_json) {
+    if (opts.dump_json || opts.print_json ||
+        opts.dump_single_json) {
         out << info.dump() << "\n";
-        return 0;
+        if (opts.dump_json || opts.dump_single_json) return 0;
     }
     if (opts.list_subs || opts.list_thumbnails) {
         if (opts.list_subs) out << format_subtitles_table(info);
         if (opts.list_thumbnails) out << format_thumbnails_table(info);
         return 0;
     }
-    if (!opts.get_url) out << format_info_summary(info, extractor);
+    if (opts.get_title || opts.get_id || opts.get_thumbnail ||
+        opts.get_description || opts.get_duration) {
+        if (opts.get_title) out << fstr(info, "title") << "\n";
+        if (opts.get_id) out << fstr(info, "id") << "\n";
+        if (opts.get_thumbnail)
+            out << fstr(info, "thumbnail") << "\n";
+        if (opts.get_description)
+            out << fstr(info, "description") << "\n";
+        if (opts.get_duration) {
+            const Value* d = info.find("duration");
+            out << (d && d->is_number()
+                        ? std::to_string(
+                              static_cast<long long>(d->as_number()))
+                        : std::string())
+                << "\n";
+        }
+        if (!opts.get_filename && !opts.get_format &&
+            !opts.get_url)
+            return 0;
+    }
+    if (!opts.get_url && !opts.get_filename && !opts.get_format)
+        out << format_info_summary(info, extractor);
     auto formats = info_formats(info);
     if (opts.list_formats) {
         out << format_format_table(info);
@@ -984,8 +1006,23 @@ int process_video(const Value& info_in, const std::string& extractor,
                 selected.push_back(*audio);
         }
     }
-    if (opts.get_url) {
-        for (const auto& f : selected) out << fstr(f, "url") << "\n";
+    if (opts.get_url || opts.get_filename || opts.get_format) {
+        if (opts.get_url)
+            for (const auto& f : selected)
+                out << fstr(f, "url") << "\n";
+        if (opts.get_format)
+            for (const auto& f : selected)
+                out << fstr(f, "format") << "\n";
+        if (opts.get_filename) {
+            Value fmt = selected[0];
+            if (selected.size() > 1) {
+                std::string vext = lower(fstr(fmt, "ext"));
+                fmt.set("ext",
+                        Value(vext == "webm" ? "mkv" : "mp4"));
+            }
+            out << output_path_for(opts.output_template, info, fmt)
+                << "\n";
+        }
         return 0;
     }
     if (opts.simulate) {
@@ -1246,10 +1283,17 @@ int process_info(Value info, const std::string& extractor,
         }
         int rc = 0;
         size_t idx = 0;
-        for (const auto& entry : entries->as_array()) {
+        std::vector<Value> ordered = entries->as_array();
+        if (opts.playlist_reverse)
+            std::reverse(ordered.begin(), ordered.end());
+        if (opts.playlist_random) {
+            std::mt19937 rng(std::random_device{}());
+            std::shuffle(ordered.begin(), ordered.end(), rng);
+        }
+        for (const auto& entry : ordered) {
             ++idx;
             out << "[download] Processing item " << idx << " of "
-                << entries->as_array().size() << "\n";
+                << ordered.size() << "\n";
             // Each entry is a separate item and the previous
             // entry's formats have been discarded, so it gets a
             // fresh manifest budget; within the entry, all of
@@ -1355,9 +1399,15 @@ void save_cli_cookies(const CliOptions& opts,
 
 CliDeps make_default_cli_deps(
     const std::string& user_agent,
-    std::shared_ptr<YoutubeDLCookieJar> cookie_jar) {
+    std::shared_ptr<YoutubeDLCookieJar> cookie_jar,
+    std::optional<double> socket_timeout) {
     HttpOptions http_opts;
     http_opts.user_agent = user_agent;
+    if (socket_timeout) {
+        long secs = static_cast<long>(*socket_timeout);
+        http_opts.timeout_sec = secs;
+        http_opts.connect_timeout_sec = secs;
+    }
     http_opts.cookie_jar = cookie_jar;
     // One session so cookies set during extraction reach downloads.
     auto session = std::make_shared<HttpSession>(http_opts);
@@ -1590,7 +1640,30 @@ int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
         err << "ERROR: " << parsed.error << "\n\n" << cli_help_text();
         return 2;
     }
-    const CliOptions& opts = *parsed.options;
+    CliOptions opts = *parsed.options;
+    if (!opts.batch_file.empty()) {
+        std::vector<std::string> lines;
+        if (opts.batch_file == "-") {
+            std::string line;
+            while (std::getline(std::cin, line)) lines.push_back(line);
+        } else {
+            std::ifstream in(opts.batch_file);
+            if (!in) {
+                err << "ERROR: could not open batch file: "
+                    << opts.batch_file << "\n";
+                return 2;
+            }
+            std::string line;
+            while (std::getline(in, line)) lines.push_back(line);
+        }
+        for (auto& line : lines) {
+            std::string t = trim(line);
+            if (t.empty() || t[0] == '#' || t[0] == ';' ||
+                t[0] == ']')
+                continue;
+            opts.urls.push_back(t);
+        }
+    }
     if (opts.help) {
         out << cli_help_text();
         return 0;
@@ -1599,13 +1672,31 @@ int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
         out << cli_version_text() << "\n";
         return 0;
     }
+    if (opts.list_extractors) {
+        for (const auto& ie : all_extractors())
+            out << ie->ie_key() << "\n";
+        return 0;
+    }
     if (opts.urls.empty()) {
         err << "ERROR: no URL given\n\n" << cli_help_text();
         return 2;
     }
     maybe_warn_outdated(opts, deps, err);
     int rc = 0;
+    bool first_url = true;
     for (const std::string& raw_url : opts.urls) {
+        if (!first_url && opts.sleep_interval > 0) {
+            double secs = opts.sleep_interval;
+            if (opts.max_sleep_interval > secs) {
+                std::mt19937 rng(std::random_device{}());
+                std::uniform_real_distribution<double> dist(
+                    secs, opts.max_sleep_interval);
+                secs = dist(rng);
+            }
+            std::this_thread::sleep_for(
+                std::chrono::duration<double>(secs));
+        }
+        first_url = false;
         std::string url_error;
         auto url = normalize_url(raw_url, &url_error);
         if (!url) {
@@ -1619,6 +1710,44 @@ int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
             // (bytes); the CLI's own download paths enforce the
             // same limit in download_format_to.
             Value params = Value::object({});
+            {
+                // --date/--dateafter/--datebefore -> daterange
+                // "YYYYMMDD-YYYYMMDD" (open ends use the
+                // upstream epoch/today bounds via empty side
+                // handling in DateRange: use 00010101/99991231).
+                auto norm_date = [](std::string d) {
+                    d.erase(std::remove(d.begin(), d.end(), '-'),
+                            d.end());
+                    return d;
+                };
+                if (!opts.date.empty())
+                    params.set("daterange",
+                               Value(norm_date(opts.date)));
+                else if (!opts.dateafter.empty() ||
+                         !opts.datebefore.empty()) {
+                    std::string lo = opts.dateafter.empty()
+                                         ? "00010101"
+                                         : norm_date(opts.dateafter);
+                    std::string hi = opts.datebefore.empty()
+                                         ? "99991231"
+                                         : norm_date(opts.datebefore);
+                    params.set("daterange", Value(lo + "-" + hi));
+                }
+            }
+            if (!opts.download_sections.empty()) {
+                std::vector<Value> secs;
+                for (const auto& sec : opts.download_sections)
+                    secs.push_back(Value(sec));
+                params.set("download_ranges", Value(Value::Array(secs)));
+            }
+            if (opts.sleep_interval_requests > 0)
+                params.set("sleep_interval_requests",
+                           Value(opts.sleep_interval_requests));
+            if (opts.consoletitle)
+                params.set("consoletitle", Value(true));
+            if (opts.progress_with_newline)
+                params.set("progress_with_newline", Value(true));
+            params.set("continue_dl", Value(opts.continue_dl));
             if (opts.max_filesize)
                 params.set("max_filesize",
                            Value(static_cast<long long>(*opts.max_filesize)));

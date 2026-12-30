@@ -258,4 +258,13 @@ struct YoutubeSubsResult {
 YoutubeSubsResult youtube_extract_subtitles(
     const std::vector<Value>& player_responses, Value automatic_captions,
     std::vector<Value>& formats, const YoutubeSubsOptions& options);
+// _generate_comment_continuation: initial comment-section
+// continuation token (protobuf-shaped, base64).
+std::string youtube_generate_comment_continuation(
+    const std::string& video_id);
+// live_chat subtitle entry from initial_data, or nullopt
+// when there is no liveChatRenderer continuation.
+std::optional<Value> youtube_live_chat_subtitle(
+    const Value& initial_data, const std::string& video_id,
+    const std::string& live_status);
 }  // namespace ytdlp

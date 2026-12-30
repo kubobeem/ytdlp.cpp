@@ -10,6 +10,7 @@
 #include "utils_misc.hpp"
 #include "utils_url.hpp"
 #include "youtube_base.hpp"
+#include "cookies.hpp"
 
 namespace ytdlp {
 namespace {
@@ -1566,5 +1567,47 @@ YoutubeSubsResult youtube_extract_subtitles(
     if (out.need_subs_langs.empty() && out.need_caps_langs.empty()) break;
   }
   return out;
+}
+std::string youtube_generate_comment_continuation(
+    const std::string& video_id) {
+  std::string token;
+  token += "\x12\r\x12\x0b";
+  token += video_id;
+  token += "\x18\x06";
+  token += "2\"\x11\"\x0b";
+  token += video_id;
+  token += "0";
+  token.push_back('\0');
+  token += "x\x02";
+  token += "0";
+  token.push_back('\0');
+  token += "B\x10";
+  token += "comments-section";
+  Bytes b(token.begin(), token.end());
+  return base64_encode_bytes(b);
+}
+
+std::optional<Value> youtube_live_chat_subtitle(
+    const Value& initial_data, const std::string& video_id,
+    const std::string& live_status) {
+  const Value* conts = dig(initial_data,
+      {"contents", "twoColumnWatchNextResults",
+       "conversationBar", "liveChatRenderer", "continuations"});
+  if (!conts || !conts->is_array() || conts->as_array().empty())
+    return std::nullopt;
+  const Value* cont = dig(conts->as_array()[0],
+      {"reloadContinuationData", "continuation"});
+  if (!cont) return std::nullopt;
+  bool live = live_status == "is_live" ||
+              live_status == "is_upcoming";
+  return Value::object({
+      {"url", Value("https://www.youtube.com/watch?v=" +
+                    video_id +
+                    "&bpctr=9999999999&has_verified=1")},
+      {"video_id", Value(video_id)},
+      {"ext", Value("json")},
+      {"protocol", Value(live ? "youtube_live_chat"
+                               : "youtube_live_chat_replay")},
+  });
 }
 }  // namespace ytdlp
