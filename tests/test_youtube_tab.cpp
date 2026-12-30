@@ -198,5 +198,30 @@ int main() {
     CHECK(!youtube_extract_sidebar_info_renderer(data, "nope")
                .has_value());
   }
+  {
+    CHECK_EQ(youtube_availability(true, std::nullopt, std::nullopt,
+                                  std::nullopt, std::nullopt)
+                 .value_or(""),
+             "private");
+    CHECK_EQ(youtube_availability(false, false, false, false, false)
+                 .value_or(""),
+             "public");
+    Value priv = parse_json(
+        "{\"header\":{\"playlistHeaderRenderer\":"
+        "{\"privacy\":\"PRIVATE\"}}}");
+    CHECK_EQ(youtube_extract_availability(priv).value_or(""),
+             "private");
+    Value unlisted = parse_json(
+        "{\"microformat\":{\"microformatDataRenderer\":"
+        "{\"unlisted\":true}}}");
+    CHECK_EQ(youtube_extract_availability(unlisted).value_or(""),
+             "unlisted");
+    Value pub = parse_json(
+        "{\"header\":{\"playlistHeaderRenderer\":"
+        "{\"privacy\":\"PUBLIC\"}}}");
+    CHECK_EQ(youtube_extract_availability(pub).value_or(""),
+             "public");
+    CHECK(!youtube_extract_availability(parse_json("{}")).has_value());
+  }
   return test_finish("test_youtube_tab");
 }

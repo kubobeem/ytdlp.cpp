@@ -135,6 +135,15 @@ std::optional<std::string> http_get_bytes(
 }
 
 
+double RequestThrottle::delay_for_next(double now_sec) {
+    if (interval_ <= 0) return 0;
+    double delay = 0;
+    if (last_start_ >= 0 && now_sec < last_start_ + interval_)
+        delay = last_start_ + interval_ - now_sec;
+    last_start_ = now_sec + delay;
+    return delay;
+}
+
 WebpageFetcher make_http_fetcher(const HttpOptions& opts) {
     return HttpSession(opts).fetcher();
 }

@@ -81,4 +81,11 @@ std::vector<Value> youtube_extract_tab_renderers(const Value& response);
 std::optional<Value> youtube_extract_selected_tab(const Value& tabs);
 std::optional<Value> youtube_extract_sidebar_info_renderer(
     const Value& data, const std::string& info_renderer);
+// _availability / _extract_availability.
+std::optional<std::string> youtube_availability(
+    std::optional<bool> is_private, std::optional<bool> needs_premium,
+    std::optional<bool> needs_subscription,
+    std::optional<bool> needs_auth, std::optional<bool> is_unlisted);
+std::optional<std::string> youtube_extract_availability(
+    const Value& data);
 }  // namespace ytdlp

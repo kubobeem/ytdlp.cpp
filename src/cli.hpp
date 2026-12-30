@@ -293,7 +293,8 @@ struct CliDeps {
 CliDeps make_default_cli_deps(
     const std::string& user_agent = "",
     std::shared_ptr<YoutubeDLCookieJar> cookie_jar = nullptr,
-    std::optional<double> socket_timeout = std::nullopt);
+    std::optional<double> socket_timeout = std::nullopt,
+    double sleep_interval_requests = 0);
 
 // Load cookies for --cookies / --cookies-from-browser into one jar.
 // --cookies: an existing file is loaded (Netscape format); a missing

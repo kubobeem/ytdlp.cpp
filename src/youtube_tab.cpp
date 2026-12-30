@@ -954,4 +954,91 @@ std::optional<Value> youtube_extract_sidebar_info_renderer(
   }
   return std::nullopt;
 }
+
+std::optional<std::string> youtube_availability(
+    std::optional<bool> is_private, std::optional<bool> needs_premium,
+    std::optional<bool> needs_subscription,
+    std::optional<bool> needs_auth, std::optional<bool> is_unlisted) {
+  bool all_known = is_private && needs_premium && needs_subscription &&
+                   needs_auth && is_unlisted;
+  if (is_private && *is_private) return std::string("private");
+  if (needs_premium && *needs_premium)
+    return std::string("premium_only");
+  if (needs_subscription && *needs_subscription)
+    return std::string("subscriber_only");
+  if (needs_auth && *needs_auth) return std::string("needs_auth");
+  if (is_unlisted && *is_unlisted) return std::string("unlisted");
+  if (all_known) return std::string("public");
+  return std::nullopt;
+}
+
+std::optional<std::string> youtube_extract_availability(
+    const Value& data) {
+  Value sidebar = Value::object({});
+  if (auto r = youtube_extract_sidebar_info_renderer(
+          data, "playlistSidebarPrimaryInfoRenderer"))
+    sidebar = *r;
+  const Value* header = dig(&data, {"header", "playlistHeaderRenderer"});
+  std::optional<std::string> header_privacy;
+  if (header && header->is_object() && header->find("privacy") &&
+      header->find("privacy")->is_string())
+    header_privacy = header->get_string("privacy");
+  std::vector<std::string> badges;
+  if (const Value* b = sidebar.find("badges"))
+    badges = youtube_extract_badges(*b);
+  auto has = [&](const char* t) {
+    return youtube_has_badge(badges, t);
+  };
+  std::optional<std::string> privacy_icon;
+  const Value* roots[2] = {header, &sidebar};
+  for (const Value* root : roots) {
+    if (!root || !root->is_object()) continue;
+    const Value* entries = dig(root,
+        {"privacyForm", "dropdownFormFieldRenderer", "dropdown",
+         "dropdownRenderer", "entries"});
+    if (!entries || !entries->is_array()) continue;
+    for (const auto& e : entries->as_array()) {
+      const Value* item = e.find("privacyDropdownItemRenderer");
+      if (item && item->get_bool("isSelected")) {
+        if (const Value* icon = dig(item, {"icon", "iconType"});
+            icon && icon->is_string())
+          privacy_icon = icon->as_string();
+      }
+    }
+    if (privacy_icon) break;
+  }
+  const Value* micro = dig(&data, {"microformat", "microformatDataRenderer"});
+  auto micro_bool = [&](const char* k) -> std::optional<bool> {
+    if (micro && micro->find(k) && micro->find(k)->is_bool())
+      return micro->find(k)->as_bool();
+    return std::nullopt;
+  };
+  std::optional<bool> is_private, is_unlisted;
+  if (header_privacy)
+    is_private = has("AVAILABILITY_PRIVATE") ||
+                 *header_privacy == "PRIVATE";
+  else if (privacy_icon)
+    is_private = has("AVAILABILITY_PRIVATE") ||
+                 *privacy_icon == "PRIVACY_PRIVATE";
+  if (header_privacy)
+    is_unlisted = has("AVAILABILITY_UNLISTED") ||
+                  *header_privacy == "UNLISTED";
+  else if (privacy_icon)
+    is_unlisted = has("AVAILABILITY_UNLISTED") ||
+                  *privacy_icon == "PRIVACY_UNLISTED";
+  else
+    is_unlisted = micro_bool("unlisted");
+  std::optional<bool> needs_sub, needs_prem;
+  if (has("AVAILABILITY_SUBSCRIPTION")) needs_sub = true;
+  if (has("AVAILABILITY_PREMIUM")) needs_prem = true;
+  if (auto a = youtube_availability(is_private, needs_prem, needs_sub,
+                                    false, is_unlisted))
+    return a;
+  if (has("AVAILABILITY_PUBLIC") ||
+      (header_privacy && *header_privacy == "PUBLIC") ||
+      (privacy_icon && *privacy_icon == "PRIVACY_PUBLIC") ||
+      micro_bool("noindex") == std::optional<bool>(false))
+    return std::string("public");
+  return std::nullopt;
+}
 }  // namespace ytdlp

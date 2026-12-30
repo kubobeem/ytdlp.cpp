@@ -76,6 +76,23 @@ struct HttpOptions {
     // <= 0 disables the cap.
     std::int64_t max_webpage_bytes = 64 << 20;
     std::int64_t max_get_bytes = 256 << 20;
+    // --sleep-requests: seconds to sleep between extraction
+    // requests (0 = off). Applied by the CLI fetch wrapper.
+    double sleep_interval_requests = 0;
+};
+
+// --sleep-requests throttle: first request passes, later ones
+// wait until interval seconds after the previous request start.
+class RequestThrottle {
+ public:
+  explicit RequestThrottle(double interval_sec)
+      : interval_(interval_sec) {}
+  // Seconds the caller should sleep before this request; records
+  // the request start as now + returned delay.
+  double delay_for_next(double now_sec);
+ private:
+  double interval_;
+  double last_start_ = -1;
 };
 
 // Directory containing the running executable ("" when unknown).

@@ -2325,5 +2325,15 @@ int main() {
 #endif
 
     fs::remove_all(tmp);
+    {
+        RequestThrottle throttle(2.0);
+        CHECK_NEAR(throttle.delay_for_next(100.0), 0.0, 1e-9);
+        CHECK_NEAR(throttle.delay_for_next(100.5), 1.5, 1e-9);
+        CHECK_NEAR(throttle.delay_for_next(103.0), 1.0, 1e-9);
+        CHECK_NEAR(throttle.delay_for_next(110.0), 0.0, 1e-9);
+        RequestThrottle off(0);
+        CHECK_NEAR(off.delay_for_next(0), 0.0, 1e-9);
+        CHECK_NEAR(off.delay_for_next(0), 0.0, 1e-9);
+    }
     return test_finish("cli");
 }

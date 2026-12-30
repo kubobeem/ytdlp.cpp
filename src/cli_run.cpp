@@ -1400,8 +1400,10 @@ void save_cli_cookies(const CliOptions& opts,
 CliDeps make_default_cli_deps(
     const std::string& user_agent,
     std::shared_ptr<YoutubeDLCookieJar> cookie_jar,
-    std::optional<double> socket_timeout) {
+    std::optional<double> socket_timeout,
+    double sleep_interval_requests) {
     HttpOptions http_opts;
+    http_opts.sleep_interval_requests = sleep_interval_requests;
     http_opts.user_agent = user_agent;
     if (socket_timeout) {
         long secs = static_cast<long>(*socket_timeout);
@@ -1414,6 +1416,22 @@ CliDeps make_default_cli_deps(
     CliDeps deps;
     deps.cookie_jar = session->cookie_jar();
     deps.fetch = session->fetcher();
+    if (sleep_interval_requests > 0) {
+        auto inner = deps.fetch;
+        auto throttle = std::make_shared<RequestThrottle>(
+            sleep_interval_requests);
+        deps.fetch = [inner, throttle](const FetchRequest& req) {
+            using namespace std::chrono;
+            double now = duration<double>(
+                             steady_clock::now().time_since_epoch())
+                             .count();
+            double delay = throttle->delay_for_next(now);
+            if (delay > 0)
+                std::this_thread::sleep_for(
+                    duration<double>(delay));
+            return inner(req);
+        };
+    }
     deps.download_file = [session](
                              const std::string& url,
                              const std::map<std::string, std::string>& headers,
