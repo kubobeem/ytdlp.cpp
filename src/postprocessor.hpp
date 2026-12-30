@@ -175,4 +175,7 @@ Value metadata_replace_in_field(Value info, const std::string& field,
 bool sponsorblock_category_known(const std::string& category);
 bool sponsorblock_category_skippable(const std::string& category);
 std::string sponsorblock_api_url(const std::string& api);
+bool sponsorblock_segment_keep(double start, double end,
+                               double duration, double video_duration,
+                               const std::string& category);
 }  // namespace ytdlp

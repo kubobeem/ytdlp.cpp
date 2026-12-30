@@ -1026,5 +1026,7 @@ int main() {
   CHECK(!sponsorblock_category_skippable("chapter"));
   CHECK_EQ(sponsorblock_api_url("sponsor.ajay.app"),
            "https://sponsor.ajay.app");
+  CHECK(!sponsorblock_segment_keep(0, 0, 100, 100, "sponsor"));
+  CHECK(sponsorblock_segment_keep(10, 20, 100, 100, "sponsor"));
   return test_finish("postprocessor");
 }

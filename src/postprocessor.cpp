@@ -466,4 +466,18 @@ std::string sponsorblock_api_url(const std::string& api) {
     return api;
   return "https://" + api;
 }
+
+bool sponsorblock_segment_keep(double start, double end,
+                               double duration, double video_duration,
+                               const std::string& category) {
+  if (start == 0 && end == 0) return false;
+  if (start <= 1) start = 0;
+  if (category == "poi_highlight") end += 1;
+  if (duration > 0 && duration - end <= 1) end = duration;
+  double diff = video_duration > 0
+                    ? std::abs(duration - video_duration)
+                    : 0;
+  if (end <= start) return diff < 1;
+  return diff < 1 || (diff < 5 && diff / (end - start) < 0.05);
+}
 }  // namespace ytdlp
