@@ -349,5 +349,7 @@ int main() {
     CHECK(!youtube_has_auth_cookies({"SAPISID"}));
     CHECK(!youtube_has_auth_cookies({"LOGIN_INFO"}));
   }
+  CHECK(youtube_login_hint("Use --cookies").find("exporting") !=
+        std::string::npos);
   return test_finish("test_youtube_base");
 }

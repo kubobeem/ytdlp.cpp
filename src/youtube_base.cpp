@@ -875,4 +875,11 @@ bool youtube_has_auth_cookies(
          (has("SAPISID") || has("__Secure-1PAPISID") ||
           has("__Secure-3PAPISID"));
 }
+
+std::string youtube_login_hint(const std::string& cookie_hint) {
+  return cookie_hint +
+         ". Also see  https://github.com/yt-dlp/yt-dlp/wiki/"
+         "Extractors#exporting-youtube-cookies  for tips on "
+         "effectively exporting YouTube cookies";
+}
 }  // namespace ytdlp

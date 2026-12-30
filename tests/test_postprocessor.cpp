@@ -1021,5 +1021,10 @@ int main() {
     Value replaced = metadata_replace_in_field(out, "title", " - ", " / ");
     CHECK_EQ(replaced.get_string("title"), "Artist / Song");
   }
+  CHECK(sponsorblock_category_known("sponsor"));
+  CHECK(sponsorblock_category_skippable("sponsor"));
+  CHECK(!sponsorblock_category_skippable("chapter"));
+  CHECK_EQ(sponsorblock_api_url("sponsor.ajay.app"),
+           "https://sponsor.ajay.app");
   return test_finish("postprocessor");
 }

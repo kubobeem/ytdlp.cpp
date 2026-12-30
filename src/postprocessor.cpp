@@ -447,4 +447,23 @@ Value metadata_replace_in_field(Value info, const std::string& field,
   }
   return info;
 }
+
+bool sponsorblock_category_known(const std::string& category) {
+  static const char* kCats[] = {
+      "sponsor", "intro", "outro", "selfpromo", "preview", "filler",
+      "interaction", "music_offtopic", "hook", "poi_highlight",
+      "chapter"};
+  for (const char* c : kCats)
+    if (category == c) return true;
+  return false;
+}
+bool sponsorblock_category_skippable(const std::string& category) {
+  return sponsorblock_category_known(category) &&
+         category != "poi_highlight" && category != "chapter";
+}
+std::string sponsorblock_api_url(const std::string& api) {
+  if (api.rfind("http://", 0) == 0 || api.rfind("https://", 0) == 0)
+    return api;
+  return "https://" + api;
+}
 }  // namespace ytdlp

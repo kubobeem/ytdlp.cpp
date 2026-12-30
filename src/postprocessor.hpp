@@ -171,4 +171,8 @@ Value metadata_parse_from_field(
 Value metadata_replace_in_field(Value info, const std::string& field,
                                 const std::string& search,
                                 const std::string& replace);
+// SponsorBlock categories (postprocessor/sponsorblock.py).
+bool sponsorblock_category_known(const std::string& category);
+bool sponsorblock_category_skippable(const std::string& category);
+std::string sponsorblock_api_url(const std::string& api);
 }  // namespace ytdlp

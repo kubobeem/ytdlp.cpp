@@ -171,4 +171,5 @@ std::string youtube_pref_cookie_value(const std::string& existing,
 // _has_auth_cookies predicate (names only, no values).
 bool youtube_has_auth_cookies(
     const std::vector<std::string>& cookie_names);
+std::string youtube_login_hint(const std::string& cookie_hint);
 }  // namespace ytdlp
