@@ -1307,4 +1307,22 @@ std::string youtube_playlist_authcheck_message(bool has_ytcfg,
   return "Playlists that require authentication may not extract "
          "correctly without a successful webpage download";
 }
+
+std::string youtube_tabs_title(const Value& metadata,
+                               const Value& selected_tab) {
+  std::string title = metadata.get_string("title");
+  for (const char* key : {"title", "expandedText"}) {
+    std::string value = selected_tab.get_string(key);
+    if (!value.empty()) title += " - " + value;
+  }
+  return title;
+}
+
+std::string youtube_tab_endpoint_name(const Value& resolve_response) {
+  const Value* endpoint = resolve_response.find("endpoint");
+  if (!endpoint) return {};
+  if (endpoint->find("browseEndpoint")) return "browse";
+  if (endpoint->find("watchEndpoint")) return "next";
+  return {};
+}
 }  // namespace ytdlp

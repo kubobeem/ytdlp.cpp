@@ -331,4 +331,19 @@ std::string youtube_extract_header_continuation(const Value& contents,
                                               bool sort_new);
 std::string youtube_feed_entry(const Value& feed_data,
                                const std::string& name);
+// _report_pot_* skipped message builders (no token values).
+std::string youtube_pot_format_skipped_message(
+    const std::string& video_id, const std::string& client_name,
+    const std::string& proto);
+std::string youtube_pot_subtitles_skipped_message(
+    const std::string& video_id, const std::string& client_name);
+// append_client: first existing, unused, non-excluded client.
+std::string youtube_append_client(
+    const std::vector<std::string>& candidates,
+    const std::vector<std::string>& known_clients,
+    const std::vector<std::string>& excluded_clients,
+    const std::vector<std::string>& used_clients);
+// _player_js_variant_override_map: 'actual' clears overrides.
+bool youtube_player_js_variant_is_actual(
+    const std::vector<std::string>& input_values);
 }  // namespace ytdlp

@@ -119,4 +119,8 @@ bool youtube_is_playlist_data(const Value& data);
 Value youtube_reload_unavailable_query(const std::string& item_id);
 std::string youtube_playlist_authcheck_message(bool has_ytcfg,
                                                bool authenticated);
+// _extract_from_tabs title / _extract_tab_endpoint routing.
+std::string youtube_tabs_title(const Value& metadata,
+                               const Value& selected_tab);
+std::string youtube_tab_endpoint_name(const Value& resolve_response);
 }  // namespace ytdlp

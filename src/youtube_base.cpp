@@ -812,4 +812,67 @@ Value youtube_ytcfg_get_safe(const Value& ytcfg,
   if (!value.is_null()) return value;
   return dig(youtube_get_default_ytcfg(default_client));
 }
+
+bool youtube_login_required(bool login_required_flag,
+                            bool authenticated) {
+  return login_required_flag && !authenticated;
+}
+
+bool youtube_skip_webpage(const std::vector<std::string>& skip_args) {
+  return std::find(skip_args.begin(), skip_args.end(), "webpage") !=
+         skip_args.end();
+}
+
+bool youtube_should_set_consent(bool has_auth_cookies,
+                                const std::string& socs_value) {
+  if (has_auth_cookies) return false;
+  if (!socs_value.empty() && socs_value.rfind("CAA", 0) != 0)
+    return false;
+  return true;
+}
+
+std::string youtube_pref_cookie_value(const std::string& existing,
+                                      const std::string& lang) {
+  std::vector<std::pair<std::string, std::string>> pairs;
+  size_t start = 0;
+  while (start < existing.size()) {
+    size_t amp = existing.find('&', start);
+    std::string part = existing.substr(
+        start, amp == std::string::npos ? std::string::npos
+                                        : amp - start);
+    size_t eq = part.find('=');
+    if (eq != std::string::npos)
+      pairs.emplace_back(part.substr(0, eq), part.substr(eq + 1));
+    if (amp == std::string::npos) break;
+    start = amp + 1;
+  }
+  auto set = [&](const std::string& key, const std::string& value) {
+    for (auto& pair : pairs) {
+      if (pair.first == key) {
+        pair.second = value;
+        return;
+      }
+    }
+    pairs.emplace_back(key, value);
+  };
+  set("hl", lang.empty() ? "en" : lang);
+  set("tz", "UTC");
+  std::string out;
+  for (const auto& pair : pairs) {
+    if (!out.empty()) out += "&";
+    out += pair.first + "=" + pair.second;
+  }
+  return out;
+}
+
+bool youtube_has_auth_cookies(
+    const std::vector<std::string>& cookie_names) {
+  auto has = [&](const char* name) {
+    return std::find(cookie_names.begin(), cookie_names.end(),
+                     name) != cookie_names.end();
+  };
+  return has("LOGIN_INFO") &&
+         (has("SAPISID") || has("__Secure-1PAPISID") ||
+          has("__Secure-3PAPISID"));
+}
 }  // namespace ytdlp

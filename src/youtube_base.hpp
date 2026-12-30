@@ -159,4 +159,16 @@ std::string youtube_get_innertube_host(const std::string& client = "web");
 Value youtube_ytcfg_get_safe(const Value& ytcfg,
                              const std::vector<std::string>& path,
                              const std::string& default_client = "web");
+// _check_login_required / skip_webpage predicates.
+bool youtube_login_required(bool login_required_flag,
+                            bool authenticated);
+bool youtube_skip_webpage(const std::vector<std::string>& skip_args);
+// _initialize_consent / _initialize_pref pure parts.
+bool youtube_should_set_consent(bool has_auth_cookies,
+                                const std::string& socs_value);
+std::string youtube_pref_cookie_value(const std::string& existing,
+                                      const std::string& lang);
+// _has_auth_cookies predicate (names only, no values).
+bool youtube_has_auth_cookies(
+    const std::vector<std::string>& cookie_names);
 }  // namespace ytdlp

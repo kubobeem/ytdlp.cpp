@@ -1941,4 +1941,45 @@ std::string youtube_feed_entry(const Value& feed_data,
     return {};
   return values->as_array()[0].as_string();
 }
+
+std::string youtube_pot_format_skipped_message(
+    const std::string& video_id, const std::string& client_name,
+    const std::string& proto) {
+  return video_id + ": " + client_name + " client " + proto +
+         " formats require a GVS PO Token which was not provided. "
+         "They will be skipped as they may yield HTTP Error 403.";
+}
+
+std::string youtube_pot_subtitles_skipped_message(
+    const std::string& video_id, const std::string& client_name) {
+  return video_id + ": Some " + client_name +
+         " client subtitles require a PO Token which was not "
+         "provided. They will be discarded since they are not "
+         "downloadable as-is.";
+}
+
+std::string youtube_append_client(
+    const std::vector<std::string>& candidates,
+    const std::vector<std::string>& known_clients,
+    const std::vector<std::string>& excluded_clients,
+    const std::vector<std::string>& used_clients) {
+  auto contains = [](const std::vector<std::string>& list,
+                     const std::string& value) {
+    return std::find(list.begin(), list.end(), value) != list.end();
+  };
+  for (const auto& candidate : candidates) {
+    std::string actual = candidate.substr(
+        0, candidate.find_first_of("._"));
+    if (!contains(known_clients, actual)) continue;
+    if (contains(excluded_clients, actual)) continue;
+    if (!contains(used_clients, actual)) return candidate;
+  }
+  return {};
+}
+
+bool youtube_player_js_variant_is_actual(
+    const std::vector<std::string>& input_values) {
+  return std::find(input_values.begin(), input_values.end(),
+                   "actual") != input_values.end();
+}
 }  // namespace ytdlp

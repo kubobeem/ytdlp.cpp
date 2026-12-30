@@ -658,6 +658,23 @@ int main() {
     CHECK(youtube_extract_header_continuation(parse_json("[]"), false)
               .empty());
   }
+  {
+    CHECK(youtube_pot_format_skipped_message("v", "web", "https")
+              .find("GVS PO Token") != std::string::npos);
+    CHECK(youtube_pot_subtitles_skipped_message("v", "web")
+              .find("subtitles") != std::string::npos);
+  }
+  {
+    CHECK_EQ(youtube_append_client({"web", "ios"}, {"web", "ios"},
+                                   {"web"}, {}),
+             "ios");
+    CHECK(youtube_append_client({"web"}, {"web"}, {}, {"web"})
+              .empty());
+  }
+  {
+    CHECK(youtube_player_js_variant_is_actual({"actual"}));
+    CHECK(!youtube_player_js_variant_is_actual({"default"}));
+  }
   return test_finish("youtube_video");
 
 }

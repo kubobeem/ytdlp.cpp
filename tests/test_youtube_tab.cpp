@@ -318,5 +318,17 @@ int main() {
     CHECK(youtube_playlist_authcheck_message(true, true).empty());
     CHECK(!youtube_playlist_authcheck_message(false, true).empty());
   }
+  {
+    CHECK_EQ(youtube_tabs_title(
+                 parse_json("{\"title\":\"Channel\"}"),
+                 parse_json("{\"title\":\"Videos\"}")),
+             "Channel - Videos");
+    CHECK_EQ(youtube_tab_endpoint_name(parse_json(
+                 "{\"endpoint\":{\"browseEndpoint\":{}}}")),
+             "browse");
+    CHECK_EQ(youtube_tab_endpoint_name(parse_json(
+                 "{\"endpoint\":{\"watchEndpoint\":{}}}")),
+             "next");
+  }
   return test_finish("test_youtube_tab");
 }

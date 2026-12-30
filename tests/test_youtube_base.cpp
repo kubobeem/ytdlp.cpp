@@ -331,5 +331,23 @@ int main() {
         {"INNERTUBE_HOST"});
     CHECK_EQ(direct.as_string(), "example.test");
   }
+  {
+    CHECK(youtube_login_required(true, false));
+    CHECK(!youtube_login_required(true, true));
+    CHECK(youtube_skip_webpage({"webpage"}));
+    CHECK(!youtube_skip_webpage({"authcheck"}));
+  }
+  {
+    CHECK(youtube_should_set_consent(false, ""));
+    CHECK(!youtube_should_set_consent(true, ""));
+    CHECK(!youtube_should_set_consent(false, "XYZ"));
+    CHECK_EQ(youtube_pref_cookie_value("f1=1", "ja"),
+             "f1=1&hl=ja&tz=UTC");
+  }
+  {
+    CHECK(youtube_has_auth_cookies({"LOGIN_INFO", "SAPISID"}));
+    CHECK(!youtube_has_auth_cookies({"SAPISID"}));
+    CHECK(!youtube_has_auth_cookies({"LOGIN_INFO"}));
+  }
   return test_finish("test_youtube_base");
 }
