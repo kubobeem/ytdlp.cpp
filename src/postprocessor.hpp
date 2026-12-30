@@ -160,4 +160,15 @@ std::string sha256_hex(const std::string& input);
 // urllib.parse.urlencode for a list of (key, value) pairs.
 std::string url_encode(const std::vector<std::pair<std::string, std::string>>& pairs);
 
+// MetadataParserPP: --parse-metadata FROM:TO interpretation and
+// --replace-in-metadata field replacement (pure parts).
+std::string metadata_field_to_template(const std::string& tmpl);
+std::string metadata_format_to_regex(const std::string& fmt);
+Value metadata_parse_from_field(
+    Value info, const std::vector<std::string>& formats,
+    const std::function<std::string(const std::string&, const Value&)>&
+        evaluate);
+Value metadata_replace_in_field(Value info, const std::string& field,
+                                const std::string& search,
+                                const std::string& replace);
 }  // namespace ytdlp

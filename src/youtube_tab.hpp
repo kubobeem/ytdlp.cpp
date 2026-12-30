@@ -88,4 +88,25 @@ std::optional<std::string> youtube_availability(
     std::optional<bool> needs_auth, std::optional<bool> is_unlisted);
 std::optional<std::string> youtube_extract_availability(
     const Value& data);
+// _rich_grid_entries / _shelf_entries_from_content.
+std::vector<Value> youtube_rich_grid_entries(const Value& contents,
+                                             bool approximate_date = false,
+                                             long long now = 0);
+std::vector<Value> youtube_shelf_entries_from_content(
+    const Value& shelf_renderer, bool approximate_date = false,
+    long long now = 0);
+// _extract_notification_renderer / _extract_notification_menu
+// (pure parts; continuation returned via out param).
+std::optional<Value> youtube_extract_notification_renderer(
+    const Value& notification, bool approximate_date = false,
+    long long now = 0);
+std::vector<Value> youtube_extract_notification_menu(
+    const Value& response, std::optional<Value>* continuation,
+    bool approximate_date = false, long long now = 0);
+// _extract_metadata_from_tabs (core fields; banner/header
+// wildcard traversals simplified, divergence noted).
+Value youtube_extract_metadata_from_tabs(const std::string& item_id,
+                                         const Value& data);
+// passthrough_smuggled_data inner _smuggle.
+Value youtube_smuggle_info(Value info, Value smuggled_data);
 }  // namespace ytdlp

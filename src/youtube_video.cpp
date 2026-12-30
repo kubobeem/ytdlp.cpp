@@ -1855,4 +1855,32 @@ bool youtube_needs_live_processing(const std::string& live_status,
          (live_status == "is_live" && live_from_start);
 }
 
+
+Value youtube_adjust_incomplete_format(Value fmt,
+                                       const std::string& note_suffix,
+                                       long long pref_adjustment) {
+  long long pref = -1;
+  if (const Value* p = fmt.find("preference");
+      p && p->is_number() && p->as_number() != 0)
+    pref = static_cast<long long>(p->as_number());
+  fmt.set("preference", Value(static_cast<double>(pref + pref_adjustment)));
+  std::string note = fmt.get_string("format_note");
+  if (!note.empty() && !note_suffix.empty()) note += " ";
+  note += note_suffix;
+  fmt.set("format_note", Value(note));
+  return fmt;
+}
+
+Value youtube_set_audio_lang_from_orig_subs_lang(
+    Value formats, const std::string& lang_code) {
+  if (!formats.is_array()) return formats;
+  Value::Array out;
+  for (auto fmt : formats.as_array()) {
+    if (fmt.is_object() && fmt.get_string("acodec") != "none" &&
+        fmt.get_string("language").empty())
+      fmt.set("language", Value(lang_code));
+    out.push_back(fmt);
+  }
+  return Value(out);
+}
 }  // namespace ytdlp

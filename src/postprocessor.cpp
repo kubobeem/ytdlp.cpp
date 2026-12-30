@@ -1,6 +1,7 @@
 // Port of yt_dlp/postprocessor/common.py. See the header for the
 // deliberate differences from Python.
 #include "postprocessor.hpp"
+#include <regex>
 
 #include <cerrno>
 #include <chrono>
@@ -356,4 +357,94 @@ std::string url_encode(const std::vector<std::pair<std::string, std::string>>& p
     return out;
 }
 
+
+std::string metadata_field_to_template(const std::string& tmpl) {
+  if (std::regex_match(tmpl, std::regex("[a-zA-Z_]+")))
+    return "%(" + tmpl + ")s";
+  return tmpl;
+}
+
+std::string metadata_format_to_regex(const std::string& fmt) {
+  if (std::regex_match(fmt, std::regex(R"(\w+)")))
+    return"(?s)(.+)";
+  static const std::regex kField(R"(%\((\w+)\)s)");
+  if (!std::regex_search(fmt, kField)) return fmt;
+  std::string out;
+  size_t last = 0;
+  for (auto it = std::sregex_iterator(fmt.begin(), fmt.end(), kField);
+       it != std::sregex_iterator(); ++it) {
+    auto match = *it;
+    out += std::regex_replace(
+        fmt.substr(last, match.position() - last),
+        std::regex(R"([.^$|()\[\]{}*+?\\])"), R"(\\$&)");
+    out += "(.+)";
+    last = match.position() + match.length();
+  }
+  out += std::regex_replace(fmt.substr(last),
+                            std::regex(R"([.^$|()\[\]{}*+?\\])"),
+                            R"(\\$&)");
+  return out;
+}
+
+Value metadata_parse_from_field(
+    Value info, const std::vector<std::string>& formats,
+    const std::function<std::string(const std::string&, const Value&)>&
+        evaluate) {
+  for (const auto& format : formats) {
+    size_t colon = std::string::npos;
+    for (size_t i = 0; i < format.size(); ++i) {
+      if (format[i] == ':' && (i == 0 || format[i - 1] != '\\')) {
+        colon = i;
+        break;
+      }
+    }
+    if (colon == std::string::npos) continue;
+    std::string from = format.substr(0, colon);
+    std::string to = format.substr(colon + 1);
+    std::string unescaped;
+    for (size_t i = 0; i < from.size(); ++i) {
+      if (from[i] == '\\' && i + 1 < from.size() && from[i + 1] == ':')
+        continue;
+      unescaped += from[i];
+    }
+    std::string data = evaluate(metadata_field_to_template(unescaped),
+                                info);
+    std::string pattern = metadata_format_to_regex(to);
+    std::vector<std::string> names;
+    static const std::regex kName(R"(%\((\w+)\)s)");
+    for (auto it = std::sregex_iterator(to.begin(), to.end(), kName);
+         it != std::sregex_iterator(); ++it)
+      names.push_back((*it)[1].str());
+    if (names.empty() &&
+        std::regex_match(to, std::regex(R"(\w+)")))
+      names.push_back(to);
+    try {
+      std::smatch match;
+      if (!std::regex_search(data, match, std::regex(pattern)))
+        continue;
+      for (size_t i = 0; i < names.size() && i + 1 < match.size();
+           ++i) {
+        if (match[i + 1].matched && !match[i + 1].str().empty())
+          info.set(names[i], Value(match[i + 1].str()));
+      }
+    } catch (const std::regex_error&) {
+      continue;
+    }
+  }
+  return info;
+}
+
+Value metadata_replace_in_field(Value info, const std::string& field,
+                                const std::string& search,
+                                const std::string& replace) {
+  const Value* val = info.find(field);
+  if (!val || !val->is_string()) return info;
+  try {
+    info.set(field, Value(std::regex_replace(val->as_string(),
+                                             std::regex(search),
+                                             replace)));
+  } catch (const std::regex_error&) {
+  }
+  return info;
+}
 }  // namespace ytdlp

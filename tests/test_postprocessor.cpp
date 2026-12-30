@@ -1008,5 +1008,18 @@ int main() {
 #endif  // __linux__
 #endif
 
-    return test_finish("postprocessor");
+    {
+    CHECK_EQ(metadata_field_to_template("title"), "%(title)s");
+    Value info = parse_json("{\"title\":\"Artist - Song\"}");
+    auto evaluate = [](const std::string& tmpl, const Value& i) {
+      return tmpl == "%(title)s" ? i.get_string("title") : tmpl;
+    };
+    Value out = metadata_parse_from_field(
+        info, {"title:%(artist)s - %(track)s"}, evaluate);
+    CHECK_EQ(out.get_string("artist"), "Artist");
+    CHECK_EQ(out.get_string("track"), "Song");
+    Value replaced = metadata_replace_in_field(out, "title", " - ", " / ");
+    CHECK_EQ(replaced.get_string("title"), "Artist / Song");
+  }
+  return test_finish("postprocessor");
 }

@@ -223,5 +223,82 @@ int main() {
              "public");
     CHECK(!youtube_extract_availability(parse_json("{}")).has_value());
   }
+  {
+    Value contents = parse_json(
+        "[{\"richItemRenderer\":{\"content\":"
+        "{\"videoRenderer\":{\"videoId\":\"abc12345678\","
+        "\"title\":{\"simpleText\":\"T\"}}}}},"
+        "{\"richSectionRenderer\":{}}]");
+    auto entries = youtube_rich_grid_entries(contents);
+    CHECK_EQ(entries.size(), size_t(1));
+    Value shelf = parse_json(
+        "{\"content\":{\"gridRenderer\":{\"items\":"
+        "[{\"gridVideoRenderer\":{\"videoId\":\"abc12345678\","
+        "\"title\":{\"simpleText\":\"T\"}}}]}}}");
+    auto shelf_entries = youtube_shelf_entries_from_content(shelf);
+    CHECK_EQ(shelf_entries.size(), size_t(1));
+    CHECK(youtube_shelf_entries_from_content(parse_json("{}"))
+              .empty());
+  }
+  {
+    Value notif = parse_json(
+        "{\"navigationEndpoint\":{\"watchEndpoint\":"
+        "{\"videoId\":\"abc12345678\"}},"
+        "\"shortMessage\":{\"simpleText\":"
+        "\"Chan uploaded: My Video\"},"
+        "\"contextualMenu\":{\"menuRenderer\":{\"items\":"
+        "[{}, {\"menuServiceItemRenderer\":{\"text\":"
+        "{\"runs\":[{\"text\":\"x\"},"
+        "{\"text\":\"Chan\"}]}}}]}}}");
+    auto entry = youtube_extract_notification_renderer(notif);
+    CHECK(entry &&
+          entry->get_string("url") ==
+              "https://www.youtube.com/watch?v=abc12345678");
+    CHECK(entry && entry->get_string("title") == "My Video");
+    CHECK(entry && entry->get_string("channel") == "Chan");
+    Value resp = parse_json(
+        "{\"actions\":[{\"appendContinuationItemsAction\":"
+        "{\"continuationItems\":"
+        "[{\"notificationRenderer\":"
+        "{\"navigationEndpoint\":{\"watchEndpoint\":"
+        "{\"videoId\":\"abc12345678\"}}}}]}}]}");
+    std::optional<Value> cont;
+    auto entries = youtube_extract_notification_menu(resp, &cont);
+    CHECK_EQ(entries.size(), size_t(1));
+    CHECK(!cont.has_value());
+  }
+  {
+    Value data = parse_json(
+        "{\"metadata\":{\"channelMetadataRenderer\":"
+        "{\"title\":\"Chan\","
+        "\"externalId\":\"UC1234567890123456789012\","
+        "\"description\":\"about\","
+        "\"vanityChannelUrl\":"
+        "\"https://www.youtube.com/@chan\"}},"
+        "\"microformat\":{\"microformatDataRenderer\":"
+        "{\"tags\":[\"a\",\"b\"]}}}");
+    Value info = youtube_extract_metadata_from_tabs("x", data);
+    CHECK_EQ(info.get_string("id"), "UC1234567890123456789012");
+    CHECK_EQ(info.get_string("title"), "Chan");
+    CHECK_EQ(info.get_string("channel"), "Chan");
+    CHECK_EQ(info.get_string("uploader_id"), "@chan");
+    CHECK_EQ(info.find("tags")->as_array().size(), size_t(2));
+    Value pl = youtube_extract_metadata_from_tabs(
+        "PL123", parse_json("{}"));
+    CHECK_EQ(pl.get_string("title"), "PL123");
+  }
+  {
+    Value info = parse_json(
+        "{\"_type\":\"url\","
+        "\"url\":\"https://www.youtube.com/watch?v=x\"}");
+    Value out = youtube_smuggle_info(
+        info, parse_json("{\"is_music_url\":true}"));
+    CHECK_EQ(out.get_string("url"),
+             "https://music.youtube.com/watch?v=x");
+    Value other = youtube_smuggle_info(
+        parse_json("{\"_type\":\"playlist\",\"url\":\"u\"}"),
+        parse_json("{\"is_music_url\":true}"));
+    CHECK_EQ(other.get_string("url"), "u");
+  }
   return test_finish("test_youtube_tab");
 }

@@ -1,6 +1,7 @@
 // See youtube_base.hpp for scope/deviations.
 #include "youtube_base.hpp"
 #include "extractor_net.hpp"
+#include "cookies.hpp"
 #include <algorithm>
 #include <cctype>
 #include <ctime>
@@ -712,5 +713,78 @@ Value youtube_build_innertube_client(const std::string& client,
   if (split.variant && *split.variant == "embedded")
     ytcfg = youtube_fix_embedded_ytcfg(ytcfg);
   return ytcfg;
+}
+
+std::string youtube_generate_audio_pivot_params(
+    const std::string& video_id) {
+  std::string pb;
+  pb += '\xf2'; pb += '\x05'; pb += '+'; pb += '\n'; pb += ')';
+  pb += '\x12'; pb += '\'';
+  for (char tag : {'\n', '\x12', '\x1a'}) {
+    pb += tag;
+    pb += '\x0b';
+    pb += video_id;
+  }
+  std::string b64 = base64_encode_bytes(
+      Bytes(pb.begin(), pb.end()));
+  std::string out;
+  for (char c : b64) {
+    if (c == '=') out += "%3D";
+    else if (c == '+') out += "%2B";
+    else if (c == '/') out += "%2F";
+    else out += c;
+  }
+  return out;
+}
+
+bool youtube_supported_lang_code(const std::string& code) {
+  static const std::set<std::string> kCodes = {
+      "af","az","id","ms","bs","ca","cs","da","de","et","en-IN",
+      "en-GB","en","es","es-419","es-US","eu","fil","fr","fr-CA",
+      "gl","hr","zu","is","it","sw","lv","lt","hu","nl","no","uz",
+      "pl","pt-PT","pt","ro","sq","sk","sl","sr-Latn","fi","sv",
+      "vi","tr","be","bg","ky","kk","mk","mn","ru","sr","uk","el",
+      "hy","iw","ur","ar","fa","ne","mr","hi","as","bn","pa","gu",
+      "or","ta","te","kn","ml","si","th","lo","my","ka","am","km",
+      "zh-CN","zh-TW","zh-HK","ja","ko"};
+  return kCodes.count(code) > 0;
+}
+
+std::optional<std::string> youtube_preferred_lang(const Value& params) {
+  auto langs = configuration_arg(params, "lang", "youtube",
+                                 std::nullopt, true);
+  if (langs.empty() || langs[0].empty()) return std::nullopt;
+  if (!youtube_supported_lang_code(langs[0])) return std::nullopt;
+  return langs[0];
+}
+
+YoutubeAlertReport youtube_report_alerts(
+    const std::vector<std::pair<std::string, std::string>>& alerts,
+    bool fatal) {
+  static const std::set<std::string> kIgnored = {
+      "Unavailable videos will be hidden during playback"};
+  std::vector<std::pair<std::string, std::string>> errors, warnings;
+  for (const auto& [type, message] : alerts) {
+    std::string lower = type;
+    for (auto& c : lower) c = std::tolower((unsigned char)c);
+    if (lower == "error" && fatal)
+      errors.push_back({type, message});
+    else if (!kIgnored.count(message))
+      warnings.push_back({type, message});
+  }
+  YoutubeAlertReport report;
+  for (const auto& [type, message] : warnings)
+    report.warnings.push_back("YouTube said: " + type + " - " + message);
+  for (size_t i = 0; i + 1 < errors.size(); ++i)
+    report.warnings.push_back("YouTube said: " + errors[i].first +
+                              " - " + errors[i].second);
+  if (!errors.empty())
+    report.error = "YouTube said: " + errors.back().second;
+  return report;
+}
+
+YoutubeAlertReport youtube_extract_and_report_alerts(
+    const Value& data, bool fatal) {
+  return youtube_report_alerts(youtube_extract_alerts(data), fatal);
 }
 }  // namespace ytdlp

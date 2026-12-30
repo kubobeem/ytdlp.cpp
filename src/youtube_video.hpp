@@ -311,4 +311,10 @@ std::optional<std::string> youtube_invalid_player_response(
     const Value& pr, const std::string& video_id);
 bool youtube_needs_live_processing(const std::string& live_status,
                                    bool live_from_start);
+// adjust_incomplete_format / set_audio_lang_from_orig_subs_lang.
+Value youtube_adjust_incomplete_format(
+    Value fmt, const std::string& note_suffix = "(Last 2 hours)",
+    long long pref_adjustment = -10);
+Value youtube_set_audio_lang_from_orig_subs_lang(
+    Value formats, const std::string& lang_code);
 }  // namespace ytdlp

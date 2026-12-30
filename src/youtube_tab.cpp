@@ -4,6 +4,7 @@
 #include <functional>
 #include "utils_parse.hpp"
 #include "youtube_base.hpp"
+#include "utils_url.hpp"
 namespace ytdlp {
 namespace {
 const Value* dig(const Value* v, std::initializer_list<const char*> path) {
@@ -1040,5 +1041,232 @@ std::optional<std::string> youtube_extract_availability(
       micro_bool("noindex") == std::optional<bool>(false))
     return std::string("public");
   return std::nullopt;
+}
+
+std::vector<Value> youtube_rich_grid_entries(const Value& contents,
+                                             bool approximate_date,
+                                             long long now) {
+  std::vector<Value> out;
+  if (!contents.is_array()) return out;
+  for (const auto& content : contents.as_array()) {
+    const Value* renderer = dig(&content,
+        {"richItemRenderer", "content", "videoRenderer"});
+    if (!renderer || !renderer->is_object()) continue;
+    if (auto entry = youtube_video_entry(*renderer, approximate_date,
+                                         now))
+      out.push_back(*entry);
+  }
+  return out;
+}
+
+std::vector<Value> youtube_shelf_entries_from_content(
+    const Value& shelf_renderer, bool approximate_date, long long now) {
+  std::vector<Value> out;
+  const Value* content = shelf_renderer.find("content");
+  if (!content || !content->is_object()) return out;
+  const Value* renderer = content->find("gridRenderer");
+  if (!renderer) renderer = content->find("expandedShelfContentsRenderer");
+  if (renderer && renderer->is_object())
+    return youtube_grid_entries(*renderer, approximate_date, now);
+  return out;
+}
+
+std::optional<Value> youtube_extract_notification_renderer(
+    const Value& notification, bool approximate_date, long long now) {
+  if (!notification.is_object()) return std::nullopt;
+  std::string video_id = digs(notification,
+      {"navigationEndpoint", "watchEndpoint", "videoId"});
+  std::string url = "https://www.youtube.com/watch?v=" + video_id;
+  std::optional<std::string> channel_id;
+  if (video_id.empty()) {
+    const Value* browse = dig(&notification,
+        {"navigationEndpoint", "browseEndpoint"});
+    if (browse && browse->is_object()) {
+      channel_id = youtube_ucid_or_none(browse->get_string("browseId"));
+      std::string canonical = browse->get_string("canonicalBaseUrl");
+      std::string post_id;
+      size_t pos = canonical.find("/post/");
+      if (pos != std::string::npos)
+        post_id = canonical.substr(pos + 6);
+      if (!channel_id || post_id.empty()) return std::nullopt;
+      url = "https://www.youtube.com/channel/" + *channel_id +
+            "/community?lb=" + post_id;
+    } else {
+      return std::nullopt;
+    }
+  }
+  std::optional<std::string> channel;
+  if (const Value* items = dig(&notification,
+          {"contextualMenu", "menuRenderer", "items"});
+      items && items->is_array() && items->as_array().size() > 1) {
+    const Value* runs = dig(&items->as_array()[1],
+        {"menuServiceItemRenderer", "text", "runs"});
+    if (runs && runs->is_array() && runs->as_array().size() > 1) {
+      std::string text = runs->as_array()[1].get_string("text");
+      if (!text.empty()) channel = text;
+    }
+  }
+  auto title_text = youtube_get_text(notification, {{"shortMessage"}});
+  std::optional<std::string> title;
+  if (title_text) {
+    std::string clean;
+    for (size_t i = 0; i < title_text->size();) {
+      if (title_text->compare(i, 2, "\xc2\xad") == 0) { i += 2; continue; }
+      clean += (*title_text)[i++];
+    }
+    std::string prefix = channel.value_or("");
+    size_t pos = clean.find(prefix);
+    if (pos != std::string::npos) {
+      size_t colon = clean.find(": ", pos + prefix.size());
+      if (colon != std::string::npos)
+        title = clean.substr(colon + 2);
+    }
+  }
+  std::optional<long long> timestamp;
+  if (approximate_date) {
+    if (auto sent = youtube_get_text(notification, {{"sentTimeText"}}))
+      timestamp = youtube_parse_time_text(*sent, now);
+  }
+  Value entry = Value::object({});
+  entry.set("_type", Value("url"));
+  entry.set("url", Value(url));
+  entry.set("ie_key", Value(video_id.empty() ? "YoutubeTab" : "Youtube"));
+  entry.set("video_id",
+            video_id.empty() ? Value() : Value(video_id));
+  entry.set("title", title ? Value(*title) : Value());
+  entry.set("channel_id",
+            channel_id ? Value(*channel_id) : Value());
+  entry.set("channel", channel ? Value(*channel) : Value());
+  entry.set("uploader", channel ? Value(*channel) : Value());
+  entry.set("thumbnails", youtube_extract_thumbnails(
+                              notification, {{"videoThumbnail"}}));
+  entry.set("timestamp",
+            timestamp ? Value(static_cast<double>(*timestamp))
+                      : Value());
+  return entry;
+}
+
+std::vector<Value> youtube_extract_notification_menu(
+    const Value& response, std::optional<Value>* continuation,
+    bool approximate_date, long long now) {
+  std::vector<Value> out;
+  if (continuation) *continuation = std::nullopt;
+  const Value* list = nullptr;
+  if (const Value* actions = response.find("actions");
+      actions && actions->is_array() && !actions->as_array().empty()) {
+    list = dig(&actions->as_array()[0],
+        {"openPopupAction", "popup", "multiPageMenuRenderer",
+         "sections"});
+    if (list && list->is_array() && !list->as_array().empty())
+      list = dig(&list->as_array()[0],
+          {"multiPageMenuNotificationSectionRenderer", "items"});
+    else
+      list = dig(&actions->as_array()[0],
+          {"appendContinuationItemsAction", "continuationItems"});
+  }
+  if (!list || !list->is_array()) return out;
+  for (const auto& item : list->as_array()) {
+    if (const Value* renderer = item.find("notificationRenderer")) {
+      if (auto entry = youtube_extract_notification_renderer(
+              *renderer, approximate_date, now))
+        out.push_back(*entry);
+    }
+    if (const Value* cont = item.find("continuationItemRenderer");
+        cont && continuation)
+      *continuation = *cont;
+  }
+  return out;
+}
+
+Value youtube_extract_metadata_from_tabs(const std::string& item_id,
+                                         const Value& data) {
+  Value info = Value::object({});
+  info.set("id", Value(item_id));
+  const Value* metadata = dig(&data, {"metadata", "channelMetadataRenderer"});
+  bool is_channel = metadata && metadata->is_object();
+  if (is_channel) {
+    auto channel_id = youtube_ucid_or_none(metadata->get_string("externalId"));
+    if (!channel_id)
+      channel_id = youtube_ucid_from_url(metadata->get_string("channelUrl"));
+    std::string channel = metadata->get_string("title");
+    info.set("channel", channel.empty() ? Value() : Value(channel));
+    info.set("channel_id",
+             channel_id ? Value(*channel_id) : Value());
+    if (channel_id) info.set("id", Value(*channel_id));
+  } else {
+    metadata = dig(&data, {"metadata", "playlistMetadataRenderer"});
+  }
+  std::string title;
+  if (metadata && metadata->is_object())
+    title = metadata->get_string("title");
+  if (title.empty()) {
+    if (auto hashtag = youtube_get_text(
+            data, {{"header", "hashtagHeaderRenderer", "hashtag"}}))
+      title = *hashtag;
+  }
+  if (title.empty()) title = info.get_string("id");
+  info.set("title", Value(title));
+  auto availability = youtube_extract_availability(data);
+  info.set("availability",
+           availability ? Value(*availability) : Value());
+  std::string description;
+  if (metadata && metadata->is_object())
+    description = metadata->get_string("description");
+  info.set("description", Value(description));
+  Value tags = Value::array({});
+  if (const Value* t = dig(&data,
+          {"microformat", "microformatDataRenderer", "tags"});
+      t && t->is_array())
+    tags = *t;
+  info.set("tags", tags);
+  Value thumbnails = Value::array({});
+  if (metadata && metadata->is_object()) {
+    Value avatar = youtube_extract_thumbnails(*metadata, {{"avatar"}});
+    if (avatar.is_array()) thumbnails = avatar;
+  }
+  info.set("thumbnails", thumbnails);
+  std::optional<std::string> handle;
+  if (metadata && metadata->is_object()) {
+    handle = youtube_handle_from_url(
+        metadata->get_string("vanityChannelUrl"));
+    if (!handle) {
+      if (const Value* urls = metadata->find("ownerUrls");
+          urls && urls->is_array()) {
+        for (const auto& u : urls->as_array()) {
+          if (u.is_string()) {
+            handle = youtube_handle_from_url(u.as_string());
+            if (handle) break;
+          }
+        }
+      }
+    }
+  }
+  if (handle) {
+    info.set("uploader_id", Value(*handle));
+    info.set("uploader_url",
+             Value("https://www.youtube.com/" + *handle));
+  }
+  return info;
+}
+
+Value youtube_smuggle_info(Value info, Value smuggled_data) {
+  std::string type = info.get_string("_type");
+  if (type != "url" && type != "url_transparent") return info;
+  if (!smuggled_data.is_object()) return info;
+  std::string url = info.get_string("url");
+  if (smuggled_data.get_bool("is_music_url")) {
+    for (const char* host : {"www.youtube.com", "music.youtube.com"}) {
+      std::string prefix = std::string("https://") + host;
+      if (url.rfind(prefix, 0) == 0) {
+        smuggled_data.erase("is_music_url");
+        url = "https://music.youtube.com" + url.substr(prefix.size());
+        break;
+      }
+    }
+  }
+  if (!smuggled_data.as_object().empty())
+    url = smuggle_url(url, smuggled_data);
+  info.set("url", Value(url));
+  return info;
 }
 }  // namespace ytdlp

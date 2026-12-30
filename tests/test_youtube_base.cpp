@@ -297,5 +297,29 @@ int main() {
     CHECK(tv.find("INNERTUBE_CONTEXT")
               ->find("thirdParty"));
   }
+  {
+    CHECK_EQ(youtube_generate_audio_pivot_params("abc12345678"),
+             "8gUrCikSJwoLYWJjMTIzNDU2NzgSC2FiYzEyMzQ1Njc4"
+             "GgthYmMxMjM0NTY3OA%3D%3D");
+    CHECK(youtube_supported_lang_code("ja"));
+    CHECK(!youtube_supported_lang_code("xx"));
+    Value params = parse_json(
+        "{\"extractor_args\":{\"youtube\":{\"lang\":[\"ja\"]}}}");
+    CHECK_EQ(youtube_preferred_lang(params).value_or(""), "ja");
+    CHECK(!youtube_preferred_lang(parse_json("{}")).has_value());
+  }
+  {
+    auto report = youtube_report_alerts(
+        {{"INFO", "hello"}, {"ERROR", "bad"}, {"ERROR", "worse"}});
+    CHECK_EQ(report.warnings.size(), size_t(2));
+    CHECK_EQ(report.error.value_or(""), "YouTube said: worse");
+    auto ignored = youtube_report_alerts(
+        {{"WARNING",
+          "Unavailable videos will be hidden during playback"}});
+    CHECK(ignored.warnings.empty() && !ignored.error);
+    auto nonfatal = youtube_report_alerts({{"ERROR", "bad"}}, false);
+    CHECK_EQ(nonfatal.warnings.size(), size_t(1));
+    CHECK(!nonfatal.error);
+  }
   return test_finish("test_youtube_base");
 }

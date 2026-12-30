@@ -628,6 +628,20 @@ int main() {
     CHECK(youtube_needs_live_processing("is_live", true));
     CHECK(!youtube_needs_live_processing("is_live", false));
   }
+  {
+    Value fmt = youtube_adjust_incomplete_format(
+        parse_json("{\"preference\":5,\"format_note\":\"720p\"}"));
+    CHECK_EQ(fmt.find("preference")->as_number(), -5.0);
+    CHECK_EQ(fmt.get_string("format_note"), "720p (Last 2 hours)");
+    Value fmts = youtube_set_audio_lang_from_orig_subs_lang(
+        parse_json("[{\"acodec\":\"mp4a\"},"
+                   "{\"acodec\":\"none\"},"
+                   "{\"acodec\":\"opus\",\"language\":\"en\"}]"),
+        "ja");
+    CHECK_EQ(fmts.as_array()[0].get_string("language"), "ja");
+    CHECK(fmts.as_array()[1].get_string("language").empty());
+    CHECK_EQ(fmts.as_array()[2].get_string("language"), "en");
+  }
   return test_finish("youtube_video");
 
 }

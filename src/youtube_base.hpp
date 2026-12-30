@@ -136,4 +136,21 @@ std::optional<Value> youtube_extract_yt_initial_data(
 // config (PO token policy objects are not modelled; divergence).
 Value youtube_build_innertube_client(const std::string& client,
                                      Value ytcfg);
+// _generate_audio_pivot_params / _preferred_lang.
+// preferred_lang returns nullopt when unset or unsupported
+// (upstream raises for unsupported; caller reports).
+std::string youtube_generate_audio_pivot_params(
+    const std::string& video_id);
+std::optional<std::string> youtube_preferred_lang(const Value& params);
+bool youtube_supported_lang_code(const std::string& code);
+// _report_alerts classification: (warnings, fatal error).
+struct YoutubeAlertReport {
+  std::vector<std::string> warnings;
+  std::optional<std::string> error;
+};
+YoutubeAlertReport youtube_report_alerts(
+    const std::vector<std::pair<std::string, std::string>>& alerts,
+    bool fatal = true);
+YoutubeAlertReport youtube_extract_and_report_alerts(
+    const Value& data, bool fatal = true);
 }  // namespace ytdlp
