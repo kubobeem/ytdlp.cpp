@@ -69,4 +69,7 @@ private:
 int month_by_name(const std::string& name, const std::string& lang = "en");
 std::optional<int> month_by_abbreviation(const std::string& abbrev);
 
+// Relative date like today-2weeks / today-3days / now-1month.
+std::string relative_date_yyyymmdd(const std::string& expr,
+                                   long long today_epoch);
 }  // namespace ytdlp

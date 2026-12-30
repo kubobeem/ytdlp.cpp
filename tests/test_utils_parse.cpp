@@ -358,5 +358,12 @@ int main() {
     CHECK(frange(0, 10, -1).empty());
     CHECK_EQ(str_to_int(std::string("1,234.5")).value_or(-1), 12345LL);
 
-    return test_finish("utils_parse");
+    {
+    // 2026-12-30 UTC epoch
+    CHECK_EQ(relative_date_yyyymmdd("today-2weeks", 1798588800),
+             "20261216");
+    CHECK_EQ(relative_date_yyyymmdd("today-3days", 1798588800),
+             "20261227");
+  }
+  return test_finish("utils_parse");
 }

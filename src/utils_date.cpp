@@ -519,4 +519,38 @@ std::optional<int> month_by_abbreviation(const std::string& abbrev) {
     return it->second;
 }
 
+
+std::string relative_date_yyyymmdd(const std::string& expr,
+                                   long long today_epoch) {
+  std::string lower = expr;
+  for (auto& c : lower) c = std::tolower(c);
+  long long days = 0;
+  auto parse = [&](const std::string& unit, long long factor) {
+    size_t dash = lower.find_first_of("-+");
+    size_t pos = dash == std::string::npos
+                     ? std::string::npos
+                     : lower.find(unit, dash);
+    if (pos == std::string::npos) return false;
+    size_t start = lower.rfind('-', pos);
+    if (start == std::string::npos) start = lower.rfind('+', pos);
+    if (start == std::string::npos) return false;
+    try {
+      long long n = std::stoll(lower.substr(start + 1, pos - start - 1));
+      days = (lower[start] == '-' ? -n : n) * factor;
+      return true;
+    } catch (...) {
+      return false;
+    }
+  };
+  if (!parse("week", 7) && !parse("day", 1) && !parse("month", 30) &&
+      !parse("year", 365))
+    return {};
+  long long epoch = today_epoch + days * 86400;
+  std::time_t t = static_cast<std::time_t>(epoch);
+  std::tm tm{};
+  gmtime_r(&t, &tm);
+  char buf[16];
+  std::strftime(buf, sizeof(buf), "%Y%m%d", &tm);
+  return buf;
+}
 }  // namespace ytdlp
