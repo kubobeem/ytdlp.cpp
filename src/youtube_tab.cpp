@@ -1269,4 +1269,42 @@ Value youtube_smuggle_info(Value info, Value smuggled_data) {
   info.set("url", Value(url));
   return info;
 }
+
+Value youtube_empty_playlist(const std::string& item_id,
+                             const Value& data) {
+  Value result = youtube_extract_metadata_from_tabs(item_id, data);
+  if (!result.is_object()) result = Value::object({});
+  result.set("_type", Value("playlist"));
+  result.set("id", Value(item_id));
+  result.set("entries", Value(Value::Array{}));
+  return result;
+}
+
+Value youtube_search_request_data(const std::string& query,
+                                  const std::string& params) {
+  Value data = Value::object({{"query", Value(query)}});
+  if (!params.empty()) data.set("params", Value(params));
+  return data;
+}
+
+bool youtube_is_playlist_data(const Value& data) {
+  auto has = [&](const char* a, const char* b) {
+    const Value* first = data.find(a);
+    return first && first->find(b);
+  };
+  return has("metadata", "playlistMetadataRenderer") ||
+         has("header", "playlistHeaderRenderer");
+}
+
+Value youtube_reload_unavailable_query(const std::string& item_id) {
+  return Value::object({{"params", Value("wgYCCAA=")},
+                        {"browseId", Value("VL" + item_id)}});
+}
+
+std::string youtube_playlist_authcheck_message(bool has_ytcfg,
+                                               bool authenticated) {
+  if (has_ytcfg || !authenticated) return {};
+  return "Playlists that require authentication may not extract "
+         "correctly without a successful webpage download";
+}
 }  // namespace ytdlp

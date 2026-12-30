@@ -317,4 +317,18 @@ Value youtube_adjust_incomplete_format(
     long long pref_adjustment = -10);
 Value youtube_set_audio_lang_from_orig_subs_lang(
     Value formats, const std::string& lang_code);
+// _get_requested_clients selection (default/all/excluded).
+struct YoutubeRequestedClients {
+  std::vector<std::string> requested;
+  std::vector<std::string> excluded;
+};
+YoutubeRequestedClients youtube_get_requested_clients(
+    const std::vector<std::string>& configured,
+    const std::vector<std::string>& default_clients,
+    const std::vector<std::string>& allowed_clients);
+// extract_header / feed_entry pure parts.
+std::string youtube_extract_header_continuation(const Value& contents,
+                                              bool sort_new);
+std::string youtube_feed_entry(const Value& feed_data,
+                               const std::string& name);
 }  // namespace ytdlp

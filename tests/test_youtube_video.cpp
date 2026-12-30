@@ -642,6 +642,22 @@ int main() {
     CHECK(fmts.as_array()[1].get_string("language").empty());
     CHECK_EQ(fmts.as_array()[2].get_string("language"), "en");
   }
+  {
+    auto clients = youtube_get_requested_clients(
+        {"default", "-web", "ios", "bogus"}, {"web", "ios"},
+        {"web", "ios", "android"});
+    CHECK_EQ(clients.requested.size(), 3u);
+    CHECK_EQ(clients.excluded.size(), 1u);
+    CHECK_EQ(clients.excluded[0], "web");
+  }
+  {
+    CHECK_EQ(youtube_feed_entry(
+                 parse_json("{\"id\":[\"abc\"]}"), "id"),
+             "abc");
+    CHECK(youtube_feed_entry(parse_json("{}"), "id").empty());
+    CHECK(youtube_extract_header_continuation(parse_json("[]"), false)
+              .empty());
+  }
   return test_finish("youtube_video");
 
 }

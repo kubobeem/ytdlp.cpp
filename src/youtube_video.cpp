@@ -1883,4 +1883,62 @@ Value youtube_set_audio_lang_from_orig_subs_lang(
   }
   return Value(out);
 }
+
+YoutubeRequestedClients youtube_get_requested_clients(
+    const std::vector<std::string>& configured,
+    const std::vector<std::string>& default_clients,
+    const std::vector<std::string>& allowed_clients) {
+  YoutubeRequestedClients out;
+  for (const auto& client : configured) {
+    if (client == "default") {
+      out.requested.insert(out.requested.end(), default_clients.begin(),
+                           default_clients.end());
+    } else if (client == "all") {
+      out.requested.insert(out.requested.end(), allowed_clients.begin(),
+                           allowed_clients.end());
+    } else if (!client.empty() && client[0] == '-') {
+      out.excluded.push_back(client.substr(1));
+    } else if (std::find(allowed_clients.begin(), allowed_clients.end(),
+                         client) != allowed_clients.end()) {
+      out.requested.push_back(client);
+    }
+  }
+  return out;
+}
+
+std::string youtube_extract_header_continuation(const Value& contents,
+                                              bool sort_new) {
+  if (!contents.is_array()) return {};
+  for (const auto& content : contents.as_array()) {
+    const Value* header = content.find("commentsHeaderRenderer");
+    if (!header) continue;
+    const Value* sort_menu = header->find("sortMenu");
+    const Value* renderer =
+        sort_menu ? sort_menu->find("sortFilterSubMenuRenderer")
+                  : nullptr;
+    const Value* items = renderer ? renderer->find("subMenuItems")
+                                  : nullptr;
+    if (!items || !items->is_array()) continue;
+    size_t index = sort_new ? 1 : 0;
+    if (index >= items->as_array().size()) continue;
+    const Value& item = items->as_array()[index];
+    if (const Value* ep = item.find("serviceEndpoint")) {
+      auto token = youtube_extract_continuation_ep_data(*ep);
+      if (token && !token->as_string().empty())
+        return token->as_string();
+    }
+    auto token = youtube_extract_continuation(item);
+    if (token && !token->as_string().empty())
+      return token->as_string();
+  }
+  return {};
+}
+
+std::string youtube_feed_entry(const Value& feed_data,
+                               const std::string& name) {
+  const Value* values = feed_data.find(name);
+  if (!values || !values->is_array() || values->as_array().empty())
+    return {};
+  return values->as_array()[0].as_string();
+}
 }  // namespace ytdlp

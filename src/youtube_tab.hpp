@@ -109,4 +109,14 @@ Value youtube_extract_metadata_from_tabs(const std::string& item_id,
                                          const Value& data);
 // passthrough_smuggled_data inner _smuggle.
 Value youtube_smuggle_info(Value info, Value smuggled_data);
+// _empty_playlist / _search_results request data.
+Value youtube_empty_playlist(const std::string& item_id,
+                             const Value& data);
+Value youtube_search_request_data(const std::string& query,
+                                  const std::string& params);
+// _reload_with_unavailable_videos query / _report_playlist_authcheck.
+bool youtube_is_playlist_data(const Value& data);
+Value youtube_reload_unavailable_query(const std::string& item_id);
+std::string youtube_playlist_authcheck_message(bool has_ytcfg,
+                                               bool authenticated);
 }  // namespace ytdlp

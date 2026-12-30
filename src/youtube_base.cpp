@@ -787,4 +787,29 @@ YoutubeAlertReport youtube_extract_and_report_alerts(
     const Value& data, bool fatal) {
   return youtube_report_alerts(youtube_extract_alerts(data), fatal);
 }
+
+Value youtube_get_default_ytcfg(const std::string& client) {
+  return youtube_build_innertube_client(client, Value::object({}));
+}
+
+std::string youtube_get_innertube_host(const std::string& client) {
+  return youtube_get_default_ytcfg(client).get_string("INNERTUBE_HOST");
+}
+
+Value youtube_ytcfg_get_safe(const Value& ytcfg,
+                             const std::vector<std::string>& path,
+                             const std::string& default_client) {
+  auto dig = [&](const Value& root) -> Value {
+    const Value* cur = &root;
+    for (const auto& key : path) {
+      if (!cur->is_object()) return Value();
+      cur = cur->find(key);
+      if (!cur) return Value();
+    }
+    return *cur;
+  };
+  Value value = dig(ytcfg);
+  if (!value.is_null()) return value;
+  return dig(youtube_get_default_ytcfg(default_client));
+}
 }  // namespace ytdlp

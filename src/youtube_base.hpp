@@ -153,4 +153,10 @@ YoutubeAlertReport youtube_report_alerts(
     bool fatal = true);
 YoutubeAlertReport youtube_extract_and_report_alerts(
     const Value& data, bool fatal = true);
+// _get_default_ytcfg / _get_innertube_host / _ytcfg_get_safe.
+Value youtube_get_default_ytcfg(const std::string& client = "web");
+std::string youtube_get_innertube_host(const std::string& client = "web");
+Value youtube_ytcfg_get_safe(const Value& ytcfg,
+                             const std::vector<std::string>& path,
+                             const std::string& default_client = "web");
 }  // namespace ytdlp

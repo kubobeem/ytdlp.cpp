@@ -321,5 +321,15 @@ int main() {
     CHECK_EQ(nonfatal.warnings.size(), size_t(1));
     CHECK(!nonfatal.error);
   }
+  {
+    CHECK(!youtube_get_innertube_host("web").empty());
+    Value safe = youtube_ytcfg_get_safe(
+        parse_json("{}"), {"INNERTUBE_HOST"});
+    CHECK(!safe.as_string().empty());
+    Value direct = youtube_ytcfg_get_safe(
+        parse_json("{\"INNERTUBE_HOST\":\"example.test\"}"),
+        {"INNERTUBE_HOST"});
+    CHECK_EQ(direct.as_string(), "example.test");
+  }
   return test_finish("test_youtube_base");
 }

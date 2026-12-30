@@ -300,5 +300,23 @@ int main() {
         parse_json("{\"is_music_url\":true}"));
     CHECK_EQ(other.get_string("url"), "u");
   }
+  {
+    Value empty = youtube_empty_playlist("PL1", parse_json("{}"));
+    CHECK_EQ(empty.get_string("_type"), "playlist");
+    CHECK_EQ(empty.get_string("id"), "PL1");
+    CHECK(empty.find("entries")->as_array().empty());
+    Value req = youtube_search_request_data("cats", "abc");
+    CHECK_EQ(req.get_string("query"), "cats");
+    CHECK_EQ(req.get_string("params"), "abc");
+  }
+  {
+    CHECK(youtube_is_playlist_data(parse_json(
+        "{\"metadata\":{\"playlistMetadataRenderer\":{}}}")));
+    CHECK(!youtube_is_playlist_data(parse_json("{}")));
+    Value query = youtube_reload_unavailable_query("PL1");
+    CHECK_EQ(query.get_string("browseId"), "VLPL1");
+    CHECK(youtube_playlist_authcheck_message(true, true).empty());
+    CHECK(!youtube_playlist_authcheck_message(false, true).empty());
+  }
   return test_finish("test_youtube_tab");
 }
