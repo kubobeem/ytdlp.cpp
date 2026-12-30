@@ -699,6 +699,45 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                 o.progress_with_newline = true;
             else if (name == "--continue") o.continue_dl = true;
             else if (name == "--no-continue") o.continue_dl = false;
+            else if (name == "--add-metadata" ||
+                     name == "--embed-metadata")
+                o.add_metadata = true;
+            else if (name == "--no-add-metadata" ||
+                     name == "--no-embed-metadata")
+                o.add_metadata = false;
+            else if (name == "--add-chapters" ||
+                     name == "--embed-chapters")
+                o.add_chapters = true;
+            else if (name == "--no-add-chapters" ||
+                     name == "--no-embed-chapters")
+                o.add_chapters = false;
+            else if (name == "--embed-info-json")
+                o.embed_info_json = true;
+            else if (name == "--no-embed-info-json")
+                o.embed_info_json = false;
+            else if (name == "--split-chapters")
+                o.split_chapters = true;
+            else if (name == "--no-split-chapters")
+                o.split_chapters = false;
+            else if (name == "--no-sponsorblock")
+                o.no_sponsorblock = true;
+            else if (name == "--print-traffic")
+                o.debug_printtraffic = true;
+            else if (name == "--legacy-server-connect")
+                o.legacy_server_connect = true;
+            else if (name == "--ap-list-mso") o.ap_list_mso = true;
+            else if (name == "--dump-intermediate-pages")
+                o.dump_intermediate_pages = true;
+            else if (name == "--load-pages") o.load_pages = true;
+            else if (name == "--rm-cache-dir") o.rm_cachedir = true;
+            else if (name == "--list-impersonate-targets")
+                o.list_impersonate_targets = true;
+            else if (name == "--extractor-descriptions")
+                o.list_extractor_descriptions = true;
+            else if (name == "--update") o.update_self = true;
+            else if (name == "--no-check-certificates")
+                o.no_check_certificate = true;
+            else if (name == "--use-id") o.useid = true;
             else if (name == "--extract-audio") o.extract_audio = true;
             else if (name == "--write-subs" || name == "--write-srt")
                 o.write_subs = true;
@@ -754,6 +793,19 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                      name == "--min-sleep-interval" ||
                      name == "--max-sleep-interval" ||
                      name == "--sleep-requests" ||
+                     name == "--audio-quality" ||
+                     name == "--remux-video" ||
+                     name == "--recode-video" ||
+                     name == "--concat-playlist" ||
+                     name == "--sponsorblock-mark" ||
+                     name == "--sponsorblock-remove" ||
+                     name == "--sponsorblock-api" ||
+                     name == "--parse-metadata" ||
+                     name == "--break-match-filters" ||
+                     name == "--exec-before-download" ||
+                     name == "--js-runtimes" ||
+                     name == "--remote-components" ||
+                     name == "--load-info-json" ||
                      name == "--download-sections") {
                 auto v = take_value(name, inline_val);
                 if (!v) return {std::nullopt, "option " + name + " requires a value"};
@@ -824,6 +876,30 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                 }
                 else if (name == "--download-sections")
                     o.download_sections.push_back(*v);
+                else if (name == "--audio-quality")
+                    o.audio_quality = *v;
+                else if (name == "--remux-video") o.remux_video = *v;
+                else if (name == "--recode-video") o.recode_video = *v;
+                else if (name == "--concat-playlist")
+                    o.concat_playlist = *v;
+                else if (name == "--sponsorblock-mark")
+                    o.sponsorblock_mark.push_back(*v);
+                else if (name == "--sponsorblock-remove")
+                    o.sponsorblock_remove.push_back(*v);
+                else if (name == "--sponsorblock-api")
+                    o.sponsorblock_api = *v;
+                else if (name == "--parse-metadata")
+                    o.parse_metadata.push_back(*v);
+                else if (name == "--break-match-filters")
+                    o.break_match_filters.push_back(*v);
+                else if (name == "--exec-before-download")
+                    o.exec_before_dl_cmd.push_back(*v);
+                else if (name == "--js-runtimes")
+                    o.js_runtimes.push_back(*v);
+                else if (name == "--remote-components")
+                    o.remote_components.push_back(*v);
+                else if (name == "--load-info-json")
+                    o.load_info_filename = *v;
                 else o.user_agent = *v;
             } else {
                 return {std::nullopt, "unknown option: " + name};

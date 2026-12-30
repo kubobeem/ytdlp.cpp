@@ -259,6 +259,40 @@ int main() {
               !r6.options->continue_dl);
         CHECK(!parse_cli_args({"--sleep-requests", "soon",
                                "https://a.example/"}).options);
+        auto r7 = parse_cli_args({"--add-metadata", "--add-chapters",
+                                  "--embed-info-json",
+                                  "--split-chapters",
+                                  "--audio-quality", "0",
+                                  "--remux-video", "mp4",
+                                  "--concat-playlist", "always",
+                                  "https://a.example/"});
+        CHECK(r7.options && r7.options->add_metadata &&
+              r7.options->add_chapters &&
+              r7.options->embed_info_json &&
+              r7.options->split_chapters &&
+              r7.options->audio_quality == "0" &&
+              r7.options->remux_video == "mp4" &&
+              r7.options->concat_playlist == "always");
+        auto r8 = parse_cli_args({"--sponsorblock-mark", "all",
+                                  "--parse-metadata", "title:%(artist)s",
+                                  "--break-match-filters", "!is_live",
+                                  "--print-traffic",
+                                  "https://a.example/"});
+        CHECK(r8.options &&
+              r8.options->sponsorblock_mark.size() == 1 &&
+              r8.options->parse_metadata.size() == 1 &&
+              r8.options->break_match_filters.size() == 1 &&
+              r8.options->debug_printtraffic);
+        auto r9 = parse_cli_args({"--ap-list-mso", "--rm-cache-dir",
+                                  "--list-impersonate-targets",
+                                  "--extractor-descriptions",
+                                  "--no-check-certificates",
+                                  "https://a.example/"});
+        CHECK(r9.options && r9.options->ap_list_mso &&
+              r9.options->rm_cachedir &&
+              r9.options->list_impersonate_targets &&
+              r9.options->list_extractor_descriptions &&
+              r9.options->no_check_certificate);
     }
     {
         // parse_url_authority fail-closed on over-long labels:

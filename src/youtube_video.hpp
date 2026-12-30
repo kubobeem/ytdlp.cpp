@@ -264,6 +264,45 @@ std::string youtube_generate_comment_continuation(
     const std::string& video_id);
 // live_chat subtitle entry from initial_data, or nullopt
 // when there is no liveChatRenderer continuation.
+// _comment_entries pure parts (network paging stays with the
+// caller): sort-menu continuation from a comments header, and
+// one page of comment threads with upstream dedup/pinned
+// semantics. Tracker state is carried across pages by caller.
+struct YoutubeCommentTracker {
+  std::set<std::string> seen_comment_ids;
+  std::set<std::string> pinned_comment_ids;
+  long long running_total = 0;
+  long long total_parent_comments = 0;
+  long long total_reply_comments = 0;
+  bool looping_detected = false;
+};
+std::optional<Value> youtube_comment_sort_continuation(
+    const Value& contents, const std::string& comment_sort);
+std::vector<Value> youtube_comment_thread_entries(
+    const Value& contents, const Value& entity_payloads,
+    const std::optional<std::string>& parent, long long now,
+    YoutubeCommentTracker& tracker);
+// YoutubeLiveChatFD pure parts: action parsing for replay/live
+// fragments (network loop and sleeping stay with the caller).
+// Fragment lines are compact JSON (upstream json.dumps spacing
+// differs; content is the same).
+struct YoutubeLiveChatFragment {
+  std::string fragment;
+  std::optional<std::string> continuation_id;
+  long long offset = 0;
+  std::optional<std::string> click_tracking_params;
+  std::optional<long long> timeout_ms;
+};
+std::optional<long long> youtube_parse_live_timestamp(
+    const Value& action);
+YoutubeLiveChatFragment youtube_parse_live_chat_replay(
+    const Value& live_chat_continuation);
+YoutubeLiveChatFragment youtube_parse_live_chat_live(
+    const Value& live_chat_continuation, long long start_time_ms,
+    long long live_offset);
+std::optional<YoutubeLiveChatFragment>
+youtube_live_chat_refresh_beginning(
+    const Value& live_chat_continuation);
 std::optional<Value> youtube_live_chat_subtitle(
     const Value& initial_data, const std::string& video_id,
     const std::string& live_status);

@@ -1610,4 +1610,235 @@ std::optional<Value> youtube_live_chat_subtitle(
                                : "youtube_live_chat_replay")},
   });
 }
+
+std::optional<Value> youtube_comment_sort_continuation(
+    const Value& contents, const std::string& comment_sort) {
+  if (!contents.is_array()) return std::nullopt;
+  // upstream: index 1 = new, 0 = top; anything but 'top' is new.
+  size_t idx = comment_sort == "top" ? 0 : 1;
+  for (const auto& content : contents.as_array()) {
+    const Value* header = content.find("commentsHeaderRenderer");
+    if (!header) continue;
+    const Value* items = dig(*header, {"sortMenu",
+        "sortFilterSubMenuRenderer", "subMenuItems"});
+    if (!items || !items->is_array() ||
+        idx >= items->as_array().size())
+      continue;
+    const Value& item = items->as_array()[idx];
+    if (const Value* ep = item.find("serviceEndpoint")) {
+      if (auto q = youtube_extract_continuation_ep_data(*ep))
+        return q;
+    }
+    if (auto q = youtube_extract_continuation(item)) return q;
+  }
+  return std::nullopt;
+}
+
+std::vector<Value> youtube_comment_thread_entries(
+    const Value& contents, const Value& entity_payloads,
+    const std::optional<std::string>& parent, long long now,
+    YoutubeCommentTracker& tracker) {
+  std::vector<Value> out;
+  if (!contents.is_array()) return out;
+  bool has_entities = entity_payloads.is_array() &&
+                      !entity_payloads.as_array().empty();
+  for (const auto& content : contents.as_array()) {
+    const Value* thread = content.find("commentThreadRenderer");
+    std::optional<Value> comment;
+    if (!has_entities) {
+      const Value* renderer = nullptr;
+      if (thread) renderer = thread->find("commentRenderer");
+      if (!renderer && thread)
+        renderer = dig(*thread, {"comment", "commentRenderer"});
+      if (!renderer) renderer = content.find("commentRenderer");
+      if (!renderer)
+        renderer = dig(content, {"comment", "commentRenderer"});
+      if (renderer)
+        comment = youtube_extract_comment_old(*renderer, parent, now);
+    } else {
+      const Value* view_model = nullptr;
+      if (thread)
+        view_model = dig(*thread, {"commentViewModel",
+                                   "commentViewModel"});
+      if (!view_model) view_model = content.find("commentViewModel");
+      if (!view_model || !view_model->is_object()) continue;
+      std::set<std::string> keys;
+      for (const char* k : {"commentKey", "toolbarStateKey"}) {
+        if (auto v = dig_str(*view_model, {k})) keys.insert(*v);
+      }
+      if (keys.empty()) continue;
+      std::vector<Value> entities;
+      for (const auto& e : entity_payloads.as_array()) {
+        auto ek = dig_str(e, {"entityKey"});
+        if (ek && keys.count(*ek)) entities.push_back(e);
+      }
+      comment = youtube_extract_comment(
+          Value(Value::Array(entities)), parent, now);
+      if (comment) {
+        const Value* pinned = view_model->find("pinnedText");
+        comment->set("is_pinned",
+                     Value(pinned && pinned->is_string()));
+      }
+    }
+    if (!comment) continue;
+    std::string id = comment->get_string("id");
+    bool pinned = comment->get_bool("is_pinned");
+    if (pinned) tracker.pinned_comment_ids.insert(id);
+    if (tracker.seen_comment_ids.count(id)) {
+      // Pinned comments may reappear in newest-first sort.
+      if (tracker.pinned_comment_ids.count(id) && !pinned)
+        continue;
+      tracker.looping_detected = true;
+      break;
+    }
+    tracker.seen_comment_ids.insert(id);
+    tracker.running_total += 1;
+    if (parent) tracker.total_reply_comments += 1;
+    else tracker.total_parent_comments += 1;
+    out.push_back(*comment);
+  }
+  return out;
+}
+
+namespace {
+const Value* dict_get_any(const Value& v,
+                          std::initializer_list<const char*> keys) {
+  for (const char* k : keys) {
+    if (const Value* p = v.find(k)) return p;
+  }
+  return nullptr;
+}
+std::optional<long long> int_or_none_div(const Value* v,
+                                         long long divisor) {
+  if (!v) return std::nullopt;
+  if (v->is_number())
+    return static_cast<long long>(v->as_number()) / divisor;
+  if (v->is_string()) {
+    try {
+      size_t pos = 0;
+      long long n = std::stoll(v->as_string(), &pos);
+      if (pos == v->as_string().size()) return n / divisor;
+    } catch (...) {
+    }
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+std::optional<long long> youtube_parse_live_timestamp(
+    const Value& action) {
+  const Value* content = dict_get_any(
+      action, {"addChatItemAction", "addLiveChatTickerItemAction",
+               "addBannerToLiveChatCommand"});
+  if (!content || !content->is_object()) return std::nullopt;
+  const Value* item = dict_get_any(*content, {"item", "bannerRenderer"});
+  if (!item || !item->is_object()) return std::nullopt;
+  const Value* renderer = dict_get_any(
+      *item, {"liveChatTextMessageRenderer",
+              "liveChatPaidMessageRenderer",
+              "liveChatMembershipItemRenderer",
+              "liveChatPaidStickerRenderer",
+              "liveChatTickerPaidMessageItemRenderer",
+              "liveChatTickerSponsorItemRenderer",
+              "liveChatBannerRenderer"});
+  if (!renderer || !renderer->is_object()) return std::nullopt;
+  const Value* parent = dig(*renderer, {"showItemEndpoint",
+      "showLiveChatItemEndpoint", "renderer"});
+  if (!parent) parent = renderer->find("contents");
+  if (parent && parent->is_object()) {
+    renderer = dict_get_any(
+        *parent, {"liveChatTextMessageRenderer",
+                  "liveChatPaidMessageRenderer",
+                  "liveChatMembershipItemRenderer",
+                  "liveChatPaidStickerRenderer"});
+    if (!renderer || !renderer->is_object()) return std::nullopt;
+  }
+  return int_or_none_div(renderer->find("timestampUsec"), 1000);
+}
+
+YoutubeLiveChatFragment youtube_parse_live_chat_replay(
+    const Value& live_chat_continuation) {
+  YoutubeLiveChatFragment r;
+  std::optional<long long> offset;
+  if (const Value* actions = live_chat_continuation.find("actions");
+      actions && actions->is_array()) {
+    for (const auto& action : actions->as_array()) {
+      if (const Value* replay = action.find("replayChatItemAction")) {
+        if (auto o = int_or_none_div(
+                replay->find("videoOffsetTimeMsec"), 1))
+          offset = o;
+      }
+      r.fragment += action.dump();
+      r.fragment += "\n";
+    }
+  }
+  if (offset) {
+    r.offset = *offset;
+    const Value* cont = dig(live_chat_continuation,
+        {"continuations"});
+    if (cont && cont->is_array() && !cont->as_array().empty()) {
+      const Value* data = cont->as_array()[0].find(
+          "liveChatReplayContinuationData");
+      if (data) {
+        r.continuation_id = dig_str(*data, {"continuation"});
+        r.click_tracking_params =
+            dig_str(*data, {"clickTrackingParams"});
+      }
+    }
+  }
+  return r;
+}
+
+YoutubeLiveChatFragment youtube_parse_live_chat_live(
+    const Value& live_chat_continuation, long long start_time_ms,
+    long long live_offset) {
+  YoutubeLiveChatFragment r;
+  if (const Value* actions = live_chat_continuation.find("actions");
+      actions && actions->is_array()) {
+    for (const auto& action : actions->as_array()) {
+      if (auto ts = youtube_parse_live_timestamp(action))
+        live_offset = *ts - start_time_ms;
+      Value pseudo = Value::object({
+          {"replayChatItemAction",
+           Value::object({{"actions",
+                           Value(Value::Array{action})}})},
+          {"videoOffsetTimeMsec", Value(std::to_string(live_offset))},
+          {"isLive", Value(true)},
+      });
+      r.fragment += pseudo.dump();
+      r.fragment += "\n";
+    }
+  }
+  r.offset = live_offset;
+  const Value* conts = live_chat_continuation.find("continuations");
+  if (conts && conts->is_array() && !conts->as_array().empty()) {
+    const Value* data = dict_get_any(
+        conts->as_array()[0],
+        {"invalidationContinuationData", "timedContinuationData"});
+    if (data) {
+      r.continuation_id = dig_str(*data, {"continuation"});
+      r.click_tracking_params = dig_str(*data, {"clickTrackingParams"});
+      r.timeout_ms = int_or_none_div(data->find("timeoutMs"), 1);
+    }
+  }
+  return r;
+}
+
+std::optional<YoutubeLiveChatFragment>
+youtube_live_chat_refresh_beginning(
+    const Value& live_chat_continuation) {
+  const Value* items = dig(live_chat_continuation,
+      {"header", "liveChatHeaderRenderer", "viewSelector",
+       "sortFilterSubMenuRenderer", "subMenuItems"});
+  if (!items || !items->is_array() || items->as_array().size() < 2)
+    return std::nullopt;
+  const Value* refresh = dig(items->as_array()[1],
+      {"continuation", "reloadContinuationData"});
+  if (!refresh) return std::nullopt;
+  YoutubeLiveChatFragment r;
+  r.continuation_id = dig_str(*refresh, {"continuation"});
+  r.offset = 0;
+  r.click_tracking_params = dig_str(*refresh, {"trackingParams"});
+  return r;
+}
 }  // namespace ytdlp

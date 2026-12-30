@@ -69,4 +69,10 @@ std::vector<Value> youtube_extract_entries(const Value& parent_renderer,
                                            std::optional<Value>& continuation,
                                            bool approximate_date = false,
                                            long long now = 0);
+// _get_uncropped / _extract_tab_id_and_name / _has_tab.
+std::optional<std::string> youtube_get_uncropped(
+    const std::optional<std::string>& url);
+std::pair<std::string, std::string> youtube_extract_tab_id_and_name(
+    const Value& tab);
+bool youtube_has_tab(const Value& tabs, const std::string& tab_id);
 }  // namespace ytdlp

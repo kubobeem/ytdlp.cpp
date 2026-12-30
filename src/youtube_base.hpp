@@ -7,6 +7,7 @@
 // datetime, so fixtures are deterministic.
 #pragma once
 #include <optional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -84,4 +85,38 @@ std::optional<std::string> youtube_extract_delegated_session_id(
     const std::vector<Value>& args);
 std::optional<std::string> youtube_extract_user_session_id(
     const std::vector<Value>& args);
+// Extractor-args override resolution (youtube:visitor_data= /
+// data_sync_id=, casesense) ahead of extraction, plus the
+// X-Goog-Visitor-Id header value from generate_api_headers.
+std::optional<std::string> youtube_resolve_visitor_data(
+    const Value& params, const std::vector<Value>& args);
+std::optional<std::string> youtube_resolve_data_sync_id(
+    const Value& params, const std::vector<Value>& args);
+std::optional<std::pair<std::string, std::string>>
+youtube_visitor_id_header(
+    const Value& params, const Value& ytcfg,
+    const std::optional<std::string>& explicit_visitor_data);
+// _extract_session_index / _extract_client_name /
+// _extract_client_version / _select_api_hostname (ytcfg-only;
+// default-ytcfg fallback is the caller's, divergence noted).
+std::optional<long long> youtube_extract_session_index(
+    const std::vector<Value>& args);
+std::optional<std::string> youtube_extract_client_name(
+    const Value& ytcfg);
+std::optional<std::string> youtube_extract_client_version(
+    const Value& ytcfg);
+std::string youtube_select_api_hostname(
+    const Value& params,
+    const std::optional<std::string>& req_api_hostname,
+    const std::string& default_host);
+// generate_api_headers without cookie-auth headers (those need
+// SID cookies; divergence). Empty values are filtered like
+// upstream filter_dict.
+std::map<std::string, std::string> youtube_generate_api_headers(
+    const Value& params, const Value& ytcfg,
+    const std::optional<std::string>& visitor_data,
+    const std::string& default_host);
+// _extract_context: INNERTUBE_CONTEXT with hl/timeZone enforced.
+Value youtube_extract_context(const Value& ytcfg,
+                              const std::string& preferred_lang);
 }  // namespace ytdlp

@@ -157,5 +157,23 @@ int main() {
   CHECK_EQ(with_cont.size(), 1u);
   CHECK(cont2.has_value());
   CHECK_EQ(cont2->get_string("continuation"), std::string("TOK123"));
+  {
+    CHECK_EQ(youtube_get_uncropped(
+                 std::string("https://yt3.example/avatar=s88"))
+                 .value_or(""),
+             "https://yt3.example/avatar=s0");
+    CHECK(!youtube_get_uncropped(std::nullopt).has_value());
+    Value tabs = parse_json(
+        "[{\"title\":\"Videos\",\"endpoint\":"
+        "{\"commandMetadata\":{\"webCommandMetadata\":"
+        "{\"url\":\"/@chan/videos\"}}}}"
+        ",{\"title\":\"Home\"}"
+        ",{\"title\":\"Join\","
+        "\"tabIdentifier\":\"TAB_ID_SPONSORSHIPS\"}]");
+    CHECK(youtube_has_tab(tabs, "videos"));
+    CHECK(youtube_has_tab(tabs, "featured"));
+    CHECK(youtube_has_tab(tabs, "membership"));
+    CHECK(!youtube_has_tab(tabs, "shorts"));
+  }
   return test_finish("test_youtube_tab");
 }

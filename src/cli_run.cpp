@@ -1672,9 +1672,16 @@ int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
         out << cli_version_text() << "\n";
         return 0;
     }
-    if (opts.list_extractors) {
+    if (opts.list_extractors || opts.list_extractor_descriptions) {
+        // No per-extractor description text is ported yet;
+        // --extractor-descriptions prints the same keys
+        // (divergence, see batch report).
         for (const auto& ie : all_extractors())
             out << ie->ie_key() << "\n";
+        return 0;
+    }
+    if (opts.list_impersonate_targets) {
+        out << "No impersonate targets available\n";
         return 0;
     }
     if (opts.urls.empty()) {
@@ -1748,6 +1755,70 @@ int run_cli_inner(const std::vector<std::string>& args, const CliDeps& deps,
             if (opts.progress_with_newline)
                 params.set("progress_with_newline", Value(true));
             params.set("continue_dl", Value(opts.continue_dl));
+            if (opts.add_metadata)
+                params.set("addmetadata", Value(true));
+            if (opts.add_chapters)
+                params.set("addchapters", Value(true));
+            if (opts.embed_info_json)
+                params.set("embed_infojson", Value(true));
+            if (opts.split_chapters)
+                params.set("split_chapters", Value(true));
+            if (!opts.audio_quality.empty())
+                params.set("audioquality", Value(opts.audio_quality));
+            if (!opts.remux_video.empty())
+                params.set("remuxvideo", Value(opts.remux_video));
+            if (!opts.recode_video.empty())
+                params.set("recodevideo", Value(opts.recode_video));
+            if (!opts.concat_playlist.empty())
+                params.set("concat_playlist",
+                           Value(opts.concat_playlist));
+            {
+                auto set_list = [&params](
+                                    const char* key,
+                                    const std::vector<std::string>& xs) {
+                    if (xs.empty()) return;
+                    std::vector<Value> vs;
+                    for (const auto& x : xs) vs.push_back(Value(x));
+                    params.set(key, Value(Value::Array(vs)));
+                };
+                set_list("sponsorblock_mark", opts.sponsorblock_mark);
+                set_list("sponsorblock_remove",
+                         opts.sponsorblock_remove);
+                set_list("parse_metadata", opts.parse_metadata);
+                set_list("breaking_match_filter",
+                         opts.break_match_filters);
+                set_list("exec_before_dl_cmd", opts.exec_before_dl_cmd);
+                set_list("js_runtimes", opts.js_runtimes);
+                set_list("remote_components", opts.remote_components);
+            }
+            if (!opts.sponsorblock_api.empty())
+                params.set("sponsorblock_api",
+                           Value(opts.sponsorblock_api));
+            if (opts.no_sponsorblock)
+                params.set("no_sponsorblock", Value(true));
+            if (!opts.load_info_filename.empty())
+                params.set("load_info_filename",
+                           Value(opts.load_info_filename));
+            if (opts.debug_printtraffic)
+                params.set("debug_printtraffic", Value(true));
+            if (opts.legacy_server_connect)
+                params.set("legacy_server_connect", Value(true));
+            if (opts.ap_list_mso)
+                params.set("ap_list_mso", Value(true));
+            if (opts.dump_intermediate_pages)
+                params.set("dump_intermediate_pages", Value(true));
+            if (opts.load_pages)
+                params.set("load_pages", Value(true));
+            if (opts.rm_cachedir)
+                params.set("rm_cachedir", Value(true));
+            if (opts.update_self)
+                params.set("update_self", Value(true));
+            // NOTE: recorded for parity only. Certificate
+            // verification is NOT disabled (security boundary);
+            // see divergence note in the batch report.
+            if (opts.no_check_certificate)
+                params.set("no_check_certificate", Value(true));
+            if (opts.useid) params.set("useid", Value(true));
             if (opts.max_filesize)
                 params.set("max_filesize",
                            Value(static_cast<long long>(*opts.max_filesize)));

@@ -555,6 +555,68 @@ int main() {
                                        "is_live")
                .has_value());
   }
+  {
+    // comment thread page: old format + dedup/looping stop
+    auto thread = [](const char* id) {
+      return std::string(
+                 "{\"commentThreadRenderer\":{\"comment\":"
+                 "{\"commentRenderer\":{\"commentId\":\"") +
+             id +
+             "\",\"contentText\":{\"simpleText\":\"hi\"},"
+             "\"authorText\":{\"simpleText\":\"Bob\"},"
+             "\"publishedTimeText\":{\"simpleText\":"
+             "\"3 hours ago\"}}}}}";
+    };
+    Value contents = parse_json("[" + thread("c1") + "," +
+                                thread("c2") + "," + thread("c1") +
+                                "," + thread("c3") + "]");
+    YoutubeCommentTracker tracker;
+    auto entries = youtube_comment_thread_entries(
+        contents, Value::array({}), std::nullopt, 1700000000,
+        tracker);
+    CHECK_EQ(entries.size(), size_t(2));
+    CHECK(tracker.looping_detected);
+    CHECK_EQ(tracker.total_parent_comments, 2LL);
+    // sort continuation: top=index0, new=index1
+    Value header = parse_json(
+        "[{\"commentsHeaderRenderer\":{\"sortMenu\":"
+        "{\"sortFilterSubMenuRenderer\":{\"subMenuItems\":["
+        "{\"serviceEndpoint\":{\"continuationCommand\":"
+        "{\"token\":\"TOPTOK\"}}},"
+        "{\"serviceEndpoint\":{\"continuationCommand\":"
+        "{\"token\":\"NEWTOK\"}}}]}}}}]");
+    auto top = youtube_comment_sort_continuation(header, "top");
+    auto newest = youtube_comment_sort_continuation(header, "new");
+    CHECK(top.has_value() && newest.has_value());
+    CHECK(top->dump().find("TOPTOK") != std::string::npos);
+    CHECK(newest->dump().find("NEWTOK") != std::string::npos);
+  }
+  {
+    // live chat fragment parsing
+    Value replay = parse_json(
+        "{\"actions\":[{\"replayChatItemAction\":"
+        "{\"videoOffsetTimeMsec\":\"1234\"}}],"
+        "\"continuations\":[{\"liveChatReplayContinuationData\":"
+        "{\"continuation\":\"NEXT\","
+        "\"clickTrackingParams\":\"CTP\"}}]}");
+    auto rf = youtube_parse_live_chat_replay(replay);
+    CHECK_EQ(rf.offset, 1234LL);
+    CHECK(rf.continuation_id && *rf.continuation_id == "NEXT");
+    CHECK(rf.fragment.find("replayChatItemAction") !=
+          std::string::npos);
+    Value live = parse_json(
+        "{\"actions\":[{\"addChatItemAction\":{\"item\":"
+        "{\"liveChatTextMessageRenderer\":"
+        "{\"timestampUsec\":\"1700000005000000\"}}}}],"
+        "\"continuations\":[{\"timedContinuationData\":"
+        "{\"continuation\":\"LIVE\",\"timeoutMs\":5000}}]}");
+    auto lf = youtube_parse_live_chat_live(live, 1700000000000LL, 0);
+    CHECK_EQ(lf.offset, 5000LL);
+    CHECK(lf.continuation_id && *lf.continuation_id == "LIVE");
+    CHECK(lf.timeout_ms && *lf.timeout_ms == 5000);
+    CHECK(lf.fragment.find("\"isLive\":true") !=
+          std::string::npos);
+  }
   return test_finish("youtube_video");
 
 }

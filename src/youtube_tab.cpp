@@ -867,4 +867,55 @@ std::vector<Value> youtube_extract_entries(const Value& parent,
   if (!continuation) continuation = youtube_extract_continuation(parent);
   return out;
 }
+
+std::optional<std::string> youtube_get_uncropped(
+    const std::optional<std::string>& url) {
+  std::string base = url ? url->substr(0, url->find('=')) : "";
+  std::string out = base + "=s0";
+  // url_or_none: only http(s) URLs survive.
+  if (out.rfind("http://", 0) != 0 && out.rfind("https://", 0) != 0)
+    return std::nullopt;
+  return out;
+}
+
+std::pair<std::string, std::string> youtube_extract_tab_id_and_name(
+    const Value& tab) {
+  std::string tab_name = lower(digs(tab, {"title"}));
+  std::string tab_url = digs(tab, {"endpoint", "commandMetadata",
+                                   "webCommandMetadata", "url"});
+  std::string tab_id;
+  if (!tab_url.empty()) {
+    // Last path segment is the tab slug in channel tab URLs
+    // (upstream _get_url_mobj()['tab'][1:]).
+    std::string path = tab_url;
+    size_t q = path.find_first_of("?#");
+    if (q != std::string::npos) path = path.substr(0, q);
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    size_t slash = path.rfind('/');
+    std::string last =
+        slash == std::string::npos ? path : path.substr(slash + 1);
+    // Channel handle/id segments are not tabs.
+    if (!last.empty() && last[0] != '@' &&
+        last.rfind("UC", 0) != 0)
+      tab_id = last;
+  }
+  if (tab_id.empty()) tab_id = digs(tab, {"tabIdentifier"});
+  if (!tab_id.empty()) {
+    if (tab_id == "TAB_ID_SPONSORSHIPS") tab_id = "membership";
+    return {tab_id, tab_name};
+  }
+  std::string fallback = tab_name;
+  if (fallback == "home") fallback = "featured";
+  else if (fallback == "live") fallback = "streams";
+  return {fallback, tab_name};
+}
+
+bool youtube_has_tab(const Value& tabs, const std::string& tab_id) {
+  if (!tabs.is_array()) return false;
+  for (const auto& tab : tabs.as_array()) {
+    if (youtube_extract_tab_id_and_name(tab).first == tab_id)
+      return true;
+  }
+  return false;
+}
 }  // namespace ytdlp

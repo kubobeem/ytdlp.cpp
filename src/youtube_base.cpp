@@ -1,5 +1,6 @@
 // See youtube_base.hpp for scope/deviations.
 #include "youtube_base.hpp"
+#include "extractor_net.hpp"
 #include <algorithm>
 #include <cctype>
 #include <ctime>
@@ -475,5 +476,132 @@ std::optional<std::string> youtube_extract_user_session_id(
   return youtube_parse_data_sync_id(
              youtube_extract_data_sync_id(args))
       .second;
+}
+
+std::optional<std::string> youtube_resolve_visitor_data(
+    const Value& params, const std::vector<Value>& args) {
+  auto override_vals = configuration_arg(
+      params, "visitor_data", "youtube",
+      std::vector<std::string>{""}, true);
+  if (!override_vals.empty() && !override_vals[0].empty())
+    return override_vals[0];
+  return youtube_extract_visitor_data(args);
+}
+
+std::optional<std::string> youtube_resolve_data_sync_id(
+    const Value& params, const std::vector<Value>& args) {
+  auto override_vals = configuration_arg(
+      params, "data_sync_id", "youtube",
+      std::vector<std::string>{""}, true);
+  if (!override_vals.empty() && !override_vals[0].empty())
+    return override_vals[0];
+  return youtube_extract_data_sync_id(args);
+}
+
+std::optional<std::pair<std::string, std::string>>
+youtube_visitor_id_header(
+    const Value& params, const Value& ytcfg,
+    const std::optional<std::string>& explicit_visitor_data) {
+  std::optional<std::string> v = explicit_visitor_data;
+  if (!v || v->empty())
+    v = youtube_resolve_visitor_data(params, {ytcfg});
+  if (!v || v->empty()) return std::nullopt;
+  return std::make_pair(std::string("X-Goog-Visitor-Id"), *v);
+}
+
+std::optional<long long> youtube_extract_session_index(
+    const std::vector<Value>& args) {
+  for (const auto& a : args) {
+    const Value* v = a.find("SESSION_INDEX");
+    if (!v) continue;
+    if (v->is_number())
+      return static_cast<long long>(v->as_number());
+    if (v->is_string()) {
+      try {
+        size_t pos = 0;
+        long long n = std::stoll(v->as_string(), &pos);
+        if (pos == v->as_string().size()) return n;
+      } catch (...) {
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> youtube_extract_client_name(
+    const Value& ytcfg) {
+  if (auto v = nested_str(ytcfg, {"INNERTUBE_CLIENT_NAME"}))
+    return v;
+  return nested_str(ytcfg,
+                    {"INNERTUBE_CONTEXT", "client", "clientName"});
+}
+
+std::optional<std::string> youtube_extract_client_version(
+    const Value& ytcfg) {
+  if (auto v = nested_str(ytcfg, {"INNERTUBE_CLIENT_VERSION"}))
+    return v;
+  return nested_str(ytcfg,
+                    {"INNERTUBE_CONTEXT", "client", "clientVersion"});
+}
+
+std::string youtube_select_api_hostname(
+    const Value& params,
+    const std::optional<std::string>& req_api_hostname,
+    const std::string& default_host) {
+  auto cfg = configuration_arg(params, "innertube_host", "youtube",
+                               std::vector<std::string>{""}, false);
+  if (!cfg.empty() && !cfg[0].empty()) return cfg[0];
+  if (req_api_hostname && !req_api_hostname->empty())
+    return *req_api_hostname;
+  return default_host;
+}
+
+std::map<std::string, std::string> youtube_generate_api_headers(
+    const Value& params, const Value& ytcfg,
+    const std::optional<std::string>& visitor_data,
+    const std::string& default_host) {
+  std::map<std::string, std::string> headers;
+  auto put = [&headers](const std::string& k,
+                        const std::optional<std::string>& v) {
+    if (v && !v->empty()) headers[k] = *v;
+  };
+  // INNERTUBE_CONTEXT_CLIENT_NAME is the numeric client id.
+  std::optional<std::string> client_id;
+  if (const Value* v = ytcfg.find("INNERTUBE_CONTEXT_CLIENT_NAME")) {
+    if (v->is_number())
+      client_id = std::to_string(
+          static_cast<long long>(v->as_number()));
+    else if (v->is_string())
+      client_id = v->as_string();
+  }
+  put("X-YouTube-Client-Name", client_id);
+  put("X-YouTube-Client-Version",
+      youtube_extract_client_version(ytcfg));
+  std::string host =
+      youtube_select_api_hostname(params, std::nullopt, default_host);
+  put("Origin", "https://" + host);
+  if (auto vh = youtube_visitor_id_header(params, ytcfg, visitor_data))
+    headers[vh->first] = vh->second;
+  put("User-Agent",
+      nested_str(ytcfg,
+                 {"INNERTUBE_CONTEXT", "client", "userAgent"}));
+  return headers;
+}
+
+Value youtube_extract_context(const Value& ytcfg,
+                              const std::string& preferred_lang) {
+  const Value* ctx = ytcfg.find("INNERTUBE_CONTEXT");
+  Value context = ctx && ctx->is_object() ? ctx->deep_copy()
+                                          : Value::object({});
+  Value client = Value::object({});
+  if (const Value* c = context.find("client");
+      c && c->is_object())
+    client = c->deep_copy();
+  client.set("hl", Value(preferred_lang.empty() ? "en"
+                                                : preferred_lang));
+  client.set("timeZone", Value("UTC"));
+  client.set("utcOffsetMinutes", Value(0));
+  context.set("client", client);
+  return context;
 }
 }  // namespace ytdlp

@@ -160,5 +160,88 @@ int main() {
     CHECK_EQ(youtube_extract_user_session_id({ds1}).value_or(""),
              "b");
   }
+  {
+    // extractor-args override + X-Goog-Visitor-Id header
+    Value params = parse_json(
+        "{\"extractor_args\":{\"youtube\":"
+        "{\"visitor_data\":[\"OVERRIDE\"],"
+        "\"data_sync_id\":[\"x||y\"]}}}");
+    Value vd = obj({{"VISITOR_DATA", Value("fromcfg")}});
+    CHECK_EQ(youtube_resolve_visitor_data(params, {vd})
+                 .value_or(""),
+             "OVERRIDE");
+    CHECK_EQ(youtube_resolve_data_sync_id(params, {vd})
+                 .value_or(""),
+             "x||y");
+    Value no_params = obj({});
+    CHECK_EQ(youtube_resolve_visitor_data(no_params, {vd})
+                 .value_or(""),
+             "fromcfg");
+    auto hdr = youtube_visitor_id_header(params, vd, std::nullopt);
+    CHECK(hdr && hdr->first == "X-Goog-Visitor-Id" &&
+          hdr->second == "OVERRIDE");
+    auto hdr2 = youtube_visitor_id_header(no_params, vd,
+                                          std::string("EXPLICIT"));
+    CHECK(hdr2 && hdr2->second == "EXPLICIT");
+    CHECK(!youtube_visitor_id_header(no_params, obj({}),
+                                     std::nullopt)
+               .has_value());
+  }
+  {
+    Value ytcfg = parse_json(
+        "{\"SESSION_INDEX\":\"2\","
+        "\"INNERTUBE_CONTEXT\":{\"client\":"
+        "{\"clientName\":\"WEB\","
+        "\"clientVersion\":\"2.20260101\"}}}");
+    CHECK_EQ(youtube_extract_session_index({obj({}), ytcfg})
+                 .value_or(-1),
+             2LL);
+    CHECK_EQ(youtube_extract_client_name(ytcfg).value_or(""),
+             "WEB");
+    CHECK_EQ(youtube_extract_client_version(ytcfg).value_or(""),
+             "2.20260101");
+    Value params = parse_json(
+        "{\"extractor_args\":{\"youtube\":"
+        "{\"innertube_host\":[\"music.youtube.com\"]}}}");
+    CHECK_EQ(youtube_select_api_hostname(
+                 params, std::string("www.youtube.com"),
+                 "www.youtube.com"),
+             "music.youtube.com");
+    CHECK_EQ(youtube_select_api_hostname(obj({}), std::nullopt,
+                                         "www.youtube.com"),
+             "www.youtube.com");
+  }
+  {
+    Value ytcfg = parse_json(
+        "{\"INNERTUBE_CONTEXT_CLIENT_NAME\":1,"
+        "\"INNERTUBE_CONTEXT\":{\"client\":"
+        "{\"clientVersion\":\"2.1\","
+        "\"userAgent\":\"UA-TEST\","
+        "\"visitorData\":\"VD\"}}}");
+    auto h = youtube_generate_api_headers(
+        obj({}), ytcfg, std::nullopt, "www.youtube.com");
+    CHECK_EQ(h["X-YouTube-Client-Name"], "1");
+    CHECK_EQ(h["X-YouTube-Client-Version"], "2.1");
+    CHECK_EQ(h["Origin"], "https://www.youtube.com");
+    CHECK_EQ(h["X-Goog-Visitor-Id"], "VD");
+    CHECK_EQ(h["User-Agent"], "UA-TEST");
+    auto h2 = youtube_generate_api_headers(
+        obj({}), obj({}), std::nullopt, "www.youtube.com");
+    CHECK_EQ(h2.size(), size_t(1));  // Origin only
+  }
+  {
+    Value ytcfg = parse_json(
+        "{\"INNERTUBE_CONTEXT\":{\"client\":"
+        "{\"clientName\":\"WEB\",\"hl\":\"ja\"},"
+        "\"request\":{}}}");
+    Value ctx = youtube_extract_context(ytcfg, "");
+    const Value* client = ctx.find("client");
+    CHECK(client && client->get_string("hl") == "en" &&
+          client->get_string("timeZone") == "UTC" &&
+          client->get_number("utcOffsetMinutes") == 0 &&
+          client->get_string("clientName") == "WEB");
+    Value ctx2 = youtube_extract_context(obj({}), "ja");
+    CHECK_EQ(ctx2.find("client")->get_string("hl"), "ja");
+  }
   return test_finish("test_youtube_base");
 }

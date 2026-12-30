@@ -83,6 +83,35 @@ struct CliOptions {
     bool consoletitle = false;           // --console-title
     bool progress_with_newline = false;  // --progress-with-newline
     bool continue_dl = true;             // --continue/--no-continue
+    bool add_metadata = false;           // --add-metadata
+    bool add_chapters = false;           // --add-chapters
+    bool embed_info_json = false;        // --embed-info-json
+    bool split_chapters = false;         // --split-chapters
+    std::string audio_quality;           // --audio-quality
+    std::string remux_video;             // --remux-video
+    std::string recode_video;            // --recode-video
+    std::string concat_playlist;         // --concat-playlist
+    std::vector<std::string> sponsorblock_mark;
+    std::vector<std::string> sponsorblock_remove;
+    std::string sponsorblock_api;
+    bool no_sponsorblock = false;
+    std::vector<std::string> parse_metadata;   // --parse-metadata
+    std::vector<std::string> break_match_filters;
+    std::vector<std::string> exec_before_dl_cmd;
+    std::vector<std::string> js_runtimes;
+    std::vector<std::string> remote_components;
+    std::string load_info_filename;      // --load-info-json
+    bool debug_printtraffic = false;     // --print-traffic
+    bool legacy_server_connect = false;
+    bool ap_list_mso = false;
+    bool dump_intermediate_pages = false;
+    bool load_pages = false;
+    bool rm_cachedir = false;            // --rm-cache-dir
+    bool list_impersonate_targets = false;
+    bool list_extractor_descriptions = false;
+    bool update_self = false;            // --update
+    bool no_check_certificate = false;   // --no-check-certificates
+    bool useid = false;                  // --use-id (deprecated)
     bool force_overwrites = false;
     bool extract_audio = false;  // -x
     std::string audio_format;    // --audio-format (mp3/wav/...; empty=best)
