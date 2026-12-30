@@ -257,6 +257,8 @@ int main() {
               r6.options->consoletitle &&
               r6.options->progress_with_newline &&
               !r6.options->continue_dl);
+        CHECK(!parse_cli_args({"--sleep-requests", "inf", "u"}).options);
+        CHECK(!parse_cli_args({"--socket-timeout", "1e100", "u"}).options);
         CHECK(!parse_cli_args({"--sleep-requests", "soon",
                                "https://a.example/"}).options);
         auto r7 = parse_cli_args({"--add-metadata", "--add-chapters",

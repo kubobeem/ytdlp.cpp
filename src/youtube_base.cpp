@@ -564,7 +564,9 @@ std::map<std::string, std::string> youtube_generate_api_headers(
   std::map<std::string, std::string> headers;
   auto put = [&headers](const std::string& k,
                         const std::optional<std::string>& v) {
-    if (v && !v->empty()) headers[k] = *v;
+    if (v && !v->empty() &&
+        v->find_first_of("\r\n") == std::string::npos)
+      headers[k] = *v;
   };
   // INNERTUBE_CONTEXT_CLIENT_NAME is the numeric client id.
   std::optional<std::string> client_id;
@@ -582,7 +584,7 @@ std::map<std::string, std::string> youtube_generate_api_headers(
       youtube_select_api_hostname(params, std::nullopt, default_host);
   put("Origin", "https://" + host);
   if (auto vh = youtube_visitor_id_header(params, ytcfg, visitor_data))
-    headers[vh->first] = vh->second;
+    put(vh->first, vh->second);
   put("User-Agent",
       nested_str(ytcfg,
                  {"INNERTUBE_CONTEXT", "client", "userAgent"}));

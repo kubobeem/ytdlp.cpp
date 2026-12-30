@@ -849,7 +849,8 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                 else if (name == "--socket-timeout") {
                     char* end = nullptr;
                     double secs = std::strtod(v->c_str(), &end);
-                    if (!end || *end != '\0' || secs < 0)
+                    if (!end || *end != '\0' || secs < 0 ||
+                        !std::isfinite(secs) || secs > 86400)
                         return {std::nullopt,
                                 "invalid --socket-timeout value: " +
                                     *v};
@@ -865,7 +866,8 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                          name == "--sleep-requests") {
                     char* end = nullptr;
                     double secs = std::strtod(v->c_str(), &end);
-                    if (!end || *end != '\0' || secs < 0)
+                    if (!end || *end != '\0' || secs < 0 ||
+                        !std::isfinite(secs) || secs > 86400)
                         return {std::nullopt,
                                 "invalid " + name + " value: " + *v};
                     if (name == "--max-sleep-interval")
