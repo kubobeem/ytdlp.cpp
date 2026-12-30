@@ -306,4 +306,9 @@ youtube_live_chat_refresh_beginning(
 std::optional<Value> youtube_live_chat_subtitle(
     const Value& initial_data, const std::string& video_id,
     const std::string& live_status);
+// _invalid_player_response / _needs_live_processing.
+std::optional<std::string> youtube_invalid_player_response(
+    const Value& pr, const std::string& video_id);
+bool youtube_needs_live_processing(const std::string& live_status,
+                                   bool live_from_start);
 }  // namespace ytdlp

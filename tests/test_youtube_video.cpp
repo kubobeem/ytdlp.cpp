@@ -617,6 +617,17 @@ int main() {
     CHECK(lf.fragment.find("\"isLive\":true") !=
           std::string::npos);
   }
+  {
+    Value pr = parse_json(
+        "{\"videoDetails\":{\"videoId\":\"abc\"}}");
+    CHECK(!youtube_invalid_player_response(pr, "abc").has_value());
+    CHECK_EQ(youtube_invalid_player_response(pr, "xyz")
+                 .value_or("?"),
+             "abc");
+    CHECK(youtube_needs_live_processing("post_live", false));
+    CHECK(youtube_needs_live_processing("is_live", true));
+    CHECK(!youtube_needs_live_processing("is_live", false));
+  }
   return test_finish("youtube_video");
 
 }

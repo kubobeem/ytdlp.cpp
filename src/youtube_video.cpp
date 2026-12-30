@@ -1841,4 +1841,18 @@ youtube_live_chat_refresh_beginning(
   r.click_tracking_params = dig_str(*refresh, {"trackingParams"});
   return r;
 }
+
+std::optional<std::string> youtube_invalid_player_response(
+    const Value& pr, const std::string& video_id) {
+  auto pr_id = dig_str(pr, {"videoDetails", "videoId"});
+  if (!pr_id || *pr_id != video_id) return pr_id.value_or("");
+  return std::nullopt;
+}
+
+bool youtube_needs_live_processing(const std::string& live_status,
+                                   bool live_from_start) {
+  return live_status == "post_live" ||
+         (live_status == "is_live" && live_from_start);
+}
+
 }  // namespace ytdlp
