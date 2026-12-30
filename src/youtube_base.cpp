@@ -604,4 +604,54 @@ Value youtube_extract_context(const Value& ytcfg,
   context.set("client", client);
   return context;
 }
+
+Value youtube_fix_embedded_ytcfg(Value ytcfg) {
+  Value context = Value::object({});
+  if (const Value* c = ytcfg.find("INNERTUBE_CONTEXT");
+      c && c->is_object())
+    context = c->deep_copy();
+  Value third = Value::object({});
+  if (const Value* t = context.find("thirdParty");
+      t && t->is_object())
+    third = t->deep_copy();
+  third.set("embedUrl", Value("https://www.reddit.com/"));
+  context.set("thirdParty", third);
+  ytcfg.set("INNERTUBE_CONTEXT", context);
+  return ytcfg;
+}
+
+std::set<std::string> youtube_skipped_webpage_data(
+    const Value& params, const std::string& player_js_version) {
+  std::set<std::string> skipped;
+  for (const auto& v : configuration_arg(params, "webpage_skip",
+                                         "youtube", std::nullopt,
+                                         false))
+    skipped.insert(v);
+  if (player_js_version != "actual")
+    skipped.insert("player_response");
+  return skipped;
+}
+
+std::optional<long long> youtube_extract_signature_timestamp(
+    const Value& ytcfg,
+    const std::optional<std::string>& sts_override) {
+  if (sts_override && !sts_override->empty()) {
+    try {
+      return std::stoll(*sts_override);
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+  const Value* sts = ytcfg.find("STS");
+  if (sts && sts->is_number() && sts->as_number() != 0)
+    return static_cast<long long>(sts->as_number());
+  if (sts && sts->is_string() && !sts->as_string().empty()) {
+    try {
+      long long n = std::stoll(sts->as_string());
+      if (n != 0) return n;
+    } catch (...) {
+    }
+  }
+  return std::nullopt;
+}
 }  // namespace ytdlp

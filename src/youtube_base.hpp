@@ -8,6 +8,7 @@
 #pragma once
 #include <optional>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -119,4 +120,12 @@ std::map<std::string, std::string> youtube_generate_api_headers(
 // _extract_context: INNERTUBE_CONTEXT with hl/timeZone enforced.
 Value youtube_extract_context(const Value& ytcfg,
                               const std::string& preferred_lang);
+// _fix_embedded_ytcfg / _skipped_webpage_data /
+// _extract_signature_timestamp (ytcfg STS part only).
+Value youtube_fix_embedded_ytcfg(Value ytcfg);
+std::set<std::string> youtube_skipped_webpage_data(
+    const Value& params, const std::string& player_js_version);
+std::optional<long long> youtube_extract_signature_timestamp(
+    const Value& ytcfg,
+    const std::optional<std::string>& sts_override);
 }  // namespace ytdlp

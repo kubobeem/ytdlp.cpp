@@ -243,5 +243,28 @@ int main() {
     Value ctx2 = youtube_extract_context(obj({}), "ja");
     CHECK_EQ(ctx2.find("client")->get_string("hl"), "ja");
   }
+  {
+    Value fixed = youtube_fix_embedded_ytcfg(obj({}));
+    CHECK_EQ(fixed.find("INNERTUBE_CONTEXT")
+                 ->find("thirdParty")
+                 ->get_string("embedUrl"),
+             "https://www.reddit.com/");
+    Value params = parse_json(
+        "{\"extractor_args\":{\"youtube\":"
+        "{\"webpage_skip\":[\"initial_data\"]}}}");
+    auto skipped = youtube_skipped_webpage_data(params, "actual");
+    CHECK(skipped.count("initial_data") &&
+          !skipped.count("player_response"));
+    auto skipped2 = youtube_skipped_webpage_data(params, "12345");
+    CHECK(skipped2.count("player_response"));
+    Value ytcfg = parse_json("{\"STS\":19876}");
+    CHECK_EQ(youtube_extract_signature_timestamp(ytcfg, std::nullopt)
+                 .value_or(0),
+             19876LL);
+    CHECK_EQ(youtube_extract_signature_timestamp(
+                 ytcfg, std::string("20000"))
+                 .value_or(0),
+             20000LL);
+  }
   return test_finish("test_youtube_base");
 }
