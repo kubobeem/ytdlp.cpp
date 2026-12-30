@@ -1982,4 +1982,10 @@ bool youtube_player_js_variant_is_actual(
   return std::find(input_values.begin(), input_values.end(),
                    "actual") != input_values.end();
 }
+
+bool youtube_live_lack_early_segments(long long download_start,
+                                      long long live_start) {
+  if (live_start == 0) live_start = download_start;
+  return download_start - live_start > 432000;
+}
 }  // namespace ytdlp

@@ -346,4 +346,6 @@ std::string youtube_append_client(
 // _player_js_variant_override_map: 'actual' clears overrides.
 bool youtube_player_js_variant_is_actual(
     const std::vector<std::string>& input_values);
+bool youtube_live_lack_early_segments(long long download_start,
+                                      long long live_start);
 }  // namespace ytdlp

@@ -675,6 +675,8 @@ int main() {
     CHECK(youtube_player_js_variant_is_actual({"actual"}));
     CHECK(!youtube_player_js_variant_is_actual({"default"}));
   }
+  CHECK(youtube_live_lack_early_segments(1000000, 0) == false);
+  CHECK(youtube_live_lack_early_segments(1000000, 500000) == true);
   return test_finish("youtube_video");
 
 }
