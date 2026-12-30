@@ -918,4 +918,40 @@ bool youtube_has_tab(const Value& tabs, const std::string& tab_id) {
   }
   return false;
 }
+
+std::vector<Value> youtube_extract_tab_renderers(const Value& response) {
+  std::vector<Value> out;
+  const Value* tabs = dig(&response,
+      {"contents", "twoColumnBrowseResultsRenderer", "tabs"});
+  if (!tabs || !tabs->is_array()) return out;
+  for (const auto& item : tabs->as_array()) {
+    for (const char* k : {"tabRenderer", "expandableTabRenderer"}) {
+      if (const Value* r = item.find(k);
+          r && r->is_object())
+        out.push_back(*r);
+    }
+  }
+  return out;
+}
+
+std::optional<Value> youtube_extract_selected_tab(const Value& tabs) {
+  if (!tabs.is_array()) return std::nullopt;
+  for (const auto& tab : tabs.as_array()) {
+    if (tab.get_bool("selected")) return tab;
+  }
+  return std::nullopt;
+}
+
+std::optional<Value> youtube_extract_sidebar_info_renderer(
+    const Value& data, const std::string& info_renderer) {
+  const Value* items = dig(&data,
+      {"sidebar", "playlistSidebarRenderer", "items"});
+  if (!items || !items->is_array()) return std::nullopt;
+  for (const auto& item : items->as_array()) {
+    if (const Value* r = item.find(info_renderer);
+        r && r->is_object())
+      return *r;
+  }
+  return std::nullopt;
+}
 }  // namespace ytdlp

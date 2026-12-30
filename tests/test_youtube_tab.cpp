@@ -175,5 +175,28 @@ int main() {
     CHECK(youtube_has_tab(tabs, "membership"));
     CHECK(!youtube_has_tab(tabs, "shorts"));
   }
+  {
+    Value resp = parse_json(
+        "{\"contents\":{\"twoColumnBrowseResultsRenderer\":"
+        "{\"tabs\":[{\"tabRenderer\":{\"title\":\"Home\"}},"
+        "{\"tabRenderer\":{\"title\":\"Videos\","
+        "\"selected\":true}},"
+        "{\"expandableTabRenderer\":{\"title\":\"More\"}}]}}}");
+    auto renderers = youtube_extract_tab_renderers(resp);
+    CHECK_EQ(renderers.size(), size_t(3));
+    Value tabs{Value::Array(renderers)};
+    auto selected = youtube_extract_selected_tab(tabs);
+    CHECK(selected &&
+          selected->get_string("title") == "Videos");
+    Value data = parse_json(
+        "{\"sidebar\":{\"playlistSidebarRenderer\":"
+        "{\"items\":[{\"playlistSidebarPrimaryInfoRenderer\":"
+        "{\"title\":{\"simpleText\":\"PL\"}}}]}}}");
+    auto sidebar = youtube_extract_sidebar_info_renderer(
+        data, "playlistSidebarPrimaryInfoRenderer");
+    CHECK(sidebar.has_value());
+    CHECK(!youtube_extract_sidebar_info_renderer(data, "nope")
+               .has_value());
+  }
   return test_finish("test_youtube_tab");
 }

@@ -75,4 +75,10 @@ std::optional<std::string> youtube_get_uncropped(
 std::pair<std::string, std::string> youtube_extract_tab_id_and_name(
     const Value& tab);
 bool youtube_has_tab(const Value& tabs, const std::string& tab_id);
+// _extract_tab_renderers / _extract_selected_tab /
+// _extract_sidebar_info_renderer.
+std::vector<Value> youtube_extract_tab_renderers(const Value& response);
+std::optional<Value> youtube_extract_selected_tab(const Value& tabs);
+std::optional<Value> youtube_extract_sidebar_info_renderer(
+    const Value& data, const std::string& info_renderer);
 }  // namespace ytdlp
