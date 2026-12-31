@@ -1364,7 +1364,9 @@ bool FragmentFD::download_and_append_fragments_multiple(
         (void)fragments;
         if (info_dict.get_bool("is_live", false)) is_live = true;
     }
-    std::vector<bool> results(max_progress, false);
+    // vector<char>, not vector<bool>: bit-packed writes from
+    // worker threads race on the shared word (TSan).
+    std::vector<char> results(max_progress, 0);
     std::vector<std::exception_ptr> errors(max_progress);
     // Bounded thread count: run ctxs in batches of kMaxWorkers
     // instead of one thread per arg, however many args there are.
@@ -1392,7 +1394,7 @@ bool FragmentFD::download_and_append_fragments_multiple(
         if (e) std::rethrow_exception(e);
     }
     bool result = true;
-    for (bool r : results) result = result && r;
+    for (char r : results) result = result && r;
     if (!interrupt_trigger->load() && !is_live) {
         throw DownloadCancelled("Interrupted by user");
     }
