@@ -58,8 +58,13 @@ fi
 # unconditionally so a cached prefix gets cleaned too.
 grep -rl 'jitterentropy' "$OPENSSL_PREFIX/lib/pkgconfig" \
     "$OPENSSL_PREFIX/lib/cmake" 2>/dev/null | while read -r f; do
-    sed -i 's/-l:libjitterentropy\.a//g; s/-ljitterentropy//g' "$f"
+    sed -i 's/-l:libjitterentropy\.a//g; s/-ljitterentropy//g; s/-lzstd//g' "$f"
 done
+# Keep FindOpenSSL's pkg-config probe inside our prefix: the build
+# host's libcrypto.pc lists host-only static deps
+# (-l:libjitterentropy.a, -lzstd) that do not exist for Android.
+export PKG_CONFIG_LIBDIR="$OPENSSL_PREFIX/lib/pkgconfig"
+export PKG_CONFIG_PATH="$OPENSSL_PREFIX/lib/pkgconfig"
 
 cmake -S . -B build-termux \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
