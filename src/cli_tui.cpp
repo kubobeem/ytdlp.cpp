@@ -11,6 +11,7 @@
 #include <conio.h>
 #include <io.h>
 #else
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 #endif
@@ -168,13 +169,19 @@ Key read_key() {
     }
 }
 
-int term_height() {
-#if defined(_WIN32)
-    return 24;
-#else
+void term_size(int& rows, int& cols) {
+    rows = 24;
+    cols = 80;
+#if !defined(_WIN32)
+    winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
+        rows = ws.ws_row;
+        cols = ws.ws_col > 0 ? ws.ws_col : 80;
+        return;
+    }
     const char* lines = std::getenv("LINES");
     int n = lines ? std::atoi(lines) : 0;
-    return n > 8 ? n : 24;
+    if (n > 8) rows = n;
 #endif
 }
 
@@ -193,21 +200,38 @@ int pick(const std::string& title, const std::vector<TuiChoice>& choices) {
         return (n >= 1 && n <= static_cast<int>(choices.size())) ? n - 1 : -1;
     }
     RawMode raw;
+    // Alternate screen + hidden cursor: redraws replace the menu
+    // instead of scrolling it into the scrollback (Termux showed
+    // menus stacking up when the list was taller than the screen).
+    std::cout << "\033[?1049h\033[?25l" << std::flush;
+    struct ScreenGuard {
+        ~ScreenGuard() { std::cout << "\033[?25h\033[?1049l" << std::flush; }
+    } guard;
     size_t sel = 0;
-    const size_t page = static_cast<size_t>(std::max(5, term_height() - 6));
     while (true) {
+        int rows, cols;
+        term_size(rows, cols);
+        const size_t page =
+            static_cast<size_t>(std::max(5, rows - 6));
         size_t start = sel >= page ? sel - page + 1 : 0;
         size_t end = std::min(choices.size(), start + page);
-        std::cout << "\033[H\033[J" << title << "\n"
-                  << "  (up/down or j/k, Enter = download, q = back)\n\n";
+        auto clip = [&](const std::string& line) {
+            return line.size() > static_cast<size_t>(cols - 3)
+                       ? line.substr(0, static_cast<size_t>(cols - 3))
+                       : line;
+        };
+        std::cout << "\033[H" << clip(title) << "\033[K\n"
+                  << "  (up/down or j/k, Enter = download, q = back)"
+                     "\033[K\n\033[K\n";
         for (size_t i = start; i < end; ++i) {
             if (i == sel)
-                std::cout << "\033[7m> " << choices[i].label << "\033[0m\n";
+                std::cout << "\033[7m> " << clip(choices[i].label)
+                          << "\033[0m\033[K\n";
             else
-                std::cout << "  " << choices[i].label << "\n";
+                std::cout << "  " << clip(choices[i].label) << "\033[K\n";
         }
-        std::cout << "\n  " << (sel + 1) << "/" << choices.size()
-                  << std::flush;
+        std::cout << "\033[K\n  " << (sel + 1) << "/" << choices.size()
+                  << "\033[K\033[J" << std::flush;
         switch (read_key()) {
             case Key::Up: sel = sel ? sel - 1 : choices.size() - 1; break;
             case Key::Down: sel = (sel + 1) % choices.size(); break;
@@ -217,12 +241,8 @@ int pick(const std::string& title, const std::vector<TuiChoice>& choices) {
                 break;
             case Key::Home: sel = 0; break;
             case Key::End: sel = choices.size() - 1; break;
-            case Key::Enter:
-                std::cout << "\033[H\033[J" << std::flush;
-                return static_cast<int>(sel);
-            case Key::Quit:
-                std::cout << "\033[H\033[J" << std::flush;
-                return -1;
+            case Key::Enter: return static_cast<int>(sel);
+            case Key::Quit: return -1;
             default: break;
         }
     }
