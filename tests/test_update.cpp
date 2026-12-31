@@ -204,11 +204,19 @@ int main() {
     // ---- system_identifier / native_exe_variant / detect_variant ----
     {
         std::string ident = system_identifier();
+#if defined(__aarch64__)
+        CHECK(contains(ident, "aarch64"));
+#else
         CHECK(contains(ident, "x86_64"));
+#endif
         CHECK(contains(ident, "64bit"));
         CHECK(contains(ident, "OpenSSL"));
 #if defined(__linux__)
+#if defined(__aarch64__)
+        CHECK_EQ(native_exe_variant(), "linux_aarch64_exe");
+#else
         CHECK_EQ(native_exe_variant(), "linux_exe");  // glibc x86_64 Linux
+#endif
 #endif
         TestYdl ty;
         UpdaterConfig cfg;
