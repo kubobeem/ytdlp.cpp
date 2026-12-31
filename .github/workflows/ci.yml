@@ -123,6 +123,30 @@ jobs:
           name: ytdlp-cpp-linux-arm64
           path: build/ytdlp-cpp
 
+  # Termux (Android bionic, aarch64): cross-build with the NDK so
+  # install.sh can ship a ready binary instead of compiling on the
+  # phone. The binary cannot run on the x86_64 runner, so this job
+  # only proves it builds and links against bionic alone; the
+  # aarch64 code paths themselves are covered by the arm64 job.
+  termux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .openssl-android-arm64
+          key: openssl-android-arm64-3.5.0
+
+      - name: Build for Termux
+        run: sh packaging/build-termux.sh
+
+      - name: Upload binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ytdlp-cpp-termux-aarch64
+          path: build-termux/ytdlp-cpp
+
   # Sanitizers: ASan+UBSan run the full ctest suite (incl. the
   # fuzz-style parser tests); TSan is limited to the tests that
   # actually spawn threads / exercise concurrent download paths,

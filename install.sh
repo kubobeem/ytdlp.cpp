@@ -7,9 +7,10 @@
 # verifies it against the release SHA256SUMS, and installs the
 # binary into ~/.local/bin (override with INSTALL_DIR).
 #
-# Termux: the release binaries are glibc builds and do not run on
-# Android's bionic libc, so this builds from source instead and
-# installs into $PREFIX/bin.
+# Termux: downloads the termux-aarch64 release tarball (cross-built
+# for Android's bionic libc; the glibc Linux builds do not run
+# there) and installs into $PREFIX/bin. Releases from before the
+# Termux asset existed fall back to a source build.
 set -eu
 
 REPO="kubobeem/ytdlp.cpp"
@@ -56,8 +57,13 @@ is_termux() {
 }
 
 install_termux() {
-    say "Termux detected: building from source (release binaries are glibc builds)."
-    pkg install -y clang cmake openssl libcurl ffmpeg git
+    # Runtime pieces the binary dlopens / shells out to.
+    pkg install -y libcurl ffmpeg
+    if install_release "termux-aarch64" "${INSTALL_DIR:-$PREFIX/bin}"; then
+        return 0
+    fi
+    say "No Termux binary in the latest release yet; building from source (slow)."
+    pkg install -y clang cmake openssl git
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT INT TERM
     git clone --depth 1 "https://github.com/$REPO.git" "$tmp/src"
@@ -74,13 +80,12 @@ install_termux() {
     "$dest/$BIN" --version
 }
 
-install_linux() {
-    case "$(uname -m)" in
-        x86_64|amd64)  arch="linux-x86_64" ;;
-        aarch64|arm64) arch="linux-arm64" ;;
-        *) die "unsupported architecture: $(uname -m) (build from source instead, see README)" ;;
-    esac
-
+# Download the latest release tarball for $1 (asset suffix) and
+# install the binary into $2. Returns nonzero if the asset is not
+# in the latest release; dies on verification failure.
+install_release() {
+    arch="$1"
+    dest="$2"
     # Resolve the latest release tag from the redirect, no API token
     # or JSON parser needed.
     latest="$(fetch_stdout "https://github.com/$REPO/releases/latest" \
@@ -92,8 +97,11 @@ install_linux() {
 
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT INT TERM
-    download "$base/$asset" "$tmp/$asset" \
-        || die "download failed: $base/$asset (this architecture may not be in $latest yet)"
+    if ! download "$base/$asset" "$tmp/$asset"; then
+        rm -rf "$tmp"
+        trap - EXIT INT TERM
+        return 1
+    fi
     download "$base/SHA256SUMS" "$tmp/SHA256SUMS" \
         || die "download failed: $base/SHA256SUMS"
 
@@ -106,12 +114,24 @@ install_linux() {
 
     tar -xzf "$tmp/$asset" -C "$tmp"
     [ -f "$tmp/$BIN" ] || die "$asset did not contain $BIN"
-    dest="${INSTALL_DIR:-$HOME/.local/bin}"
     mkdir -p "$dest"
     cp "$tmp/$BIN" "$dest/$BIN"
     chmod +x "$dest/$BIN"
+    rm -rf "$tmp"
+    trap - EXIT INT TERM
     say "Installed: $dest/$BIN"
     "$dest/$BIN" --version
+}
+
+install_linux() {
+    case "$(uname -m)" in
+        x86_64|amd64)  arch="linux-x86_64" ;;
+        aarch64|arm64) arch="linux-arm64" ;;
+        *) die "unsupported architecture: $(uname -m) (build from source instead, see README)" ;;
+    esac
+    dest="${INSTALL_DIR:-$HOME/.local/bin}"
+    install_release "$arch" "$dest" \
+        || die "no $arch binary in the latest release yet (build from source instead, see README)"
 
     case ":$PATH:" in
         *":$dest:"*) ;;

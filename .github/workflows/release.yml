@@ -285,8 +285,34 @@ jobs:
           name: windows
           path: ytdlp-cpp-*-windows-x86_64.zip
 
+  termux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .openssl-android-arm64
+          key: openssl-android-arm64-3.5.0
+
+      - name: Build for Termux
+        run: sh packaging/build-termux.sh
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build-termux/ytdlp-cpp README.md LICENSE dist/
+          "$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" dist/ytdlp-cpp
+          ls -la dist
+          tar -czf "ytdlp-cpp-${GITHUB_REF_NAME}-termux-aarch64.tar.gz" -C dist .
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: termux
+          path: ytdlp-cpp-*-termux-aarch64.tar.gz
+
   publish:
-    needs: [linux, linux-arm64, windows]
+    needs: [linux, linux-arm64, windows, termux]
     runs-on: ubuntu-latest
     permissions:
       contents: write

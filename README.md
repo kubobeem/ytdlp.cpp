@@ -14,9 +14,11 @@ curl -fsSL https://raw.githubusercontent.com/kubobeem/ytdlp.cpp/main/install.sh 
 ```
 
 On Linux this downloads the latest release tarball, verifies its
-sha256, and installs into `~/.local/bin`. On Termux the release
-binaries do not run (glibc vs bionic), so the script installs the
-build dependencies with `pkg` and builds from source instead.
+sha256, and installs into `~/.local/bin`. On Termux it downloads the
+`termux-aarch64` tarball (cross-built for Android's bionic libc,
+since the glibc Linux builds do not run there), installs the
+runtime pieces (`libcurl`, `ffmpeg`) with `pkg`, and puts the
+binary in `$PREFIX/bin`.
 
 Windows (PowerShell):
 
