@@ -540,11 +540,25 @@ IE_CLASS(GDCVaultIE, "GDCVault",
 IE_END
 
 // ---- nekohacker.py ----
-IE_CLASS(NekoHackerIE, "NekoHacker",
-         R"RE(https?://(?:www\.)?nekohacker\.com/(?P<id>[\w-]+))RE")
-    std::string playlist_id = *match_id(url);
-    // Deviation: upstream (?!free-dl) lookahead dropped (std::regex).
-    if (playlist_id == "free-dl") throw ExtractorError("Unsupported URL: " + url);
+// Upstream _VALID_URL has a (?!free-dl) negative lookahead on the
+// id that PyRegex cannot express; suitable() restores it exactly
+// (any id starting with "free-dl", not only the exact segment).
+class NekoHackerIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "NekoHacker"; }
+    std::string valid_url() const override {
+        return R"RE(https?://(?:www\.)?nekohacker\.com/(?P<id>[\w-]+))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        if (!InfoExtractor::suitable(url)) return false;
+        size_t host = url.find("nekohacker.com/");
+        if (host == std::string::npos) return false;
+        return url.compare(host + 15, 7, "free-dl") != 0;
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
+    std::string playlist_id = match_id(url).value_or("");
+    if (playlist_id.rfind("free-dl", 0) == 0)
+        throw ExtractorError("Unsupported URL: " + url);
     auto webpage = ctx.webpage(url, playlist_id);
     if (!webpage) throw ExtractorError("Unable to download webpage");
     auto playlist = get_element_by_class("playlist", *webpage);

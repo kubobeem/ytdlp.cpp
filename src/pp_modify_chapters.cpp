@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <queue>
 #include <regex>
 #include <stdexcept>
@@ -39,8 +40,17 @@ void validate_chapters(const std::vector<Value>& chapters, const char* what) {
                                       std::to_string(i) + " is not an object");
         const Value* start = c.find("start_time");
         const Value* end = c.find("end_time");
+        // A remove range may end at +inf: parse_chapters turns
+        // "*10-" / "*10-inf" into (10, inf), and Python cuts with
+        // it fine. Every other chapter (normal/sponsor) must be
+        // finite, and NaN / -inf are never valid.
+        bool end_ok = end && end->is_number() &&
+                      (std::isfinite(end->as_number()) ||
+                       (ch_remove(c) &&
+                        end->as_number() ==
+                            std::numeric_limits<double>::infinity()));
         if (!start || !start->is_number() || !std::isfinite(start->as_number()) ||
-            !end || !end->is_number() || !std::isfinite(end->as_number()))
+            !end_ok)
             throw PostProcessingError(std::string(what) + " chapter " +
                                       std::to_string(i) +
                                       " has no numeric start/end time");
@@ -99,6 +109,26 @@ ModifyChaptersPP::ModifyChaptersPP(PpYdl* ydl, std::vector<std::string> remove_c
                 "Invalid --remove-chapters pattern: " + std::string(e.what()));
         }
     }
+    // Python stores remove_ranges in a set: duplicates collapse.
+    // Keep first-seen order (deterministic, unlike a set) and
+    // reject ranges Python would turn into garbage chapters
+    // (inverted, NaN, non-finite start) at construction, like an
+    // invalid regex. End may be +inf ("*10-"); a negative start
+    // is clamped to 0 when the cut is applied.
+    {
+        std::vector<std::pair<double, double>> deduped;
+        for (const auto& [start, end] : ranges_to_remove_) {
+            if (!std::isfinite(start) || std::isnan(end) || end < start)
+                throw PostProcessingError(
+                    "Invalid --remove-chapters time range");
+            bool seen = false;
+            for (const auto& r : deduped) {
+                if (r.first == start && r.second == end) seen = true;
+            }
+            if (!seen) deduped.emplace_back(start, end);
+        }
+        ranges_to_remove_ = std::move(deduped);
+    }
     // NON_SKIPPABLE_CATEGORIES keys are excluded from removal.
     for (const auto& s : remove_sponsor_segments) {
         bool non_skippable = false;
@@ -149,15 +179,39 @@ std::string ModifyChaptersPP::ffmpeg_filename_argument(const std::string& file) 
 
 std::vector<ConcatOpts> ModifyChaptersPP::make_concat_opts(
     const std::vector<Value>& chapters_to_remove, double duration) const {
-    std::vector<ConcatOpts> opts(1);
+    // Python assumes cuts arrive merged, sorted and inside
+    // [0, duration]; anything else becomes a garbage concat spec
+    // (negative outpoint, zero-length chunk, inpoint past EOF).
+    // Normalize defensively: clamp to [0, duration], drop empty /
+    // out-of-file intervals, sort, and merge overlapping or
+    // touching cuts. Well-formed input is unchanged.
+    if (!std::isfinite(duration) || duration <= 0)
+        throw PostProcessingError("Invalid duration for chapter removal");
+    validate_chapters(chapters_to_remove, "cut");
+    std::vector<std::pair<double, double>> cuts;
     for (const auto& s : chapters_to_remove) {
-        if (ch_start(s) == 0) {
-            opts.back()["inpoint"] = fmt6(ch_end(s));
+        double start = std::max(0.0, ch_start(s));
+        double end = std::min(duration, ch_end(s));  // +inf end clamps
+        if (end > start) cuts.emplace_back(start, end);
+    }
+    std::sort(cuts.begin(), cuts.end());
+    std::vector<std::pair<double, double>> merged;
+    for (const auto& cut : cuts) {
+        if (!merged.empty() && cut.first <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, cut.second);
+        } else {
+            merged.push_back(cut);
+        }
+    }
+    std::vector<ConcatOpts> opts(1);
+    for (const auto& [start, end] : merged) {
+        if (start == 0) {
+            opts.back()["inpoint"] = fmt6(end);
             continue;
         }
-        opts.back()["outpoint"] = fmt6(ch_start(s));
-        if (ch_end(s) < duration) {
-            opts.push_back(ConcatOpts{{"inpoint", fmt6(ch_end(s))}});
+        opts.back()["outpoint"] = fmt6(start);
+        if (end < duration) {
+            opts.push_back(ConcatOpts{{"inpoint", fmt6(end)}});
         }
     }
     return opts;
@@ -225,6 +279,34 @@ std::pair<std::vector<Value>, std::vector<Value>> ModifyChaptersPP::mark_chapter
 std::pair<std::vector<Value>, std::vector<Value>>
 ModifyChaptersPP::remove_marked_arrange_sponsors(std::vector<Value> chapters) {
     validate_chapters(chapters, "chapter");
+    // Empty cuts remove nothing: Python keeps them, which splits
+    // chapters and later forces a whole-file concat for a no-op
+    // (e.g. a zero-length sponsor segment marked for removal).
+    // A cut starting before 0 is clamped to the file start; one
+    // ending at or before 0 is dropped with the empty ones.
+    {
+        std::vector<Value> kept;
+        kept.reserve(chapters.size());
+        for (auto& c : chapters) {
+            if (ch_remove(c)) {
+                if (ch_end(c) <= 0 || ch_end(c) == ch_start(c)) continue;
+                if (ch_start(c) < 0) {
+                    c.set("start_time", Value(0));
+                    if (Value* cats = c.find("_categories");
+                        cats && cats->is_array()) {
+                        for (auto& cat : cats->as_array()) {
+                            if (cat.is_array() && cat.as_array().size() >= 2 &&
+                                cat.as_array()[1].is_number() &&
+                                cat.as_array()[1].as_number() < 0)
+                                cat.as_array()[1] = Value(0);
+                        }
+                    }
+                }
+            }
+            kept.push_back(std::move(c));
+        }
+        chapters = std::move(kept);
+    }
     std::vector<Value> cuts;
     std::vector<Value> new_chapters;
     new_chapters.reserve(chapters.size());
@@ -531,8 +613,11 @@ std::string ModifyChaptersPP::remove_chapters(const std::string& filename,
         timestamps.erase(
             std::unique(timestamps.begin(), timestamps.end()),
             timestamps.end());
+        // Only finite in-file timestamps: a cut may end at +inf
+        // ("*10-") or start before 0, neither is a keyframe time.
         timestamps.erase(
-            std::remove(timestamps.begin(), timestamps.end(), 0.0),
+            std::remove_if(timestamps.begin(), timestamps.end(),
+                           [](double t) { return !std::isfinite(t) || t <= 0; }),
             timestamps.end());
         if (runner_.force_keyframes) {
             in_file = runner_.force_keyframes(in_file, timestamps);
@@ -588,7 +673,10 @@ void ModifyChaptersPP::fixup_chapters(Value& info) {
     Value* chapters = info.find("chapters");
     if (!chapters || !chapters->is_array() || chapters->as_array().empty()) return;
     Value& last = chapters->as_array().back();
-    if (!last.find("end_time")) {
+    // Upstream: `if last_chapter and not last_chapter.get('end_time')`
+    // -- a present-but-0/None end_time is also filled in.
+    const Value* end = last.find("end_time");
+    if (!end || !end->is_number() || end->as_number() == 0) {
         last.set("end_time", Value(get_real_video_duration(info.get_string("filepath"))));
     }
 }
@@ -668,6 +756,14 @@ std::pair<std::vector<std::string>, Value> ModifyChaptersPP::run_impl(Value info
         return {{}, std::move(info)};
     }
 
+    // Cuts that clamp away entirely (empty, or wholly outside the
+    // real file) remove nothing: skip the concat instead of
+    // re-writing the whole file, and leave duration untouched
+    // like the no-cuts path above.
+    std::vector<ConcatOpts> concat_opts = make_concat_opts(cuts, real_duration);
+    if (concat_opts.size() == 1 && concat_opts[0].empty())
+        return {{}, std::move(info)};
+
     std::optional<double> original_duration;
     const Value* d = info.find("duration");
     if (d && d->is_number()) original_duration = d->as_number();
@@ -684,7 +780,6 @@ std::pair<std::vector<std::string>, Value> ModifyChaptersPP::run_impl(Value info
         write_debug("Expected and actual durations mismatch");
     }
 
-    std::vector<ConcatOpts> concat_opts = make_concat_opts(cuts, real_duration);
     std::string dbg;
     for (const auto& c : concat_opts) {
         if (!dbg.empty()) dbg += ", ";

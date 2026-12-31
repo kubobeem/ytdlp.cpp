@@ -1640,5 +1640,23 @@ int main() {
         CHECK_EQ(fmt_str(info, 1, "url"), "https://cdn.example.com/tx/360.mp4");
         CHECK_EQ(fmt_num(info, 1, "quality"), 1);
     }
+    {
+        // Art19Show _VALID_URL terminator/charset (upstream list form).
+        std::vector<std::shared_ptr<InfoExtractor>> ies;
+        register_group24_extractors(ies);
+        InfoExtractor* show = nullptr;
+        for (const auto& ie : ies)
+            if (ie->ie_key() == "Art19Show") show = ie.get();
+        CHECK(show != nullptr);
+        CHECK(show->suitable("https://www.art19.com/shows/echt-gebeurd"));
+        CHECK(show->suitable("https://art19.com/shows/enthuellt/embed"));
+        CHECK(show->suitable("https://rss.art19.com/scamfluencers"));
+        CHECK(!show->suitable(
+            "https://www.art19.com/shows/echt-gebeurd/episodes/abc"));
+        CHECK(!show->suitable("https://rss.art19.com/scamfluencers/extra"));
+        CHECK_EQ(show->match_id("https://www.art19.com/shows/echt-gebeurd")
+                     .value_or(""),
+                 "echt-gebeurd");
+    }
     return test_finish("test_extractors_group24");
 }

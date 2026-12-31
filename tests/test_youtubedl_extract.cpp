@@ -1,10 +1,14 @@
 // Tests for YoutubeDL extraction pipeline: extract_info / process_ie_result /
 // process_video_result / format selection / _check_formats / subtitles /
 // archive / writers (port of YoutubeDL.py extraction core).
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <set>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #include "cookies.hpp"
 #include "downloader_common.hpp"
@@ -133,6 +137,7 @@ struct FakeIE : InfoExtractor {
 
 struct FakeState {
     std::vector<std::string> files;
+    std::vector<Value> infos;
     bool ok = true;
 };
 
@@ -142,7 +147,7 @@ struct FakeFD : FileDownloader {
         : FileDownloader(hooks, params), st(std::move(s)) {}
     std::string fd_name() const override { return "fake"; }
     bool real_download(const std::string& filename, const Value& info_dict) override {
-        (void)info_dict;
+        st->infos.push_back(info_dict);
         st->files.push_back(filename);
         if (!st->ok) return false;
         std::ofstream out(filename, std::ios::binary);
@@ -279,6 +284,27 @@ static void test_playlist() {
     CHECK(e4 && e4->is_array() && e4->as_array().size() == 3);
     if (e4 && e4->as_array().size() == 3)
         CHECK_EQ(get_s(e4->as_array()[0], "id"), "e3");
+
+    // playlist_items oracle parity (upstream PlaylistEntries, n=3):
+    // negative step continues past out-of-range start, step phase kept.
+    auto pl_ids = [&](const char* spec) {
+        Cap c;
+        YoutubeDL y = make_ydl(Value::object({{"playlist_items", S(spec)}}), c, ie);
+        Value r = extract(y, "test://playlist", false);
+        std::string ids;
+        if (const Value* es = r.find("entries"); es && es->is_array())
+            for (const auto& e : es->as_array()) ids += get_s(e, "id") + ",";
+        return ids;
+    };
+    CHECK_EQ(pl_ids("10:1:-1"), "e3,e2,e1,");
+    CHECK_EQ(pl_ids("10:1:-2"), "e2,");       // i=9,7,5,3,1 -> only e2
+    CHECK_EQ(pl_ids("3:inf:-1"), "");         // float('inf') end, step<0
+    CHECK_EQ(pl_ids("3:infinite:-1"), "e3,e2,e1,");  // float() fails -> open
+    CHECK_EQ(pl_ids("99999999999999999999"), "");    // no stoll throw
+    CHECK_EQ(pl_ids("99999999999999999999:2"), "");
+    CHECK_EQ(pl_ids("1:99999999999999999999"), "e1,e2,e3,");
+    CHECK_EQ(pl_ids("-6"), "");
+    CHECK_EQ(pl_ids("0"), "");
 
     // extract_flat: url result is returned as-is, not resolved.
     Cap cap5;
@@ -547,11 +573,115 @@ static void test_format_selector() {
     const Value* rfm = mall.size() == 1 ? mall[0].find("requested_formats") : nullptr;
     CHECK(rfm && rfm->is_array() && rfm->as_array().size() == 2);
 
-    // Syntax errors.
+    // Filters apply to every selector kind (Python final_selector):
+    // all[...], mergeall[...], (group)[...] and pick-first included.
+    CHECK(ids(sel("all[ext=mp4]")) == std::vector<std::string>({"f1080", "f720"}));
+    CHECK(ids(sel("all[height>=720]")) == std::vector<std::string>({"f1080", "f720"}));
+    CHECK(ids(sel("(bv,ba)[ext=mp4]")) == std::vector<std::string>({"f1080"}));
+    CHECK(sel("(bv+ba)[height<=720]").empty());
+    CHECK(ids(sel("(bv/ba)[height<=720]")) == std::vector<std::string>({"f720"}));
+    auto mall_f = sel("mergeall[height<=720]");
+    CHECK(mall_f.size() == 1);
+    if (mall_f.size() == 1) CHECK_EQ(fmt_id(mall_f[0]), "f720");
+
+    // Numeric-looking string format_id: format_id is not a numeric
+    // field, so [format_id=123] is a string comparison (upstream
+    // test_numeric_string_format_id).
+    {
+        std::vector<Value> nf = {
+            Value::object({{"format_id", S("123")}, {"ext", S("mp4")}, {"url", S("http://_/")}}),
+            Value::object({{"format_id", S("abc")}, {"ext", S("webm")}, {"url", S("http://_/")}}),
+        };
+        auto nsel = [&](const std::string& spec) {
+            return ids(ydl.select_formats(nf, ydl.build_format_selector(spec)));
+        };
+        CHECK(nsel("[format_id=123]") == std::vector<std::string>({"123"}));
+        CHECK(nsel("[format_id^=1]") == std::vector<std::string>({"123"}));
+        CHECK(nsel("[format_id!^=1]") == std::vector<std::string>({"abc"}));
+        CHECK(nsel("123") == std::vector<std::string>({"123"}));
+    }
+
+    // Incomplete-format fallback: a missing codec is None, not 'none',
+    // so these formats are not incomplete and best/worst stay empty.
+    {
+        std::vector<Value> inc = {
+            Value::object({{"format_id", S("f1")}, {"ext", S("mp4")},
+                           {"vcodec", S("none")}, {"url", S("http://_/")}}),
+            Value::object({{"format_id", S("f2")}, {"ext", S("mp4")},
+                           {"acodec", S("none")}, {"url", S("http://_/")}}),
+        };
+        CHECK(ydl.select_formats(inc, ydl.build_format_selector("best")).empty());
+        CHECK(ydl.select_formats(inc, ydl.build_format_selector("worst")).empty());
+        CHECK(ids(ydl.select_formats(inc, ydl.build_format_selector("b*"))) ==
+              std::vector<std::string>({"f2"}));
+    }
+
+    // Syntax errors.  'bv//ba' is not one: Python tokenizes '//' as a
+    // single unused operator and joins it into one format-id selector.
+    CHECK(sel("bv//ba").empty());
+    // Multi-audio merge decision (oracle: build_format_selector
+    // _merge on the pinned upstream). Without
+    // allow_multiple_audio_streams the second audio is dropped;
+    // with it, both audios survive, the container is forced to
+    // mkv, languages join in order, and there is no single
+    // acodec/abr. filesize=0 blocks the filesize_approx fallback
+    // and is then filtered out (filter(None, ...)).
+    {
+        Value v = make_format("v", "mp4", 720, "avc1", "none", 0);
+        v.set("language", S("en"));
+        v.set("filesize", Value(0));
+        v.set("filesize_approx", Value(100));
+        v.set("vbr", Value(500));
+        Value a = make_format("a", "m4a", 0, "none", "mp4a", 128);
+        a.set("language", S("ja"));
+        a.set("filesize", Value(50));
+        Value a2 = make_format("a2", "m4a", 0, "none", "mp4a", 128);
+        a2.set("language", S("fr"));
+        a2.set("filesize", Value(50));
+        std::vector<Value> mfmts = {v, a, a2};
+
+        auto one = ydl.select_formats(mfmts, ydl.build_format_selector("v+a+a2"));
+        CHECK(one.size() == 1);
+        if (one.size() == 1) {
+            CHECK_EQ(fmt_id(one[0]), "v+a");
+            CHECK_EQ(get_s(one[0], "ext"), "mp4");
+            CHECK_EQ(get_s(one[0], "language"), "en+ja");
+            const Value* fsa = one[0].find("filesize_approx");
+            CHECK(fsa && fsa->is_number() && fsa->as_number() == 50);
+            const Value* tbr = one[0].find("tbr");
+            CHECK(tbr && tbr->is_number() && tbr->as_number() == 128);
+        }
+        Cap cap_m;
+        YoutubeDL ym = make_ydl(
+            Value::object({{"allow_multiple_audio_streams", Value(true)}}),
+            cap_m, std::make_shared<FakeIE>());
+        auto multi = ym.select_formats(mfmts, ym.build_format_selector("v+a+a2"));
+        CHECK(multi.size() == 1);
+        if (multi.size() == 1) {
+            CHECK_EQ(fmt_id(multi[0]), "v+a+a2");
+            CHECK_EQ(get_s(multi[0], "ext"), "mkv");
+            CHECK_EQ(get_s(multi[0], "language"), "en+ja+fr");
+            const Value* rf = multi[0].find("requested_formats");
+            CHECK(rf && rf->is_array() && rf->as_array().size() == 3);
+            CHECK(multi[0].find("acodec") == nullptr);
+            const Value* fsa = multi[0].find("filesize_approx");
+            CHECK(fsa && fsa->is_number() && fsa->as_number() == 100);
+        }
+        // All-zero sizes: filesize_approx is null, not 0.
+        Value a0 = a;
+        a0.set("filesize", Value(0));
+        std::vector<Value> zfmts = {v, a0};
+        auto zero = ydl.select_formats(zfmts, ydl.build_format_selector("v+a"));
+        CHECK(zero.size() == 1);
+        if (zero.size() == 1) {
+            const Value* fsa = zero[0].find("filesize_approx");
+            CHECK(fsa && fsa->is_null());
+        }
+    }
+
     CHECK_THROWS(ydl.build_format_selector("bv+"));
     CHECK_THROWS(ydl.build_format_selector("bv[height<720"));
     CHECK_THROWS(ydl.build_format_selector("bv[height"));
-    CHECK_THROWS(ydl.build_format_selector("bv//ba"));
 
     // get_format_selector: no format param -> nullopt fn (default spec).
     {
@@ -712,6 +842,27 @@ static void test_process_video_result() {
         CHECK(s.find("_version") != nullptr);
         CHECK(s.find("__private") == nullptr);
         CHECK(s.find("epoch") != nullptr);
+        // Plain dump keeps nulls/private keys (yt-dlp parity);
+        // cleaning drops nulls and credential headers.
+        info.set("duration", Value());
+        info.set("formats", Value::array({Value::object({
+            {"format_id", S("18")},
+            {"http_headers", Value::object({
+                {"Authorization", S("Bearer x")},
+                {"Cookie", S("SID=y")},
+                {"Referer", S("https://e/")},
+            })},
+        })}));
+        Value raw = ydl.sanitize_info(info, false);
+        CHECK(raw.find("duration") != nullptr);
+        CHECK(raw.find("__private") != nullptr);
+        Value clean = ydl.sanitize_info(info, true);
+        CHECK(clean.find("duration") == nullptr);
+        const Value* hdrs =
+            clean.find("formats")->as_array()[0].find("http_headers");
+        CHECK(hdrs && hdrs->find("Authorization") == nullptr);
+        CHECK(hdrs && hdrs->find("Cookie") == nullptr);
+        CHECK(hdrs && hdrs->find("Referer") != nullptr);
     }
 }
 
@@ -1209,9 +1360,266 @@ static void test_download_and_writers() {
     }
 }
 
+
+static void test_write_subtitles_header_scoping() {
+    // Info-level http_headers are scoped to the info origin: a
+    // cross-origin subtitle URL must not receive them, a
+    // same-origin one keeps them, and entry-level headers pass
+    // as-is (scoped to the subtitle URL itself).
+    auto fd_state = std::make_shared<FakeState>();
+    Cap cap;
+    YoutubeDL ydl = make_ydl(
+        Value::object({{"writesubtitles", Value(true)}}), cap,
+        std::make_shared<FakeIE>(), fd_state);
+    Value info = make_video("vid1");
+    info.set("ext", S("mp4"));
+    info.set("webpage_url", S("https://example.com/watch?v=1"));
+    info.set("http_headers",
+             Value::object({{"Authorization", S("Bearer secret")},
+                            {"Cookie", S("sid=secret")},
+                            {"User-Agent", S("UA")},
+                            {"Referer", S("https://example.com/watch?v=1")}}));
+    info.set("requested_subtitles",
+             Value::object({
+                 {"en", Value::object({{"ext", S("vtt")},
+                                       {"url", S("https://cdn.example.net/en.vtt")}})},
+                 {"fr", Value::object({{"ext", S("vtt")},
+                                       {"url", S("https://example.com/fr.vtt")}})},
+                 {"de", Value::object(
+                            {{"ext", S("vtt")},
+                             {"url", S("https://cdn.example.net/de.vtt")},
+                             {"http_headers", Value::object(
+                                                  {{"Authorization", S("Bearer entry")}})}})},
+             }));
+    auto ret = ydl.write_subtitles(info, "subscope.mp4");
+    CHECK(ret.has_value());
+    CHECK_EQ(fd_state->infos.size(), 3u);
+    auto headers_for = [&](const std::string& url) -> const Value* {
+        for (const auto& i : fd_state->infos)
+            if (get_s(i, "url") == url) return i.find("http_headers");
+        return nullptr;
+    };
+    const Value* cross = headers_for("https://cdn.example.net/en.vtt");
+    CHECK(cross && cross->is_object());
+    if (cross) {
+        CHECK(!cross->contains("Authorization"));
+        CHECK(!cross->contains("Cookie"));
+        CHECK_EQ(get_s(*cross, "User-Agent"), "UA");
+        CHECK_EQ(get_s(*cross, "Referer"), "https://example.com/");
+    }
+    const Value* same = headers_for("https://example.com/fr.vtt");
+    CHECK(same && same->is_object());
+    if (same) {
+        CHECK_EQ(get_s(*same, "Authorization"), "Bearer secret");
+        CHECK_EQ(get_s(*same, "Cookie"), "sid=secret");
+    }
+    const Value* entry = headers_for("https://cdn.example.net/de.vtt");
+    CHECK(entry && entry->is_object());
+    if (entry) CHECK_EQ(get_s(*entry, "Authorization"), "Bearer entry");
+}
+
+// Library sidecar writers must not follow a pre-planted
+// symlink/hardlink/FIFO at the predictable output name
+// (secaudit F1): the victim behind the link is never truncated.
+static void test_sidecar_no_follow() {
+    fs::path dir = "secfix_sidecar";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir);
+    auto read_all = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in),
+                           std::istreambuf_iterator<char>());
+    };
+    auto plant_victim = [&](const char* name) {
+        fs::path victim = dir / name;
+        std::ofstream out(victim, std::ios::binary);
+        out << "VICTIM";
+        return victim;
+    };
+    Value info = make_video("vid1");
+    info.set("description", S("attacker description"));
+
+    // description: symlink -> victim fails closed, victim intact.
+    {
+        Cap cap;
+        YoutubeDL ydl = make_ydl(Value::object({{"writedescription", Value(true)}, {"ignoreerrors", Value(true)}}), cap,
+                                 std::make_shared<FakeIE>());
+        fs::path victim = plant_victim("victim_desc.txt");
+        fs::path desc = dir / "vid.description";
+        fs::create_symlink(victim, desc, ec);
+        CHECK(!ec);
+        auto r = ydl.write_description("test", info, desc.string());
+        CHECK(!r.has_value());
+        CHECK_EQ(read_all(victim), "VICTIM");
+        CHECK(fs::is_symlink(desc));
+    }
+    // description: dangling symlink target is not created.
+    {
+        Cap cap;
+        YoutubeDL ydl = make_ydl(Value::object({{"writedescription", Value(true)}, {"ignoreerrors", Value(true)}}), cap,
+                                 std::make_shared<FakeIE>());
+        fs::path target = dir / "dangle_target.txt";
+        fs::path desc = dir / "vid2.description";
+        fs::create_symlink(target, desc, ec);
+        auto r = ydl.write_description("test", info, desc.string());
+        CHECK(!r.has_value());
+        CHECK(!fs::exists(target));
+    }
+    // description: hardlink -> victim fails closed.
+    {
+        Cap cap;
+        YoutubeDL ydl = make_ydl(Value::object({{"writedescription", Value(true)}, {"ignoreerrors", Value(true)}}), cap,
+                                 std::make_shared<FakeIE>());
+        fs::path victim = plant_victim("victim_hard.txt");
+        fs::path desc = dir / "vid3.description";
+        fs::create_hard_link(victim, desc, ec);
+        CHECK(!ec);
+        auto r = ydl.write_description("test", info, desc.string());
+        CHECK(!r.has_value());
+        CHECK_EQ(read_all(victim), "VICTIM");
+    }
+    // description: FIFO fails instead of blocking on open.
+    {
+        Cap cap;
+        YoutubeDL ydl = make_ydl(Value::object({{"writedescription", Value(true)}, {"ignoreerrors", Value(true)}}), cap,
+                                 std::make_shared<FakeIE>());
+        fs::path desc = dir / "vid4.description";
+        CHECK(::mkfifo(desc.c_str(), 0600) == 0);
+        auto r = ydl.write_description("test", info, desc.string());
+        CHECK(!r.has_value());
+    }
+    // infojson: rename replaces the symlink itself; the planted
+    // "<fn>.tmp" symlink is never written through either.
+    {
+        Cap cap;
+        YoutubeDL ydl = make_ydl(Value::object({{"writeinfojson", Value(true)}}), cap,
+                                 std::make_shared<FakeIE>());
+        fs::path victim = plant_victim("victim_info.txt");
+        fs::path infofn = dir / "vid.info.json";
+        fs::create_symlink(victim, infofn, ec);
+        fs::create_symlink(victim, fs::path(infofn.string() + ".tmp"), ec);
+        Value r = ydl.write_info_json("test", info, infofn.string(), true);
+        CHECK(r.is_bool() && r.as_bool());
+        CHECK_EQ(read_all(victim), "VICTIM");
+        CHECK(!fs::is_symlink(infofn));
+        CHECK(read_all(infofn).find("\"id\":\"vid1\"") != std::string::npos);
+        // No temp litter left behind.
+        int tmps = 0;
+        for (const auto& e : fs::directory_iterator(dir)) {
+            if (e.path().filename().string().find(".tmp") != std::string::npos &&
+                e.path().filename().string() != "vid.info.json.tmp")
+                ++tmps;
+        }
+        CHECK(tmps == 0);
+    }
+    // infojson: dangling symlink + no overwrite -> "exists".
+    {
+        Cap cap;
+        YoutubeDL ydl = make_ydl(Value::object({{"writeinfojson", Value(true)}}), cap,
+                                 std::make_shared<FakeIE>());
+        fs::path infofn = dir / "vid5.info.json";
+        fs::create_symlink(dir / "nowhere.json", infofn, ec);
+        Value r = ydl.write_info_json("test", info, infofn.string(), false);
+        CHECK(r.is_string() && r.as_string() == "exists");
+        CHECK(fs::is_symlink(infofn));
+    }
+    // existing_file: dangling symlink counts as existing.
+    {
+        Cap cap;
+        YoutubeDL ydl = make_ydl(Value::object({{"overwrites", Value(false)}}), cap,
+                                 std::make_shared<FakeIE>());
+        fs::path link = dir / "dangle.en.vtt";
+        fs::create_symlink(dir / "nowhere.vtt", link, ec);
+        auto found = ydl.existing_file({link.string()});
+        CHECK(found.has_value() && *found == link.string());
+        CHECK(fs::is_symlink(link));
+    }
+    // subtitle inline data: planted symlink is unlinked (link
+    // only) under overwrites, victim intact, data lands in a
+    // fresh regular file.
+    {
+        Cap cap;
+        YoutubeDL ydl = make_ydl(Value::object({{"writesubtitles", Value(true)}}), cap,
+                                 std::make_shared<FakeIE>());
+        fs::path victim = plant_victim("victim_sub.txt");
+        fs::path sub = dir / "secfix_vid.en.vtt";
+        fs::create_symlink(victim, sub, ec);
+        Value vinfo = make_video("vid1");
+        vinfo.set("ext", S("mp4"));
+        vinfo.set("requested_subtitles",
+                  Value::object({{"en", Value::object({{"ext", S("vtt")},
+                                                        {"data", S("WEBVTT data")}})}}));
+        auto r = ydl.write_subtitles(vinfo, (dir / "secfix_vid.mp4").string());
+        CHECK(r.has_value() && r->size() == 1);
+        CHECK_EQ(read_all(victim), "VICTIM");
+        CHECK(!fs::is_symlink(sub));
+        CHECK_EQ(read_all(sub), "WEBVTT data");
+    }
+    // thumbnail bytes: same, via the urlopener body.
+    {
+        Cap cap;
+        YoutubeDL ydl = make_ydl(Value::object({{"writethumbnail", Value(true)}}), cap,
+                                 std::make_shared<FakeIE>());
+        ydl.set_urlopener([](const std::string&, const std::string&,
+                             const HTTPHeaderDict&) {
+            return std::optional<UrlOpenResult>(UrlOpenResult{200, "imgbytes", {}});
+        });
+        fs::path victim = plant_victim("victim_thumb.txt");
+        fs::path thumb = dir / "secfix_thumb.jpg";
+        fs::create_symlink(victim, thumb, ec);
+        Value vinfo = make_video("vid1");
+        vinfo.set("ext", S("mp4"));
+        vinfo.set("thumbnails", Value::array({Value::object(
+                                    {{"id", S("0")},
+                                     {"url", S("http://example.com/thumb.jpg")},
+                                     {"ext", S("jpg")}})}));
+        auto r = ydl.write_thumbnails("video", vinfo,
+                                      (dir / "secfix_thumb.mp4").string(),
+                                      (dir / "secfix_thumb.mp4").string());
+        CHECK(r.has_value() && r->size() == 1);
+        CHECK_EQ(read_all(victim), "VICTIM");
+        CHECK(!fs::is_symlink(thumb));
+        CHECK_EQ(read_all(thumb), "imgbytes");
+    }
+    // print-to-file append: symlink not followed; normal append
+    // to a regular file still works.
+    {
+        Cap cap;
+        Value pair = Value::array({S("%(id)s"), S("secfix_sidecar/print.txt")});
+        YoutubeDL ydl = make_ydl(
+            Value::object({{"print_to_file",
+                            Value::object({{"video", Value::array({pair})}})}}),
+            cap, std::make_shared<FakeIE>());
+        fs::path victim = plant_victim("victim_print.txt");
+        fs::path print = dir / "print.txt";
+        fs::create_symlink(victim, print, ec);
+        Value vinfo = make_video("vid1");
+        ydl.forceprint("video", vinfo);
+        CHECK_EQ(read_all(victim), "VICTIM");
+        fs::remove(print, ec);
+        ydl.forceprint("video", vinfo);
+        ydl.forceprint("video", vinfo);
+        CHECK_EQ(read_all(print), "vid1\nvid1\n");
+    }
+    fs::remove_all(dir, ec);
+}
+
 int main() {
     // Work in a scratch dir: downloads, temp files and writers land here.
-    fs::path tmp = fs::temp_directory_path() / "ydl_extract_tests";
+    // Unique per run and wiped first: a fixed shared dir lets a
+    // previous/concurrent run's outputs survive, and the
+    // default no-overwrite path then skips the download
+    // ("already been downloaded", ret 0) so the FakeFD is
+    // never invoked and fd_state->files stays empty.
+    std::random_device rd;
+    fs::path tmp = fs::temp_directory_path() /
+                   ("ydl_extract_tests_" + std::to_string(rd()) + "_" +
+                    std::to_string(std::chrono::steady_clock::now()
+                                       .time_since_epoch()
+                                       .count()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
     fs::create_directories(tmp);
     fs::path old_cwd = fs::current_path();
     fs::current_path(tmp);
@@ -1231,6 +1639,8 @@ int main() {
     test_load_cookies_unscoped_security();
     test_archive();
     test_download_and_writers();
+    test_write_subtitles_header_scoping();
+    test_sidecar_no_follow();
 
     fs::current_path(old_cwd);
     fs::remove_all(tmp);

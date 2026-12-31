@@ -1,10 +1,15 @@
 // Minimal JSON value type. See infodict.hpp.
 #include "infodict.hpp"
 
+#include <cerrno>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <stdexcept>
 #include <unordered_map>
+
+#include "seeded_hash.hpp"
 
 namespace ytdlp {
 
@@ -14,83 +19,85 @@ bool Value::truthy() const {
         case Type::Bool: return bool_;
         case Type::Number: return num_ != 0;
         case Type::String: return !str_.empty();
-        case Type::Array: return arr_ && !arr_->empty();
-        case Type::Object: return obj_ && !obj_->empty();
+        case Type::Array: return ptr_ && !as_array().empty();
+        case Type::Object: return ptr_ && !as_object().empty();
     }
     return false;
 }
 
-const Value* Value::find(const std::string& key) const {
-    if (type_ != Type::Object || !obj_) return nullptr;
-    for (const auto& kv : *obj_) {
-        if (kv.first == key) return &kv.second;
+const Value* Value::find(std::string_view key) const {
+    if (type_ != Type::Object || !ptr_) return nullptr;
+    for (const auto& kv : as_object()) {
+        if (kv.first.compare(key) == 0) return &kv.second;
     }
     return nullptr;
 }
 
-Value* Value::find(const std::string& key) {
-    if (type_ != Type::Object || !obj_) return nullptr;
-    for (auto& kv : *obj_) {
-        if (kv.first == key) return &kv.second;
+Value* Value::find(std::string_view key) {
+    if (type_ != Type::Object || !ptr_) return nullptr;
+    for (auto& kv : as_object()) {
+        if (kv.first.compare(key) == 0) return &kv.second;
     }
     return nullptr;
 }
 
-void Value::set(const std::string& key, Value v) {
-    if (type_ != Type::Object) {
-        type_ = Type::Object;
-        obj_ = std::make_shared<Object>();
-    }
-    for (auto& kv : *obj_) {
-        if (kv.first == key) {
+void Value::set(std::string_view key, Value v) {
+    // Whole-object assignment, not member poking: with the
+    // union, a String value must be destroyed before ptr_
+    // can be written.
+    if (type_ != Type::Object || !ptr_) *this = Value(Object{});
+    for (auto& kv : as_object()) {
+        if (kv.first.compare(key) == 0) {
             kv.second = std::move(v);
             return;
         }
     }
-    obj_->emplace_back(key, std::move(v));
+    as_object().emplace_back(std::string(key), std::move(v));
 }
 
-bool Value::erase(const std::string& key) {
-    if (type_ != Type::Object || !obj_) return false;
-    for (auto it = obj_->begin(); it != obj_->end(); ++it) {
-        if (it->first == key) {
-            obj_->erase(it);
+bool Value::erase(std::string_view key) {
+    if (type_ != Type::Object || !ptr_) return false;
+    for (auto it = as_object().begin(); it != as_object().end(); ++it) {
+        if (it->first.compare(key) == 0) {
+            as_object().erase(it);
             return true;
         }
     }
     return false;
 }
 
-std::string Value::get_string(const std::string& key, const std::string& def) const {
+std::string Value::get_string(std::string_view key, const std::string& def) const {
     const Value* v = find(key);
     return (v && v->is_string()) ? v->as_string() : def;
 }
 
-double Value::get_number(const std::string& key, double def) const {
+double Value::get_number(std::string_view key, double def) const {
     const Value* v = find(key);
     return (v && v->is_number()) ? v->as_number() : def;
 }
 
-bool Value::get_bool(const std::string& key, bool def) const {
+bool Value::get_bool(std::string_view key, bool def) const {
     const Value* v = find(key);
     return (v && v->is_bool()) ? v->as_bool() : def;
 }
 
 Value Value::shallow_copy() const {
-    if (type_ == Type::Array) return Value(*arr_);
-    if (type_ == Type::Object) return Value(*obj_);
+    if (type_ == Type::Array) return Value(as_array());
+    if (type_ == Type::Object) return Value(as_object());
     return *this;
 }
 
 Value Value::deep_copy() const {
     if (type_ == Type::Array) {
         Array out;
-        for (const auto& item : *arr_) out.push_back(item.deep_copy());
+        out.reserve(as_array().size());
+        for (const auto& item : as_array()) out.push_back(item.deep_copy());
         return Value(std::move(out));
     }
     if (type_ == Type::Object) {
         Object out;
-        for (const auto& kv : *obj_) out.emplace_back(kv.first, kv.second.deep_copy());
+        out.reserve(as_object().size());
+        for (const auto& kv : as_object()) out.emplace_back(kv.first, kv.second.deep_copy());
         return Value(std::move(out));
     }
     return *this;
@@ -103,8 +110,8 @@ bool Value::operator==(const Value& other) const {
         case Type::Bool: return bool_ == other.bool_;
         case Type::Number: return num_ == other.num_;
         case Type::String: return str_ == other.str_;
-        case Type::Array: return *arr_ == *other.arr_;
-        case Type::Object: return *obj_ == *other.obj_;
+        case Type::Array: return as_array() == other.as_array();
+        case Type::Object: return as_object() == other.as_object();
     }
     return false;
 }
@@ -129,6 +136,45 @@ void append_utf8(std::string& out, uint32_t cp) {
     }
 }
 
+// Append s as a quoted JSON string literal directly into out.
+// Bulk-appends plain runs; the old json_escape built a fresh string
+// char by char for every key/value, so dump() allocated once per
+// string in the tree (10k allocations on a 5k-format info dict).
+void append_json_escaped(std::string& out, const std::string& s) {
+    static const char* kHex = "0123456789abcdef";
+    out += '"';
+    size_t run = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        const char* esc = nullptr;
+        char ubuf[7];
+        switch (c) {
+            case '"': esc = "\\\""; break;
+            case '\\': esc = "\\\\"; break;
+            case '\b': esc = "\\b"; break;
+            case '\f': esc = "\\f"; break;
+            case '\n': esc = "\\n"; break;
+            case '\r': esc = "\\r"; break;
+            case '\t': esc = "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    ubuf[0] = '\\'; ubuf[1] = 'u'; ubuf[2] = '0';
+                    ubuf[3] = '0'; ubuf[4] = kHex[c >> 4];
+                    ubuf[5] = kHex[c & 0xF]; ubuf[6] = '\0';
+                    esc = ubuf;
+                }
+                break;
+        }
+        if (esc) {
+            if (i > run) out.append(s, run, i - run);
+            out += esc;
+            run = i + 1;
+        }
+    }
+    if (s.size() > run) out.append(s, run, s.size() - run);
+    out += '"';
+}
+
 void dump_into(const Value& v, std::string& out) {
     switch (v.type()) {
         case Value::Type::Null: out += "null"; break;
@@ -137,9 +183,12 @@ void dump_into(const Value& v, std::string& out) {
             double d = v.as_number();
             if (!std::isfinite(d)) throw std::invalid_argument("non-finite number in JSON");
             if (d == std::trunc(d) && std::fabs(d) < 9007199254740992.0) {
+                // to_chars instead of snprintf: dump() formats every
+                // number in the tree and snprintf dominates it.
                 char buf[32];
-                std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(d));
-                out += buf;
+                auto r = std::to_chars(buf, buf + sizeof buf,
+                                       static_cast<long long>(d));
+                out.append(buf, r.ptr);
             } else {
                 char buf[40];
                 std::snprintf(buf, sizeof buf, "%.17g", d);
@@ -147,7 +196,7 @@ void dump_into(const Value& v, std::string& out) {
             }
             break;
         }
-        case Value::Type::String: out += json_escape(v.as_string()); break;
+        case Value::Type::String: append_json_escaped(out, v.as_string()); break;
         case Value::Type::Array: {
             out += '[';
             bool first = true;
@@ -165,7 +214,7 @@ void dump_into(const Value& v, std::string& out) {
             for (const auto& kv : v.as_object()) {
                 if (!first) out += ',';
                 first = false;
-                out += json_escape(kv.first);
+                append_json_escaped(out, kv.first);
                 out += ':';
                 dump_into(kv.second, out);
             }
@@ -173,6 +222,43 @@ void dump_into(const Value& v, std::string& out) {
             break;
         }
     }
+}
+
+// Rough serialized size, saturating at kCap, so dump() can reserve
+// once instead of reallocating/copying ~2x the output as it grows.
+// Escaped strings may exceed the estimate; reserve is a hint only.
+size_t dump_size_estimate(const Value& v, size_t cap) {
+    auto add = [cap](size_t a, size_t b) {
+        return (b >= cap - a) ? cap : a + b;
+    };
+    switch (v.type()) {
+        case Value::Type::Null: return 4;
+        case Value::Type::Bool: return 5;
+        case Value::Type::Number: return 24;
+        case Value::Type::String: {
+            size_t n = v.as_string().size();
+            return add(n, 2) > cap ? cap : add(n, 2);
+        }
+        case Value::Type::Array: {
+            size_t total = 2;
+            for (const auto& item : v.as_array()) {
+                total = add(total, 1);
+                total = add(total, dump_size_estimate(item, cap - total));
+                if (total >= cap) return cap;
+            }
+            return total;
+        }
+        case Value::Type::Object: {
+            size_t total = 2;
+            for (const auto& kv : v.as_object()) {
+                total = add(total, kv.first.size() + 4);
+                total = add(total, dump_size_estimate(kv.second, cap - total));
+                if (total >= cap) return cap;
+            }
+            return total;
+        }
+    }
+    return 0;
 }
 
 struct Parser {
@@ -224,8 +310,18 @@ struct Parser {
         // Reserve up to the closing quote when it is near; bulk-append
         // plain runs below instead of one char at a time.
         {
+            // Reserve up to the raw span, bounded by the remaining
+            // string budget (so a budgeted parse never pre-allocates
+            // past what it may retain) and a 1 MiB cap. Decoded size
+            // is <= raw span, and charge_string() below is unchanged.
             size_t close = s.find('"', i);
-            if (close != std::string::npos && close - i < 4096) out.reserve(close - i);
+            if (close != std::string::npos) {
+                size_t want = close - i;
+                size_t budget_left = max_string_bytes - string_bytes_used;
+                if (want > budget_left) want = budget_left;
+                if (want > (size_t{1} << 20)) want = size_t{1} << 20;
+                out.reserve(want);
+            }
         }
         while (i < s.size()) {
             char c = s[i];
@@ -295,7 +391,8 @@ struct Parser {
             // Key -> position index, built lazily once the object is
             // big enough that the linear duplicate scan (O(k^2) for
             // k keys, ~7x on 200-key objects) would dominate.
-            std::unordered_map<std::string, size_t> index;
+            std::unordered_map<std::string, size_t,
+                               SeededStringHash> index;
             bool indexed = false;
             skip_ws();
             if (i < s.size() && s[i] == '}') {
@@ -400,11 +497,15 @@ struct Parser {
         }
         if (i < s.size() && (std::isalnum((unsigned char)s[i]) || s[i] == '.' || s[i] == '+' || s[i] == '-'))
             fail("bad number");
-        try {
-            return Value(std::stod(s.substr(start, i - start)));
-        } catch (...) {
-            fail("bad number");
-        }
+        // strtod (unlike the old std::stod) does not throw on
+        // overflow/underflow: 1e999 would silently become inf, which
+        // dump() then rejects as non-finite. Restore stod semantics
+        // via errno: ERANGE covers overflow to HUGE_VAL and
+        // underflow to zero/subnormal, exactly what stod rejected.
+        errno = 0;
+        double d = std::strtod(s.c_str() + start, nullptr);
+        if (errno == ERANGE) fail("bad number");
+        return Value(d);
     }
 };
 
@@ -412,6 +513,7 @@ struct Parser {
 
 std::string Value::dump() const {
     std::string out;
+    out.reserve(dump_size_estimate(*this, size_t{64} << 20));
     dump_into(*this, out);
     return out;
 }
@@ -446,28 +548,9 @@ Value parse_json_budgeted(const std::string& text, size_t max_nodes,
 }
 
 std::string json_escape(const std::string& s) {
-    static const char* kHex = "0123456789abcdef";
-    std::string out = "\"";
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    out += "\\u00";
-                    out += kHex[c >> 4];
-                    out += kHex[c & 0xF];
-                } else {
-                    out += static_cast<char>(c);
-                }
-        }
-    }
-    out += '"';
+    std::string out;
+    out.reserve(s.size() + 2);
+    append_json_escaped(out, s);
     return out;
 }
 

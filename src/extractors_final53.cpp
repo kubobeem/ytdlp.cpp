@@ -1396,13 +1396,25 @@ std::string mixcloud_decrypt(const std::string& ciphertext_b64) {
     return out;
 }
 
-IE_CLASS(MixcloudIE, "Mixcloud",
-         // Python has a (?!stream|uploads|favorites|listens|playlists)
-         // negative lookahead before the slug; PyRegex has no
-         // lookahead, so it is dropped and MixcloudUser /
-         // MixcloudPlaylist are registered first to keep routing.
-         // suitable() therefore also matches those URLs here.
-         R"RE(https?://(?:(?:www|beta|m)\.)?mixcloud\.com/([^/]+)/([^/]+))RE")
+class MixcloudIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "Mixcloud"; }
+    std::string valid_url() const override {
+        return R"RE(https?://(?:(?:www|beta|m)\.)?mixcloud\.com/([^/]+)/([^/]+))RE";
+    }
+    // Python has a (?!stream|uploads|favorites|listens|playlists)
+    // negative lookahead before the slug; PyRegex has no lookahead,
+    // so suitable() applies the prefix exclusion instead.
+    bool suitable(const std::string& url) const override {
+        if (!InfoExtractor::suitable(url)) return false;
+        auto groups = match_valid_url(url).second;
+        std::string slug = groups.size() > 2 ? groups[2] : "";
+        for (const char* word :
+             {"stream", "uploads", "favorites", "listens", "playlists"})
+            if (slug.rfind(word, 0) == 0) return false;
+        return true;
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     auto [named, groups] = match_valid_url(url);
     std::string username = url_unquote(groups.size() > 1 ? groups[1] : "");
     std::string slug = url_unquote(groups.size() > 2 ? groups[2] : "");

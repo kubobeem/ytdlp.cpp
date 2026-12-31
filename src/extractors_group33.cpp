@@ -1590,7 +1590,14 @@ Value tt_base_list_entries(TikTokSession& session, const std::string& endpoint,
         }
         const Value* has_more = jget(list, "has_more");
         if (!(has_more && has_more->truthy())) break;
-        query["cursor"] = jstr_or_num(list, "cursor").value_or("0");
+        // Python indexes post_list['cursor'] (KeyError stops the
+        // loop); a missing/unchanged cursor must not spin forever
+        // in this eager port.
+        auto next_cursor = jstr_or_num(list, "cursor");
+        if (!next_cursor || *next_cursor == query["cursor"])
+            throw ExtractorError("Unable to extract cursor", true, "",
+                                 display_id);
+        query["cursor"] = *next_cursor;
     }
     return entries;
 }

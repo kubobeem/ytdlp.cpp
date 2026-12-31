@@ -41,11 +41,28 @@ std::mutex& umask_guard_mutex();
 
 // Short MSYS2/Cygwin umask guard for temp-file creation
 // and PATH resolution, serialised on umask_guard_mutex().
+// This is the ONLY definition (cli_sidecars/process_runner
+// used to carry duplicates). Reentrant on the same thread:
+// a nested guard (e.g. temp creation inside a guarded
+// spawn) must not self-deadlock on the non-recursive
+// mutex, so only the outermost guard locks and restores.
+inline int& umask_guard_depth() {
+    static thread_local int depth = 0;
+    return depth;
+}
 struct MsysUmaskGuard {
 #if defined(__CYGWIN__) || defined(__MSYS__)
-    std::unique_lock<std::mutex> lock{umask_guard_mutex()};
-    mode_t old = ::umask(0077);
-    ~MsysUmaskGuard() { ::umask(old); }
+    std::unique_lock<std::mutex> lock;
+    mode_t old = 0;
+    MsysUmaskGuard() {
+        if (umask_guard_depth()++ == 0) {
+            lock = std::unique_lock<std::mutex>(umask_guard_mutex());
+            old = ::umask(0077);
+        }
+    }
+    ~MsysUmaskGuard() {
+        if (--umask_guard_depth() == 0) ::umask(old);
+    }
 #endif
 };
 

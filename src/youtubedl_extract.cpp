@@ -48,9 +48,20 @@
 #include <regex>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
+#include <fcntl.h>
+#include <unistd.h>
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
 #include "cookies.hpp"
+#include "downloader_external.hpp"
 #include "downloader_registry.hpp"
 #include "format_sorter.hpp"
 #include "pp_ffmpeg.hpp"
@@ -171,7 +182,11 @@ std::vector<std::string> split_str(const std::string& s, char delim) {
 std::optional<long long> filesize_from_tbr(std::optional<double> tbr,
                                            std::optional<double> duration) {
     if (!tbr || !duration) return std::nullopt;
-    return static_cast<long long>(*duration * *tbr * (1000.0 / 8.0));
+    // duration/tbr are remote doubles; their product can be
+    // inf/NaN/1e308, and casting that to long long is UB.
+    double v = *duration * *tbr * (1000.0 / 8.0);
+    if (!std::isfinite(v)) return std::nullopt;
+    return static_cast<long long>(std::clamp(v, -9.0e18, 9.0e18));
 }
 
 // make_archive_id (utils/_utils.py): '<ie_key.lower()> <video_id>'.
@@ -224,28 +239,94 @@ std::string read_file_text(const std::string& path) {
     return ss.str();
 }
 
-bool write_file_text(const std::string& path, const std::string& content) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out << content;
-    return static_cast<bool>(out);
+// True when the name itself exists, even as a dangling symlink
+// (fs::exists follows the link and reports false for those, which
+// let a pre-planted dangling symlink at a predictable sidecar
+// name slip past the "already present" / existing_file checks
+// and be written through).
+bool path_lexists(const std::string& path) {
+    std::error_code ec;
+    auto st = fs::symlink_status(path, ec);
+    return !ec && st.type() != fs::file_type::not_found;
 }
 
-// write_json_file (utils/_utils.py): atomic via temp file + rename.
+// Sidecar write that never follows a pre-planted symlink/hardlink
+// at the predictable output name: LockedFile::open_without_lock
+// opens O_NOFOLLOW|O_NONBLOCK and proves a single-link regular
+// file on the fd before truncating, so a symlink, hardlink, FIFO
+// or device at `path` fails closed instead of truncating /
+// blocking on the victim. Same mechanism the CLI sidecars and
+// the download archive already use.
+bool write_file_nofollow(const std::string& path, const std::string& content,
+                         bool append = false) {
+    try {
+        LockedFile out = LockedFile::open_without_lock(path, append ? "ab" : "wb");
+        out.write(content);
+        out.close();
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool write_file_text(const std::string& path, const std::string& content) {
+    return write_file_nofollow(path, content);
+}
+
+// write_json_file (utils/_utils.py): atomic via claimed temp + rename.
+// The old predictable "<fn>.tmp" name could be pre-planted as a
+// symlink/FIFO/hardlink in the download directory and the ofstream
+// truncated/wrote through it (cache.cpp/cookies_jar.cpp already
+// claim their temps; this was the remaining predictable one).
 bool write_json_file(const Value& obj, const std::string& fn) {
-    std::string tmp = fn + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        out << obj.dump();
+    if (fn.empty()) return false;
+    ClaimedTempFile tmp = claim_temp_file(fn, "tmp");
+    if (tmp.path.empty()) return false;
+    auto cleanup = [&] {
+        std::error_code ec;
+        fs::remove(tmp.path, ec);
+    };
+    try {
+        // O_NOFOLLOW + single-link-regular check + flock: truncates
+        // only the claimed inode, never a swapped-in symlink.
+        LockedFile out(tmp.path, "wb");
+        out.write(obj.dump());
+        out.close();
+    } catch (...) {
+        cleanup();
+        return false;
+    }
+    if (!claimed_temp_intact(tmp, true)) {
+        cleanup();
+        return false;
     }
     std::error_code ec;
-    fs::rename(tmp, fn, ec);
+    fs::rename(tmp.path, fn, ec);
     if (ec) {
+        // Rename-over refused (Windows): unlink only a symlink or
+        // regular file at fn, never a directory/FIFO/device, and
+        // only the name itself -- a symlink target stays intact.
         std::error_code ec2;
+        auto st = fs::symlink_status(fn, ec2);
+        if (ec2 || (st.type() != fs::file_type::symlink &&
+                    st.type() != fs::file_type::regular)) {
+            cleanup();
+            return false;
+        }
         fs::remove(fn, ec2);
-        fs::rename(tmp, fn, ec);
-        if (ec) return false;
+        if (ec2) {
+            cleanup();
+            return false;
+        }
+        if (!claimed_temp_intact(tmp, true)) {
+            cleanup();
+            return false;
+        }
+        fs::rename(tmp.path, fn, ec);
+        if (ec) {
+            cleanup();
+            return false;
+        }
     }
     return true;
 }
@@ -259,7 +340,12 @@ std::string temp_file_path(const std::string& dir, const std::string& suffix) {
         if (!dir.empty() && dir.back() != '/') name << '/';
         name << "tmp" << std::hex << (rng() & 0xffffffffffffULL) << suffix;
         std::string p = name.str();
-        if (!fs::exists(p)) return p;
+        // symlink_status, not exists(): a dangling symlink planted
+        // at the candidate must not be handed out (the caller
+        // creates/downloads into the name).
+        std::error_code ec;
+        if (fs::symlink_status(p, ec).type() == fs::file_type::not_found)
+            return p;
     }
     return "";
 }
@@ -407,13 +493,29 @@ void YoutubeDL::load_archive() {
     if (archive_loaded_) return;
     archive_loaded_ = true;
     const Value* fn = params.find("download_archive");
-    if (!fn || !fn->is_string()) return;
+    if (!fn) return;
+    // Upstream also accepts a set of ids instead of a filename
+    // (params['download_archive'] may be a set); here that is an
+    // array of strings. record_download_archive then only adds
+    // to the in-memory set.
+    if (fn->is_array()) {
+        for (const auto& e : fn->as_array())
+            if (e.is_string()) archive_.insert(e.as_string());
+        return;
+    }
+    if (!fn->is_string()) return;
     std::ifstream in(fn->as_string());
     if (!in) return;
     std::string line;
     while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        archive_.insert(line);
+        // Upstream preloads with line.strip(): surrounding
+        // whitespace (incl. CR from CRLF files) is not part of
+        // the id, and blank lines add only the empty string.
+        size_t a = line.find_first_not_of(" \t\r\n");
+        size_t b = line.find_last_not_of(" \t\r\n");
+        archive_.insert(a == std::string::npos
+                            ? std::string()
+                            : line.substr(a, b - a + 1));
     }
 }
 
@@ -668,26 +770,10 @@ bool YoutubeDL::ensure_dir_exists(const std::string& path) {
 }
 
 std::map<std::string, std::optional<std::string>> YoutubeDL::proxies() {
-    std::map<std::string, std::optional<std::string>> out;
     const Value* p = params.find("proxy");
-    if (p && p->is_string()) {
-        std::string v = p->as_string();
-        if (v.empty()) v = "__noproxy__";
-        out["all"] = v;
-        return out;
-    }
-    // urllib.request.getproxies() reads the environment.
-    const char* http = std::getenv("http_proxy");
-    if (!http) http = std::getenv("HTTP_PROXY");
-    const char* https = std::getenv("https_proxy");
-    if (!https) https = std::getenv("HTTPS_PROXY");
-    if (http) out["http"] = http;
-    if (https) {
-        out["https"] = https;
-    } else if (http) {
-        out["https"] = http;
-    }
-    return out;
+    std::optional<std::string> param_proxy;
+    if (p && p->is_string()) param_proxy = p->as_string();
+    return resolve_proxies(param_proxy, current_environment());
 }
 
 void YoutubeDL::print_debug_header() {
@@ -695,7 +781,17 @@ void YoutubeDL::print_debug_header() {
     VersionInfo vi = default_version_info();
     write_debug("[debug] yt-dlp version " + vi.version + " [" + vi.release_git_head.substr(0, 9) +
                 "] (API)");
-    write_debug("[debug] params: " + params.dump());
+    {
+        // Proxy passwords must not reach the debug log (upstream
+        // prints them verbatim; deliberate hardening divergence).
+        Value shown = params;
+        for (const char* key : {"proxy", "geo_verification_proxy"}) {
+            const Value* v = shown.find(key);
+            if (v && v->is_string())
+                shown.set(key, Value(redact_proxy_url(v->as_string())));
+        }
+        write_debug("[debug] params: " + shown.dump());
+    }
     if (has_compat_opt("")) {
         // unreachable; compat_opts printed below
     }
@@ -711,7 +807,7 @@ void YoutubeDL::print_debug_header() {
     std::string proxy_str;
     for (const auto& [k, v] : proxies()) {
         if (!proxy_str.empty()) proxy_str += ", ";
-        proxy_str += k + "=" + (v ? *v : std::string("None"));
+        proxy_str += k + "=" + (v ? redact_proxy_url(*v) : std::string("None"));
     }
     write_debug("Proxy map: {" + proxy_str + "}");
 }
@@ -826,6 +922,10 @@ struct PlaylistItemSpec {
     bool is_slice = false;
     long long single = 0;
     std::optional<long long> start, stop, step;
+    // Upstream end is float_or_none(end): 'inf' is +inf, while
+    // 'infinite' fails float() and becomes None (open end).  The two
+    // differ for negative steps: '5:inf:-1' is empty upstream.
+    bool stop_inf = false;
 };
 
 std::vector<PlaylistItemSpec> parse_playlist_items(const std::string& spec) {
@@ -843,14 +943,19 @@ std::vector<PlaylistItemSpec> parse_playlist_items(const std::string& spec) {
         PlaylistItemSpec item;
         std::string start_s = m[1].str(), range_s = m[2].str(), end_s = m[3].str(),
                     step_s = m[4].str();
+        // Python ints are unbounded; saturate instead of dropping the
+        // value (a dropped start silently meant "from the beginning").
         auto to_ll = [](const std::string& s) -> std::optional<long long> {
             if (s.empty()) return std::nullopt;
             if (s.rfind("inf", 0) == 0) return std::nullopt;  // open end
-            try {
-                return std::stoll(s);
-            } catch (...) {
-                return std::nullopt;
+            constexpr long long kSat = (1LL << 60);
+            bool neg = s[0] == '-';
+            __int128 v = 0;
+            for (size_t i = (s[0] == '+' || neg) ? 1 : 0; i < s.size(); ++i) {
+                v = v * 10 + (s[i] - '0');
+                if (v > kSat) v = kSat;
             }
+            return static_cast<long long>(neg ? -v : v);
         };
         if (!range_s.empty()) {
             item.is_slice = true;
@@ -858,16 +963,60 @@ std::vector<PlaylistItemSpec> parse_playlist_items(const std::string& spec) {
             // 'inf' end means open-ended; to_ll returns nullopt for it,
             // which is the same as an omitted end here.
             item.stop = to_ll(end_s);
+            item.stop_inf = end_s == "inf";
             item.step = to_ll(step_s);
             if (item.step && *item.step == 0) {
                 throw std::invalid_argument("Step in '" + segment + "' cannot be zero");
             }
         } else {
-            item.single = std::stoll(start_s);
+            item.single = to_ll(start_s).value_or(0);
         }
         out.push_back(item);
     }
     return out;
+}
+
+// Structural hash of a Value tree, for playlist dedup. The old code
+// retained dump() of every entry in a std::set<std::string> for the
+// whole playlist (20k entries: +27.5 MiB RSS, a second serialized
+// copy of the playlist). Hashing retains 8 bytes per entry instead;
+// exact Value equality is still checked on a hash hit, so dedup
+// semantics are unchanged (no probabilistic dropping).
+uint64_t hash_value_tree(const Value& v, uint64_t h = 1469598103934665603ull) {
+    auto mix = [&h](uint64_t x) { h ^= x; h *= 1099511628211ull; };
+    mix(static_cast<uint64_t>(v.type()) + 1);
+    switch (v.type()) {
+        case Value::Type::Null: break;
+        case Value::Type::Bool: mix(v.as_bool() ? 1 : 0); break;
+        case Value::Type::Number: {
+            double d = v.as_number();
+            // dump() threw on non-finite; keep that exact behavior.
+            if (!std::isfinite(d))
+                throw std::invalid_argument("non-finite number in JSON");
+            if (d == 0) d = 0;  // -0 and 0 dump/equal alike
+            uint64_t u;
+            std::memcpy(&u, &d, sizeof u);
+            mix(u);
+            break;
+        }
+        case Value::Type::String:
+            mix(v.as_string().size());
+            for (unsigned char c : v.as_string()) mix(c);
+            break;
+        case Value::Type::Array:
+            mix(v.as_array().size());
+            for (const auto& e : v.as_array()) h = hash_value_tree(e, h);
+            break;
+        case Value::Type::Object:
+            mix(v.as_object().size());
+            for (const auto& kv : v.as_object()) {
+                mix(kv.first.size());
+                for (unsigned char c : kv.first) mix(c);
+                h = hash_value_tree(kv.second, h);
+            }
+            break;
+    }
+    return h;
 }
 
 }  // namespace
@@ -931,7 +1080,7 @@ public:
         }
         if (pi && pi->is_string() && !pi->as_string().empty()) {
             playlist_items = pi->as_string();
-            if (playlist_start != 1 || playlist_end) {
+            if (playlist_start != 1 || (playlist_end && *playlist_end != -1)) {
                 ydl_.report_warning(
                     "Ignoring playliststart and playlistend because playlistitems was given", true);
             }
@@ -957,12 +1106,31 @@ public:
                     stop = spec.stop ? (*spec.stop >= 0 ? *spec.stop - 1 : total + *spec.stop)
                                      : total - 1;
                     stop += 1;  // Python: stop += 1 for step > 0
+                    // Out-of-range indices only end/skip the slice
+                    // upstream; clamp/skip arithmetically (same
+                    // result, no per-index loop over huge ranges).
+                    if (stop > total) stop = total;
+                    if (start < 0) {
+                        long long k = (-start + step - 1) / step;
+                        start += k * step;
+                    }
+                } else if (spec.stop_inf) {
+                    start = stop = 0;  // frange(start, +inf, step<0) is empty
                 } else {
                     start = spec.start ? (*spec.start >= 0 ? *spec.start - 1 : total + *spec.start)
                                        : total - 1;
                     stop = spec.stop ? (*spec.stop >= 0 ? *spec.stop - 1 : total + *spec.stop)
                                      : 0;
                     stop -= 1;
+                    if (stop < -1) stop = -1;
+                    // Upstream continues past IndexError for step < 0
+                    // ('10:1:-1' on 5 entries yields 5..1, and the
+                    // step phase is preserved: '10:1:-3' yields 4,1).
+                    if (start > total - 1) {
+                        long long astep = -step;
+                        long long k = (start - (total - 1) + astep - 1) / astep;
+                        start -= k * astep;
+                    }
                 }
                 for (long long i = start; step > 0 ? i < stop : i > stop; i += step) {
                     if (i < 0) continue;
@@ -974,9 +1142,6 @@ public:
                 try {
                     entry = get_entry(idx - 1);
                 } catch (const IndexError&) {
-                    is_exhausted_ = true;
-                    break;
-                } catch (const EntryNotInPlaylist&) {
                     is_exhausted_ = true;
                     break;
                 }
@@ -1382,10 +1547,25 @@ std::optional<Value> YoutubeDL::process_playlist(Value ie_result, bool download)
     // orderedSet (dedup, order kept) on (index, entry) pairs.
     std::vector<std::pair<long long, Value>> entries;
     {
-        std::set<std::string> seen;
+        // orderedSet on (index, entry): hash + exact check on hit,
+        // instead of retaining every entry's dump() string.
+        std::unordered_map<uint64_t, std::vector<size_t>> seen;
+        seen.reserve(requested.size() * 2);
         for (const auto& [idx, e] : requested) {
-            std::string k = std::to_string(idx) + ":" + e.dump();
-            if (seen.insert(k).second) entries.emplace_back(idx, e);
+            uint64_t h = hash_value_tree(e) ^
+                         (static_cast<uint64_t>(idx) * 1099511628211ull);
+            auto& bucket = seen[h];
+            bool dup = false;
+            for (size_t j : bucket) {
+                if (entries[j].first == idx && entries[j].second == e) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                bucket.push_back(entries.size());
+                entries.emplace_back(idx, e);
+            }
         }
     }
 
@@ -1682,10 +1862,16 @@ std::optional<std::string> YoutubeDL::check_filter_body(const Value& info_dict,
         const Value* dr = params.find("daterange");
         DateRange range;
         if (dr && dr->is_string()) {
+            // Params form is "START-END" (or a single day), where
+            // each side is a strict date: YYYYMMDD or a relative
+            // (now|today|yesterday)(-Nunit)? expression. The '-'
+            // inside a relative side makes a naive split wrong.
             std::string s = dr->as_string();
-            auto dash = s.find('-');
-            if (dash != std::string::npos) {
-                range = DateRange(s.substr(0, dash), s.substr(dash + 1));
+            static const std::regex range_re(
+                R"(^(\d{8}|(?:now|today|yesterday)(?:-\d+(?:day|week|month|year)s?)?)-(\d{8}|(?:now|today|yesterday)(?:-\d+(?:day|week|month|year)s?)?)$)");
+            std::smatch m;
+            if (std::regex_match(s, m, range_re)) {
+                range = DateRange(m[1].str(), m[2].str());
             } else {
                 range = DateRange(s, s);
             }
@@ -1722,18 +1908,25 @@ std::optional<std::string> YoutubeDL::check_filter_body(const Value& info_dict,
         return match_filter_fn_(info_dict, incomplete);
     }
     const Value* mf = params.find("match_filter");
+    // Params form: a single filter string, or an array of them
+    // (repeated --match-filters; any one passing is enough).
+    std::vector<std::string> filters;
+    if (mf && mf->is_string() && !mf->as_string().empty())
+        filters.push_back(mf->as_string());
+    else if (mf && mf->is_array()) {
+        for (const auto& item : mf->as_array())
+            if (item.is_string() && !item.as_string().empty())
+                filters.push_back(item.as_string());
+    }
     std::vector<std::string> breaking_filters;
     if (const Value* bf = params.find("breaking_match_filter");
         bf && bf->is_array()) {
         for (const auto& item : bf->as_array())
             if (item.is_string()) breaking_filters.push_back(item.as_string());
     }
-    if ((mf && mf->is_string() && !mf->as_string().empty()) ||
-        !breaking_filters.empty()) {
+    if (!filters.empty() || !breaking_filters.empty()) {
         auto func = match_filter_func(
-            mf && mf->is_string() && !mf->as_string().empty()
-                ? std::vector<std::string>{mf->as_string()}
-                : std::vector<std::string>{},
+            filters,
             breaking_filters.empty()
                 ? std::nullopt
                 : std::optional<std::vector<std::string>>(
@@ -1999,6 +2192,21 @@ HTTPHeaderDict YoutubeDL::calc_headers(Value& info_dict, bool load_cookies_flag)
         if (!cookies.empty()) {
             std::vector<std::string> values;
             for (const auto& cookie : cookies) {
+                // This string is re-parsed by load_cookies() on the
+                // next calc_headers() round: a ';' or control
+                // character in any field (reachable via cookies.txt
+                // or a browser DB) would inject extra cookies or
+                // attributes. Mirror get_cookie_header()'s filter.
+                auto field_ok = [](const std::string& s) {
+                    for (unsigned char ch : s)
+                        if (ch == ';' || ch < 0x20 || ch == 0x7F)
+                            return false;
+                    return true;
+                };
+                if (!field_ok(cookie.name) ||
+                    (cookie.value && !field_ok(*cookie.value)) ||
+                    !field_ok(cookie.domain) || !field_ok(cookie.path))
+                    continue;
                 std::string part = cookie.name + "=" + (cookie.value ? *cookie.value : "");
                 if (!cookie.domain.empty()) part += "; Domain=" + cookie.domain;
                 if (!cookie.path.empty()) part += "; Path=" + cookie.path;
@@ -2374,13 +2582,21 @@ std::vector<FsToken> tokenize_format_spec(const std::string& spec) {
             out.push_back({FsToken::Kind::Str, spec.substr(i, j - i), col});
             i = j;
         } else {
-            static const char* kTwo[] = {"<=", ">=", "==", "!=", "^=", "$=", "*=", "~="};
-            std::string two = spec.substr(i, 2);
+            // Python's tokenizer emits multi-char operators as one OP
+            // token; _remove_unused_ops then joins unused ones into the
+            // surrounding name (so 'bv//ba' is one format-id selector,
+            // not two choices). Match longest first.
+            static const char* kOps[] = {"**=", "//=", "<<=", ">>=", "...",
+                                         "<=",  ">=",  "==",  "!=",  "^=", "$=",
+                                         "*=",  "~=",  "//",  "**",  "<<", ">>",
+                                         ":=",  "->",  "+=",  "-=",  "/=", "%=",
+                                         "@=",  "&=",  "|="};
             bool done = false;
-            for (const char* op : kTwo) {
-                if (two == op) {
-                    out.push_back({FsToken::Kind::Op, two, col});
-                    i += 2;
+            for (const char* op : kOps) {
+                size_t len = std::strlen(op);
+                if (spec.compare(i, len, op) == 0) {
+                    out.push_back({FsToken::Kind::Op, std::string(op), col});
+                    i += len;
                     done = true;
                     break;
                 }
@@ -2478,7 +2694,22 @@ std::function<bool(const Value&)> YoutubeDL::build_format_filter(const std::stri
     double comparison_num = 0;
     bool is_numeric = false;
 
-    if (std::regex_match(filter_spec, m, kNumeric)) {
+    // Python: the numeric form only applies when the key is in
+    // YoutubeDL._NUMERIC_FIELDS; otherwise it is a string comparison
+    // (e.g. [format_id=123] matches the string id '123').
+    static const std::set<std::string> kNumericFields = {
+        "manifest_stream_number", "width", "height", "aspect_ratio", "tbr", "abr",
+        "asr", "audio_channels", "vbr", "fps", "filesize", "filesize_approx",
+        "preference", "language_preference", "quality", "source_preference",
+        "stretched_ratio", "available_at", "rows", "columns",
+        "timestamp", "release_timestamp", "modified_timestamp",
+        "duration", "view_count", "like_count", "dislike_count", "repost_count",
+        "save_count", "average_rating", "comment_count", "age_limit",
+        "channel_follower_count", "start_time", "end_time", "section_start",
+        "section_end", "chapter_number", "season_number", "episode_number",
+        "track_number", "disc_number", "release_year",
+    };
+    if (std::regex_match(filter_spec, m, kNumeric) && kNumericFields.count(m[1].str())) {
         key = m[1].str();
         op_str = m[2].str();
         none_inclusive = m[3].matched;
@@ -2608,7 +2839,14 @@ std::vector<Value> YoutubeDL::check_formats(std::vector<Value> formats, bool war
         std::string temp_name = temp_file_path(path, ".tmp");
         if (temp_name.empty()) continue;
         {
-            std::ofstream tmp(temp_name, std::ios::binary);
+            // Claim the random temp name O_EXCL|O_NOFOLLOW: a
+            // planted symlink/hardlink at the guessed name must
+            // not be truncated (plain ofstream followed it).
+            int tfd = ::open(temp_name.c_str(),
+                             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                             0666);
+            if (tfd < 0) continue;
+            ::close(tfd);
         }
         int original_retcode = download_retcode_;
         bool success = false;
@@ -2678,11 +2916,12 @@ std::vector<Value> YoutubeDL::select_formats(const std::vector<Value>& formats,
             break;
         }
     }
-    // Python: vcodec/acodec of None count as 'none' here.
+    // Python: all(f.get('vcodec') == 'none') -- a missing codec is
+    // None, which is not 'none', so it breaks the all() here.
     bool all_video_none = true, all_audio_none = true;
     for (const auto& f : formats) {
-        if (get_str(f, "vcodec").value_or("none") != "none") all_video_none = false;
-        if (get_str(f, "acodec").value_or("none") != "none") all_audio_none = false;
+        if (get_str(f, "vcodec") != "none") all_video_none = false;
+        if (get_str(f, "acodec") != "none") all_audio_none = false;
     }
     // NB: all() of an empty list is True, so empty formats are incomplete.
     SelectorCtx ctx{formats, has_merged, all_video_none || all_audio_none};
@@ -2897,15 +3136,23 @@ Value merge_formats(YoutubeDL& ydl, const Value& format_1, const Value& format_2
         }
         return out;
     };
+    // Python: sum(filtered(*keys)) with filtered = filter(None,
+    // traverse_obj(fmt, *keys)). traverse_obj returns the first
+    // non-None value (a 0 blocks the fallback key), then
+    // filter(None) drops that 0 -- so filesize=0/filesize_approx=
+    // 100 contributes nothing, and an all-zero merge gets
+    // filesize_approx=None (sum(...) or None), not 0.
     auto sum_keys = [&formats_info](std::initializer_list<const char*> keys) {
         double total = 0;
         bool any = false;
         for (const auto& fmt : formats_info) {
             for (const char* k : keys) {
                 const Value* v = fmt.find(k);
-                if (v && v->is_number()) {
-                    total += v->as_number();
-                    any = true;
+                if (v && !v->is_null()) {
+                    if (v->is_number() && v->as_number() != 0) {
+                        total += v->as_number();
+                        any = true;
+                    }
                     break;
                 }
             }
@@ -2944,7 +3191,8 @@ Value merge_formats(YoutubeDL& ydl, const Value& format_1, const Value& format_2
                                                                         : Value(join_nonempty_str(dedup(langs), "+")))},
         {"format_note", Value(join_nonempty_str(dedup(notes), "+").empty() ? Value()
                                                                            : Value(join_nonempty_str(dedup(notes), "+")))},
-        {"filesize_approx", fs_any ? Value(fs_sum) : Value()},
+        // sum(...) or None: a zero total (incl. cancellation) is None.
+        {"filesize_approx", (fs_any && fs_sum != 0) ? Value(fs_sum) : Value()},
         {"tbr", Value(tbr_sum)},
     });
     (void)audio_exts;
@@ -2996,6 +3244,27 @@ FormatSelectorFn YoutubeDL::build_format_selector(const std::string& format_spec
 
     std::function<FormatSelectorFn(const FormatSelector&)> build_fn =
         [&](const FormatSelector& selector) -> FormatSelectorFn {
+        // Python applies a selector's filters to the format list before
+        // running it, whatever the selector kind: all[...], mergeall[...],
+        // (group)[...], pickfirst and merge selectors included.
+        if (!selector.filters.empty()) {
+            FormatSelector bare = selector;
+            bare.filters.clear();
+            FormatSelectorFn inner = build_fn(bare);
+            std::vector<std::function<bool(const Value&)>> filters;
+            for (const auto& fs : selector.filters) filters.push_back(build_format_filter(fs));
+            return [inner, filters](const SelectorCtx& ctx) {
+                SelectorCtx copy = ctx;
+                for (const auto& flt : filters) {
+                    std::vector<Value> kept;
+                    for (const auto& f : copy.formats) {
+                        if (flt(f)) kept.push_back(f);
+                    }
+                    copy.formats = kept;
+                }
+                return inner(copy);
+            };
+        }
         if (selector.kind == FormatSelector::Kind::List) {
             std::vector<FormatSelectorFn> fns;
             for (const auto& s : selector.children) fns.push_back(build_fn(s));
@@ -3450,8 +3719,14 @@ Value YoutubeDL::forceprint(const std::string& key, Value& info_dict) {
                 std::string formatted = format_tmpl(tmpl);
                 to_screen("[info] Writing '" + formatted + "' to: " + filename);
                 if (ensure_dir_exists(filename)) {
-                    std::ofstream out(filename, std::ios::app);
-                    if (out) out << evaluate_outtmpl(formatted, info_copy) << "\n";
+                    // Append without following a planted symlink/
+                    // hardlink at the (template-derived) name.
+                    if (!write_file_nofollow(
+                            filename,
+                            evaluate_outtmpl(formatted, info_copy) + "\n",
+                            /*append=*/true)) {
+                        report_warning("Cannot write to file " + filename);
+                    }
                 }
             }
         }
@@ -3617,7 +3892,12 @@ std::optional<std::string> YoutubeDL::existing_file(const std::vector<std::strin
     std::set<std::string> seen;
     for (const auto& f : filepaths) {
         if (!seen.insert(f).second) continue;
-        if (fs::exists(f)) existing.push_back(f);
+        // lexists, not exists: a dangling symlink at the sidecar
+        // name counts as existing (kept when not overwriting,
+        // unlinked -- link only, never its target -- when
+        // overwriting), instead of slipping through to a write
+        // that would follow it.
+        if (path_lexists(f)) existing.push_back(f);
     }
     if (!existing.empty() && !param_bool("overwrites", default_overwrite)) {
         return existing[0];
@@ -3676,7 +3956,10 @@ void YoutubeDL::process_info_inner(Value& info_dict) {
     auto check_max_downloads = [&]() {
         double max_d = std::numeric_limits<double>::infinity();
         if (const Value* m = params.find("max_downloads")) {
-            if (m->is_number()) max_d = m->as_number();
+            // Upstream: float(params.get('max_downloads') or
+            // 'inf'), so 0 means unlimited, not "stop at once".
+            if (m->is_number() && m->as_number() != 0)
+                max_d = m->as_number();
         }
         if (num_downloads_ >= max_d) throw MaxDownloadsReached();
     };
@@ -3723,10 +4006,24 @@ void YoutubeDL::process_info_inner(Value& info_dict) {
                            "\" is unknown or disallowed");
             return true;
         }
-        std::string linkfn = replace_extension(prepare_filename(info_dict, "link"), link_type,
-                                               get_str(info_dict, "ext"));
+        // Link extensions are not in replace_extension's allowed
+        // list (upstream passes _allowed_exts=LINK_TEMPLATES);
+        // link_type is a fixed string, so swap the extension by
+        // hand instead of throwing UnsafeExtensionError.
+        std::string linkfn = prepare_filename(info_dict, "link");
+        {
+            auto media_ext = get_str(info_dict, "ext");
+            if (media_ext && !media_ext->empty()) {
+                std::string suffix = "." + *media_ext;
+                if (linkfn.size() > suffix.size() &&
+                    linkfn.compare(linkfn.size() - suffix.size(),
+                                   suffix.size(), suffix) == 0)
+                    linkfn.resize(linkfn.size() - suffix.size());
+            }
+            linkfn += "." + link_type;
+        }
         if (!ensure_dir_exists(linkfn)) return false;
-        if (param_bool("overwrites", true) && fs::exists(linkfn)) {
+        if (param_bool("overwrites", true) && path_lexists(linkfn)) {
             to_screen("[info] Internet shortcut (." + link_type + ") is already present");
             return true;
         }
@@ -3747,10 +4044,8 @@ void YoutubeDL::process_info_inner(Value& info_dict) {
                           desktop_entry_localestring(base) +
                           "\nType=Link\nURL=" + url + "\nIcon=text-html\n";
             }
-            std::ofstream out(linkfn, std::ios::binary);
-            if (!out) throw std::runtime_error("open failed");
-            out << content;
-            if (!out) throw std::runtime_error("write failed");
+            if (!write_file_text(linkfn, content))
+                throw std::runtime_error("write failed");
         } catch (const std::exception&) {
             report_error("Cannot write internet shortcut " + linkfn);
             return false;
@@ -3763,7 +4058,15 @@ void YoutubeDL::process_info_inner(Value& info_dict) {
         {"desktop", param_bool("writedesktoplink", false)},
     };
     if (param_bool("writelink", false)) {
-        write_links["webloc"] = true;  // Linux default (this VM is Linux)
+        // Platform default, like upstream: darwin=webloc,
+        // linux=desktop, otherwise url.
+#if defined(__APPLE__)
+        write_links["webloc"] = true;
+#elif defined(__linux__)
+        write_links["desktop"] = true;
+#else
+        write_links["url"] = true;
+#endif
     }
     for (const auto& [link_type, should_write] : write_links) {
         if (should_write && !write_link_file(link_type)) return;
@@ -3824,11 +4127,19 @@ void YoutubeDL::process_info_inner(Value& info_dict) {
                     return;
                 }
             }
-            bool is_merged = info_dict.find("requested_formats") != nullptr;
+            // Python: info_dict.get('requested_formats') is not None
+            // -- an explicit null is a single format, not a merge.
+            const Value* rf_probe = info_dict.find("requested_formats");
+            bool is_merged = rf_probe && !rf_probe->is_null();
             if (is_merged) {
                 std::string old_ext = get_str(info_dict, "ext").value_or("");
-                if (!params.find("merge_output_format")) {
-                    if (old_ext == "webm" && info_dict.find("thumbnails")) {
+                // Python: params.get('merge_output_format') is None
+                // (absent OR null) and info_dict.get('thumbnails')
+                // truthy (an empty list does not force mkv).
+                const Value* mof = params.find("merge_output_format");
+                const Value* thumbs = info_dict.find("thumbnails");
+                if (!mof || mof->is_null()) {
+                    if (old_ext == "webm" && thumbs && thumbs->truthy()) {
                         bool has_embed = false;
                         for (const auto& pp : post_processors("post_process")) {
                             if (pp->pp_key() == "EmbedThumbnail") has_embed = true;
@@ -3907,8 +4218,19 @@ void YoutubeDL::process_info_inner(Value& info_dict) {
                         report_warning(msg + ". The formats won't be merged");
                     }
                     if (temp_filename == "-") {
-                        report_warning("You have requested downloading multiple formats to stdout. "
-                                       "The formats will be streamed one after the other");
+                        // Python's reason clause, in order.
+                        std::string reason =
+                            FFmpegFD::can_merge_formats(info_dict, params,
+                                                        default_process_runner())
+                                ? "using a downloader other than ffmpeg"
+                                : merger.available()
+                                      ? "but the formats are incompatible for "
+                                        "simultaneous download"
+                                      : "but ffmpeg is not installed";
+                        report_warning(
+                            "You have requested downloading multiple formats to stdout " +
+                            reason +
+                            ". The formats will be streamed one after the other");
                     }
                     for (auto& f : rf_copy) {
                         Value new_info_f = info_dict.shallow_copy();
@@ -3927,7 +4249,12 @@ void YoutubeDL::process_info_inner(Value& info_dict) {
                         info_dict.set("__real_download",
                                       Value(get_bool_v(info_dict, "__real_download", false) || real));
                         success = success && ok;
-                        downloaded.push_back(fname);
+                        // Python appends to `downloaded` only in the
+                        // temp_filename != '-' arm above: streamed
+                        // formats are NOT merged afterwards (there
+                        // is no file to merge) and must not land in
+                        // __files_to_merge / files_to_move as "-".
+                        if (temp_filename != "-") downloaded.push_back(fname);
                     }
                 }
                 if (!downloaded.empty() && merger.available() &&
@@ -3997,40 +4324,61 @@ void YoutubeDL::process_info_inner(Value& info_dict) {
                     }
                 }
             };
+            auto info_truthy = [&](const std::string& key) {
+                const Value* v = info_dict.find(key);
+                return v && v->truthy();
+            };
+            // Upstream: stretched_ratio not in (1, None).
             auto stretched = get_num(info_dict, "stretched_ratio");
-            ffmpeg_fixup(!stretched || *stretched != 1,
-                         "Non-uniform pixel ratio " +
-                             (stretched ? std::to_string(*stretched) : std::string("None")),
-                         "FixupStretched");
+            std::string stretched_str;
+            if (stretched) {
+                char buf[64];
+                std::snprintf(buf, sizeof buf, "%g", *stretched);
+                stretched_str = buf;
+            }
+            ffmpeg_fixup(stretched && *stretched != 1,
+                         "Non-uniform pixel ratio " + stretched_str, "FixupStretched");
             std::string downloader_name;
             if (info_dict.contains("protocol")) {
                 downloader_name = get_suitable_downloader_name(info_dict, params);
             }
+            // get_suitable_downloader_name returns this port's internal
+            // names (hls/dash/websocket_frag), not upstream FD_NAMEs
+            // (hlsnative/dashsegments/web_socket_fragment). Accept both
+            // so the fixup dispatch cannot silently go dead again.
+            bool is_hls_native = downloader_name == "hls" || downloader_name == "hlsnative";
+            bool is_dash_segments =
+                downloader_name == "dash" || downloader_name == "dashsegments";
+            bool is_ws_fragment = downloader_name == "websocket_frag" ||
+                                  downloader_name == "web_socket_fragment";
             std::string ext = get_str(info_dict, "ext").value_or("");
-            bool postprocessed_by_ffmpeg = false;
-            if (info_dict.find("requested_formats")) postprocessed_by_ffmpeg = true;
+            // Upstream: requested_formats, or a VideoConvertor (incl.
+            // VideoRemuxer) whose recode target is neither ext nor None.
+            const Value* requested = info_dict.find("requested_formats");
+            bool postprocessed_by_ffmpeg = requested && requested->truthy();
             for (const auto& pp : post_processors("post_process")) {
-                if (dynamic_cast<FFmpegVideoConvertorPP*>(pp.get())) {
-                    postprocessed_by_ffmpeg = true;
+                auto* vc = dynamic_cast<FFmpegVideoConvertorPP*>(pp.get());
+                if (vc) {
+                    auto target = resolve_mapping(ext, vc->mapping()).first;
+                    if (target && *target != ext) postprocessed_by_ffmpeg = true;
                 }
             }
+            const Value* hls_use_mpegts = params.find("hls_use_mpegts");
+            bool hls_use_mpegts_none = !hls_use_mpegts || hls_use_mpegts->is_null();
+            bool hls_use_mpegts_truthy = hls_use_mpegts && hls_use_mpegts->truthy();
             if (!postprocessed_by_ffmpeg) {
                 ffmpeg_fixup(downloader_name != "ffmpeg" && ext == "m4a" &&
                                  get_str(info_dict, "container") == "m4a_dash",
                              "writing DASH m4a. Only some players support this container", "FixupM4a");
-                ffmpeg_fixup((downloader_name == "hlsnative" && !param_bool("hls_use_mpegts", false)) ||
-                                 (get_bool_v(info_dict, "is_live", false) &&
-                                  !params.find("hls_use_mpegts")),
+                ffmpeg_fixup((is_hls_native && !hls_use_mpegts_truthy) ||
+                                 (info_truthy("is_live") && hls_use_mpegts_none),
                              "Possible MPEG-TS in MP4 container or malformed AAC timestamps", "FixupM3u8");
-                ffmpeg_fixup(downloader_name == "dashsegments" &&
-                                 (get_bool_v(info_dict, "is_live", false) ||
-                                  get_bool_v(info_dict, "is_dash_periods", false)),
+                ffmpeg_fixup(is_dash_segments &&
+                                 (info_truthy("is_live") || info_truthy("is_dash_periods")),
                              "Possible duplicate MOOV atoms", "FixupDuplicateMoov");
             }
-            ffmpeg_fixup(downloader_name == "web_socket_fragment", "Malformed timestamps detected",
-                         "FixupTimestamp");
-            ffmpeg_fixup(downloader_name == "web_socket_fragment", "Malformed duration detected",
-                         "FixupDuration");
+            ffmpeg_fixup(is_ws_fragment, "Malformed timestamps detected", "FixupTimestamp");
+            ffmpeg_fixup(is_ws_fragment, "Malformed duration detected", "FixupDuration");
             try {
                 auto processed = post_process(dl_filename, info_dict, files_to_move, extra_pps);
                 replace_info_dict(processed);
@@ -4160,14 +4508,41 @@ Value YoutubeDL::sanitize_info(const Value& info_dict, bool remove_private_keys)
                        "requested_entries", "entries", "filepath", "_filename", "filename",
                        "infojson_filename", "original_url", "playlist_autonumber"};
     }
+    // Credential-bearing headers must not land in a cleaned
+    // infojson (yt-dlp keeps them; this is a deliberate security
+    // divergence, like the cross-origin header stripping).
+    auto credential_header = [](const std::string& name) {
+        std::string n;
+        for (unsigned char c : name)
+            n += static_cast<char>(std::tolower(c));
+        static const char* const kCred[] = {
+            "authorization", "proxy-authorization", "cookie",
+            "x-api-key", "api-key", "x-auth-token", "auth-token",
+            "x-access-token", "access-token"};
+        for (const char* h : kCred)
+            if (n == h) return true;
+        return false;
+    };
     std::function<Value(const Value&)> filter_fn = [&](const Value& obj) -> Value {
         if (obj.is_object()) {
             Value out = Value::object({});
             for (const auto& [k, v] : obj.as_object()) {
-                bool reject = v.is_null() ||
-                              (remove_private_keys &&
-                               (k.rfind("__", 0) == 0 || reject_keys.count(k)));
-                if (!reject) out.set(k, filter_fn(v));
+                // yt-dlp: null/private rejection only when cleaning;
+                // a plain dump keeps nulls and private keys.
+                bool reject = remove_private_keys &&
+                              (v.is_null() || k.rfind("__", 0) == 0 ||
+                               reject_keys.count(k));
+                if (reject) continue;
+                if (remove_private_keys && k == "http_headers" &&
+                    v.is_object()) {
+                    Value headers = Value::object({});
+                    for (const auto& [hk, hv] : v.as_object())
+                        if (!credential_header(hk))
+                            headers.set(hk, filter_fn(hv));
+                    out.set(k, headers);
+                } else {
+                    out.set(k, filter_fn(v));
+                }
             }
             return out;
         }
@@ -4349,7 +4724,7 @@ Value YoutubeDL::write_info_json(const std::string& label, const Value& ie_resul
         return Value(false);
     }
     if (!ensure_dir_exists(infofn)) return Value();
-    if (!ow && fs::exists(infofn)) {
+    if (!ow && path_lexists(infofn)) {
         std::string titled = label;
         if (!titled.empty()) titled[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(titled[0])));
         to_screen("[info] " + titled + " metadata is already present");
@@ -4375,7 +4750,7 @@ std::optional<bool> YoutubeDL::write_description(const std::string& label, const
         return false;
     }
     if (!ensure_dir_exists(descfn)) return std::nullopt;
-    if (!param_bool("overwrites", true) && fs::exists(descfn)) {
+    if (!param_bool("overwrites", true) && path_lexists(descfn)) {
         std::string titled = label;
         if (!titled.empty()) titled[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(titled[0])));
         to_screen("[info] " + titled + " description is already present");
@@ -4445,7 +4820,37 @@ std::optional<std::vector<std::pair<std::string, std::string>>> YoutubeDL::write
         try {
             Value sub_copy = sub_info.shallow_copy();
             if (!sub_copy.contains("http_headers")) {
-                if (const Value* h = info_dict.find("http_headers")) sub_copy.set("http_headers", *h);
+                // Info-level http_headers are scoped to the info
+                // origin (webpage/original/format URL): a subtitle
+                // URL on another origin must not receive
+                // Authorization/Cookie etc.  Entry-level headers
+                // (handled above by contains()) are scoped to the
+                // subtitle URL itself.  No known info origin strips
+                // the sensitive headers (fail-closed), matching
+                // the CLI sidecar path.
+                if (const Value* h = info_dict.find("http_headers");
+                    h && h->is_object()) {
+                    std::string info_url =
+                        get_str(info_dict, "webpage_url").value_or("");
+                    if (info_url.empty())
+                        info_url = get_str(info_dict, "original_url").value_or("");
+                    if (info_url.empty())
+                        info_url = get_str(info_dict, "url").value_or("");
+                    std::map<std::string, std::string> info_headers;
+                    for (const auto& [k, v] : h->as_object()) {
+                        if (v.is_string()) info_headers[k] = v.as_string();
+                        else if (v.is_number())
+                            info_headers[k] = std::to_string(
+                                static_cast<long long>(v.as_number()));
+                    }
+                    Value hdr_obj = Value::object({});
+                    for (const auto& [k, v] :
+                         strip_sensitive_headers_cross_origin(
+                             info_headers, info_url,
+                             get_str(sub_copy, "url").value_or("")))
+                        hdr_obj.set(k, Value(v));
+                    sub_copy.set("http_headers", hdr_obj);
+                }
             }
             dl(sub_filename, sub_copy, true);
             sub_info.set("filepath", Value(sub_filename));

@@ -3829,8 +3829,20 @@ bool c_raise_no_formats(ExtractContext& ctx, const std::string& msg,
 // stripping: netloc is verbatim, as upstream compares it).
 std::pair<std::string, std::string> c_url_host_path(
     const std::string& url) {
+    // urlparse: no scheme -> empty netloc, whole string is path;
+    // protocol-relative '//host/path' -> netloc is host.
     size_t scheme = url.find("://");
-    size_t host_begin = scheme == std::string::npos ? 0 : scheme + 3;
+    size_t host_begin;
+    if (scheme != std::string::npos) {
+        host_begin = scheme + 3;
+    } else if (url.rfind("//", 0) == 0) {
+        host_begin = 2;
+    } else {
+        std::string path = url;
+        size_t cut = path.find_first_of("?#");
+        if (cut != std::string::npos) path = path.substr(0, cut);
+        return {"", path};
+    }
     size_t path_begin = url.find('/', host_begin);
     if (path_begin == std::string::npos)
         return {url.substr(host_begin), ""};
@@ -4347,12 +4359,15 @@ IE_CLASS(RedditIE, "Reddit",
             *fallback_url, "video_id", "id",
             SearchOpts{Value(display_id), false});
         video_id = id_opt.value_or(display_id);
+        // Python: playlist_urls[i] or constructed URL (empty falls back).
         std::string dash_playlist_url =
-            dash_url.value_or("https://v.redd.it/" + video_id +
-                              "/DASHPlaylist.mpd");
+            dash_url && !dash_url->empty()
+                ? *dash_url
+                : "https://v.redd.it/" + video_id + "/DASHPlaylist.mpd";
         std::string hls_playlist_url =
-            hls_url.value_or("https://v.redd.it/" + video_id +
-                             "/HLSPlaylist.m3u8");
+            hls_url && !hls_url->empty()
+                ? *hls_url
+                : "https://v.redd.it/" + video_id + "/HLSPlaylist.m3u8";
         QueryParams hls_qs = parse_qs(hls_playlist_url);
         if (const auto* f = hls_qs.get("f"); f && !f->empty()) {
             std::string joined =

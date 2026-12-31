@@ -86,6 +86,34 @@ bool youtube_is_gated_community(const Value& player_response);
 bool youtube_is_unplayable(const Value& player_response);
 bool youtube_is_error_response(const Value& player_response);
 
+// _real_extract age_limit expression: 18 iff isFamilySafe is False,
+// meta isFamilyFriendly == 'false', or og:restrictions:age == '18+'.
+int youtube_age_limit(std::optional<bool> is_family_safe,
+                      const std::optional<std::string>& meta_family_friendly,
+                      const std::optional<std::string>& og_age_restriction);
+// _real_extract info['availability'] expression. badges are
+// BadgeType names; is_private_detail is videoDetails.isPrivate
+// (bool only), is_unlisted_micro microformat isUnlisted (bool only).
+// Upstream precedence: premium/subscription badges count only when
+// initial_data is present and is_private is known.
+std::optional<std::string> youtube_video_availability(
+    const std::vector<std::string>& badges,
+    std::optional<bool> is_private_detail,
+    std::optional<bool> is_unlisted_micro, bool has_initial_data,
+    int age_limit);
+
+// No-formats player-error classification (_real_extract inline
+// block): kind is geo/sign_in/captcha/rate_limited/generic; nullopt
+// when upstream would not raise (empty reason). Geo countries are
+// the caller's (availableCountries / regionsAllowed).
+struct YoutubeNoFormatsError {
+  std::string kind;
+  std::string message;
+};
+std::optional<YoutubeNoFormatsError> youtube_classify_no_formats(
+    const std::vector<Value>& playability_statuses,
+    bool is_authenticated);
+
 // _extract_storyboard: storyboard format dicts.
 std::vector<Value> youtube_extract_storyboard(
     const std::vector<Value>& player_responses, double duration);
@@ -165,7 +193,10 @@ struct YoutubeFormatProcessor {
   std::optional<std::string> original_language;  // language_map[10]
   std::optional<std::string> default_language;   // language_map[5]
   std::map<std::string, std::string> itag_qualities;
-  std::map<long long, std::optional<std::string>> res_qualities{{0, std::nullopt}};
+  // Insertion-ordered like upstream's dict: manifest quality fallback
+  // takes min() by height distance, ties keep the earliest inserted.
+  std::vector<std::pair<long long, std::optional<std::string>>>
+      res_qualities{{0, std::nullopt}};
   // itags: itag -> set of (proto, language)
   std::map<std::optional<std::string>,
            std::set<std::pair<std::string, std::optional<std::string>>>> itags;
@@ -181,9 +212,11 @@ struct YoutubeFormatProcessor {
       const Value& fmt_stream, const std::string& proto, bool missing_pot,
       const std::string& client_name, std::optional<double> duration,
       bool super_resolution = false);
-  // Cross-response state from upstream locals.
-  std::vector<std::tuple<std::optional<std::string>,
-                         std::optional<std::string>, bool>>
+  // Cross-response state from upstream locals. Membership-only
+  // (upstream stream_ids list is only tested with `in`); a set keeps
+  // the dedup check O(log n) instead of a linear scan per format.
+  std::set<std::tuple<std::optional<std::string>,
+                      std::optional<std::string>, bool>>
       stream_ids;
   std::map<std::string, std::string> gvs_pots;  // per client_name
 
@@ -284,12 +317,20 @@ std::vector<Value> youtube_comment_thread_entries(
     YoutubeCommentTracker& tracker);
 // YoutubeLiveChatFD pure parts: action parsing for replay/live
 // fragments (network loop and sleeping stay with the caller).
-// Fragment lines are compact JSON (upstream json.dumps spacing
-// differs; content is the same).
+// Fragment lines use upstream json.dumps(..., ensure_ascii=False)
+// separators (', ' / ': '); float rendering still goes through
+// Value::dump (%.17g), so non-integral floats may differ in text.
+// has_offset distinguishes upstream offset=None (replay page with
+// no replayChatItemAction) from a real offset of 0. When
+// offset_malformed is set, upstream int(...) raised before
+// appending/returning: the caller must discard fragment and
+// continuation instead of treating the page as parsed.
 struct YoutubeLiveChatFragment {
   std::string fragment;
   std::optional<std::string> continuation_id;
   long long offset = 0;
+  bool has_offset = false;
+  bool offset_malformed = false;
   std::optional<std::string> click_tracking_params;
   std::optional<long long> timeout_ms;
 };
@@ -306,6 +347,75 @@ youtube_live_chat_refresh_beginning(
 std::optional<Value> youtube_live_chat_subtitle(
     const Value& initial_data, const std::string& video_id,
     const std::string& live_status);
+// YoutubeLiveChatFD loop decisions (pure; network/sleep stay with
+// the caller, who is担当B's downloader wiring). Mirrors upstream
+// real_download: frag 1 fetches the chat page, later frags POST
+// to the innertube endpoint with currentPlayerState offset-5000
+// (floored at 0) and clickTracking when present. Deviations for
+// safety, both explicit: a repeated continuation id stops the
+// loop (upstream would spin forever), and the refresh sleep is
+// capped at 120s / dropped when non-positive (upstream sleeps
+// timeoutMs/1000 verbatim, raising on negatives).
+enum class YoutubeLiveChatParseMode { Live, RefreshBeginning, Replay };
+YoutubeLiveChatParseMode youtube_live_chat_parse_mode(
+    const std::string& protocol, long long frag_index);
+std::optional<std::string> youtube_live_chat_initial_continuation(
+    const Value& initial_data);
+// continuationContents.liveChatContinuation, or {} when absent
+// (upstream try_get(...) or {}).
+Value youtube_live_chat_continuation_contents(const Value& data);
+struct YoutubeLiveChatEndpoints {
+  std::string api_url;
+  std::string chat_page_url;
+};
+// nullopt for protocols other than youtube_live_chat[_replay]
+// (upstream leaves url undefined there).
+std::optional<YoutubeLiveChatEndpoints> youtube_live_chat_endpoints(
+    const std::string& protocol, const std::string& api_key,
+    const std::string& continuation_id);
+Value youtube_live_chat_request_body(
+    const Value& innertube_context,
+    const std::string& continuation_id, long long frag_index,
+    long long offset,
+    const std::optional<std::string>& click_tracking_params);
+std::optional<long long> youtube_live_chat_sleep_ms(
+    std::optional<long long> timeout_ms);
+struct YoutubeLiveChatLoopState {
+  std::string protocol;
+  long long frag_index = 0;
+  long long offset = 0;
+  std::optional<std::string> continuation_id;
+  std::optional<std::string> click_tracking_params;
+  std::set<std::string> seen_continuations;
+  bool looping_detected = false;
+};
+YoutubeLiveChatLoopState youtube_live_chat_begin(
+    const std::string& protocol,
+    std::optional<std::string> initial_continuation);
+struct YoutubeLiveChatRequest {
+  std::string url;
+  std::optional<Value> body;  // nullopt on frag 1 (page fetch)
+  long long frag_index = 0;
+  YoutubeLiveChatParseMode parse_mode =
+      YoutubeLiveChatParseMode::Replay;
+};
+// Plans the next fragment request and advances frag_index.
+// nullopt when the loop is done (no continuation) or the
+// protocol is unknown.
+std::optional<YoutubeLiveChatRequest> youtube_live_chat_next_request(
+    YoutubeLiveChatLoopState& state, const std::string& api_key,
+    const Value& innertube_context);
+enum class YoutubeLiveChatLoopStep {
+  Continue,
+  Finish,     // continuation exhausted
+  Fail,       // fragment download failed
+  TestBreak,  // params test: one fragment only
+  Looping,    // repeated continuation id (safety stop)
+};
+YoutubeLiveChatLoopStep youtube_live_chat_advance(
+    YoutubeLiveChatLoopState& state,
+    const YoutubeLiveChatFragment& fragment, bool success,
+    bool test);
 // _invalid_player_response / _needs_live_processing.
 std::optional<std::string> youtube_invalid_player_response(
     const Value& pr, const std::string& video_id);
@@ -326,6 +436,22 @@ YoutubeRequestedClients youtube_get_requested_clients(
     const std::vector<std::string>& configured,
     const std::vector<std::string>& default_clients,
     const std::vector<std::string>& allowed_clients);
+// Full _get_requested_clients: default set by auth/premium/JS
+// runtime, unsupported-client warnings, exclusion (first
+// occurrence only), music-url web_music append and cookie
+// support filtering while authenticated, orderedSet dedup.
+// error is set where upstream raises ExtractorError (empty
+// selection before cookie filtering; an all-cookie-unsupported
+// selection returns empty without error, like upstream).
+struct YoutubeResolvedClients {
+  std::vector<std::string> clients;
+  std::vector<std::string> warnings;
+  std::optional<std::string> error;
+};
+YoutubeResolvedClients youtube_resolve_requested_clients(
+    const std::vector<std::string>& configured, bool authenticated,
+    bool premium, bool js_runtime_available, const std::string& url,
+    bool smuggled_is_music_url = false);
 // extract_header / feed_entry pure parts.
 std::string youtube_extract_header_continuation(const Value& contents,
                                               bool sort_new);
@@ -348,4 +474,43 @@ bool youtube_player_js_variant_is_actual(
     const std::vector<std::string>& input_values);
 bool youtube_live_lack_early_segments(long long download_start,
                                       long long live_start);
+// _webpage_client selection (warning text returned, not emitted).
+struct YoutubeWebpageClient {
+  std::string client;
+  std::optional<std::string> warning;
+};
+YoutubeWebpageClient youtube_webpage_client(
+    const std::optional<std::string>& configured);
+// _get_config_po_token parsing/validation over extractor-arg strings
+// ("CLIENT.CONTEXT+TOKEN", legacy "CLIENT+TOKEN" assumes GVS).
+// Token values are caller-supplied; warnings/debug lines are returned
+// as data and never include the token value itself (upstream includes
+// the whole config string in the invalid-format warning; here it is
+// redacted -- documented divergence).
+struct YoutubeConfigPoToken {
+  std::optional<std::string> token;
+  std::vector<std::string> warnings;
+  std::vector<std::string> debug;
+};
+YoutubeConfigPoToken youtube_get_config_po_token(
+    const std::vector<std::string>& token_strs,
+    const std::string& client, const std::string& context);
+// _report_pot_* severity decision: true = report_warning,
+// false = write_debug only.
+bool youtube_pot_format_skipped_is_warning(const std::string& client_name);
+bool youtube_pot_subtitles_skipped_is_warning(
+    const std::string& client_name, bool subs_wanted);
+// _prepare_live_from_start_formats pure transform: keep is_from_start
+// formats, stamp is_live/protocol, drop is_from_start when not live.
+// Fragment generation / manifest refetch stay with the caller.
+std::vector<Value> youtube_prepare_live_from_start_formats(
+    const std::vector<Value>& formats, bool is_live);
+// _live_adaptive_fragments pure decisions.
+int youtube_live_adaptive_url_feed_delay(int no_fragment_score);
+bool youtube_live_adaptive_should_stop(int no_fragment_score);
+// _load/_store_player_data_from_cache cache identity:
+// (section "youtube-<name>", join_nonempty(cache_key, keys...)).
+std::pair<std::string, std::string> youtube_player_data_cache_id(
+    const std::string& name, const std::string& player_url,
+    const std::vector<std::optional<std::string>>& cache_keys);
 }  // namespace ytdlp

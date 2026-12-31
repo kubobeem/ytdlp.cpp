@@ -1,9 +1,14 @@
 // YouTube search/notifications (2026-12-25): port of
 // yt_dlp/extractor/youtube/_search.py (3 classes) and
-// _notifications.py (1 class). YoutubeTabBaseInfoExtractor._search_results
-// and the Innertube notification menu fetch are not ported yet, so
-// entries are empty; query/title/section/params logic and the
-// notificationRenderer parsing are faithful. Deviation noted here.
+// _notifications.py (1 class). _search_results is wired to the
+// Innertube search endpoint with continuation pagination.
+// Deviations: no _download_ytcfg webpage fetch (pinned default
+// web/web_music client context instead), no cookie-auth headers,
+// no innertube_key query param (keyless, like the player path),
+// no _extract_response retry/incomplete-data machinery, and a
+// repeated-continuation-token guard (upstream _entries has one,
+// _search_results does not). The Innertube notification menu
+// fetch is not ported yet, so notification entries are empty.
 #pragma once
 #include <memory>
 #include <optional>

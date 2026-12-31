@@ -581,6 +581,12 @@ int requests_preference(const RequestHandler& rh, const Request& request);
 
 class CurlCFFIRH : public ImpersonateRequestHandler {
 public:
+    // The impersonation transport is not linked in this port:
+    // supported_target_map() below is the known-target table
+    // (kept for target parsing/resolution), not a claim that
+    // any target can actually be used. validate() rejects
+    // impersonation requests while this is false.
+    static constexpr bool kTransportAvailable = false;
     using ImpersonateRequestHandler::ImpersonateRequestHandler;
     std::string rh_name() const override { return "curl_cffi"; }
     std::string rh_key() const override { return "curl_cffi"; }
@@ -596,6 +602,7 @@ public:
 protected:
     std::shared_ptr<Response> _send(const Request& request) override;
     void _check_extensions(const Request& request, std::set<std::string>& remaining) override;
+    void _validate(const Request& request) override;
 };
 
 int curl_cffi_preference(const RequestHandler& rh, const Request& request);

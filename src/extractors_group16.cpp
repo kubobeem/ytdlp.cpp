@@ -3134,7 +3134,14 @@ IE_END
 
 // ---- zeenews.py: ZeeNewsIE ----
 // NOTE: _WORKING = False, _ENABLED = None upstream.
-IE_CLASS(ZeeNewsIE, "ZeeNews", R"RE(https?://zeenews\.india\.com/[^#?]+/video/(?P<display_id>[^#/?]+)/(?P<id>\d+))RE")
+class ZeeNewsIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "ZeeNews"; }
+    bool working() const override { return false; }  // _WORKING = False
+    std::string valid_url() const override {
+        return R"RE(https?://zeenews\.india\.com/[^#?]+/video/(?P<display_id>[^#/?]+)/(?P<id>\d+))RE";
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     auto [named, groups] = match_valid_url(url);
     std::string content_id = named.count("id") ? named["id"] : "";
     std::string display_id = named.count("display_id") ? named["display_id"] : "";

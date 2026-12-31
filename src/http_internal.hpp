@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -40,16 +41,33 @@ struct UrlOrigin {
 // ---- cookie jar (YoutubeDLCookieJar: domain/path/expiry/secure) ----
 struct SessionJar {
     std::shared_ptr<YoutubeDLCookieJar> jar;
-    std::mutex mu;
+    // Mutex is shared per underlying jar (registry below):
+    // wrappers around the same jar (session + ExternalFD
+    // probe) used to each carry their own mutex, which
+    // excluded nothing (v0.1.5 A-6).
+    std::shared_ptr<std::mutex> mu;
     explicit SessionJar(std::shared_ptr<YoutubeDLCookieJar> j)
-        : jar(j ? std::move(j) : std::make_shared<YoutubeDLCookieJar>()) {}
+        : jar(j ? std::move(j) : std::make_shared<YoutubeDLCookieJar>()),
+          mu(mutex_for(jar.get())) {}
+    static std::shared_ptr<std::mutex> mutex_for(YoutubeDLCookieJar* key) {
+        static std::mutex registry_mu;
+        static std::map<YoutubeDLCookieJar*,
+                        std::weak_ptr<std::mutex>> registry;
+        std::lock_guard<std::mutex> lock(registry_mu);
+        auto it = registry.find(key);
+        if (it != registry.end())
+            if (auto m = it->second.lock()) return m;
+        auto m = std::make_shared<std::mutex>();
+        registry[key] = m;
+        return m;
+    }
     void store_from_header(const std::string& request_url,
                            const std::string& set_cookie) {
-        std::lock_guard<std::mutex> lock(mu);
+        std::lock_guard<std::mutex> lock(*mu);
         add_set_cookie_header(*jar, request_url, set_cookie);
     }
     std::string header_for(const std::string& url) {
-        std::lock_guard<std::mutex> lock(mu);
+        std::lock_guard<std::mutex> lock(*mu);
         auto h = jar->get_cookie_header(url);
         return h ? *h : "";
     }
@@ -73,6 +91,14 @@ struct PreparedRequest {
 // value would smuggle a second header; extractor-supplied headers
 // are untrusted input here).
 
+// Response-header budget (v0.1.5 A-2): a hostile server could
+// otherwise grow memory without bound via endless header lines or
+// Set-Cookie values; body caps never covered headers. 256 KiB total
+// per response is far above real servers (browsers cap ~256 KiB)
+// and fail-closed: exceeding it aborts the transfer.
+inline constexpr std::size_t kMaxResponseHeaderBytes = 256u << 10;
+inline constexpr std::size_t kMaxSetCookiesPerResponse = 256;
+
 struct RawResponse {
     long status = 0;
     std::string body;
@@ -80,6 +106,8 @@ struct RawResponse {
     std::vector<std::string> set_cookies;
     std::string location;       // Location header (redirects)
     std::string content_range;  // "bytes start-end/total" when present
+    std::string content_type;   // final response's Content-Type,
+                                // truncated to 1 KiB ("" if none)
     bool body_overflow = false;  // body exceeded the caller's cap
                                  // and was dropped (hedge racers)
     // Body bytes actually received for this response,
@@ -94,7 +122,43 @@ struct RawResponse {
     // caller can charge it; retry layers treat it as a
     // network error.
     bool network_error = false;
+    std::size_t header_bytes = 0;   // accounted vs the cap above
+    bool header_overflow = false;   // header budget exceeded
+    // Deterministic refusal (redirect hop limit, refused
+    // redirect target, https->http POST downgrade): retrying
+    // the same request repeats the same chain and re-spends
+    // the intermediate bodies, so raw_fetch must not retry.
+    bool no_retry = false;
 };
+
+// Charge one raw header line; false when over budget (caller aborts).
+inline bool account_header_line(RawResponse& resp, std::size_t n) {
+    resp.header_bytes += n;
+    if (resp.header_bytes > kMaxResponseHeaderBytes) {
+        resp.header_overflow = true;
+        resp.set_cookies.clear();
+        resp.set_cookies.shrink_to_fit();
+        return false;
+    }
+    return true;
+}
+inline bool account_set_cookie(RawResponse& resp) {
+    if (resp.set_cookies.size() >= kMaxSetCookiesPerResponse) {
+        resp.header_overflow = true;
+        return false;
+    }
+    return true;
+}
+
+// Milliseconds left until opts.deadline (-1 = no deadline,
+// 0 = expired). Backends clamp their per-hop timeout to this.
+inline long deadline_remaining_ms(const HttpOptions& opts) {
+    if (!opts.deadline) return -1;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  *opts.deadline - std::chrono::steady_clock::now())
+                  .count();
+    return ms > 0 ? static_cast<long>(ms) : 0;
+}
 
 UrlOrigin url_origin(const std::string& url);
 
@@ -136,7 +200,9 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
                                      SessionJar* jar = nullptr,
                                      std::atomic<bool>* abort_flag = nullptr,
                                      std::int64_t body_cap = -1,
-                                     bool cumulative_cap = false);
+                                     bool cumulative_cap = false,
+                                     std::shared_ptr<RequestThrottle>
+                                         throttle = nullptr);
 
 // Defined in http_curl_backend.cpp (POSIX only).
 struct CurlApi;
@@ -161,6 +227,9 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
 struct HttpSession::Impl {
     HttpOptions opts;
     std::shared_ptr<http_detail::SessionJar> jar;
+    // --sleep-requests pacing shared by every request path of
+    // this session (see HttpOptions::sleep_interval_requests).
+    std::shared_ptr<RequestThrottle> throttle;
 };
 
 }  // namespace ytdlp

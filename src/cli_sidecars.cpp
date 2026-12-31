@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -14,10 +15,14 @@
 #include <random>
 #include <regex>
 #include <set>
+#include <thread>
 #include <utility>
 
+#include "iso639_map.hpp"      // iso639_short2long (full ISO639Utils map)
 #include "pp_ffmpeg.hpp"       // looks_like_ffmpeg_playlist
 #include "process_runner.hpp"  // run_process (ffmpeg execution)
+#include "utils_networking.hpp"  // strip_sensitive_headers_cross_origin
+#include "subtitle_convert.hpp"  // pure vtt/srt/ttml conversion
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -266,13 +271,8 @@ struct TempOutput {
 // so ffmpeg reopening the temp is refused.  Create with a
 // sane umask there instead; mode bits are synthesised
 // (noacl) anyway, privacy is the directory ACL.
-struct MsysUmaskGuard {
-#if (defined(__CYGWIN__) || defined(__MSYS__))
-    std::unique_lock<std::mutex> lock{umask_guard_mutex()};
-    mode_t old = ::umask(0077);
-    ~MsysUmaskGuard() { ::umask(old); }
-#endif
-};
+// (MsysUmaskGuard itself lives in process_runner.hpp --
+// one definition, reentrant; see there.)
 
 bool create_temp_output(const std::string& dest, TempOutput& tmp) {
     for (int attempt = 0; attempt < 100; ++attempt) {
@@ -486,13 +486,28 @@ bool write_file_no_follow(const std::string& path, const std::string& data) {
 
 std::map<std::string, std::string> sidecar_headers(const Value& info,
                                                    const Value& entry) {
-    std::map<std::string, std::string> headers;
-    for (const Value* src : {&info, &entry}) {
-        const Value* h = src->find("http_headers");
-        if (!h || !h->is_object()) continue;
+    // Info-level http_headers are scoped to the info origin
+    // (webpage/original/format URL): a subtitle/thumbnail URL
+    // on another origin must not receive Authorization/Cookie
+    // etc.  Entry-level headers are scoped to the entry URL
+    // itself and pass as-is.  No known info origin strips the
+    // sensitive info headers (fail-closed).
+    std::string entry_url = fstr(entry, "url");
+    std::string info_url = fstr(info, "webpage_url");
+    if (info_url.empty()) info_url = fstr(info, "original_url");
+    if (info_url.empty()) info_url = fstr(info, "url");
+    std::map<std::string, std::string> info_headers;
+    if (const Value* h = info.find("http_headers");
+        h && h->is_object())
+        for (const auto& [k, v] : h->as_object())
+            if (v.is_string()) info_headers[k] = v.as_string();
+    std::map<std::string, std::string> headers =
+        strip_sensitive_headers_cross_origin(info_headers, info_url,
+                                             entry_url);
+    if (const Value* h = entry.find("http_headers");
+        h && h->is_object())
         for (const auto& [k, v] : h->as_object())
             if (v.is_string()) headers[k] = v.as_string();
-    }
     return headers;
 }
 
@@ -834,7 +849,7 @@ AvailableSubs available_subs(const Value& info, const CliOptions& opts) {
             }
         }
     };
-    if (opts.write_subs || opts.embed_subs) add("subtitles", true);
+    if (effective_write_subs(opts)) add("subtitles", true);
     if (opts.write_auto_subs) add("automatic_captions", false);
     return av;
 }
@@ -883,21 +898,27 @@ std::vector<std::string> requested_langs(const AvailableSubs& av,
         }
         return requested;
     }
-    // Default: first English manual track, else first English, else
-    // first manual, else first available (yt-dlp's chain).
-    auto first_matching = [&](const std::vector<std::string>& langs,
-                              bool english) -> std::string {
-        for (const auto& lang : langs)
-            if (!english || lower(lang) == "en" ||
-                lower(lang).rfind("en-", 0) == 0)
-                return lang;
-        return "";
+    // Default chain, exactly yt-dlp's process_subtitles: 'en' in
+    // manual, manual startswith 'en' (case-sensitive, so 'eng'
+    // counts and 'EN-US' does not), 'en' in all, all startswith
+    // 'en', first manual, first available.
+    auto has = [](const std::vector<std::string>& langs,
+                  const std::string& want) {
+        return std::find(langs.begin(), langs.end(), want) != langs.end();
     };
-    for (const auto& candidate :
-         {first_matching(av.manual_langs, true),
-          first_matching(av.langs, true), first_matching(av.manual_langs, false),
-          first_matching(av.langs, false)})
-        if (!candidate.empty()) return {candidate};
+    auto first_en_prefix = [](const std::vector<std::string>& langs) {
+        for (const auto& lang : langs)
+            if (lang.rfind("en", 0) == 0) return lang;
+        return std::string();
+    };
+    if (has(av.manual_langs, "en")) return {"en"};
+    if (std::string c = first_en_prefix(av.manual_langs); !c.empty())
+        return {c};
+    if (has(av.langs, "en")) return {"en"};
+    if (std::string c = first_en_prefix(av.langs); !c.empty())
+        return {c};
+    if (!av.manual_langs.empty()) return {av.manual_langs.front()};
+    if (!av.langs.empty()) return {av.langs.front()};
     return {};
 }
 
@@ -905,34 +926,67 @@ const Value* pick_sub_format(const Value& formats, const std::string& query,
                              bool* matched) {
     const auto& arr = formats.as_array();
     *matched = true;
+    // yt-dlp splits on '/' only: no trim/lower, ext compared
+    // exactly, and an empty query matches nothing (warning +
+    // last format), it does not mean 'best'.
     std::vector<std::string> preference;
     size_t pos = 0;
     while (pos <= query.size()) {
         size_t slash = query.find('/', pos);
-        std::string part = lower(trim(query.substr(pos, slash - pos)));
-        if (!part.empty()) preference.push_back(part);
+        preference.push_back(query.substr(pos, slash - pos));
         if (slash == std::string::npos) break;
         pos = slash + 1;
     }
-    if (preference.empty()) preference.push_back("best");
     for (const auto& ext : preference) {
         if (ext == "best") return &arr.back();
         for (auto it = arr.rbegin(); it != arr.rend(); ++it)
-            if (lower(fstr(*it, "ext")) == ext) return &*it;
+            if (fstr(*it, "ext") == ext) return &*it;
     }
     *matched = false;
     return &arr.back();
 }
 
 bool convertible_sub_ext(const std::string& ext) {
-    return ext == "vtt" || ext == "srt" || ext == "ass" || ext == "ssa";
+    // dfxp/ttml/tt convert through dfxp2srt (upstream
+    // FFmpegSubtitlesConvertorPP does the same before ffmpeg).
+    return ext == "vtt" || ext == "srt" || ext == "ass" || ext == "ssa" ||
+           ext == "dfxp" || ext == "ttml" || ext == "tt";
+}
+
+// Pure text conversion first (no ffmpeg needed, and the only path
+// for TTML inputs); false means "fall back to ffmpeg".
+bool pure_convert_subtitle(const std::string& in_path,
+                           const std::string& out_path,
+                           const std::string& from_ext,
+                           const std::string& to_ext,
+                           std::optional<std::int64_t> cap) {
+    // Same planted-file guards as the ffmpeg path: a reused
+    // sidecar path may be a symlink/hardlink/FIFO we did not
+    // write, and reading it through would leak the target into
+    // the converted output. Oversized inputs fall back to the
+    // capped ffmpeg path instead of an unbounded in-memory read.
+    if (unsafe_existing_output(in_path) ||
+        unsafe_existing_output(out_path))
+        return false;
+    if (file_size_or_zero(in_path) > (std::int64_t{64} << 20))
+        return false;
+    std::ifstream in(in_path, std::ios::binary);
+    if (!in) return false;
+    std::string data((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    if (in.bad()) return false;
+    auto converted = convert_subtitles_pure(data, from_ext, to_ext);
+    if (!converted) return false;
+    if (cap && static_cast<std::int64_t>(converted->size()) > *cap)
+        return false;
+    return write_file_no_follow(out_path, *converted);
 }
 
 int write_subtitles(const Value& info, const std::string& media_path,
                     const CliOptions& opts, const CliDeps& deps,
                     std::ostream& out, std::ostream& err, SidecarFiles* files,
                     SidecarBudget& budget) {
-    if (!opts.write_subs && !opts.write_auto_subs && !opts.embed_subs)
+    if (!effective_write_subs(opts) && !opts.write_auto_subs)
         return 0;
     AvailableSubs av = available_subs(info, opts);
     if (av.langs.empty()) {
@@ -964,6 +1018,7 @@ int write_subtitles(const Value& info, const std::string& media_path,
             pick_sub_format(*av.formats[lang], opts.sub_format, &matched);
         std::string ext = sanitize_ext(fstr(*entry, "ext"));
         if (ext.empty()) ext = "vtt";
+        std::string name = fstr(*entry, "name");
         if (!matched)
             err << "WARNING: no subtitle format matching \""
                 << opts.sub_format << "\" for language " << lang
@@ -980,7 +1035,8 @@ int write_subtitles(const Value& info, const std::string& media_path,
             rc = 1;
             continue;
         }
-        if (exists_path(path) && !opts.force_overwrites) {
+        if (exists_path(path) && !opts.force_overwrites &&
+            opts.files.overwrites != CliOverwrites::NoForce) {
             out << "[info] Video subtitle " << lang << "." << ext
                 << " is already present\n";
             account_existing(budget, path);
@@ -999,8 +1055,20 @@ int write_subtitles(const Value& info, const std::string& media_path,
                         budget.used +=
                             static_cast<std::int64_t>(data->as_string().size());
                 }
-            } else
+            } else {
+                // --sleep-subtitles: yt-dlp sleeps immediately
+                // before each subtitle download (not for an
+                // already-present file or inline data, above).
+                if (opts.sleep_interval_subtitles > 0) {
+                    out << "[download] Sleeping "
+                        << opts.sleep_interval_subtitles
+                        << " seconds ...\n";
+                    std::this_thread::sleep_for(
+                        std::chrono::duration<double>(
+                            opts.sleep_interval_subtitles));
+                }
                 ok = download_sidecar(info, *entry, path, deps, budget);
+            }
             if (!ok) {
                 err << "ERROR: unable to download video subtitles for '"
                     << lang << "'\n";
@@ -1020,11 +1088,18 @@ int write_subtitles(const Value& info, const std::string& media_path,
                 if (budget.limit)
                     convert_cap = std::max<std::int64_t>(
                         0, file_size_or_zero(path) + budget.remaining());
-                if (ffmpeg_convert(path, converted, {}, convert_cap) &&
+                if ((pure_convert_subtitle(path, converted, ext, convert,
+                                           convert_cap) ||
+                     ffmpeg_convert(path, converted, {}, convert_cap)) &&
                     account_converted(budget, path, converted)) {
                     remove_quiet(path);
                     path = converted;
                     ext = convert;
+                    // SubtitlesConvertor replaces the sub dict
+                    // wholesale upstream, dropping 'name'; a
+                    // later EmbedSubtitle then sets no
+                    // handler_name/title. Mirror that.
+                    name.clear();
                     out << "[SubtitlesConvertor] Converting subtitles to "
                         << path << "\n";
                 } else {
@@ -1034,12 +1109,40 @@ int write_subtitles(const Value& info, const std::string& media_path,
                 }
             }
         }
-        files->subtitles.push_back({lang, ext, path});
+        files->subtitles.push_back({lang, ext, path, name});
     }
     return rc;
 }
 
 // ---- thumbnails ------------------------------------------------------
+// YoutubeDL._sort_thumbnails: ascending (preference, width, height,
+// id, url), with missing preference/width/height as -1 and missing
+// id as ''. Best is therefore the last entry -- NOT the largest
+// area: a high-preference small thumbnail beats a huge one, and
+// width outranks height lexicographically.
+double thumb_num_or(const Value& t, const char* key, double fallback) {
+    const Value* f = t.find(key);
+    return (f && f->is_number()) ? f->as_number() : fallback;
+}
+void sort_thumbnails_like_upstream(std::vector<const Value*>& thumbs) {
+    std::stable_sort(thumbs.begin(), thumbs.end(),
+                     [](const Value* a, const Value* b) {
+                         double pa = thumb_num_or(*a, "preference", -1);
+                         double pb = thumb_num_or(*b, "preference", -1);
+                         if (pa != pb) return pa < pb;
+                         double wa = thumb_num_or(*a, "width", -1);
+                         double wb = thumb_num_or(*b, "width", -1);
+                         if (wa != wb) return wa < wb;
+                         double ha = thumb_num_or(*a, "height", -1);
+                         double hb = thumb_num_or(*b, "height", -1);
+                         if (ha != hb) return ha < hb;
+                         std::string ia = fstr(*a, "id");
+                         std::string ib = fstr(*b, "id");
+                         if (ia != ib) return ia < ib;
+                         return fstr(*a, "url") < fstr(*b, "url");
+                     });
+}
+
 std::string thumbnail_ext(const Value& thumb) {
     std::string ext = sanitize_ext(fstr(thumb, "ext"));
     if (ext.empty()) {
@@ -1077,29 +1180,28 @@ int write_thumbnails(const Value& info, const std::string& media_path,
         err << "WARNING: there are no thumbnails to download\n";
         return 0;
     }
-    // Best = largest area; ties keep the later entry (extractors
-    // list thumbnails in ascending preference order).
+    // Upstream sorts ascending and writes best-first (reversed);
+    // a single thumbnail is the last of the sorted list.
+    sort_thumbnails_like_upstream(usable);
     const Value* best = usable.back();
-    double best_area = -1;
-    for (const Value* t : usable) {
-        double area = fnum(*t, "width") * fnum(*t, "height");
-        if (area >= best_area) {
-            best_area = area;
-            best = t;
-        }
+    std::vector<std::pair<const Value*, size_t>> wanted;
+    if (opts.write_all_thumbnails) {
+        for (size_t i = usable.size(); i-- > 0;)
+            wanted.emplace_back(usable[i], i);
+    } else {
+        wanted.emplace_back(best, usable.size() - 1);
     }
-    std::vector<const Value*> wanted =
-        opts.write_all_thumbnails ? usable : std::vector<const Value*>{best};
     std::string stem = stem_of(media_path);
     std::string convert = lower(opts.convert_thumbnails);
     int rc = 0;
     for (size_t i = 0; i < wanted.size(); ++i) {
-        const Value& thumb = *wanted[i];
+        const Value& thumb = *wanted[i].first;
         std::string ext = thumbnail_ext(thumb);
         std::string path = stem + ".";
         if (opts.write_all_thumbnails && wanted.size() > 1) {
             std::string id = sanitize_token(fstr(thumb, "id"));
-            path += (id.empty() ? std::to_string(i) : id) + ".";
+            // _sanitize_thumbnails assigns missing ids by sorted index.
+            path += (id.empty() ? std::to_string(wanted[i].second) : id) + ".";
         }
         path += ext;
         if (exists_path(path) && unsafe_existing_output(path)) {
@@ -1109,7 +1211,8 @@ int write_thumbnails(const Value& info, const std::string& media_path,
             if (!opts.write_all_thumbnails) rc = 1;
             continue;
         }
-        if (exists_path(path) && !opts.force_overwrites) {
+        if (exists_path(path) && !opts.force_overwrites &&
+            opts.files.overwrites != CliOverwrites::NoForce) {
             out << "[info] Video thumbnail is already present: " << path
                 << "\n";
             account_existing(budget, path);
@@ -1149,30 +1252,48 @@ int write_thumbnails(const Value& info, const std::string& media_path,
     return rc;
 }
 
+// EmbedSubtitle's language tag: ISO639Utils.short2long(lang) or
+// lang, i.e. the full 188-entry 639-1 -> 639-2/T map keyed on the
+// first two characters ("en-US"/"fil"/"english" -> eng/fin/eng),
+// falling back to the tag itself ("und", "yue", "x-klingon").
+// ffmpeg wants ISO 639-2 here; a bare 2-letter code is silently
+// dropped by the mp4 muxer, so every mapped language must go
+// through the table, not just a common subset. Two deliberate
+// hardenings over upstream, neither reachable for well-formed
+// BCP 47 tags: the lookup is case-insensitive (upstream passes
+// "EN" through verbatim), and the fallback keeps only
+// [A-Za-z0-9-] so an extractor-controlled tag cannot smuggle
+// '=' / newline / NUL into the -metadata value. The value is a
+// single argv element ("language=<tag>") either way; no shell
+// or option injection is possible through it.
 std::string lang_metadata(const std::string& lang) {
+    std::string mapped = iso639_short2long(lower(lang));
+    if (!mapped.empty()) return mapped;
     std::string code;
-    for (char c : lower(lang)) {
-        if (c == '-' || c == '_') break;
-        if (std::isalpha(static_cast<unsigned char>(c))) code += c;
+    for (char c : lang) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) || c == '-') code += c;
     }
-    if (code.size() > 3) code.resize(3);
-    // ffmpeg wants ISO 639-2 for stream language metadata; a bare
-    // 2-letter code is silently dropped by the mp4 muxer.
-    static const std::map<std::string, std::string> kIso639 = {
-        {"en", "eng"}, {"ja", "jpn"}, {"de", "deu"}, {"fr", "fra"},
-        {"es", "spa"}, {"pt", "por"}, {"it", "ita"}, {"ko", "kor"},
-        {"zh", "zho"}, {"ru", "rus"}, {"ar", "ara"}, {"hi", "hin"},
-        {"nl", "nld"}, {"pl", "pol"}, {"tr", "tur"}, {"id", "ind"},
-        {"vi", "vie"}, {"th", "tha"}, {"uk", "ukr"}, {"sv", "swe"},
-    };
-    auto it = kIso639.find(code);
-    return it != kIso639.end() ? it->second : code;
+    while (!code.empty() && code.front() == '-') code.erase(code.begin());
+    while (!code.empty() && code.back() == '-') code.pop_back();
+    if (code.size() > 35) code.resize(35);  // longest BCP 47 tag
+    return code;
+}
+
+// Metadata values are single argv elements ("title=<name>"), so
+// a leading '-' or embedded '=' cannot become an option; only
+// NUL must go, as execve would silently truncate the value
+// there (upstream's subprocess raises instead).
+std::string metadata_value(const std::string& value) {
+    std::string out = value;
+    out.erase(std::remove(out.begin(), out.end(), '\0'), out.end());
+    return out;
 }
 
 }  // namespace
 
 bool sidecars_requested(const CliOptions& opts) {
-    return opts.write_subs || opts.write_auto_subs || opts.embed_subs ||
+    return effective_write_subs(opts) || opts.write_auto_subs ||
            opts.write_thumbnail || opts.write_all_thumbnails ||
            opts.embed_thumbnail;
 }
@@ -1215,8 +1336,12 @@ std::string format_thumbnails_table(const Value& info) {
                url + "\n";
     }
     std::string out = "[info] Available thumbnails:\nID Width Height URL\n";
+    std::vector<const Value*> sorted;
+    for (const auto& t : thumbs->as_array()) sorted.push_back(&t);
+    sort_thumbnails_like_upstream(sorted);
     size_t i = 0;
-    for (const auto& t : thumbs->as_array()) {
+    for (const Value* tp : sorted) {
+        const Value& t = *tp;
         std::string id = fstr(t, "id");
         if (id.empty()) id = std::to_string(i);
         auto dim = [&](const char* key) {
@@ -1273,8 +1398,11 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     std::string container = ext_of(media_path);
     static const std::set<std::string> kSubContainers = {
         "mp4", "mov", "m4a", "mkv", "mka", "webm"};
+    // EmbedThumbnailPP supported filetypes: mp3, mkv/mka,
+    // ogg/opus/flac, m4a/mp4/m4v/mov (m4v was missing here).
     static const std::set<std::string> kThumbContainers = {
-        "mp4", "mov", "m4a", "mkv", "mka", "mp3", "flac", "ogg", "opus"};
+        "mp4", "m4v", "mov", "m4a", "mkv", "mka",
+        "mp3", "flac", "ogg", "opus"};
     if (want_subs && !kSubContainers.count(container)) {
         err << "WARNING: subtitles can only be embedded in mp4, mov, "
                "m4a, webm, mkv, mka files; keeping the subtitle files\n";
@@ -1287,9 +1415,26 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
     }
     if (!want_subs && !want_thumb) return 0;
 
+    // EmbedSubtitle's per-subtitle decision, in upstream order:
+    // missing file -> skip that track only (the rest still
+    // embed); json -> cannot embed; webm takes WebVTT only
+    // (warn once, other tracks skipped, not converted); ass in
+    // mp4 embeds as mov_text but warns once. json3/srv* are
+    // also skipped here where upstream would hand them to
+    // ffmpeg and fail the whole embed (documented divergence,
+    // README): no ffmpeg demuxer reads them as subtitles.
     std::vector<SubtitleFile> subs;
-    if (want_subs)
+    if (want_subs) {
+        bool webm_vtt_warn = false, mp4_ass_warn = false;
         for (const auto& sub : files.subtitles) {
+            std::error_code sec;
+            auto status = std::filesystem::symlink_status(sub.path, sec);
+            if (status.type() ==
+                std::filesystem::file_type::not_found) {
+                err << "WARNING: Skipping embedding " << sub.lang
+                    << " subtitle because the file is missing\n";
+                continue;
+            }
             if (sub.ext == "json" || sub.ext.rfind("json", 0) == 0 ||
                 sub.ext.rfind("srv", 0) == 0) {
                 err << "WARNING: " << sub.ext
@@ -1297,8 +1442,23 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
                        "vtt or --convert-subs srt)\n";
                 continue;
             }
+            if (container == "webm" && sub.ext != "vtt") {
+                if (!webm_vtt_warn) {
+                    webm_vtt_warn = true;
+                    err << "WARNING: Only WebVTT subtitles can be "
+                           "embedded in webm files\n";
+                }
+                continue;
+            }
+            if (!mp4_ass_warn && container == "mp4" &&
+                sub.ext == "ass") {
+                mp4_ass_warn = true;
+                err << "WARNING: ASS subtitles cannot be properly "
+                       "embedded in mp4 files; expect issues\n";
+            }
             subs.push_back(sub);
         }
+    }
     want_subs = !subs.empty();
     if (!want_subs && !want_thumb) return 0;
 
@@ -1341,17 +1501,19 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
         return 1;
     }
 
-    // mp4-family cover art wants JPEG; convert other formats first.
-    // Random temp name: a fixed one could be pre-planted.
+    // EmbedThumbnailPP conversion判定: outside mkv/mka, a
+    // thumbnail that is not jpg/jpeg/png is converted to png
+    // first (png is kept as-is; JPEG is lossy, so png must not
+    // be re-encoded to jpg). mkv/mka attach the original format.
+    // Random temp name: a fixed one could be pre-planted or be
+    // a user's own file (already-exists avoidance).
     std::string thumb_path = files.thumbnail;
     std::string thumb_tmp;
-    if (want_thumb &&
-        (container == "mp4" || container == "mov" || container == "m4a" ||
-         container == "mp3")) {
+    if (want_thumb && container != "mkv" && container != "mka") {
         std::string ext = ext_of(thumb_path);
-        if (ext != "jpg" && ext != "jpeg") {
+        if (ext != "jpg" && ext != "jpeg" && ext != "png") {
             thumb_tmp = random_temp_sibling(stem_of(media_path) +
-                                            ".embed-thumb.jpg");
+                                            ".embed-thumb.png");
             if (ffmpeg_convert(thumb_path, thumb_tmp, {},
                                opts.max_filesize))
                 thumb_path = thumb_tmp;
@@ -1394,7 +1556,21 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
             args.insert(args.end(),
                         {"-i", ffmpeg_local_path(thumb_path)});
         }
-        args.insert(args.end(), {"-map", "0"});
+        // stream_copy_opts(ext=container), as both EmbedSubtitle
+        // and EmbedThumbnail build it: map everything, drop data
+        // streams (Apple TV chapters/bin_data) and unknown
+        // streams, copy codecs, and re-encode subtitles only
+        // where the container demands it -- mov_text for the
+        // mp4 family; webm/mkv/mka keep the subtitle codec as
+        // copied (webvtt/subrip/ass). No -disposition is set
+        // for subtitles upstream, so none is set here: the
+        // muxer's default disposition stands.
+        args.insert(args.end(),
+                    {"-map", "0", "-dn", "-ignore_unknown"});
+        if (want_subs)
+            // Don't copy the existing subtitles, we may be
+            // running the postprocessor a second time.
+            args.insert(args.end(), {"-map", "-0:s"});
         for (size_t i = 0; i < subs.size(); ++i)
             args.insert(args.end(),
                         {"-map", std::to_string(i + 1) + ":0"});
@@ -1402,20 +1578,23 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
             args.insert(args.end(),
                         {"-map", std::to_string(subs.size() + 1) + ":0"});
         args.insert(args.end(), {"-c", "copy"});
+        if (want_subs && (container == "mp4" || container == "mov" ||
+                          container == "m4a"))
+            args.insert(args.end(), {"-c:s", "mov_text"});
         if (want_subs) {
-            std::string codec = "copy";
-            if (container == "mp4" || container == "mov" ||
-                container == "m4a")
-                codec = "mov_text";
-            else if (container == "webm")
-                codec = "webvtt";
-            args.insert(args.end(), {"-c:s", codec});
             for (size_t i = 0; i < subs.size(); ++i) {
+                std::string spec =
+                    "-metadata:s:s:" + std::to_string(i);
                 std::string code = lang_metadata(subs[i].lang);
                 if (!code.empty())
                     args.insert(args.end(),
-                                {"-metadata:s:s:" + std::to_string(i),
-                                 "language=" + code});
+                                {spec, "language=" + code});
+                std::string name = metadata_value(subs[i].name);
+                if (!name.empty()) {
+                    args.insert(args.end(),
+                                {spec, "handler_name=" + name});
+                    args.insert(args.end(), {spec, "title=" + name});
+                }
             }
         }
         if (want_thumb && with_disposition) {
@@ -1478,6 +1657,13 @@ int embed_sidecars(const std::string& media_path, const SidecarFiles& files,
         break;  // a replace failure is not a disposition problem
     }
     if (!thumb_tmp.empty()) remove_quiet(thumb_tmp);
+    if (ok && want_subs && !opts.write_subs) {
+        // yt-dlp already_have_subtitle is the original
+        // --write-subs: without it the embedded subtitle files
+        // are deleted (unembeddable ones were filtered out of
+        // `subs` above and are kept).
+        for (const auto& sub : subs) remove_quiet(sub.path);
+    }
     if (!ok) {
         err << "ERROR: embedding failed at " << fail_stage
             << (diag.empty() ? "" : " (" + diag + ")")

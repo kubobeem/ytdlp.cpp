@@ -1137,11 +1137,14 @@ Value tvp_parse_vue_website_data(ExtractContext& ctx,
     return *parsed;
 }
 
-// Deviation: Python's (?!\d+/) lookahead in the path-segment
-// repetition is dropped (PyRegex has no lookahead). TVPVODSeriesIE,
-// TVPVODVideoIE, TVPStreamIE and TVPEmbedIE are registered first.
+// Python's (?!\d+/) lookahead in the path-segment repetition
+// (PyRegex has no lookahead) is expressed exactly: a path segment
+// that is not all digits contains a non-digit, [^/]*[^/0-9][^/]*.
+// Dropping it made /123/456 extract id 456 instead of 123.
+// TVPVODSeriesIE, TVPVODVideoIE, TVPStreamIE and TVPEmbedIE are
+// registered first.
 IE_CLASS(TVPIE, "TVP",
-         R"RE(https?://(?:[^/]+\.)?(?:tvp(?:parlament)?\.(?:pl|info)|tvpworld\.com|swipeto\.pl)/(?:[^/]+/)*(?P<id>\d+)(?:[/?#]|$))RE")
+         R"RE(https?://(?:[^/]+\.)?(?:tvp(?:parlament)?\.(?:pl|info)|tvpworld\.com|swipeto\.pl)/(?:[^/]*[^/0-9][^/]*/)*(?P<id>\d+)(?:[/?#]|$))RE")
     std::string page_id = match_id(url).value_or("");
     auto resp = request_webpage(ctx.fetch, url, page_id);
     if (!resp) throw ExtractorError("Unable to download webpage");

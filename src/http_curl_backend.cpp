@@ -194,6 +194,8 @@ constexpr int kOptTimeout = 13;
 constexpr int kOptLowSpeedLimit = 19;
 constexpr int kOptLowSpeedTime = 20;
 constexpr int kOptConnectTimeout = 78;
+constexpr int kOptTimeoutMs = 155;
+constexpr int kOptConnectTimeoutMs = 156;
 constexpr int kOptNoSignal = 172;
 constexpr int kOptNoProgress = 43;
 constexpr int kOptXferInfoFunction = 20219;
@@ -203,6 +205,12 @@ constexpr int kOptTcpNoDelay = 121;
 constexpr int kOptHttpVersion = 84;
 constexpr int kOptShare = 10100;
 constexpr int kOptCaInfo = 10065;  // CURLOPT_CAINFO
+constexpr int kOptProxy = 10004;   // CURLOPT_PROXY
+constexpr int kOptNoProxy = 10177; // CURLOPT_NOPROXY
+constexpr int kOptInterface = 10062;  // CURLOPT_INTERFACE
+constexpr int kOptIpResolve = 113;    // CURLOPT_IPRESOLVE
+constexpr long kIpResolveV4 = 1;      // CURL_IPRESOLVE_V4
+constexpr long kIpResolveV6 = 2;      // CURL_IPRESOLVE_V6
 constexpr int kOptTcpFastOpen = 244;
 constexpr int kOptProtocols = 181;        // CURLOPT_PROTOCOLS (bitmask)
 constexpr int kOptRedirProtocols = 182;   // CURLOPT_REDIR_PROTOCOLS
@@ -286,8 +294,24 @@ size_t write_to_file(char* ptr, size_t size, size_t nmemb, void* userdata) {
 size_t collect_headers(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* resp = static_cast<RawResponse*>(userdata);
     try {
+        if (!account_header_line(*resp, size * nmemb)) return 0;
         std::string line(ptr, size * nmemb);
+        if (starts_with_ci(line, "http/")) {
+            // Interim block (103/CONNECT/redirect): its
+            // Location / Content-Range / Content-Type must
+            // not leak into the final response. Set-Cookie
+            // is kept across blocks.
+            resp->location.clear();
+            resp->content_range.clear();
+            resp->content_type.clear();
+        }
+        if (starts_with_ci(line, "content-type:")) {
+            resp->content_type = trim(line.substr(13));
+            if (resp->content_type.size() > 1024)
+                resp->content_type.resize(1024);
+        }
         if (starts_with_ci(line, "set-cookie:")) {
+            if (!account_set_cookie(*resp)) return 0;
             resp->set_cookies.push_back(trim(line.substr(11)));
         }
         if (starts_with_ci(line, "content-range:")) {
@@ -375,12 +399,28 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     // easy_reset above clears it, so set it on every request.
     if (!ca_bundle_path().empty())
         api.easy_setopt(curl, kOptCaInfo, ca_bundle_path().c_str());
+    // Proxy is explicit-only: always pin CURLOPT_PROXY (the
+    // selected proxy, or "" = direct when none was configured /
+    // no_proxy matched) so libcurl never falls back to
+    // http_proxy & friends from the environment. NOPROXY is
+    // likewise pinned empty: no_proxy was already applied by
+    // select_proxy, env no_proxy must not reroute either.
+    {
+        std::string proxy = proxy_for_url(opts, p.url).value_or("");
+        api.easy_setopt(curl, kOptProxy, proxy.c_str());
+        api.easy_setopt(curl, kOptNoProxy, "");
+    }
+    if (opts.ip_resolve == 4)
+        api.easy_setopt(curl, kOptIpResolve, kIpResolveV4);
+    else if (opts.ip_resolve == 6)
+        api.easy_setopt(curl, kOptIpResolve, kIpResolveV6);
     api.easy_setopt(curl, kOptFollowLocation, 0L);  // manual: per-hop cookies
     api.easy_setopt(curl, kOptMaxRedirs, opts.max_redirects);
     api.easy_setopt(curl, kOptNoSignal, 1L);
     api.easy_setopt(curl, kOptAcceptEncoding,
                     file_out ? "identity" : "");  // media: no gzip
-    api.easy_setopt(curl, kOptBufferSize, 262144L);
+    api.easy_setopt(curl, kOptBufferSize,
+                    opts.buffer_size > 0 ? opts.buffer_size : 262144L);
     api.easy_setopt(curl, kOptTcpNoDelay, 1L);
     // HTTP/2 over TLS when libcurl was built with nghttp2 (the
     // setopt simply fails and HTTP/1.1 is used otherwise; the
@@ -394,13 +434,35 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     }
     api.easy_setopt(curl, kOptTcpFastOpen, 1L);
     if (api.share) api.easy_setopt(curl, kOptShare, api.share);
-    if (opts.timeout_sec > 0) api.easy_setopt(curl, kOptTimeout, opts.timeout_sec);
+    long remain_ms = deadline_remaining_ms(opts);
+    if (remain_ms >= 0) {
+        long eff = remain_ms;
+        if (opts.timeout_sec > 0)
+            eff = std::min(eff, opts.timeout_sec * 1000L);
+        api.easy_setopt(curl, kOptTimeoutMs, std::max(eff, 1L));
+    } else if (opts.timeout_sec > 0) api.easy_setopt(curl, kOptTimeout, opts.timeout_sec);
     else {  // long download: abort when stalled, not on a fixed cap
         api.easy_setopt(curl, kOptLowSpeedLimit, 1024L);
         api.easy_setopt(curl, kOptLowSpeedTime, 30L);
     }
-    if (opts.connect_timeout_sec > 0)
+    if (remain_ms >= 0 && opts.connect_timeout_sec > 0)
+        api.easy_setopt(curl, kOptConnectTimeoutMs,
+                        std::max(std::min(remain_ms,
+                                          opts.connect_timeout_sec * 1000L), 1L));
+    else if (opts.connect_timeout_sec > 0)
         api.easy_setopt(curl, kOptConnectTimeout, opts.connect_timeout_sec);
+    // --proxy applied via proxy_for_url above (resolved map).
+    // --source-address / -4 / -6: wildcard forms pin the
+    // address family, a concrete IP is bound locally.
+    if (opts.source_address) {
+        if (*opts.source_address == "0.0.0.0")
+            api.easy_setopt(curl, kOptIpResolve, kIpResolveV4);
+        else if (*opts.source_address == "::")
+            api.easy_setopt(curl, kOptIpResolve, kIpResolveV6);
+        else
+            api.easy_setopt(curl, kOptInterface,
+                            opts.source_address->c_str());
+    }
     if (file_out) {
         api.easy_setopt(curl, kOptWriteFunction,
                         reinterpret_cast<void*>(&write_to_file));
@@ -444,6 +506,12 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     resp.body_overflow = ssink.overflow || sink.overflow;
     resp.downloaded_bytes =
         file_out ? sink.received : ssink.received;
+    // Deterministic charging across backends: overflow
+    // reports cap+1, not cap+chunk-size (libcurl) vs cap
+    // (curl CLI) for the same response.
+    if (resp.body_overflow && body_cap >= 0 &&
+        resp.downloaded_bytes > body_cap + 1)
+        resp.downloaded_bytes = body_cap + 1;
     // Overflow is a deliberate abort by the sink, not a network
     // failure: hand the response (status/headers, body dropped)
     // back so redirect/retry/range-ignored handling can decide.
@@ -502,15 +570,25 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         body_cap >= 0 && body_cap <= (std::int64_t(256) << 20);
     const bool capped_file = body_cap >= 0 && !capped_stream;
     std::vector<std::string> args = {
-        "curl", "-sS",  // no -L: redirects are followed manually (cookies)
+        // -q first disables .curlrc (extra transfers / output
+        // override); --globoff stops a remote or redirect URL
+        // like /[1-9999] expanding into many transfers.
+        "curl", "-q", "--globoff", "-sS",  // no -L: manual redirects
         // http/https only, for the request and any redirect curl
         // itself might follow (defence in depth; hops are checked
         // manually too).
         "--proto", "=http,https",
         "--proto-redir", "=http,https",
-        "--compressed",
+        // --compressed added below unless writing media to
+        // a file (libcurl uses identity there; a gzipped
+        // Range resume would corrupt offsets).
         "-D", hdr_path,  // headers to a temp file, not stdout
     };
+    if (file_out || !body_path.empty())
+        args.insert(args.end(), {"-H", "Accept-Encoding: identity"});
+    else
+        args.push_back("--compressed");
+    if (!opts.allow_http2) args.push_back("--http1.1");
     if (!capped_stream) {
         args.insert(args.end(),
                     {"-o", meta_path, "-w",
@@ -524,7 +602,18 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         args.push_back(ca_bundle_path());
     }
     if (show_progress) args.push_back("--progress-bar");
-    if (opts.timeout_sec > 0) {
+    long remain_ms = deadline_remaining_ms(opts);
+    auto secs_str = [](long ms) {
+        return std::to_string(ms / 1000) + "." +
+               std::to_string(1000 + (ms % 1000)).substr(1);
+    };
+    if (remain_ms >= 0) {
+        long eff = remain_ms;
+        if (opts.timeout_sec > 0)
+            eff = std::min(eff, opts.timeout_sec * 1000L);
+        args.push_back("--max-time");
+        args.push_back(secs_str(std::max(eff, 1L)));
+    } else if (opts.timeout_sec > 0) {
         args.push_back("--max-time");
         args.push_back(std::to_string(opts.timeout_sec));
     } else {
@@ -533,9 +622,25 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         args.insert(args.end(),
                     {"--speed-limit", "1024", "--speed-time", "30"});
     }
-    if (opts.connect_timeout_sec > 0) {
+    if (remain_ms >= 0 && opts.connect_timeout_sec > 0) {
+        args.push_back("--connect-timeout");
+        args.push_back(secs_str(std::max(
+            std::min(remain_ms, opts.connect_timeout_sec * 1000L), 1L)));
+    } else if (opts.connect_timeout_sec > 0) {
         args.push_back("--connect-timeout");
         args.push_back(std::to_string(opts.connect_timeout_sec));
+    }
+    // --source-address, mirroring the libcurl path (--proxy is
+    // applied via proxy_for_url below). Separate argv entries.
+    if (opts.source_address) {
+        if (*opts.source_address == "0.0.0.0")
+            args.push_back("-4");
+        else if (*opts.source_address == "::")
+            args.push_back("-6");
+        else {
+            args.push_back("--interface");
+            args.push_back(*opts.source_address);
+        }
     }
     for (const auto& [k, v] : p.headers) {
         args.push_back("-H");
@@ -544,6 +649,15 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     if (p.data) {
         args.push_back("--data-binary");
         args.push_back("@-");
+    }
+    {
+        // Explicit-only proxy (mirrors libcurl path): always
+        // pass --proxy ("" = direct) + --noproxy "" so curl
+        // never consults http_proxy & friends from the env.
+        args.push_back("--proxy");
+        args.push_back(proxy_for_url(opts, p.url).value_or(""));
+        args.push_back("--noproxy");
+        args.push_back("");
     }
     args.push_back("--");
     args.push_back(p.url);
@@ -571,12 +685,17 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     } else {
         popts.max_output_bytes = 1u << 20;  // -w trailer only
     }
-    if (opts.timeout_sec > 0) {
+    if (opts.timeout_sec > 0 || remain_ms >= 0) {
         // curl's own --max-time fires first; the runner is the
         // backstop for a curl that ignores it.
         popts.timeout =
             std::chrono::seconds(opts.timeout_sec) +
             std::chrono::seconds(60);
+        if (remain_ms >= 0)
+            popts.timeout = std::min(
+                popts.timeout,
+                std::chrono::milliseconds(remain_ms) +
+                    std::chrono::seconds(5));
     }
     if (capped_file) {
         popts.watchdog = [&] {
@@ -617,19 +736,48 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         std::string out;
         if (std::FILE* fp = std::fopen(path.c_str(), "rb")) {
             char b[8192]; size_t r;
-            while ((r = std::fread(b, 1, sizeof(b), fp)) > 0) out.append(b, r);
+            // Stop one byte past the header cap: the caller only
+            // needs to know it overflowed, not hold it all in RAM.
+            while (out.size() <= kMaxResponseHeaderBytes &&
+                   (r = std::fread(b, 1, sizeof(b), fp)) > 0)
+                out.append(b, r);
             std::fclose(fp);
         }
         return out;
     };
     RawResponse resp;
     std::string headers = read_file(hdr_path);
+    if (headers.size() > kMaxResponseHeaderBytes) {
+        resp.header_overflow = true;
+        resp.network_error = true;
+        resp.final_url = p.url;
+        cleanup_temps();
+        return resp;
+    }
     std::remove(hdr_path.c_str());
     size_t pos = 0;
     while (pos < headers.size()) {
         size_t eol = headers.find('\n', pos);
         std::string line = trim(headers.substr(pos, eol - pos));
-        if (starts_with_ci(line, "set-cookie:"))
+        if (starts_with_ci(line, "http/")) {
+            // Final block wins: 103/CONNECT interim status
+            // must not mask the real one (404 read as 200),
+            // and its Location/Content-Range/Content-Type
+            // must not leak into the final response.
+            size_t sp = line.find(' ');
+            if (sp != std::string::npos)
+                resp.status = std::atol(line.c_str() + sp + 1);
+            resp.location.clear();
+            resp.content_range.clear();
+            resp.content_type.clear();
+        }
+        if (starts_with_ci(line, "content-type:")) {
+            resp.content_type = trim(line.substr(13));
+            if (resp.content_type.size() > 1024)
+                resp.content_type.resize(1024);
+        }
+        if (starts_with_ci(line, "set-cookie:") &&
+            account_set_cookie(resp))
             resp.set_cookies.push_back(trim(line.substr(11)));
         if (starts_with_ci(line, "content-range:"))
             resp.content_range = trim(line.substr(14));
@@ -645,13 +793,8 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         resp.final_url = trim(meta.substr(nl + 1));
     }
     if (resp.final_url.empty()) resp.final_url = p.url;
-    if (body_cap >= 0 && resp.status == 0) {
-        // No -w trailer in streaming mode: status from the
-        // header dump's first line ("HTTP/1.1 200 ...").
-        size_t sp = headers.find(' ');
-        if (sp != std::string::npos)
-            resp.status = std::atol(headers.c_str() + sp + 1);
-    }
+    // Streaming mode has no -w trailer; status came from
+    // the header dump's final status line above.
     auto received_bytes = [&]() -> std::int64_t {
         if (capped_stream)
             return static_cast<std::int64_t>(
@@ -663,10 +806,8 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
     resp.downloaded_bytes = received_bytes();
     if (capped_overflow) {
         resp.body_overflow = true;
-        // The runner killed curl at the cap; at least the
-        // cap was downloaded.
-        if (body_cap > resp.downloaded_bytes)
-            resp.downloaded_bytes = body_cap;
+        // Match libcurl: overflow charges cap+1 exactly.
+        resp.downloaded_bytes = body_cap + 1;
         cleanup_temps();
         return resp;
     }

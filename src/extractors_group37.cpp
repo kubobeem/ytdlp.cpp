@@ -938,21 +938,24 @@ IE_CLASS(TwitterIE, "Twitter",
 
     // videos: (status, quoted_status).extended_entities.media[type != photo]
     std::vector<Value> videos;
-    std::vector<Value> all_media;  // for index selection (incl. photos)
-    auto collect_media = [&](const Value& holder) {
+    // Python traverse (None, 'quoted_status') keeps the two media
+    // lists separate for index selection: media[index-1] of the
+    // status first, then media[index-1] of the quoted status.
+    std::vector<Value> status_media, quoted_media;
+    auto collect_media = [&](const Value& holder, std::vector<Value>& mine) {
         const Value* media = trav_path(holder, {"extended_entities", "media"});
         if (!media || !media->is_array()) return;
         for (const auto& m : media->as_array()) {
             if (!m.is_object()) continue;
-            all_media.push_back(m);
+            mine.push_back(m);
             auto type = jstr(m, "type");
             if (!type || *type != "photo") videos.push_back(m);
         }
     };
-    collect_media(status);
+    collect_media(status, status_media);
     if (const Value* quoted = jget(status, "quoted_status");
         quoted && quoted->is_object())
-        collect_media(*quoted);
+        collect_media(*quoted, quoted_media);
 
     if (yes_playlist(ctx.params, twid, selected_index, Value(), "playlist",
                      "URL-specified video number", ctx.screen)) {
@@ -1000,10 +1003,15 @@ IE_CLASS(TwitterIE, "Twitter",
 
     // Single selected video/photo index.
     size_t index = static_cast<size_t>(std::stoll(selected_index.value_or("1")));
-    if (index < 1 || index > all_media.size())
+    const Value* desired_p = nullptr;
+    if (index >= 1 && index <= status_media.size())
+        desired_p = &status_media[index - 1];
+    else if (index >= 1 && index <= quoted_media.size())
+        desired_p = &quoted_media[index - 1];
+    if (!desired_p)
         throw ExtractorError("Video #" + selected_index.value_or("") + " is unavailable",
                              true);
-    Value desired = all_media[index - 1];
+    Value desired = *desired_p;
     auto desired_type = jstr(desired, "type");
     if (!desired_type || *desired_type != "video")
         throw ExtractorError("Media #" + selected_index.value_or("") + " is not a video",

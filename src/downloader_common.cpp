@@ -204,8 +204,11 @@ std::string FileDownloader::format_speed(std::optional<double> speed) {
 }
 
 std::string FileDownloader::format_retries(double retries) {
-    if (std::isinf(retries)) return "inf";
-    return std::to_string((long long)retries);
+    if (retries == std::numeric_limits<double>::infinity()) return "inf";
+    // nan/-inf/negative/huge/fractional: same semantics as the
+    // retry loops (sanitize_retry_count), never an UB cast.
+    return std::to_string(
+        sanitize_retry_count(retries, std::numeric_limits<int>::max()));
 }
 
 long long FileDownloader::filesize_or_none(const std::string& filename) {
@@ -276,7 +279,8 @@ std::string FileDownloader::ytdl_filename(const std::string& filename) {
 template <typename F>
 void FileDownloader::with_file_access_retry(const std::string& action, bool fatal, F&& func) {
     using Ret = std::invoke_result_t<F>;
-    int retries = (int)param_number("file_access_retries", 3);
+    int retries = sanitize_retry_count(
+        param_number("file_access_retries", 3), 10000);
     // retry_sleep_functions.file_access may be a number of seconds.
     std::optional<double> sleep_seconds;
     if (const Value* rsf = params_.find("retry_sleep_functions")) {
@@ -300,9 +304,11 @@ void FileDownloader::with_file_access_retry(const std::string& action, bool fata
         }
         to_screen("[download] Unable to " + action + " file: " + err + ". Retrying (" +
                   std::to_string(count) + "/" + std::to_string(retries_) + ")...");
-        if (sleep_seconds && *sleep_seconds > 0) {
-            to_screen("Sleeping " + fmt_double(*sleep_seconds, "%.2f") + " seconds ...");
-            std::this_thread::sleep_for(std::chrono::duration<double>(*sleep_seconds));
+        if (sleep_seconds && std::isfinite(*sleep_seconds) &&
+            *sleep_seconds > 0) {
+            double secs = std::min(*sleep_seconds, 86400.0);
+            to_screen("Sleeping " + fmt_double(secs, "%.2f") + " seconds ...");
+            std::this_thread::sleep_for(std::chrono::duration<double>(secs));
         }
     };
     RetryManager rm(retries, error_callback);
@@ -415,9 +421,11 @@ void FileDownloader::report_retry(const std::string& err, int count, int retries
     }
     warn(err + ". Retrying" + suffix + " (" + std::to_string(count) + "/" +
          std::to_string(retries) + ")...");
-    if (sleep_seconds && *sleep_seconds > 0) {
-        to_screen("Sleeping " + fmt_double(*sleep_seconds, "%.2f") + " seconds ...");
-        std::this_thread::sleep_for(std::chrono::duration<double>(*sleep_seconds));
+    if (sleep_seconds && std::isfinite(*sleep_seconds) &&
+        *sleep_seconds > 0) {
+        double secs = std::min(*sleep_seconds, 86400.0);
+        to_screen("Sleeping " + fmt_double(secs, "%.2f") + " seconds ...");
+        std::this_thread::sleep_for(std::chrono::duration<double>(secs));
     }
 }
 

@@ -1074,7 +1074,10 @@ IE_END
 // ---- cnn.py: CNNIE / CNNIndonesiaIE ----
 
 IE_CLASS(CNNIE, "CNN",
-         R"(https?://(?:www\.)?(?:(?:edition|www)\.)?cnn\.com/(?:videos?/)?(?P<display_id>.+?)(?:\.hln|\.cnn)?(?:[?#]|$))")
+         // Upstream has (?!audio/) after cnn.com/; PyRegex has no
+         // lookahead, so /audio/... URLs still claim here (deviation,
+         // same class as FoxNewsArticleIE below).
+         R"(https?://(?:(?:edition|www|money|cnnespanol)\.)?cnn\.com/(?P<display_id>[^?#]+?)(?:[?#]|$|/index\.html))")
     // CNNIE has no 'id' group, only 'display_id'; match_id() would be null.
     std::string display_id = match_valid_url(url).first.at("display_id");
     auto webpage = ctx.webpage(url, display_id);
@@ -1619,9 +1622,17 @@ IE_CLASS(RumbleChannelIE, "RumbleChannel",
     std::string playlist_id = m.first.at("id");
     Value entries = Value::array({});
     // Deviation: Python breaks the pagination on HTTP 404; the C++
-    // fetcher has no status codes, so the loop stops when the page fetch
-    // fails instead.
+    // fetcher has no status codes, so the loop stops when the page
+    // fetch fails instead. A 1000-page safety cap (the accepted
+    // group convention) bounds a fetcher that keeps succeeding,
+    // where Python would rely on the eventual 404.
     for (long long page = 1;; ++page) {
+        if (page > 1000) {
+            if (ctx.warn)
+                ctx.warn("Rumble channel page cap reached for " +
+                         playlist_id);
+            break;
+        }
         auto webpage = ctx.webpage(channel_url + "?page=" + std::to_string(page), playlist_id,
                                    false);
         if (!webpage) break;

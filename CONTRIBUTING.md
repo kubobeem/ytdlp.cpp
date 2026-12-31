@@ -37,3 +37,21 @@ ctest --test-dir build --output-on-failure
 
 All tests must pass. Keep changes scoped: no drive-by
 refactors of the batch extractor files.
+
+## Cutting a release
+
+Keep notable changes under `## Unreleased` in CHANGELOG.md as
+they land (Added / Changed / Fixed / Known limits). To release
+vX.Y.Z:
+
+1. Rename `## Unreleased` to `## vX.Y.Z - YYYY-MM-DD`, then add a
+   fresh empty `## Unreleased` skeleton above it (subheadings
+   only, no placeholder bullets).
+2. Bump `VERSION` in the `project(...)` line of CMakeLists.txt
+   to X.Y.Z; that is what `--version` prints.
+3. Check the notes exactly as they will be published:
+   `scripts/extract-release-notes.sh vX.Y.Z`
+   It fails if the section is missing, duplicated or bullet-free.
+4. Tag `vX.Y.Z` last. The release workflow re-checks tag, CMake
+   version and the CHANGELOG section before building, and the
+   section becomes the GitHub Release notes verbatim.

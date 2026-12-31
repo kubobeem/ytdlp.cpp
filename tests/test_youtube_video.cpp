@@ -91,6 +91,25 @@ int main() {
   CHECK_NEAR(hm->as_array()[1].get_number("value"), 0.9, 1e-9);
   CHECK(!youtube_extract_heatmap(parse_json("{}")).has_value());
 
+  // Oracle parity (2026-12-31 fixture run): missing/runs title is
+  // null, zero duration yields no chapters, all-None heatmap
+  // markers are dropped.
+  Value notitle = youtube_extract_chapters_from_json(
+      parse_json(
+          R"JSON({"playerOverlays":{"playerOverlayRenderer":{"decoratedPlayerBarRenderer":{"decoratedPlayerBarRenderer":{"playerBar":{"chapteredPlayerBarRenderer":{"chapters":[{"chapterRenderer":{"timeRangeStartMillis":0}},{"chapterRenderer":{"timeRangeStartMillis":10000,"title":{"runs":[{"text":"Run"}]}}}]}}}}}}})JSON"),
+      120)
+                      .value();
+  CHECK_EQ(notitle.as_array().size(), 2u);
+  CHECK(notitle.as_array()[0].find("title")->is_null());
+  CHECK(notitle.as_array()[1].find("title")->is_null());
+  CHECK(!youtube_extract_chapters_from_json(parse_json("{}"), 0.0)
+             .has_value());
+  auto hm2 = youtube_extract_heatmap(parse_json(
+      R"JSON({"frameworkUpdates":{"entityBatchUpdate":{"mutations":[{"payload":{"macroMarkersListEntity":{"markersList":{"markerType":"MARKER_TYPE_HEATMAP","markers":[{"startMillis":"0","intensityScoreNormalized":0.5},{"startMillis":"bogus","durationMillis":"5000","intensityScoreNormalized":"bogus"},{}]}}}}]}}})JSON"));
+  CHECK(hm2.has_value());
+  CHECK_EQ(hm2->as_array().size(), 1u);
+  CHECK(!hm2->as_array()[0].find("end_time"));  // no durationMillis
+
   const long long now = 1735689600;
   auto comment = youtube_extract_comment(
       parse_json(
@@ -115,6 +134,93 @@ int main() {
   CHECK(old->get_bool("author_is_verified"));
   CHECK(old->get_bool("is_pinned"));
   CHECK_EQ(old->get_number("timestamp"), (double)(now - 3 * 3600));
+  {
+    // New format: {}/non-dict payloads are discarded by get_first;
+    // emoji text passes through; empty parent becomes 'root'.
+    auto c = youtube_extract_comment(
+        parse_json(
+            R"JSON([{"payload":{"commentEntityPayload":{},"engagementToolbarStateEntityPayload":{}}},{"payload":{"commentEntityPayload":{"properties":{"commentId":"c3","publishedTime":"1 hour ago","content":{"content":"hi 😀 :custom:"}}},"engagementToolbarStateEntityPayload":{"heartState":"TOOLBAR_HEART_STATE_HEARTED"}}}])JSON"),
+        std::string(""), now);
+    CHECK(c.has_value());
+    CHECK_EQ(c->get_string("text"),
+             std::string("hi \xF0\x9F\x98\x80 :custom:"));
+    CHECK_EQ(c->get_string("parent"), std::string("root"));
+    CHECK(c->get_bool("is_favorited"));
+    // Unhearted toolbar: is_favorited present and false. A present
+    // non-string canonicalBaseUrl blocks the commandMetadata URL.
+    auto unhearted = youtube_extract_comment(
+        parse_json(
+            R"JSON([{"payload":{"commentEntityPayload":{"properties":{"commentId":"c4","content":{"content":"x"}},"author":{"channelCommand":{"innertubeCommand":{"browseEndpoint":{"canonicalBaseUrl":123},"commandMetadata":{"webCommandMetadata":{"url":"/@bob"}}}}}},"engagementToolbarStateEntityPayload":{"heartState":"TOOLBAR_HEART_STATE_UNHEARTED"}}}])JSON"),
+        std::nullopt, now);
+    CHECK(unhearted.has_value());
+    CHECK(unhearted->contains("is_favorited"));
+    CHECK(!unhearted->get_bool("is_favorited"));
+    CHECK(!unhearted->contains("author_url"));
+    // canonicalBaseUrl null falls through to commandMetadata.
+    auto fallback = youtube_extract_comment(
+        parse_json(
+            R"JSON([{"payload":{"commentEntityPayload":{"properties":{"commentId":"c5","content":{"content":"x"}},"author":{"channelCommand":{"innertubeCommand":{"browseEndpoint":{"canonicalBaseUrl":null},"commandMetadata":{"webCommandMetadata":{"url":"/@bob"}}}}}}}}])JSON"),
+        std::nullopt, now);
+    CHECK(fallback.has_value());
+    CHECK_EQ(fallback->get_string("author_url"),
+             std::string("https://www.youtube.com/@bob"));
+    CHECK(fallback->find("is_favorited")->is_null());
+  }
+  {
+    // Old format: emoji runs join by text (emoji-only run drops),
+    // empty simpleText falls back to runs, {} pinned badge and {}
+    // action buttons and null authorIsChannelOwner set nothing,
+    // and an empty badge label blocks the tooltip fallback.
+    auto o = youtube_extract_comment_old(
+        parse_json(
+            R"JSON({"commentId":"c6","contentText":{"simpleText":"","runs":[{"text":"a "},{"text":"😀","emoji":{"emojiId":"e1"}},{"text":":custom:"},{"emoji":{}}]},"authorIsChannelOwner":null,"actionButtons":{"commentActionButtonsRenderer":{}},"authorCommentBadge":{"metadataBadgeRenderer":{"label":"","tooltip":"Verified"}},"pinnedCommentBadge":{}})JSON"),
+        std::string(""), now);
+    CHECK(o.has_value());
+    CHECK_EQ(o->get_string("text"),
+             std::string("a \xF0\x9F\x98\x80:custom:"));
+    CHECK_EQ(o->get_string("parent"), std::string("root"));
+    CHECK(!o->contains("is_pinned"));
+    CHECK(!o->contains("is_favorited"));
+    CHECK(!o->contains("author_is_uploader"));
+    CHECK(!o->contains("author_is_verified"));
+    auto verified = youtube_extract_comment_old(
+        parse_json(
+            R"JSON({"commentId":"c7","authorCommentBadge":{"metadataBadgeRenderer":{"tooltip":"Verified"}}})JSON"),
+        std::nullopt, now);
+    CHECK(verified.has_value() &&
+          verified->get_bool("author_is_verified"));
+  }
+  {
+    // Thread page: non-dict old renderer candidate is skipped.
+    YoutubeCommentTracker tracker;
+    auto entries = youtube_comment_thread_entries(
+        parse_json(
+            R"JSON([{"commentThreadRenderer":{"commentRenderer":"x","comment":{"commentRenderer":{"commentId":"c9","contentText":{"simpleText":"hi"}}}}}])JSON"),
+        Value::array({}), std::nullopt, now, tracker);
+    CHECK_EQ(entries.size(), size_t(1));
+    CHECK_EQ(entries[0].get_string("id"), std::string("c9"));
+    // Mutations of only {} mean the old format, not new.
+    YoutubeCommentTracker tracker2;
+    auto old_entries = youtube_comment_thread_entries(
+        parse_json(
+            R"JSON([{"commentThreadRenderer":{"comment":{"commentRenderer":{"commentId":"c10"}}}}])JSON"),
+        parse_json("[{}]"), std::nullopt, now, tracker2);
+    CHECK_EQ(old_entries.size(), size_t(1));
+    // Nested {} view model falls back to content view model;
+    // pinnedText "" still counts as pinned; no toolbar -> null.
+    YoutubeCommentTracker tracker3;
+    auto pinned = youtube_comment_thread_entries(
+        parse_json(
+            R"JSON([{"commentThreadRenderer":{"commentViewModel":{"commentViewModel":{}}},"commentViewModel":{"commentKey":"k1","pinnedText":""}},{"commentViewModel":{"commentKey":"k1"}}])JSON"),
+        parse_json(
+            R"JSON([{"entityKey":"k1","payload":{"commentEntityPayload":{"properties":{"commentId":"c11","content":{"content":"p"}}}}}])JSON"),
+        std::nullopt, now, tracker3);
+    CHECK_EQ(pinned.size(), size_t(1));
+    CHECK(pinned[0].get_bool("is_pinned"));
+    CHECK(pinned[0].find("is_favorited")->is_null());
+    CHECK(!tracker3.looping_detected);
+    CHECK_EQ(tracker3.pinned_comment_ids.size(), size_t(1));
+  }
 
   Value ctx = youtube_generate_player_context(123, true, std::string("enc"));
   CHECK_EQ(ctx.find("playbackContext")
@@ -133,6 +239,120 @@ int main() {
   CHECK(youtube_is_error_response(parse_json(
       R"JSON({"playabilityStatus":{"status":"ERROR"}})JSON")));
   CHECK(!youtube_is_agegated(parse_json("{}")));
+
+  // age-gate status case sensitivity (oracle 2026-12-31)
+  CHECK(!youtube_is_agegated(parse_json(
+      R"JSON({"playabilityStatus":{"status":"AGE_CHECK_REQUIRED"}})JSON")));
+  CHECK(youtube_is_agegated(parse_json(
+      R"JSON({"playabilityStatus":{"status":"age_check_required"}})JSON")));
+  CHECK(!youtube_is_gated_community(parse_json(
+      R"JSON({"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}})JSON")));
+
+  // age_limit expression (oracle 2026-12-31)
+  CHECK_EQ(youtube_age_limit(true, std::nullopt, std::nullopt), 0);
+  CHECK_EQ(youtube_age_limit(false, std::nullopt, std::nullopt), 18);
+  CHECK_EQ(youtube_age_limit(std::nullopt, std::nullopt, std::nullopt), 0);
+  CHECK_EQ(youtube_age_limit(true, std::string("false"), std::nullopt), 18);
+  CHECK_EQ(youtube_age_limit(true, std::string("True"), std::nullopt), 0);
+  CHECK_EQ(youtube_age_limit(std::nullopt, std::nullopt,
+                             std::string("18+")), 18);
+  CHECK_EQ(youtube_age_limit(std::nullopt, std::nullopt,
+                             std::string("18")), 0);
+
+  // video availability expression (oracle 2026-12-31)
+  auto vavail = [](std::vector<std::string> b, std::optional<bool> priv,
+                   std::optional<bool> unl, bool init, int age) {
+    return youtube_video_availability(b, priv, unl, init, age)
+        .value_or("<null>");
+  };
+  CHECK_EQ(vavail({"AVAILABILITY_PUBLIC", "AVAILABILITY_PRIVATE"}, true,
+                  true, true, 18),
+           std::string("public"));
+  CHECK_EQ(vavail({"AVAILABILITY_PREMIUM"}, false, false, false, 0),
+           std::string("<null>"));
+  CHECK_EQ(vavail({"AVAILABILITY_PREMIUM"}, false, false, true, 0),
+           std::string("premium_only"));
+  CHECK_EQ(vavail({"AVAILABILITY_PREMIUM"}, std::nullopt, false, true, 0),
+           std::string("<null>"));
+  CHECK_EQ(vavail({"AVAILABILITY_SUBSCRIPTION"}, false, false, true, 0),
+           std::string("subscriber_only"));
+  CHECK_EQ(vavail({}, false, false, true, 0), std::string("public"));
+  CHECK_EQ(vavail({}, false, false, false, 0), std::string("<null>"));
+  CHECK_EQ(vavail({}, false, false, true, 18), std::string("needs_auth"));
+  CHECK_EQ(vavail({}, false, true, true, 0), std::string("unlisted"));
+  CHECK_EQ(vavail({}, true, false, true, 0), std::string("private"));
+  CHECK_EQ(vavail({}, std::nullopt, std::nullopt, true, 0),
+           std::string("<null>"));
+  CHECK_EQ(vavail({"AVAILABILITY_UNLISTED"}, std::nullopt, std::nullopt,
+                  true, 0),
+           std::string("<null>"));
+
+  // no-formats classification (oracle 2026-12-31)
+  auto classify = [](const char* json, bool auth = false) {
+    return youtube_classify_no_formats({parse_json(json)}, auth);
+  };
+  {
+    auto e = classify(
+        R"JSON({"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot. This helps protect our community. Learn more"})JSON");
+    CHECK(e && e->kind == "sign_in");
+    CHECK(e->message.rfind("Sign in to confirm you're not a bot. Use "
+                           "--cookies-from-browser", 0) == 0);
+    CHECK(e->message.find("exporting-youtube-cookies") !=
+          std::string::npos);
+  }
+  {
+    auto e = classify(
+        R"JSON({"status":"LOGIN_REQUIRED","reason":"Please sign in","errorScreen":{"playerErrorMessageRenderer":{"reason":{"simpleText":"Sign in to confirm your age"},"subreason":{"simpleText":"This video may be inappropriate for some users."}}}})JSON");
+    CHECK(e && e->kind == "sign_in");
+    CHECK(e->message.rfind("Sign in to confirm your age. This video may "
+                           "be inappropriate for some users. Use ", 0) == 0);
+  }
+  {
+    auto e = classify(
+        R"JSON({"status":"LOGIN_REQUIRED","reason":"Please complete the captcha","errorScreen":{"playerCaptchaViewModel":{"x":1}}})JSON");
+    CHECK(e && e->kind == "captcha");
+    CHECK_EQ(e->message,
+             std::string("Please complete the captcha. YouTube is "
+                         "requiring a captcha challenge before playback"));
+    auto e2 = classify(
+        R"JSON({"status":"LOGIN_REQUIRED","reason":"Sign in to continue","errorScreen":{"playerCaptchaViewModel":{"x":1}}})JSON");
+    CHECK(e2 && e2->kind == "sign_in");
+  }
+  {
+    auto e = classify(
+        R"JSON({"status":"UNPLAYABLE","reason":"This content isn't available, try again later."})JSON");
+    CHECK(e && e->kind == "rate_limited");
+    CHECK(e->message.find(". The current session has been rate-limited") !=
+          std::string::npos);
+    auto e2 = classify(
+        R"JSON({"status":"UNPLAYABLE","reason":"This content isn't available, try again later."})JSON",
+        true);
+    CHECK(e2->message.find(". Your account has been rate-limited") !=
+          std::string::npos);
+  }
+  {
+    auto e = classify(
+        R"JSON({"status":"UNPLAYABLE","reason":"Video unavailable","errorScreen":{"playerErrorMessageRenderer":{"subreason":{"simpleText":"The uploader has not made this video available in your country"}}}})JSON");
+    CHECK(e && e->kind == "geo");
+    CHECK_EQ(e->message,
+             std::string("The uploader has not made this video available "
+                         "in your country"));
+  }
+  {
+    auto e = classify(
+        R"JSON({"status":"ERROR","reason":"This video is unavailable","errorScreen":{"playerErrorMessageRenderer":{"subreason":{"simpleText":"This video has been removed by the uploader"}}}})JSON");
+    CHECK(e && e->kind == "generic");
+    CHECK_EQ(e->message,
+             std::string("This video is unavailable. This video has been "
+                         "removed by the uploader"));
+    CHECK(!classify(R"JSON({"status":"OK"})JSON").has_value());
+    auto multi = youtube_classify_no_formats(
+        {parse_json(R"JSON({"status":"ERROR"})JSON"),
+         parse_json(R"JSON({"status":"UNPLAYABLE","reason":"Private video"})JSON")},
+        false);
+    CHECK(multi && multi->kind == "generic" &&
+          multi->message == "Private video");
+  }
 
   auto sb = youtube_extract_storyboard(
       {parse_json(
@@ -266,6 +486,70 @@ int main() {
                                      false));
   CHECK_EQ(mf3.get_number("quality"), 8.0);
   CHECK_EQ(mf3.get_number("source_preference"), -1.0);
+
+  // Parity: join_nonempty yields '' (not None) for format_id/note,
+  // empty itag / height 0 are not registered, res_qualities ties keep
+  // insertion order, manifest fps=0 and empty format_note survive,
+  // missing itag stringifies as 'None-<proto>' on the 2nd protocol.
+  {
+    YoutubeFormatProcessor pp;
+    Value bare = pp.process_format_stream(
+        parse_json(R"JSON({"height":0})JSON"), "https", false, "web", 120)
+                     .value();
+    CHECK_EQ(bare.get_string("format_id"), std::string(""));
+    CHECK(bare.find("format_id")->is_string());
+    CHECK_EQ(bare.get_string("format_note"), std::string(""));
+    CHECK(bare.find("format_note")->is_string());
+    pp.process_format_stream(
+        parse_json(R"JSON({"quality":"hd720","height":0})JSON"), "https",
+        false, "web", 120);
+    CHECK_EQ(pp.res_qualities.size(), 1u);  // height 0 not registered
+    // Register 1080 before 720: height 900 is equidistant, upstream
+    // min() over the dict picks the earliest inserted (hd1080=9).
+    pp.process_format_stream(
+        parse_json(R"JSON({"itag":137,"quality":"hd1080","height":1080})JSON"),
+        "https", false, "web", 120);
+    pp.process_format_stream(
+        parse_json(R"JSON({"itag":136,"quality":"hd720","height":720})JSON"),
+        "https", false, "web", 120);
+    // Re-registering 720 updates in place, order unchanged.
+    pp.process_format_stream(
+        parse_json(R"JSON({"itag":247,"quality":"hd720","height":720})JSON"),
+        "https", false, "web", 120);
+    CHECK_EQ(pp.res_qualities.size(), 3u);
+    Value tie = parse_json(
+        R"JSON({"format_id":"999","height":900,"fps":0,"format_note":""})JSON");
+    CHECK(pp.process_manifest_format(tie, "dash", "web",
+                                     std::string("999"), false));
+    CHECK_EQ(tie.get_number("quality"), 9.0);
+    CHECK(tie.contains("fps"));  // fps=0 is falsy upstream, kept
+    CHECK_EQ(tie.get_string("format_note"), std::string(""));
+    Value no_note = parse_json(R"JSON({"format_id":"998","height":720})JSON");
+    CHECK(pp.process_manifest_format(no_note, "dash", "web",
+                                     std::string("998"), false));
+    CHECK(!no_note.contains("format_note"));
+    Value n1 = parse_json(R"JSON({"format_id":"hls1"})JSON");
+    CHECK(pp.process_manifest_format(n1, "hls", "web", std::nullopt, false));
+    CHECK_EQ(n1.get_string("format_id"), std::string("hls1"));
+    Value n2 = parse_json(R"JSON({"format_id":"dash1"})JSON");
+    CHECK(pp.process_manifest_format(n2, "dash", "web", std::nullopt, false));
+    CHECK_EQ(n2.get_string("format_id"), std::string("None-dash"));
+    // Empty-string itag formats are never deduped upstream.
+    YoutubeFormatProcessor pe;
+    auto empties = pe.process_https_formats(
+        {parse_json(R"JSON({"itag":"","url":"https://x/a"})JSON"),
+         parse_json(R"JSON({"itag":"","url":"https://x/b"})JSON")},
+        "web", std::nullopt, 120, YoutubePotPolicy{}, false, false, {});
+    CHECK_EQ(empties.size(), 2u);
+    // Storyboard: malformed middle entry keeps sb indices of the rest.
+    auto sb2 = youtube_extract_storyboard(
+        {parse_json(
+            R"JSON({"storyboards":{"playerStoryboardSpecRenderer":{"spec":"https://i.ytimg.com/sb/$L/$N/$M.jpg|48#27#100#5#5#0#default#sigh1|bogus|80#45#100#5#5#0#default#sigh2"}}})JSON")},
+        100);
+    CHECK_EQ(sb2.size(), 2u);
+    CHECK_EQ(sb2[0].get_string("format_id"), std::string("sb0"));
+    CHECK_EQ(sb2[1].get_string("format_id"), std::string("sb2"));
+  }
 
 
   // ---- collect challenges / https loop / manifests ----
@@ -533,11 +817,11 @@ int main() {
 
     // comment continuation + live_chat (oracle 2026.12.12)
   CHECK_EQ(youtube_generate_comment_continuation("dQw4w9WgXcQ"),
-           std::string("Eg0SC2RRdzR3OVdnWGNRGAYyIhEiC2RRdzR3OVdn"
-                       "WGNRMAB4AjAAQhBjb21tZW50cy1zZWN0aW9u"));
+           std::string("Eg0SC2RRdzR3OVdnWGNRGAYyJyIRIgtkUXc0dzlX"
+                       "Z1hjUTAAeAIwAEIQY29tbWVudHMtc2VjdGlvbg=="));
   CHECK_EQ(youtube_generate_comment_continuation("abc"),
-           std::string("Eg0SC2FiYxgGMiIRIgthYmMwAHgCMABCEGNvbW1l"
-                       "bnRzLXNlY3Rpb24="));
+           std::string("Eg0SC2FiYxgGMiciESILYWJjMAB4AjAAQhBjb21t"
+                       "ZW50cy1zZWN0aW9u"));
   {
     Value init = parse_json(
         "{\"contents\":{\"twoColumnWatchNextResults\":"
@@ -614,8 +898,216 @@ int main() {
     CHECK_EQ(lf.offset, 5000LL);
     CHECK(lf.continuation_id && *lf.continuation_id == "LIVE");
     CHECK(lf.timeout_ms && *lf.timeout_ms == 5000);
-    CHECK(lf.fragment.find("\"isLive\":true") !=
+    CHECK(lf.fragment.find("\"isLive\": true") !=
           std::string::npos);
+    CHECK(rf.has_offset && !rf.offset_malformed);
+    // upstream json.dumps separators in fragment lines
+    CHECK_EQ(rf.fragment, std::string(
+        "{\"replayChatItemAction\": "
+        "{\"videoOffsetTimeMsec\": \"1234\"}}\n"));
+  }
+  {
+    // live_chat action semantics (fixture oracle vs upstream
+    // dict_get/int_or_none/try_get): falsy placeholders skip,
+    // empty parent dict keeps the renderer, int() string forms.
+    auto ts = [](const char* json) {
+      return youtube_parse_live_timestamp(parse_json(json));
+    };
+    CHECK_EQ(ts("{\"addChatItemAction\":{},"
+                "\"addLiveChatTickerItemAction\":{\"item\":"
+                "{\"liveChatTextMessageRenderer\":"
+                "{\"timestampUsec\":\"1700000005000000\"}}}}")
+                 .value_or(-1),
+             1700000005000LL);
+    CHECK_EQ(ts("{\"addChatItemAction\":{\"item\":"
+                "{\"liveChatTextMessageRenderer\":{},"
+                "\"liveChatPaidMessageRenderer\":"
+                "{\"timestampUsec\":\"2000\"}}}}")
+                 .value_or(-1),
+             2LL);
+    CHECK_EQ(ts("{\"addChatItemAction\":{\"item\":"
+                "{\"liveChatTextMessageRenderer\":"
+                "{\"timestampUsec\":\"3000\",\"contents\":{}}}}}").value_or(-1),
+             3LL);
+    CHECK_EQ(ts("{\"addChatItemAction\":{\"item\":"
+                "{\"liveChatTickerSponsorItemRenderer\":"
+                "{\"timestampUsec\":\"1000\","
+                "\"showItemEndpoint\":{\"showLiveChatItemEndpoint\":"
+                "{\"renderer\":\"x\"}},\"contents\":"
+                "{\"liveChatTextMessageRenderer\":"
+                "{\"timestampUsec\":\"4000\"}}}}}}").value_or(-1),
+             4LL);
+    CHECK_EQ(ts("{\"addChatItemAction\":{\"item\":"
+                "{\"liveChatTextMessageRenderer\":"
+                "{\"timestampUsec\":\"-1500\"}}}}").value_or(0),
+             -2LL);  // floor division, not truncation
+    CHECK_EQ(ts("{\"addChatItemAction\":{\"item\":"
+                "{\"liveChatTextMessageRenderer\":"
+                "{\"timestampUsec\":true}}}}").value_or(-1),
+             0LL);  // int(True) // 1000
+    CHECK_EQ(ts("{\"addChatItemAction\":{\"item\":"
+                "{\"liveChatTextMessageRenderer\":"
+                "{\"timestampUsec\":\" +1_700_000 \"}}}}")
+                 .value_or(-1),
+             1700LL);
+    // replay: offset=None vs 0, malformed offset flagged
+    auto none_page = youtube_parse_live_chat_replay(parse_json(
+        "{\"actions\":[{\"addChatItemAction\":{}}],"
+        "\"continuations\":[{\"liveChatReplayContinuationData\":"
+        "{\"continuation\":\"NEXT\"}}]}"));
+    CHECK(!none_page.has_offset);
+    CHECK(!none_page.continuation_id.has_value());
+    auto bad_page = youtube_parse_live_chat_replay(parse_json(
+        "{\"actions\":[{\"replayChatItemAction\":{}}]}"));
+    CHECK(bad_page.offset_malformed && !bad_page.has_offset);
+    auto bool_page = youtube_parse_live_chat_replay(parse_json(
+        "{\"actions\":[{\"replayChatItemAction\":"
+        "{\"videoOffsetTimeMsec\":true}}]}"));
+    CHECK(bool_page.has_offset && bool_page.offset == 1);
+    // live: non-dict invalidation falls through to timed; an
+    // empty invalidation dict blocks it (upstream try_get).
+    auto fall = youtube_parse_live_chat_live(parse_json(
+        "{\"actions\":[],\"continuations\":[{"
+        "\"invalidationContinuationData\":null,"
+        "\"timedContinuationData\":{\"continuation\":\"L\","
+        "\"timeoutMs\":\"5_000\"}}]}"), 0, 0);
+    CHECK(fall.continuation_id && *fall.continuation_id == "L");
+    CHECK(fall.timeout_ms && *fall.timeout_ms == 5000);
+    auto blocked = youtube_parse_live_chat_live(parse_json(
+        "{\"actions\":[],\"continuations\":[{"
+        "\"invalidationContinuationData\":{},"
+        "\"timedContinuationData\":{\"continuation\":\"L\"}}]}"),
+        0, 0);
+    CHECK(!blocked.continuation_id.has_value());
+    // refresh: empty/non-dict reload data means fall back
+    auto hdr = [](const char* second) {
+      return parse_json(
+          std::string("{\"header\":{\"liveChatHeaderRenderer\":"
+                      "{\"viewSelector\":{\"sortFilterSubMenuRenderer\":"
+                      "{\"subMenuItems\":[{\"x\":1},") +
+          second + "]}}}}}");
+    };
+    CHECK(!youtube_live_chat_refresh_beginning(hdr(
+        "{\"continuation\":{\"reloadContinuationData\":{}}}"))
+               .has_value());
+    CHECK(!youtube_live_chat_refresh_beginning(hdr(
+        "{\"continuation\":{\"reloadContinuationData\":\"x\"}}"))
+               .has_value());
+    auto refresh = youtube_live_chat_refresh_beginning(hdr(
+        "{\"continuation\":{\"reloadContinuationData\":"
+        "{\"continuation\":\"R\",\"trackingParams\":\"TP\"}}}"));
+    CHECK(refresh && refresh->has_offset && refresh->offset == 0);
+    CHECK(refresh && refresh->continuation_id &&
+          *refresh->continuation_id == "R");
+  }
+  {
+    // live chat loop decisions (pure; oracle 2026.12.12
+    // YoutubeLiveChatFD.real_download)
+    using Mode = YoutubeLiveChatParseMode;
+    using Step = YoutubeLiveChatLoopStep;
+    CHECK(youtube_live_chat_parse_mode("youtube_live_chat", 1) ==
+          Mode::Live);
+    CHECK(youtube_live_chat_parse_mode(
+              "youtube_live_chat_replay", 1) ==
+          Mode::RefreshBeginning);
+    CHECK(youtube_live_chat_parse_mode(
+              "youtube_live_chat_replay", 2) == Mode::Replay);
+    Value init = parse_json(
+        "{\"contents\":{\"twoColumnWatchNextResults\":"
+        "{\"conversationBar\":{\"liveChatRenderer\":"
+        "{\"continuations\":[{\"reloadContinuationData\":"
+        "{\"continuation\":\"TOK0\"}}]}}}}}");
+    CHECK_EQ(youtube_live_chat_initial_continuation(init)
+                 .value_or(""),
+             std::string("TOK0"));
+    CHECK(!youtube_live_chat_initial_continuation(
+               Value::object({}))
+               .has_value());
+    Value resp = parse_json(
+        "{\"continuationContents\":{\"liveChatContinuation\":"
+        "{\"actions\":[]}}}");
+    CHECK(youtube_live_chat_continuation_contents(resp)
+              .find("actions") != nullptr);
+    CHECK(youtube_live_chat_continuation_contents(
+              Value::object({}))
+              .is_object());
+    auto ep = youtube_live_chat_endpoints(
+        "youtube_live_chat_replay", "KEY", "TOK0");
+    CHECK(ep.has_value());
+    CHECK_EQ(ep->api_url,
+             std::string("https://www.youtube.com/youtubei/v1/"
+                         "live_chat/get_live_chat_replay?key=KEY"));
+    CHECK_EQ(ep->chat_page_url,
+             std::string("https://www.youtube.com/"
+                         "live_chat_replay?continuation=TOK0"));
+    CHECK(!youtube_live_chat_endpoints("https", "K", "T")
+               .has_value());
+    // request body: frag>1 offset-5000 floored, clickTracking
+    Value ctx = parse_json("{\"client\":{\"visitorData\":\"VD\"}}");
+    Value body = youtube_live_chat_request_body(
+        ctx, "TOK1", 2, 3000, std::string("CTP"));
+    CHECK_EQ(body.find("currentPlayerState")
+                 ->find("playerOffsetMs")
+                 ->as_string(),
+             std::string("0"));
+    CHECK_EQ(body.find("context")
+                 ->find("clickTracking")
+                 ->find("clickTrackingParams")
+                 ->as_string(),
+             std::string("CTP"));
+    Value body2 = youtube_live_chat_request_body(
+        ctx, "TOK2", 3, 12345, std::nullopt);
+    CHECK_EQ(body2.find("currentPlayerState")
+                 ->find("playerOffsetMs")
+                 ->as_string(),
+             std::string("7345"));
+    CHECK(body2.find("context")->find("clickTracking") ==
+          nullptr);
+    // frag 1 body has no player state (page fetch upstream)
+    Value body1 = youtube_live_chat_request_body(
+        ctx, "TOK0", 1, 99999, std::string("CTP"));
+    CHECK(body1.find("currentPlayerState") == nullptr);
+    // sleep decision: verbatim, capped, non-positive dropped
+    CHECK_EQ(youtube_live_chat_sleep_ms(5000).value_or(-1),
+             5000LL);
+    CHECK_EQ(youtube_live_chat_sleep_ms(999999999).value_or(-1),
+             120000LL);
+    CHECK(!youtube_live_chat_sleep_ms(0).has_value());
+    CHECK(!youtube_live_chat_sleep_ms(-5).has_value());
+    CHECK(!youtube_live_chat_sleep_ms(std::nullopt).has_value());
+    // loop: page -> api -> finish; repeat -> looping; test/fail
+    auto state = youtube_live_chat_begin(
+        "youtube_live_chat_replay", std::string("TOK0"));
+    auto req1 = youtube_live_chat_next_request(state, "KEY", ctx);
+    CHECK(req1.has_value() && !req1->body.has_value());
+    CHECK(req1->parse_mode == Mode::RefreshBeginning);
+    YoutubeLiveChatFragment frag;
+    frag.continuation_id = "TOK1";
+    frag.offset = 8000;
+    frag.click_tracking_params = "CTP";
+    CHECK(youtube_live_chat_advance(state, frag, true, false) ==
+          Step::Continue);
+    auto req2 = youtube_live_chat_next_request(state, "KEY", ctx);
+    CHECK(req2.has_value() && req2->body.has_value());
+    CHECK(req2->parse_mode == Mode::Replay);
+    frag.continuation_id = std::nullopt;
+    CHECK(youtube_live_chat_advance(state, frag, true, false) ==
+          Step::Finish);
+    CHECK(!youtube_live_chat_next_request(state, "KEY", ctx)
+               .has_value());
+    auto loop_state = youtube_live_chat_begin(
+        "youtube_live_chat", std::string("A"));
+    YoutubeLiveChatFragment repeat;
+    repeat.continuation_id = "A";
+    CHECK(youtube_live_chat_advance(loop_state, repeat, true,
+                                    false) == Step::Looping);
+    CHECK(loop_state.looping_detected);
+    auto test_state = youtube_live_chat_begin(
+        "youtube_live_chat", std::string("A"));
+    CHECK(youtube_live_chat_advance(test_state, repeat, true,
+                                    true) == Step::TestBreak);
+    CHECK(youtube_live_chat_advance(test_state, repeat, false,
+                                    false) == Step::Fail);
   }
   {
     Value pr = parse_json(
@@ -675,8 +1167,151 @@ int main() {
     CHECK(youtube_player_js_variant_is_actual({"actual"}));
     CHECK(!youtube_player_js_variant_is_actual({"default"}));
   }
+  {
+    // _get_requested_clients full parity (oracle 2026-12-31)
+    const std::string url = "https://www.youtube.com/watch?v=x";
+    auto join = [](const std::vector<std::string>& v) {
+      std::string out;
+      for (const auto& s : v) out += (out.empty() ? "" : ",") + s;
+      return out;
+    };
+    auto r = youtube_resolve_requested_clients({}, false, false,
+                                               true, url);
+    CHECK_EQ(join(r.clients), "tv_samsung,visionos");
+    CHECK(r.warnings.empty() && !r.error);
+    r = youtube_resolve_requested_clients({}, false, false, false,
+                                          url);
+    CHECK_EQ(join(r.clients), "visionos");
+    CHECK_EQ(r.warnings.size(), size_t(1));
+    CHECK(r.warnings[0].find("No supported JavaScript runtime") ==
+          0);
+    r = youtube_resolve_requested_clients({}, true, false, true,
+                                          url);
+    CHECK_EQ(join(r.clients), "tv_downgraded,web");
+    r = youtube_resolve_requested_clients({"all"}, false, false,
+                                          true, url);
+    CHECK_EQ(join(r.clients),
+             "tv,tv_downgraded,tv_samsung,tv_simply,web,web_safari,"
+             "web_embedded,web_music,web_creator,mweb,android,"
+             "android_vr,ios,ios_producer,visionos");
+    r = youtube_resolve_requested_clients({"all"}, true, false,
+                                          true, url);
+    CHECK_EQ(join(r.clients),
+             "tv,tv_downgraded,tv_samsung,web,web_safari,"
+             "web_embedded,web_music,web_creator,mweb");
+    CHECK_EQ(r.warnings.size(), size_t(6));
+    r = youtube_resolve_requested_clients(
+        {"web", "android", "web"}, false, false, true, url);
+    CHECK_EQ(join(r.clients), "web,android");
+    r = youtube_resolve_requested_clients({"default", "-visionos"},
+                                          false, false, true, url);
+    CHECK_EQ(join(r.clients), "tv_samsung");
+    r = youtube_resolve_requested_clients(
+        {"-visionos", "-tv_samsung"}, false, false, true, url);
+    CHECK(r.error && *r.error == "No player clients have been "
+                                 "requested");
+    r = youtube_resolve_requested_clients(
+        {"bogus", "_hidden", "WEB"}, false, false, true, url);
+    CHECK_EQ(join(r.clients), "tv_samsung,visionos");
+    CHECK_EQ(r.warnings.size(), size_t(3));
+    CHECK_EQ(r.warnings[0], "Skipping unsupported client \"bogus\"");
+    r = youtube_resolve_requested_clients({"android"}, true, false,
+                                          true, url);
+    CHECK(r.clients.empty() && !r.error);
+    CHECK_EQ(r.warnings.size(), size_t(1));
+    r = youtube_resolve_requested_clients(
+        {}, true, false, true, "https://music.youtube.com/watch?v=x");
+    CHECK_EQ(join(r.clients), "tv_downgraded,web,web_music");
+    r = youtube_resolve_requested_clients({"web"}, true, false,
+                                          true, url, true);
+    CHECK_EQ(join(r.clients), "web,web_music");
+    r = youtube_resolve_requested_clients(
+        {"-web_music"}, true, false, true,
+        "https://music.youtube.com/watch?v=x");
+    CHECK_EQ(join(r.clients), "tv_downgraded,web,web_music");
+    r = youtube_resolve_requested_clients(
+        {"default", "all", "-web"}, false, false, true, url);
+    CHECK_EQ(join(r.clients),
+             "tv_samsung,visionos,tv,tv_downgraded,tv_simply,"
+             "web_safari,web_embedded,web_music,web_creator,mweb,"
+             "android,android_vr,ios,ios_producer");
+    r = youtube_resolve_requested_clients({""}, false, false, true,
+                                          url);
+    CHECK_EQ(join(r.clients), "tv_samsung,visionos");
+    CHECK_EQ(r.warnings[0], "Skipping unsupported client \"\"");
+  }
   CHECK(youtube_live_lack_early_segments(1000000, 0) == false);
   CHECK(youtube_live_lack_early_segments(1000000, 500000) == true);
+  {
+    // _webpage_client (oracle 2026.12.12)
+    CHECK_EQ(youtube_webpage_client(std::nullopt).client,
+             std::string("web"));
+    CHECK_EQ(youtube_webpage_client(std::string("web_safari")).client,
+             std::string("web_safari"));
+    auto bad = youtube_webpage_client(std::string("ios"));
+    CHECK_EQ(bad.client, std::string("web"));
+    CHECK(bad.warning.has_value());
+  }
+  {
+    // _get_config_po_token (oracle cases, placeholder tokens only)
+    auto ok = youtube_get_config_po_token({"web.gvs+QUJD"}, "web", "gvs");
+    CHECK(ok.token && *ok.token == "QUJD");
+    auto legacy = youtube_get_config_po_token({"web+QUJD"}, "web", "gvs");
+    CHECK(legacy.token && *legacy.token == "QUJD");
+    CHECK_EQ(legacy.debug.size(), 1u);
+    auto upper =
+        youtube_get_config_po_token({"WEB.GVS+QUJDRA=="}, "web", "gvs");
+    CHECK(upper.token && *upper.token == "QUJDRA==");
+    CHECK(!youtube_get_config_po_token({"ios.gvs+QUJD"}, "web", "gvs")
+               .token.has_value());
+    CHECK(!youtube_get_config_po_token({"web.player+QUJD"}, "web", "gvs")
+               .token.has_value());
+    auto empty = youtube_get_config_po_token({"web.gvs+!!!"}, "web", "gvs");
+    CHECK(empty.token && empty.token->empty());
+    auto badfmt = youtube_get_config_po_token({"bogus"}, "web", "gvs");
+    CHECK(!badfmt.token.has_value());
+    CHECK_EQ(badfmt.warnings.size(), 1u);
+    auto badpad =
+        youtube_get_config_po_token({"web.gvs+QUJD-_"}, "web", "gvs");
+    CHECK(!badpad.token.has_value());
+    CHECK_EQ(badpad.warnings.size(), 1u);
+  }
+  {
+    // _report_pot_* severity (oracle defaults)
+    CHECK(!youtube_pot_format_skipped_is_warning("web"));
+    CHECK(!youtube_pot_format_skipped_is_warning("tv_samsung"));
+    CHECK(youtube_pot_format_skipped_is_warning("ios"));
+    CHECK(!youtube_pot_subtitles_skipped_is_warning("ios", false));
+    CHECK(youtube_pot_subtitles_skipped_is_warning("ios", true));
+    CHECK(!youtube_pot_subtitles_skipped_is_warning("web", true));
+  }
+  {
+    // _prepare_live_from_start_formats transform
+    std::vector<Value> formats = {
+        parse_json(R"({"format_id":"a","is_from_start":true})"),
+        parse_json(R"({"format_id":"b"})"),
+        parse_json(R"({"format_id":"c","is_from_start":false})")};
+    auto live = youtube_prepare_live_from_start_formats(formats, true);
+    CHECK_EQ(live.size(), 1u);
+    CHECK_EQ(live[0].get_string("protocol"),
+             std::string("http_dash_segments_generator"));
+    CHECK(live[0].get_bool("is_live"));
+    auto done = youtube_prepare_live_from_start_formats(formats, false);
+    CHECK_EQ(done.size(), 1u);
+    CHECK_EQ(done[0].get_string("protocol"),
+             std::string("http_dash_segments"));
+    CHECK(!done[0].contains("is_from_start"));
+  }
+  CHECK_EQ(youtube_live_adaptive_url_feed_delay(0), 18000);
+  CHECK_EQ(youtube_live_adaptive_url_feed_delay(16), 5);
+  CHECK(!youtube_live_adaptive_should_stop(30));
+  CHECK(youtube_live_adaptive_should_stop(31));
+  {
+    auto id = youtube_player_data_cache_id(
+        "sts", kMain, {std::string("extra"), std::nullopt});
+    CHECK_EQ(id.first, std::string("youtube-sts"));
+    CHECK(id.second.find("extra") != std::string::npos);
+  }
   return test_finish("youtube_video");
 
 }

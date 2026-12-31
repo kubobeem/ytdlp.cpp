@@ -20,6 +20,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +34,16 @@ namespace ytdlp {
 using CommandRunner = std::function<int(const std::string& cmd)>;
 
 int run_shell_command(const std::string& cmd);
+
+// CLI --exec helpers backed by YoutubeDL::prepare_outtmpl. They live
+// here (not in cli_run.cpp) because youtubedl.hpp and
+// extractor_base.hpp each define ytdlp::InfoExtractor and cannot be
+// included in one TU. validate: nullopt = safe, else the error text
+// (prepare_outtmpl _exec=True, as ExecPP.set_downloader does).
+// expand: ExecPP.parse_cmd semantics; throws on unsafe/invalid
+// templates.
+std::optional<std::string> validate_exec_template(const std::string& cmd);
+std::string expand_exec_template(const std::string& cmd, const Value& info);
 
 class ExecPP : public PostProcessor {
 public:

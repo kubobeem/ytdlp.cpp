@@ -753,8 +753,12 @@ IE_CLASS(Art19IE, "Art19",
     return art19_parse_episode(ctx, *player_ep, *rss, *video_id);
 IE_END
 
+// Upstream _VALID_URL is a list: shows/<id>[/embed]/? and
+// rss.art19.com/<id>/?, both terminated by end/[#?], id = [\w-]+.
+// The looser [^/#?]+ without terminator also claimed
+// shows/<id>/episodes/... and rss/<slug>/extra paths.
 IE_CLASS(Art19ShowIE, "Art19Show",
-         R"RE((?:https?://(?:www\.)?art19\.com/shows/(?P<id>[^/#?]+)|https?://rss\.art19\.com/(?P<id2>[^/#?]+)))RE")
+         R"RE((?:https?://(?:www\.)?art19\.com/shows/(?P<id>[\w-]+)(?:/embed)?/?(?:$|[#?])|https?://rss\.art19\.com/(?P<id2>[\w-]+)/?(?:$|[#?])))RE")
     auto series_id = match_id(url);
     if (!series_id) {
         auto m = match_valid_url(url);

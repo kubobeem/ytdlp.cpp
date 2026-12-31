@@ -70,12 +70,18 @@ static const char* kPlayer = R"JSON({
        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
        "bitrate": 128000, "quality": "tiny",
        "audioQuality": "AUDIO_QUALITY_LOW"}]},
-  "captions": {"playerCaptionsTracklistRenderer": {"captionTracks": [
+  "captions": {"playerCaptionsTracklistRenderer": {
+    "translationLanguages": [
+      {"languageCode": "ja", "languageName": {"simpleText": "Japanese"}},
+      {"languageCode": "en", "languageName": {"simpleText": "English"}}],
+    "captionTracks": [
     {"baseUrl": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=en",
-     "name": {"simpleText": "English"}, "languageCode": "en"},
+     "name": {"simpleText": "English"}, "vssId": ".en",
+     "languageCode": "en", "isTranslatable": true},
     {"baseUrl": "https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ&lang=ja",
      "name": {"simpleText": "Japanese (auto-generated)"},
-     "languageCode": "ja", "kind": "asr"}]}}
+     "vssId": "a.ja", "languageCode": "ja", "kind": "asr",
+     "isTranslatable": true}]}}
 })JSON";
 
 int main() {
@@ -159,10 +165,49 @@ int main() {
 
     const Value* subs = info.find("subtitles");
     CHECK(subs && subs->find("en"));
-    CHECK(strf(subs->find("en")->as_array()[0], "url")
+    // Upstream 7 fmt variants in order, best (vtt) last.
+    CHECK_EQ(subs->find("en")->as_array().size(), 7u);
+    CHECK_EQ(strf(subs->find("en")->as_array()[0], "ext"),
+             std::string("json3"));
+    CHECK_EQ(strf(subs->find("en")->as_array()[6], "ext"),
+             std::string("vtt"));
+    CHECK(strf(subs->find("en")->as_array()[6], "url")
               .find("fmt=vtt") != std::string::npos);
+    CHECK_EQ(strf(subs->find("en")->as_array()[0], "name"),
+             std::string("English"));
+    CHECK_EQ(strf(subs->find("en")->as_array()[0], "__yt_dlp_client"),
+             std::string("ios"));
     const Value* auto_caps = info.find("automatic_captions");
     CHECK(auto_caps && auto_caps->find("ja"));
+    // ASR ja expands over translationLanguages: ja-orig + ja, and
+    // en via tlang; manual en is not translated without
+    // writeautomaticsub/listsubtitles params.
+    CHECK(auto_caps->find("ja-orig"));
+    CHECK(auto_caps->find("en"));
+    CHECK(!auto_caps->find("ja-en"));
+    CHECK(strf(auto_caps->find("en")->as_array()[0], "url")
+              .find("tlang=en") != std::string::npos);
+    // Audio format language filled from the ASR original.
+    CHECK_EQ(strf(fmts->as_array()[2], "language"), std::string("ja"));
+    {
+        // writeautomaticsub param: translated manual subs appear.
+        auto actx = make_context(
+            [](const FetchRequest& req) -> std::optional<FetchResult> {
+                if (req.url.find("youtubei/v1/player") !=
+                    std::string::npos)
+                    return FetchResult{kPlayer, req.url};
+                return std::nullopt;
+            },
+            parse_json(R"JSON({"writeautomaticsub": true})JSON"));
+        Value ainfo = extract_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ", actx);
+        const Value* acaps = ainfo.find("automatic_captions");
+        CHECK(acaps && acaps->find("ja-en"));
+        CHECK_EQ(strf(acaps->find("ja-en")->as_array()[0], "name"),
+                 std::string("Japanese from English"));
+        CHECK(strf(acaps->find("ja-en")->as_array()[0], "url")
+                  .find("tlang=ja-en") != std::string::npos);
+    }
 
     // youtu.be / shorts go through the same path.
     Value info2 = extract_url("https://youtu.be/dQw4w9WgXcQ", ctx);
@@ -259,6 +304,55 @@ int main() {
     // Whitespace/control smuggling.
     CHECK(key_of("https://www.youtube.com/watch?v=dQw4w9WgXcQ\n") !=
           "Youtube");
+
+    // --- shorts/clip/embed URL判定 parity (upstream oracle) ---
+    // Scheme is required: a bare host does not match upstream.
+    CHECK(key_of("www.youtube.com/shorts/dQw4w9WgXcQ") != "Youtube");
+    CHECK(key_of("youtube.com/embed/dQw4w9WgXcQ") != "Youtube");
+    CHECK(key_of("//www.youtube.com/shorts/dQw4w9WgXcQ") ==
+          std::string("Youtube"));
+    // Subdomain is a single \w+ label: no hyphen, no nesting.
+    CHECK(key_of("https://my-host.youtube.com/shorts/dQw4w9WgXcQ") !=
+          "Youtube");
+    CHECK(key_of("https://a.b.youtube.com/shorts/dQw4w9WgXcQ") !=
+          "Youtube");
+    CHECK(key_of("https://music.youtube.com/shorts/dQw4w9WgXcQ") ==
+          std::string("Youtube"));
+    // The youtube label is case-insensitive, the rest is not.
+    CHECK(key_of("https://www.YouTube.com/shorts/dQw4w9WgXcQ") ==
+          std::string("Youtube"));
+    CHECK(key_of("https://WWW.YOUTUBE.COM/shorts/dQw4w9WgXcQ") !=
+          "Youtube");
+    // list= defers to playlist handling (YoutubeIE.suitable).
+    CHECK(key_of("https://www.youtube.com/shorts/dQw4w9WgXcQ"
+                 "?list=PL1234567890ab") != "Youtube");
+    CHECK(key_of("https://www.youtube.com/embed/dQw4w9WgXcQ"
+                 "?list=PL123") != "Youtube");
+    CHECK(key_of("https://www.youtube.com/shorts/dQw4w9WgXcQ?list=") ==
+          std::string("Youtube"));
+    // (?!videoseries|live_stream) applies to every v/embed/e/
+    // shorts/live segment, not only embed.
+    CHECK(key_of("https://www.youtube.com/shorts/videoseries") !=
+          "Youtube");
+    CHECK(key_of("https://www.youtube.com/shorts/live_stream") !=
+          "Youtube");
+    CHECK(key_of("https://www.youtube.com/embed/videoseries"
+                 "?list=PL123") != "Youtube");
+    // ...but a mention in the query/fragment does not veto.
+    CHECK(key_of("https://www.youtube.com/shorts/dQw4w9WgXcQ"
+                 "?next=/embed/videoseries") == std::string("Youtube"));
+    CHECK(key_of("https://www.youtube.com/embed/dQw4w9WgXcQ"
+                 "#x=/embed/live_stream") == std::string("Youtube"));
+    // Naked 11-char id, optionally with a fragment only.
+    CHECK(key_of("dQw4w9WgXcQ") == std::string("Youtube"));
+    CHECK(key_of("dQw4w9WgXcQ#frag") == std::string("Youtube"));
+    CHECK(key_of("dQw4w9WgXcQ?t=1") != "Youtube");
+    // Clip URLs dispatch to YoutubeClip, not Youtube.
+    CHECK(key_of("https://www.youtube.com/clip/"
+                 "UgytZKpehg-hEMBSn3F4AaABCQ") ==
+          std::string("YoutubeClip"));
+    CHECK(key_of("https://m.youtube.com/clip/"
+                 "UgytZKpehg-hEMBSn3F4AaABCQ") != "YoutubeClip");
 
 
     // ---- sig/n solver: classic player via the JS interpreter ----
@@ -395,6 +489,239 @@ int main() {
         CHECK(saw96);
         setenv("YTDLP_CPP_NO_YT_SIG", "1", 1);
         unsetenv("YTDLP_CPP_YT_SIG");
+    }
+    // ---- comments + live_chat wiring through the watch page ----
+    {
+        auto thread = [](const char* id, const char* extra = "") {
+            return std::string(
+                       "{\"commentThreadRenderer\":{\"comment\":"
+                       "{\"commentRenderer\":{\"commentId\":\"") +
+                   id +
+                   "\",\"contentText\":{\"simpleText\":\"hi\"},"
+                   "\"authorText\":{\"simpleText\":\"Bob\"},"
+                   "\"publishedTimeText\":{\"simpleText\":"
+                   "\"3 hours ago\"}}}" +
+                   extra + "}}";
+        };
+        std::string replies =
+            ",\"replies\":{\"commentRepliesRenderer\":{\"contents\":"
+            "[{\"continuationItemRenderer\":{\"continuationEndpoint\":"
+            "{\"continuationCommand\":{\"token\":\"REPLYTOK\"}}}}]}}";
+        std::string watch =
+            "<script>ytcfg.set({\"INNERTUBE_API_KEY\":\"TESTKEY\","
+            "\"INNERTUBE_CONTEXT\":{\"client\":{\"clientName\":\"WEB\","
+            "\"clientVersion\":\"2.0\",\"visitorData\":\"VDWATCH\"}}});"
+            "</script><script>var ytInitialData = {\"contents\":"
+            "{\"twoColumnWatchNextResults\":{\"conversationBar\":"
+            "{\"liveChatRenderer\":{\"continuations\":"
+            "[{\"reloadContinuationData\":{\"continuation\":"
+            "\"CHATTOK\"}}]}},\"results\":{\"results\":{\"contents\":"
+            "[{\"itemSectionRenderer\":{\"sectionIdentifier\":"
+            "\"comment-item-section\",\"contents\":"
+            "[{\"continuationItemRenderer\":{\"continuationEndpoint\":"
+            "{\"continuationCommand\":{\"token\":\"ROOTTOK\"}}}}]}}]"
+            "}}}}};"
+            "</script>";
+        std::string header_page =
+            "{\"onResponseReceivedEndpoints\":"
+            "[{\"reloadContinuationItemsCommand\":{\"continuationItems\":"
+            "[{\"commentsHeaderRenderer\":{\"sortMenu\":"
+            "{\"sortFilterSubMenuRenderer\":{\"subMenuItems\":"
+            "[{\"serviceEndpoint\":{\"continuationCommand\":"
+            "{\"token\":\"TOPTOK\"}}},{\"serviceEndpoint\":"
+            "{\"continuationCommand\":{\"token\":\"NEWTOK\"}}}]}}}}]}}]}";
+        std::string thread_page =
+            "{\"onResponseReceivedEndpoints\":"
+            "[{\"appendContinuationItemsAction\":{\"continuationItems\":[" +
+            thread("c1", replies.c_str()) + "," + thread("c2") + "]}}]}";
+        std::string reply_page =
+            "{\"onResponseReceivedEndpoints\":"
+            "[{\"appendContinuationItemsAction\":{\"continuationItems\":[" +
+            thread("r1") + "]}}]}";
+        std::vector<FetchRequest> reqs;
+        auto c = make_context(
+            [&](const FetchRequest& req) -> std::optional<FetchResult> {
+                reqs.push_back(req);
+                if (req.url.find("youtubei/v1/player") != std::string::npos)
+                    return FetchResult{
+                        std::string("{\"responseContext\":"
+                                    "{\"visitorData\":\"VDPLAYER\"},") +
+                            std::string(kPlayer).substr(1),
+                        req.url};
+                if (req.url.find("youtubei/v1/next") != std::string::npos) {
+                    if (req.data->find("REPLYTOK") != std::string::npos)
+                        return FetchResult{reply_page, req.url};
+                    if (req.data->find("TOPTOK") != std::string::npos)
+                        return FetchResult{thread_page, req.url};
+                    return FetchResult{header_page, req.url};
+                }
+                if (req.url.find("watch?v=") != std::string::npos)
+                    return FetchResult{watch, req.url};
+                return std::nullopt;
+            });
+        c.params.set("get_comments", Value(true));
+        c.params.set("writesubtitles", Value(true));
+        Value v = extract_url(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ", c);
+        const Value* comments = v.find("comments");
+        CHECK(comments && comments->is_array());
+        CHECK_EQ(comments->as_array().size(), 3u);  // c1 c2 + reply r1
+        const Value* vsubs = v.find("subtitles");
+        CHECK(vsubs && vsubs->find("live_chat"));
+        CHECK_EQ(strf(vsubs->find("live_chat")->as_array()[0], "protocol"),
+                 std::string("youtube_live_chat_replay"));
+        bool saw_visitor_header = false;
+        for (const auto& r : reqs)
+            if (r.url.find("youtubei/v1/next") != std::string::npos &&
+                r.headers.count("X-Goog-Visitor-Id") &&
+                r.headers.at("X-Goog-Visitor-Id") == "VDWATCH")
+                saw_visitor_header = true;
+        CHECK(saw_visitor_header);
+    }
+    // ---- JS challenge pure parts: validate / sts / runtime specs ----
+    {
+        // Upstream validate_nsig_challenge_output: a result
+        // ending with the challenge is the exception path.
+        CHECK(youtube_valid_n_result("abc", "cba"));
+        CHECK(!youtube_valid_n_result("abc", "xyzabc"));
+        CHECK(!youtube_valid_n_result("abc", "abc"));
+        CHECK(!youtube_valid_n_result("abc", ""));
+        CHECK(!youtube_valid_n_result("abc", "enhanced_except-abc"));
+        CHECK(youtube_valid_sig_result("abc", "cba"));
+        CHECK(!youtube_valid_sig_result("abc", ""));
+        // Upstream sts regex: (signatureTimestamp|sts)\s*:\s*[0-9]{5,8}
+        CHECK(youtube_player_sts("signatureTimestamp:12345678") ==
+              std::optional<long long>(12345678));
+        CHECK(youtube_player_sts("sts:12345") ==
+              std::optional<long long>(12345));
+        CHECK(youtube_player_sts("signatureTimestamp : 12345") ==
+              std::optional<long long>(12345));
+        CHECK(!youtube_player_sts("signatureTimestamp=12345678"));
+        CHECK(!youtube_player_sts("signatureTimestamp:1234"));
+        // Longer digit runs truncate to 8, like the regex (and
+        // cannot overflow stoll).
+        CHECK(youtube_player_sts("signatureTimestamp:123456789") ==
+              std::optional<long long>(12345678));
+        CHECK(youtube_player_sts(
+                  "signatureTimestamp:99999999999999999999999") ==
+              std::optional<long long>(99999999));
+        // --js-runtimes spec parsing: first ':' splits, name
+        // lowercased, later spec for a runtime wins.
+        auto specs = youtube_parse_js_runtime_specs(
+            {"Deno", "node:/opt/node/bin/node", "deno:/usr/bin/deno",
+             "quickjs", ""});
+        CHECK_EQ(specs.size(), 3u);
+        CHECK_EQ(specs[0].name, std::string("deno"));
+        CHECK(specs[0].path == std::optional<std::string>("/usr/bin/deno"));
+        CHECK_EQ(specs[1].name, std::string("node"));
+        CHECK(specs[1].path ==
+              std::optional<std::string>("/opt/node/bin/node"));
+        CHECK_EQ(specs[2].name, std::string("quickjs"));
+        CHECK(!specs[2].path.has_value());
+        // No runtimes enabled, or only bun (no sandbox), selects
+        // nothing.
+        CHECK(!youtube_select_js_runtime({}).has_value());
+        CHECK(!youtube_select_js_runtime({"bun"}).has_value());
+    }
+    // ---- classic extraction: single-quoted split/join ----
+    {
+        const std::string classic_js =
+            "var AB={r:function(a){a.reverse()}};"
+            "var sigFn=function(a){a=a.split('');AB.r(a);"
+            "return a.join('')};"
+            "var cfg={signatureTimestamp:12345678};";
+        auto solver = YoutubePlayerSolver::from_player_js(classic_js);
+        CHECK(solver.has_value());
+        CHECK(solver->jsinterp_available());
+        solver->set_js_runtime_specs({});
+        auto solved = solver->solve({"abcdef"}, {});
+        CHECK_EQ(solved.engine, std::string("jsinterp"));
+        CHECK_EQ(solved.sig["abcdef"], std::string("fedcba"));
+    }
+    // ---- external runtime (node when available): solve + validate ----
+    if (youtube_select_js_runtime({"node"}).has_value()) {
+        auto make_player = [](const std::string& n_transform) {
+            return std::string(
+                       "(function(g){"
+                       "var Sa=class{constructor(){this._m={}}"
+                       "set(k,v){this._m[k]=v}"
+                       "get(k){return this._m[k]}"
+                       "transform(){"
+                       "if(this._m.s)this._m.s=this._m.s.split(\"\")"
+                       ".reverse().join(\"\");") +
+                   n_transform +
+                   "}};"
+                   "var Kl=function(a,b,c){var u=new Sa();"
+                   "u.set(\"alr\",\"yes\");"
+                   "if(c!==undefined)u.set(\"s\",c);return u};"
+                   "var cfg={signatureTimestamp:12345678};"
+                   "})(_yt_player);";
+        };
+        auto solver = YoutubePlayerSolver::from_player_js(make_player(
+            "if(this._m.n)this._m.n=this._m.n.split(\"\")"
+            ".reverse().join(\"\");"));
+        CHECK(solver.has_value());
+        solver->set_js_runtime_specs({"node"});
+        auto solved = solver->solve({"abcdef"}, {"abc"});
+        CHECK_EQ(solved.engine, std::string("node"));
+        CHECK_EQ(solved.sig["abcdef"], std::string("fedcba"));
+        CHECK_EQ(solved.n["abc"], std::string("cba"));
+        // An n result ending with the challenge is dropped, the
+        // sig result still lands.
+        auto bad = YoutubePlayerSolver::from_player_js(
+            make_player("if(this._m.n)this._m.n=\"x\"+this._m.n;"));
+        CHECK(bad.has_value());
+        bad->set_js_runtime_specs({"node"});
+        auto bad_solved = bad->solve({"abcdef"}, {"abc"});
+        CHECK_EQ(bad_solved.sig["abcdef"], std::string("fedcba"));
+        CHECK(bad_solved.n.empty());
+        // --no-js-runtimes: no external engine.
+        auto off = YoutubePlayerSolver::from_player_js(make_player(
+            "if(this._m.n)this._m.n=this._m.n.split(\"\")"
+            ".reverse().join(\"\");"));
+        CHECK(off.has_value());
+        off->set_js_runtime_specs({});
+        auto off_solved = off->solve({"abcdef"}, {"abc"});
+        CHECK(off_solved.sig.empty() && off_solved.n.empty());
+        CHECK(off_solved.engine.empty());
+    }
+    // ---- description chapters + empty description (oracle:
+    // _extract_chapters_from_description / video_description) ----
+    {
+        Value pr = parse_json(
+            R"JSON({"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"T","lengthSeconds":"180","shortDescription":"0:00 Intro https://example.com/x\n1:05 Main"},"streamingData":{"formats":[{"itag":18,"url":"https://rr.example/v","mimeType":"video/mp4"}]}})JSON");
+        Value v = youtube_info_from_player_response(pr, "dQw4w9WgXcQ",
+                                                    "IOS", "UA");
+        const Value* ch = v.find("chapters");
+        CHECK(ch && ch->is_array() && ch->as_array().size() == 2u);
+        CHECK_EQ(ch->as_array()[0].get_number("start_time"), 0.0);
+        CHECK_EQ(strf(ch->as_array()[0], "title"),
+                 std::string("Intro https://example.com/x"));
+        CHECK_EQ(ch->as_array()[1].get_number("start_time"), 65.0);
+        CHECK(!v.find("heatmap"));  // needs initial_data; not fetched
+    }
+    {
+        // Empty shortDescription stays "" (upstream), no chapters key.
+        Value pr = parse_json(
+            R"JSON({"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"T","lengthSeconds":"180","shortDescription":""},"streamingData":{"formats":[{"itag":18,"url":"https://rr.example/v","mimeType":"video/mp4"}]}})JSON");
+        Value v = youtube_info_from_player_response(pr, "dQw4w9WgXcQ",
+                                                    "IOS", "UA");
+        CHECK(v.find("description") && v.find("description")->is_string());
+        CHECK_EQ(strf(v, "description"), std::string(""));
+        CHECK(!v.find("chapters"));
+    }
+    {
+        // No shortDescription: microformat description + duration
+        // fallbacks (upstream translated_description / lengthSeconds).
+        Value pr = parse_json(
+            R"JSON({"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"T"},"microformat":{"playerMicroformatRenderer":{"lengthSeconds":"180","description":{"simpleText":"0:00 Intro\n1:05 Main"}}},"streamingData":{"formats":[{"itag":18,"url":"https://rr.example/v","mimeType":"video/mp4"}]}})JSON");
+        Value v = youtube_info_from_player_response(pr, "dQw4w9WgXcQ",
+                                                    "IOS", "UA");
+        CHECK_EQ(v.get_number("duration"), 180.0);
+        CHECK_EQ(strf(v, "description"),
+                 std::string("0:00 Intro\n1:05 Main"));
+        const Value* ch = v.find("chapters");
+        CHECK(ch && ch->is_array() && ch->as_array().size() == 2u);
     }
     return test_finish("test_extractors_youtube");
 }

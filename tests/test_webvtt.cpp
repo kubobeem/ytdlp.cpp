@@ -1,6 +1,7 @@
 // Tests for webvtt, against oracle vectors generated from Python yt_dlp.webvtt.
 #include "test_common.hpp"
 #include "../src/webvtt.hpp"
+#include "../src/subtitle_convert.hpp"
 #include "../vectors/webvtt_vectors.hpp"
 using namespace ytdlp;
 static std::string from_hex_str(const std::string& h){ auto v = from_hex(h); return std::string(v.begin(), v.end()); }
@@ -66,5 +67,51 @@ int main() {
     CHECK_THROWS(parse_fragment("NOTWEBVTT\n\n00:00.000 --> 00:01.000\nX\n"));
     CHECK_THROWS(parse_fragment("WEBVTT\n\nnot a cue at all\n"));
     CHECK_THROWS(parse_fragment("WEBVTT\n\n00:00.000 --> bad\nX\n"));
+    // Pure subtitle conversion (subtitle_convert.cpp). Expected
+    // SRT/VTT below match ffmpeg's converters on the same fixture
+    // (oracle-checked 2026-12-31, ffmpeg 9.1).
+    {
+        const std::string vtt =
+            "WEBVTT - title\n\nNOTE comment\n\ncue-1\n"
+            "00:00:01.000 --> 00:00:03.500 align:start position:0%\n"
+            "Hello <b>world</b>\nsecond line\n\n"
+            "00:01:02.250 --> 00:01:04.000\n"
+            "<v Speaker>Hi &amp; bye</v>\n";
+        auto srt = convert_subtitles_pure(vtt, "vtt", "srt");
+        CHECK(srt.has_value());
+        CHECK_EQ(*srt,
+                 "1\n00:00:01,000 --> 00:00:03,500\n"
+                 "Hello <b>world</b>\nsecond line\n\n"
+                 "2\n00:01:02,250 --> 00:01:04,000\nHi & bye\n\n");
+        auto back = convert_subtitles_pure(*srt, "srt", "vtt");
+        CHECK(back.has_value());
+        CHECK_EQ(*back,
+                 "WEBVTT\n\n00:01.000 --> 00:03.500\n"
+                 "Hello <b>world</b>\nsecond line\n\n"
+                 "01:02.250 --> 01:04.000\nHi & bye\n");
+        auto ass = convert_subtitles_pure(*srt, "srt", "ass");
+        CHECK(ass.has_value());
+        CHECK(ass->find("Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,"
+                        "Hello {\\b1}world{\\b0}\\Nsecond line\n") !=
+              std::string::npos);
+        // TTML through dfxp2srt, then to VTT.
+        const std::string ttml =
+            "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div>"
+            "<p begin=\"00:00:01.000\" end=\"00:00:02.000\">Hi</p>"
+            "</div></body></tt>";
+        auto tv = convert_subtitles_pure(ttml, "ttml", "vtt");
+        CHECK(tv.has_value());
+        CHECK_EQ(*tv, "WEBVTT\n\n00:01.000 --> 00:02.000\nHi\n");
+        // Unsupported / unparseable inputs fall back (nullopt).
+        CHECK(!convert_subtitles_pure(vtt, "vtt", "lrc").has_value());
+        CHECK(!convert_subtitles_pure("junk", "srt", "vtt").has_value());
+        CHECK(!convert_subtitles_pure(vtt, "ass", "srt").has_value());
+        // CRLF + BOM input.
+        auto crlf = convert_subtitles_pure(
+            "\xEF\xBB\xBFWEBVTT\r\n\r\n00:00.500 --> 00:01.500\r\nX\r\n",
+            "vtt", "srt");
+        CHECK(crlf.has_value());
+        CHECK_EQ(*crlf, "1\n00:00:00,500 --> 00:00:01,500\nX\n\n");
+    }
     return test_finish("webvtt");
 }

@@ -421,6 +421,12 @@ int main() {
              "TVP");
     CHECK_EQ(suitable_key("https://tvpworld.com/48583640/tescos-polish"),
              "TVP");
+    // Upstream (?!\d+/) path guard: first numeric segment is the id.
+    CHECK_EQ(ies[9]->match_id("https://www.tvp.pl/123/456").value_or(""),
+             "123");
+    CHECK_EQ(ies[9]->match_id("https://www.tvp.pl/foo123/bar/456")
+                 .value_or(""),
+             "456");
     CHECK_EQ(suitable_key("https://www.tvpparlament.pl/retransmisje-vod/"
                           "inne/wizyta/48857277"),
              "TVP");

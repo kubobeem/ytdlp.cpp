@@ -112,8 +112,10 @@ int main() {
         R"(<html><head><title>Page T</title><meta property="og:video" content="https://cdn.example.com/og.mp4"></head><body>x</body></html>)";
     {
         Value info = run(r, "Generic", "https://example.com/page");
-        // Tarball Generic: og:video delegation as a url result.
-        CHECK_EQ(js(info, "_type"), std::string("url"));
+        // Upstream GenericIE._extract_embeds og:video branch builds
+        // a plain info dict (id/title/url/http_headers), not a
+        // url_result, so there is no _type.
+        CHECK_EQ(js(info, "_type"), std::string("<null>"));
         CHECK_EQ(js(info, "url"), std::string("https://cdn.example.com/og.mp4"));
     }
     // YoutubePlaylist delegation

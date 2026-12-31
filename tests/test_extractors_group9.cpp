@@ -611,5 +611,15 @@ int main() {
             CHECK_EQ(creators->as_array()[1].as_string(), "Writer One");
         }
     }
+    // DLiveStream (?!p/) lookahead via suitable().
+    {
+        auto key = [](const char* u) {
+            InfoExtractor* ie = find_extractor(u);
+            return ie ? ie->ie_key() : std::string();
+        };
+        CHECK(key("https://dlive.tv/p/foo") != "dlive:stream");
+        CHECK_EQ(key("https://dlive.tv/pdp"), "dlive:stream");
+        CHECK_EQ(key("https://dlive.tv/p"), "dlive:stream");
+    }
     return test_finish("extractors_group9");
 }

@@ -7,6 +7,7 @@
 #include <random>
 #include <regex>
 #include <sstream>
+#include <unordered_map>
 
 namespace ytdlp {
 namespace {
@@ -20,12 +21,11 @@ std::string trim_str(const std::string& s) {
     return a == std::string::npos ? "" : s.substr(a, b - a + 1);
 }
 bool is_unreserved(unsigned char c) {
-    return std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~';
-}
-std::string pct_encode_byte(unsigned char c) {
-    char buf[4];
-    std::snprintf(buf, sizeof buf, "%%%02X", c);
-    return buf;
+    // ASCII ranges instead of std::isalnum (locale call per byte;
+    // unreserved set is ASCII by definition).
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' ||
+           c == '~';
 }
 int hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -88,37 +88,76 @@ const std::vector<std::string>& KNOWN_EXTS() {
 
 }  // namespace
 
+namespace {
+// Append s percent-encoded to out. Safe-set lookup table is built
+// once per call (256 bytes) instead of a linear safe.find per byte;
+// percent triplets are appended directly instead of via snprintf
+// into a temporary string, and safe runs are appended in bulk.
+void quote_append(std::string& out, std::string_view s,
+                  std::string_view safe, bool plus) {
+    bool safe_tab[256] = {};
+    for (unsigned char c : safe) safe_tab[c] = true;
+    static const char* hex = "0123456789ABCDEF";
+    size_t run = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (is_unreserved(c) || safe_tab[c]) continue;
+        out.append(s.substr(run, i - run));
+        if (plus && c == ' ') {
+            out += '+';
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+        run = i + 1;
+    }
+    out.append(s.substr(run));
+}
+std::string unquote_view(std::string_view s, bool plus) {
+    if (s.find('%') == std::string_view::npos &&
+        (!plus || s.find('+') == std::string_view::npos))
+        return std::string(s);
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (plus && s[i] == '+') {
+            out += ' ';
+        } else if (s[i] == '%' && i + 2 < s.size()) {
+            int hi = hex_val(s[i + 1]), lo = hex_val(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out += static_cast<char>(hi * 16 + lo);
+                i += 2;
+            } else {
+                out += s[i];
+            }
+        } else {
+            out += s[i];
+        }
+    }
+    return out;
+}
+}  // namespace
+
 std::string url_quote(const std::string& s, const std::string& safe) {
     std::string out;
-    for (unsigned char c : s) {
-        if (is_unreserved(c) || safe.find((char)c) != std::string::npos) out += (char)c;
-        else out += pct_encode_byte(c);
-    }
+    out.reserve(s.size());
+    quote_append(out, s, safe, false);
     return out;
 }
 std::string url_quote_plus(const std::string& s, const std::string& safe) {
     std::string out;
-    for (unsigned char c : s) {
-        if (c == ' ') out += '+';
-        else if (is_unreserved(c) || safe.find((char)c) != std::string::npos) out += (char)c;
-        else out += pct_encode_byte(c);
-    }
+    out.reserve(s.size());
+    quote_append(out, s, safe, true);
     return out;
 }
 std::string url_unquote(const std::string& s) {
-    std::string out;
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] == '%' && i + 2 < s.size() && hex_val(s[i + 1]) >= 0 && hex_val(s[i + 2]) >= 0) {
-            out += (char)(hex_val(s[i + 1]) * 16 + hex_val(s[i + 2]));
-            i += 2;
-        } else out += s[i];
-    }
-    return out;
+    return unquote_view(s, false);
 }
 std::string url_unquote_plus(const std::string& s) {
-    std::string t = s;
-    std::replace(t.begin(), t.end(), '+', ' ');
-    return url_unquote(t);
+    // One pass (was: copy + replace '+' + copy again in unquote).
+    // %2B still decodes to a literal '+', not a space.
+    return unquote_view(s, true);
 }
 
 const std::vector<std::string>* QueryParams::get(const std::string& key) const {
@@ -137,32 +176,61 @@ void QueryParams::erase(const std::string& key) {
 
 QueryParams parse_qs(const std::string& url, bool keep_blank_values) {
     ParsedUrl p = url_parse(url);
-    return [&] {
-        QueryParams out;
-        std::string q = p.query;
-        size_t pos = 0;
-        while (pos <= q.size()) {
-            size_t amp = q.find('&', pos);
-            std::string field = q.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
-            size_t eq = field.find('=');
-            std::string name = url_unquote_plus(eq == std::string::npos ? field : field.substr(0, eq));
-            std::string value = eq == std::string::npos ? "" : url_unquote_plus(field.substr(eq + 1));
-            if (eq != std::string::npos || keep_blank_values || !value.empty()) {
-                // parse_qs drops blank values unless keep_blank_values; a
-                // field with no '=' counts as blank value ''.
-                if (keep_blank_values || !value.empty() || eq == std::string::npos) {
-                    if (keep_blank_values || !value.empty()) {
-                        auto* ex = out.get(name);
-                        if (ex) const_cast<std::vector<std::string>*>(ex)->push_back(value);
-                        else out.items.emplace_back(name, std::vector<std::string>{value});
-                    }
+    QueryParams out;
+    // Key -> index into out.items once distinct keys pass the
+    // threshold where a hash index beats rescanning items per
+    // field (measured: linear wins at ~200 short keys, quadratic
+    // loses past a few hundred). Insertion order and blank-value
+    // dropping are unchanged.
+    constexpr size_t kIndexThreshold = 256;
+    std::unordered_map<std::string, size_t> index;
+    bool indexed = false;
+    std::string_view q = p.query;
+    size_t pos = 0;
+    while (pos <= q.size()) {
+        size_t amp = q.find('&', pos);
+        std::string_view field =
+            q.substr(pos, amp == std::string_view::npos
+                              ? std::string_view::npos
+                              : amp - pos);
+        size_t eq = field.find('=');
+        std::string name = unquote_view(
+            eq == std::string_view::npos ? field : field.substr(0, eq),
+            true);
+        std::string value =
+            eq == std::string_view::npos
+                ? std::string()
+                : unquote_view(field.substr(eq + 1), true);
+        // parse_qs drops blank values unless keep_blank_values; a
+        // field with no '=' counts as blank value ''.
+        if (keep_blank_values || !value.empty()) {
+            size_t at = out.items.size();
+            if (indexed) {
+                auto it = index.find(name);
+                if (it != index.end()) at = it->second;
+            } else {
+                for (size_t i = 0; i < out.items.size(); ++i)
+                    if (out.items[i].first == name) { at = i; break; }
+            }
+            if (at < out.items.size()) {
+                out.items[at].second.push_back(std::move(value));
+            } else {
+                if (indexed) index.emplace(name, at);
+                out.items.emplace_back(
+                    std::move(name),
+                    std::vector<std::string>{std::move(value)});
+                if (!indexed && out.items.size() >= kIndexThreshold) {
+                    indexed = true;
+                    index.reserve(out.items.size() * 2);
+                    for (size_t i = 0; i < out.items.size(); ++i)
+                        index.emplace(out.items[i].first, i);
                 }
             }
-            if (amp == std::string::npos) break;
-            pos = amp + 1;
         }
-        return out;
-    }();
+        if (amp == std::string_view::npos) break;
+        pos = amp + 1;
+    }
+    return out;
 }
 std::string urlencode_query(const QueryParams& q) {
     std::string out;
@@ -171,15 +239,27 @@ std::string urlencode_query(const QueryParams& q) {
         for (auto& v : kv.second) {
             if (!first) out += '&';
             first = false;
-            out += url_quote_plus(kv.first) + "=" + url_quote_plus(v);
+            quote_append(out, kv.first, "", true);
+            out += '=';
+            quote_append(out, v, "", true);
         }
     }
     return out;
 }
 std::string url_encode(const std::vector<std::pair<std::string, std::vector<std::string>>>& params) {
-    QueryParams q;
-    q.items = params;
-    return urlencode_query(q);
+    // Direct loop: was a deep copy of params into a QueryParams.
+    std::string out;
+    bool first = true;
+    for (auto& kv : params) {
+        for (auto& v : kv.second) {
+            if (!first) out += '&';
+            first = false;
+            quote_append(out, kv.first, "", true);
+            out += '=';
+            quote_append(out, v, "", true);
+        }
+    }
+    return out;
 }
 
 std::optional<std::string> sanitize_url(const std::string& url, const std::string& scheme) {
@@ -778,51 +858,67 @@ std::string encode_data_uri(const std::vector<uint8_t>& data, const std::string&
 }
 
 bool is_html(const std::vector<uint8_t>& first_bytes) {
-    std::vector<uint8_t> b = first_bytes;
-    std::string encoding = "utf-8";
-    static const std::vector<std::pair<std::vector<uint8_t>, std::string>> BOMS = {
-        {{0xEF, 0xBB, 0xBF}, "utf-8"},
-        {{0x00, 0x00, 0xFE, 0xFF}, "utf-32-be"},
-        {{0xFF, 0xFE, 0x00, 0x00}, "utf-32-le"},
-        {{0xFF, 0xFE}, "utf-16-le"},
-        {{0xFE, 0xFF}, "utf-16-be"},
+    // Early-exit scan: was a full copy + BOM erase (memmove) +
+    // decoding the entire input to text, only to look at the
+    // first non-whitespace character. BOM stripping (repeated,
+    // same table/order) and the ^\s*< test are unchanged; a
+    // decoded code point >= 0x80 is never whitespace or '<', so
+    // scanning code points on the fly is equivalent.
+    enum class Enc { Utf8, Utf16Le, Utf16Be, Utf32Le, Utf32Be };
+    static const std::pair<std::vector<uint8_t>, Enc> BOMS[] = {
+        {{0xEF, 0xBB, 0xBF}, Enc::Utf8},
+        {{0x00, 0x00, 0xFE, 0xFF}, Enc::Utf32Be},
+        {{0xFF, 0xFE, 0x00, 0x00}, Enc::Utf32Le},
+        {{0xFF, 0xFE}, Enc::Utf16Le},
+        {{0xFE, 0xFF}, Enc::Utf16Be},
     };
+    const auto& b = first_bytes;
+    Enc encoding = Enc::Utf8;
+    size_t off = 0;
     while (true) {
         bool matched = false;
         for (auto& bom : BOMS) {
-            if (b.size() >= bom.first.size() &&
-                std::equal(bom.first.begin(), bom.first.end(), b.begin())) {
+            if (b.size() - off >= bom.first.size() &&
+                std::equal(bom.first.begin(), bom.first.end(),
+                           b.begin() + static_cast<long>(off))) {
                 encoding = bom.second;
-                b.erase(b.begin(), b.begin() + (long)bom.first.size());
+                off += bom.first.size();
                 matched = true;
                 break;
             }
         }
         if (!matched) break;
     }
-    std::string text;
-    if (encoding == "utf-8") text.assign(b.begin(), b.end());
-    else if (encoding == "utf-16-le" || encoding == "utf-16-be") {
-        bool be = encoding == "utf-16-be";
-        for (size_t i = 0; i + 1 < b.size(); i += 2) {
-            uint32_t cp = be ? (b[i] << 8 | b[i + 1]) : (b[i + 1] << 8 | b[i]);
-            if (cp < 0x80) text += (char)cp;
-            else if (cp < 0x800) { text += (char)(0xC0 | (cp >> 6)); text += (char)(0x80 | (cp & 63)); }
-            else { text += (char)(0xE0 | (cp >> 12)); text += (char)(0x80 | ((cp >> 6) & 63)); text += (char)(0x80 | (cp & 63)); }
+    auto next_cp = [&]() -> long {
+        // Next decoded code point, or -1 at end (truncated unit
+        // at the tail is dropped, as before).
+        if (encoding == Enc::Utf8) {
+            return off < b.size() ? b[off++] : -1;
         }
-    } else {  // utf-32
-        bool be = encoding == "utf-32-be";
-        for (size_t i = 0; i + 3 < b.size(); i += 4) {
-            uint32_t cp = be ? (b[i] << 24 | b[i + 1] << 16 | b[i + 2] << 8 | b[i + 3])
-                             : (b[i + 3] << 24 | b[i + 2] << 16 | b[i + 1] << 8 | b[i]);
-            if (cp < 0x80) text += (char)cp;
-            else text += '?';
+        if (encoding == Enc::Utf16Le || encoding == Enc::Utf16Be) {
+            if (off + 1 >= b.size()) return -1;
+            bool be = encoding == Enc::Utf16Be;
+            uint32_t cp = be ? (b[off] << 8 | b[off + 1])
+                             : (b[off + 1] << 8 | b[off]);
+            off += 2;
+            return static_cast<long>(cp);
         }
+        if (off + 3 >= b.size()) return -1;
+        bool be = encoding == Enc::Utf32Be;
+        uint32_t cp = be ? (uint32_t(b[off]) << 24 | b[off + 1] << 16 |
+                            b[off + 2] << 8 | b[off + 3])
+                         : (uint32_t(b[off + 3]) << 24 | b[off + 2] << 16 |
+                            b[off + 1] << 8 | b[off]);
+        off += 4;
+        return static_cast<long>(cp);
+    };
+    long cp;
+    while ((cp = next_cp()) >= 0) {
+        if (cp < 0x80 && std::isspace(static_cast<unsigned char>(cp)))
+            continue;
+        return cp == '<';
     }
-    // ^\s*< hand scan (long whitespace prefix).
-    size_t i = 0;
-    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
-    return i < text.size() && text[i] == '<';
+    return false;
 }
 
 bool age_restricted(std::optional<int> content_limit, std::optional<int> age_limit) {

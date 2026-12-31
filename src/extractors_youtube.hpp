@@ -38,8 +38,47 @@ Value youtube_info_from_player_response(const Value& player_response,
 struct YoutubeSolveResult {
     std::map<std::string, std::string> sig;  // challenge -> solved
     std::map<std::string, std::string> n;    // challenge -> solved
-    std::string engine;  // "jsinterp", "deno", or "" when unsolved
+    // "jsinterp", a JS runtime name ("deno"/"node"/"quickjs"),
+    // or "" when unsolved.
+    std::string engine;
 };
+
+// Upstream jsc/_director.py validate_*_challenge_output, pure part:
+// an n result ending with the input challenge means the JS
+// function returned through its exception path and is invalid.
+// (Upstream also accepts empty results; we stay stricter and
+// reject them, since an empty sig/n is never usable downstream.)
+bool youtube_valid_n_result(const std::string& challenge,
+                            const std::string& result);
+bool youtube_valid_sig_result(const std::string& challenge,
+                              const std::string& result);
+
+// Upstream _extract_signature_timestamp regex on player code:
+// (?:signatureTimestamp|sts)\s*:\s*([0-9]{5,8}), leftmost match.
+std::optional<long long> youtube_player_sts(const std::string& js);
+
+// --js-runtimes specs ("deno", "node:/path/to/node", ...), parsed
+// like upstream __init__.py: split on the first ':', name
+// lowercased, a later spec for the same runtime wins.
+struct YoutubeJsRuntimeSpec {
+    std::string name;
+    std::optional<std::string> path;
+};
+std::vector<YoutubeJsRuntimeSpec> youtube_parse_js_runtime_specs(
+    const std::vector<std::string>& specs);
+
+struct YoutubeJsRuntimeChoice {
+    std::string name;  // "deno" / "node" / "quickjs"
+    std::string path;
+    std::vector<long long> version_tuple;
+};
+// Highest-priority enabled+available runtime (upstream preference
+// deno > node > quickjs > bun). Bun is not selected: it has no
+// sandbox options and this solver runs untrusted player code, so
+// it stays an explicit divergence instead of an unsandboxed run.
+// YTDLP_CPP_DENO overrides the deno path when the spec has none.
+std::optional<YoutubeJsRuntimeChoice> youtube_select_js_runtime(
+    const std::vector<std::string>& specs);
 
 class YoutubePlayerSolver {
 public:
@@ -51,6 +90,13 @@ public:
     // (see deno_script()) plus its signatureTimestamp.
     static std::optional<YoutubePlayerSolver> from_cached_script(
         std::string script, long long sts);
+
+    // Enabled external JS runtimes from --js-runtimes (default
+    // {"deno"}, as upstream; empty disables the external engine,
+    // the built-in interpreter still applies to classic players).
+    void set_js_runtime_specs(std::vector<std::string> specs) {
+        js_runtime_specs_ = std::move(specs);
+    }
 
     std::optional<long long> sts() const { return sts_; }
     bool jsinterp_available() const { return !classic_code_.empty(); }
@@ -71,10 +117,10 @@ private:
     std::string classic_n_name_;
     std::string deno_script_;
     bool deno_script_tried_ = false;
+    std::vector<std::string> js_runtime_specs_{"deno"};
 };
 
 // True when a supported deno (>= 2.3, as in jsruntime) is
 // available; YTDLP_CPP_DENO overrides the executable path.
 bool youtube_deno_available(std::string* path_out = nullptr);
-
 }  // namespace ytdlp

@@ -877,10 +877,11 @@ struct FacebookImpl {
         std::string xml = url_unquote_plus(manifest->as_string());
         auto doc = parse_xml(xml);
         if (!doc) return;  // Python raises; deviation (see header)
-        std::optional<std::string> base =
-            fb_str(vid_data, "dash_manifest_url")
-                ? url_or_none(*fb_str(vid_data, "dash_manifest_url"))
-                : mpd_url;
+        // Python: url_or_none(vid_data.get('dash_manifest_url')) or mpd_url
+        std::optional<std::string> base;
+        if (auto u = fb_str(vid_data, "dash_manifest_url"))
+            base = url_or_none(*u);
+        if (!base) base = mpd_url;
         ManifestDeps deps = ctx.manifest_deps();
         auto fmts = parse_mpd_formats(*doc, std::nullopt,
                                       base ? *base : "", base, deps);
@@ -898,14 +899,14 @@ struct FacebookImpl {
                 f.set("http_headers", Value::object({}));
                 headers = f.find("http_headers");
             }
-            if (headers->is_object() && !headers->contains("User-Agent"))
+            if (headers->is_object())
                 headers->set("User-Agent", Value("facebookexternalhit/1.1"));
             Value* opts = f.find("downloader_options");
             if (!opts) {
                 f.set("downloader_options", Value::object({}));
                 opts = f.find("downloader_options");
             }
-            if (opts->is_object() && !opts->contains("http_chunk_size"))
+            if (opts->is_object())
                 opts->set("http_chunk_size",
                           Value(static_cast<double>(250 << 20)));
         }
@@ -1786,11 +1787,15 @@ public:
         };
         std::vector<Value> entries;
         {
-            const Value* list = fb_get(data, "videos");
-            if (!list || !list->is_array() || list->as_array().empty())
-                list = fb_get(data, "cards");
-            if (list && list->is_array()) {
+            // Python traverse ('videos', 'cards') concatenates both.
+            std::vector<const Value*> lists;
+            for (const char* key : {"videos", "cards"}) {
+                const Value* l = fb_get(data, key);
+                if (l && l->is_array()) lists.push_back(l);
+            }
+            {
                 int idx = 0;
+                for (const Value* list : lists)
                 for (const Value& entry : list->as_array()) {
                     bool any_url = false;
                     for (const auto& [key, fid, note] : kFormatsMap) {

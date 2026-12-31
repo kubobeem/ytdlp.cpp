@@ -355,10 +355,27 @@ IE_CLASS(TBSJPPlaylistIE, "TBSJPPlaylist",
 IE_END
 
 // ---- ntvcojp.py ----
-IE_CLASS(NTVCoJpCUIE, "cu.ntv.co.jp",
-         R"RE(https?://cu\.ntv\.co\.jp/(?P<id>[\w-]+)/?(?:[?#]|$))RE")
+// Upstream _VALID_URL has a (?!program-list|search) negative
+// lookahead on the id that PyRegex cannot express; suitable()
+// restores it exactly (any id starting with either prefix).
+class NTVCoJpCUIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "cu.ntv.co.jp"; }
+    std::string valid_url() const override {
+        return R"RE(https?://cu\.ntv\.co\.jp/(?P<id>[\w-]+)/?(?:[?#]|$))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        if (!InfoExtractor::suitable(url)) return false;
+        size_t host = url.find("cu.ntv.co.jp/");
+        if (host == std::string::npos) return false;
+        std::string rest = url.substr(host + 13);
+        return rest.rfind("program-list", 0) != 0 &&
+               rest.rfind("search", 0) != 0;
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string display_id = match_id(url).value_or("");
-    if (display_id == "program-list" || display_id == "search")
+    if (display_id.rfind("program-list", 0) == 0 ||
+        display_id.rfind("search", 0) == 0)
         throw UnsupportedError(url);
     Value meta = window_app(ctx, url, display_id);
     const Value* ep = nav(meta, {"falcorCache", "catalog", "episode"});

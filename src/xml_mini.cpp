@@ -1,30 +1,13 @@
 #include "xml_mini.hpp"
 
+#include "seeded_hash.hpp"
+
 #include <unordered_map>
-#include <random>
 #include <cctype>
 #include <cstdint>
 
 namespace ytdlp {
 namespace {
-// Randomly seeded string hash: std::hash<string> is
-// deterministic, so crafted names flood one bucket
-// (393 KiB / 30000 names took 10.7 s vs 0.024 s random).
-struct SeededStringHash {
-    size_t operator()(const std::string& s) const {
-        static const size_t seed = [] {
-            std::random_device rd;
-            return (static_cast<size_t>(rd()) << 32) ^ rd();
-        }();
-        size_t h = seed ^ s.size();
-        for (unsigned char c : s) {
-            h ^= c;
-            h *= 1099511628211ull;
-            h ^= h >> 29;
-        }
-        return h;
-    }
-};
 
 
 std::string trim_ws(const std::string& s) {
@@ -78,11 +61,55 @@ struct Parser {
         interned.emplace(name, shared);
         return shared;
     }
-    // Namespace scope stack: each level holds only the prefixes
-    // declared on that element ("" = default); lookup walks the
-    // stack. Copying the whole inherited map per element made a
-    // root with many declarations times many children quadratic.
-    std::vector<std::map<std::string, std::string>> ns_stack{{}};
+    // Namespace declarations in scope, innermost last
+    // ("" = default), indexed by prefix below: a per-level
+    // scope stack made lookup walk every ancestor level, so
+    // 511 nested elements with 10000 children at the bottom
+    // (103 KiB) took ~10 s of empty-map probes, and scanning
+    // the declaration list made lookup linear in the number
+    // of declarations in scope instead.
+    // Each declaration gets a unique id so expanded names
+    // can be cached by (decl id, local) without copying or
+    // re-hashing the URI per child: a 4 KiB URI over 60000
+    // children (244 KiB in) took 10.9 s copying/hashing the
+    // URI three times per child at charge uri/8.
+    struct NsDecl {
+        std::string prefix;
+        std::string uri;
+        std::uint64_t id = 0;
+    };
+    std::vector<NsDecl> ns_decls;
+    // In-scope declarations indexed by prefix (stack of
+    // ns_decls indices, innermost last), so a lookup hashes
+    // the prefix once instead of scanning every declaration
+    // in scope: 2002 declarations on the root made each of
+    // 40000 children scan ~2000 entries. The seeded hash
+    // keeps crafted prefixes from flooding one bucket.
+    std::unordered_map<std::string, std::vector<size_t>,
+                       SeededStringHash>
+        ns_index;
+    size_t depth = 0;
+    std::uint64_t next_decl_id = 1;
+    struct Expanded {
+        XmlSharedString ns;
+        XmlSharedString local;
+        XmlSharedString tag;
+    };
+    struct ExpKey {
+        std::uint64_t decl_id;
+        std::string local;
+        bool operator==(const ExpKey& o) const {
+            return decl_id == o.decl_id && local == o.local;
+        }
+    };
+    struct ExpKeyHash {
+        size_t operator()(const ExpKey& k) const {
+            return SeededStringHash{}(k.local) ^
+                   (static_cast<size_t>(k.decl_id) *
+                    1099511628211ull);
+        }
+    };
+    std::unordered_map<ExpKey, Expanded, ExpKeyHash> expanded;
 
     explicit Parser(const std::string& text) : s(text) {}
 
@@ -125,42 +152,45 @@ struct Parser {
         return false;
     }
 
-    XmlSharedString expand_name(const std::string& raw, bool is_attr) {
-        size_t colon = raw.find(':');
-        std::string prefix, local;
-        if (colon == std::string::npos) {
-            prefix = "";
-            local = raw;
-        } else {
-            prefix = raw.substr(0, colon);
-            local = raw.substr(colon + 1);
-        }
-        std::string uri;
-        if (!prefix.empty()) {
-            if (prefix == "xml") uri = "http://www.w3.org/XML/1998/namespace";
-            else {
-                for (auto it = ns_stack.rbegin(); it != ns_stack.rend(); ++it) {
-                    auto f = it->find(prefix);
-                    if (f != it->end()) { uri = f->second; break; }
-                }
-            }
-        } else if (!is_attr) {
-            // Default namespace applies to elements, not attributes.
-            for (auto it = ns_stack.rbegin(); it != ns_stack.rend(); ++it) {
-                auto f = it->find("");
-                if (f != it->end()) { uri = f->second; break; }
-            }
-        }
-        if (uri.empty()) return intern(local);
-        // Charge the URI copy+hash an intern hit still
-        // costs: a 1 MiB URI over 20000 children ran 60 s+
-        // uncharged. Legit URIs are tens of bytes.
-        charge(static_cast<std::int64_t>(uri.size() / 8 + 16));
-        return intern("{" + uri + "}" + local);
+    const NsDecl* lookup_decl(const std::string& prefix) {
+        // Charge by whether the name is namespace-well-formed.
+        // The index above hashes the prefix once, O(prefix),
+        // at any depth, so a declared prefix -- and the
+        // empty prefix, whose absent default namespace is
+        // well-formed -- is charged that actual work,
+        // prefix + 8. The old (prefix + 8) * depth charge
+        // billed a per-level scope walk the index eliminated,
+        // so a 511-deep document with 20000 unprefixed
+        // children at the bottom (203 KiB, ~10 ms to parse)
+        // was refused by ~82 MB of phantom charge alone.
+        // An undeclared non-empty prefix is the opposite
+        // case: namespace-aware parsers (ElementTree, the
+        // oracle) reject it outright as an unbound prefix,
+        // and this parser only tolerates it leniently, as a
+        // plain local name. Keep the old depth-multiplied
+        // charge for that case alone, so the lenient path
+        // keeps its pre-index budget contract -- a 1000-char
+        // undeclared prefix at depth 202 over 2000 elements
+        // is refused (~389 MiB charged) instead of passing
+        // at ~3 MiB -- while well-formed documents are
+        // never billed for depth they do not cost. Small or
+        // shallow undeclared prefixes still parse, as
+        // before; only deep repetition exhausts the budget.
+        // Innermost (latest) declaration wins, matching the
+        // old per-level map shadowing.
+        auto it = ns_index.find(prefix);
+        const bool found =
+            it != ns_index.end() && !it->second.empty();
+        std::int64_t work =
+            static_cast<std::int64_t>(prefix.size()) + 8;
+        if (!found && !prefix.empty())
+            work *= static_cast<std::int64_t>(depth);
+        charge(work);
+        if (!found) return nullptr;
+        return &ns_decls[it->second.back()];
     }
-    // Element name parts, each interned once per document:
-    // the URI is not copied per child.
-    void expand_element_name(const std::string& raw, XmlNode& out) {
+
+    Expanded expand_common(const std::string& raw, bool is_attr) {
         size_t colon = raw.find(':');
         std::string prefix, local;
         if (colon == std::string::npos) {
@@ -169,31 +199,51 @@ struct Parser {
             prefix = raw.substr(0, colon);
             local = raw.substr(colon + 1);
         }
-        std::string uri;
+        const NsDecl* decl = nullptr;
+        static const NsDecl xml_decl{
+            "xml", "http://www.w3.org/XML/1998/namespace",
+            ~std::uint64_t{0}};
         if (!prefix.empty()) {
-            if (prefix == "xml")
-                uri = "http://www.w3.org/XML/1998/namespace";
-            else {
-                for (auto it = ns_stack.rbegin();
-                     it != ns_stack.rend(); ++it) {
-                    auto f = it->find(prefix);
-                    if (f != it->end()) { uri = f->second; break; }
-                }
-            }
-        } else {
-            for (auto it = ns_stack.rbegin();
-                 it != ns_stack.rend(); ++it) {
-                auto f = it->find("");
-                if (f != it->end()) { uri = f->second; break; }
-            }
+            decl = (prefix == "xml") ? &xml_decl
+                                     : lookup_decl(prefix);
+        } else if (!is_attr) {
+            // Default namespace applies to elements, not
+            // attributes.
+            decl = lookup_decl("");
         }
-        if (!uri.empty())
-            charge(static_cast<std::int64_t>(uri.size() / 8 + 16));
-        out.ns = intern(uri);
-        out.local = intern(local);
-        out.tag = uri.empty()
-                      ? out.local
-                      : intern("{" + uri + "}" + local);
+        const std::string empty;
+        const std::string& uri = decl ? decl->uri : empty;
+        ExpKey key{decl ? decl->id : 0, local};
+        auto it = expanded.find(key);
+        if (it != expanded.end()) {
+            charge(16);
+            return it->second;
+        }
+        // Cache miss: the URI is copied and hashed here, so
+        // charge it in full (the old uri/8 undercharged the
+        // per-child copy+hash by an order of magnitude).
+        charge(static_cast<std::int64_t>(uri.size() +
+                                         local.size()) + 128);
+        Expanded e;
+        e.ns = intern(uri);
+        e.local = intern(local);
+        e.tag = uri.empty() ? e.local
+                            : intern("{" + uri + "}" + local);
+        expanded.emplace(std::move(key), e);
+        return e;
+    }
+
+    XmlSharedString expand_name(const std::string& raw,
+                                bool is_attr) {
+        return expand_common(raw, is_attr).tag;
+    }
+
+    void expand_element_name(const std::string& raw,
+                             XmlNode& out) {
+        Expanded e = expand_common(raw, false);
+        out.ns = e.ns;
+        out.local = e.local;
+        out.tag = e.tag;
     }
 
     // Parse one element starting at '<'. Returns false on malformed input.
@@ -204,7 +254,12 @@ struct Parser {
     static constexpr size_t kMaxDepth = 512;
     bool parse_element(XmlNode& out) {
         if (!charge(512)) return false;  // node + slack/peak
-        if (ns_stack.size() > kMaxDepth) return false;
+        if (depth >= kMaxDepth) return false;
+        struct DepthGuard {
+            Parser& p;
+            ~DepthGuard() { --p.depth; }
+        } depth_guard{*this};
+        ++depth;
         if (eof() || s[pos] != '<') return false;
         ++pos;  // '<'
         size_t name_beg = pos;
@@ -255,8 +310,28 @@ struct Parser {
             raw_attrs.emplace_back(a_name, a_val);
         }
 
-        // New namespace scope from xmlns declarations on this element.
-        ns_stack.emplace_back();
+        // New namespace scope from xmlns declarations on this
+        // element; the guard truncates them on every exit.
+        struct NsGuard {
+            Parser& p;
+            size_t mark;
+            ~NsGuard() {
+                // Unwind the index in step with the decl
+                // stack, innermost first, so a shadowed
+                // outer declaration becomes visible again.
+                while (p.ns_decls.size() > mark) {
+                    std::string prefix =
+                        p.ns_decls.back().prefix;
+                    p.ns_decls.pop_back();
+                    auto it = p.ns_index.find(prefix);
+                    if (it != p.ns_index.end()) {
+                        it->second.pop_back();
+                        if (it->second.empty())
+                            p.ns_index.erase(it);
+                    }
+                }
+            }
+        } ns_guard{*this, ns_decls.size()};
         for (const auto& [k, v] : raw_attrs) {
             // Namespace URIs are tens of bytes; a MiB-long
             // one is retained and copied per lookup before
@@ -264,8 +339,22 @@ struct Parser {
             if ((k == "xmlns" || k.rfind("xmlns:", 0) == 0) &&
                 v.size() > 4096)
                 return false;
-            if (k == "xmlns") ns_stack.back()[""] = v;
-            else if (k.rfind("xmlns:", 0) == 0) ns_stack.back()[k.substr(6)] = v;
+            if (k == "xmlns" || k.rfind("xmlns:", 0) == 0) {
+                std::string prefix =
+                    k == "xmlns" ? "" : k.substr(6);
+                // The declaration retains a second copy of
+                // the URI beside raw_attrs, the index keeps
+                // its own copy of the prefix (plus a stack
+                // entry per declaration); charge all of it.
+                auto [index_it, new_prefix] =
+                    ns_index.try_emplace(prefix);
+                charge(static_cast<std::int64_t>(v.size()) +
+                       static_cast<std::int64_t>(prefix.size()) +
+                       (new_prefix ? 192 : 80));
+                index_it->second.push_back(ns_decls.size());
+                ns_decls.push_back(NsDecl{
+                    std::move(prefix), v, next_decl_id++});
+            }
         }
         expand_element_name(raw_tag, out);
         if (budget_left < 0) return false;
@@ -276,18 +365,16 @@ struct Parser {
         }
 
         if (self_closing) {
-            ns_stack.pop_back();
             return true;
         }
         // Content: text / child elements / CDATA / comments / PIs.
         while (true) {
-            if (eof()) { ns_stack.pop_back(); return false; }
+            if (eof()) { return false; }
             if (starts_with("</")) {
                 size_t e = s.find('>', pos);
-                if (e == std::string::npos) { ns_stack.pop_back(); return false; }
+                if (e == std::string::npos) { return false; }
                 std::string close_raw = trim_ws(s.substr(pos + 2, e - (pos + 2)));
                 pos = e + 1;
-                ns_stack.pop_back();
                 // ElementTree rejects mismatched close tags; be lenient
                 // and accept any close tag here (manifests are machine
                 // generated and well-formed in practice).
@@ -296,17 +383,16 @@ struct Parser {
             }
             if (starts_with("<!--")) {
                 size_t e = s.find("-->", pos + 4);
-                if (e == std::string::npos) { ns_stack.pop_back(); return false; }
+                if (e == std::string::npos) { return false; }
                 pos = e + 3;
                 continue;
             }
             if (starts_with("<![CDATA[")) {
                 size_t e = s.find("]]>", pos + 9);
-                if (e == std::string::npos) { ns_stack.pop_back(); return false; }
+                if (e == std::string::npos) { return false; }
                 std::string cdata = s.substr(pos + 9, e - (pos + 9));
                 if (!charge(2 * static_cast<std::int64_t>(
                                     cdata.size()))) {
-                    ns_stack.pop_back();
                     return false;
                 }
                 out.text += cdata;
@@ -316,13 +402,13 @@ struct Parser {
             }
             if (starts_with("<?")) {
                 size_t e = s.find("?>", pos + 2);
-                if (e == std::string::npos) { ns_stack.pop_back(); return false; }
+                if (e == std::string::npos) { return false; }
                 pos = e + 2;
                 continue;
             }
             if (s[pos] == '<') {
                 XmlNode child;
-                if (!parse_element(child)) { ns_stack.pop_back(); return false; }
+                if (!parse_element(child)) { return false; }
                 out.children.push_back(std::move(child));
                 continue;
             }
@@ -331,7 +417,6 @@ struct Parser {
             std::string chunk = xml_unescape(s.substr(pos, lt - pos));
             if (!charge(2 * static_cast<std::int64_t>(
                                 chunk.size()))) {
-                ns_stack.pop_back();
                 return false;
             }
             out.text += chunk;
@@ -454,7 +539,7 @@ std::string xml_unescape(const std::string& s) {
 }
 
 std::optional<std::string> XmlNode::attr(const std::string& name) const {
-    auto it = attrib.find(XmlSharedString(name));
+    auto it = attrib.find(std::string_view(name));
     if (it == attrib.end()) return std::nullopt;
     return it->second;
 }

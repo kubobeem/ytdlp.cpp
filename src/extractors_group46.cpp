@@ -107,14 +107,15 @@ IE_CLASS(YoutubeTruncatedURLIE, "YoutubeTruncatedURL",
         "character in most shells, so you want to put the URL in quotes, "
         "like  yt-dlp "
         "\"https://www.youtube.com/watch?feature=foo&v=YE7VzlLtp-4\" "
-        " or simply  yt-dlp YE7VzlLtp-4  .");
+        " or simply  yt-dlp YE7VzlLtp-4  .", true);
 IE_END
 
 IE_CLASS(YoutubeTruncatedIDIE, "YoutubeTruncatedID",
          R"RE(https?://(?:www\.)?youtube\.com/watch\?v=(?P<id>[0-9A-Za-z_-]{1,10})$)RE")
-    std::string video_id = *match_id(url);
-    throw ExtractorError("Incomplete YouTube ID " + video_id + ". URL " + url +
-                         " looks truncated.");
+    auto matched_id = match_id(url);
+    if (!matched_id) throw UnsupportedError(url);
+    throw ExtractorError("Incomplete YouTube ID " + *matched_id + ". URL " + url +
+                         " looks truncated.", true);
 IE_END
 
 // ---- youtube/_clip.py ----
@@ -122,7 +123,9 @@ IE_END
 // parsing ytInitialData JSON from the webpage directly.
 IE_CLASS(YoutubeClipIE, "YoutubeClip",
          R"RE(https?://(?:www\.)?youtube\.com/clip/(?P<id>[^/?#]+))RE")
-    std::string clip_id = *match_id(url);
+    auto matched_clip_id = match_id(url);
+    if (!matched_clip_id) throw UnsupportedError(url);
+    std::string clip_id = *matched_clip_id;
     auto webpage = ctx.webpage(url, clip_id);
     if (!webpage) throw ExtractorError("Unable to download webpage");
     auto data = search_json(R"RE(var\s+ytInitialData\s*=)RE", *webpage, "ytInitialData",
@@ -134,36 +137,51 @@ IE_CLASS(YoutubeClipIE, "YoutubeClip",
         const Value* watch = endpoint ? jget(*endpoint, "watchEndpoint") : nullptr;
         if (watch) video_id = jstr(*watch, "videoId");
     }
-    if (!video_id) throw ExtractorError("Unable to find video ID");
-    // Find loopCommand {startTimeMs, endTimeMs} anywhere in the tree.
+    if (!video_id || video_id->empty())
+        throw ExtractorError("Unable to find video ID");
+    // Upstream path only: engagementPanels -> ... ->
+    // clipSectionRenderer -> clipAttributionRenderer -> ... ->
+    // loopCommand. A loopCommand elsewhere in the tree is not clip data.
     std::optional<Value> clip_data;
-    std::function<void(const Value&)> walk = [&](const Value& v) {
-        if (clip_data) return;
+    std::function<void(const Value&, const char*, std::vector<const Value*>&)>
+        collect_key = [&](const Value& v, const char* key,
+                          std::vector<const Value*>& out) {
         if (v.is_object()) {
-            if (const Value* loop = jget(v, "loopCommand")) {
-                if (jget(*loop, "startTimeMs")) {
-                    clip_data = *loop;
-                    return;
-                }
-            }
-            for (const auto& [key, value] : v.as_object()) walk(value);
+            if (const Value* hit = jget(v, key)) out.push_back(hit);
+            for (const auto& [k, value] : v.as_object())
+                collect_key(value, key, out);
         } else if (v.is_array()) {
-            for (const auto& value : v.as_array()) walk(value);
+            for (const auto& value : v.as_array()) collect_key(value, key, out);
         }
     };
-    walk(data);
+    if (const Value* panels = jget(data, "engagementPanels")) {
+        std::vector<const Value*> sections, attributions, loops;
+        collect_key(*panels, "clipSectionRenderer", sections);
+        for (const Value* section : sections) {
+            attributions.clear();
+            collect_key(*section, "clipAttributionRenderer", attributions);
+            for (const Value* attribution : attributions) {
+                loops.clear();
+                collect_key(*attribution, "loopCommand", loops);
+                if (!loops.empty()) { clip_data = *loops.front(); break; }
+            }
+            if (clip_data) break;
+        }
+    }
     Value out = Value::object({});
     out.set("_type", Value("url_transparent"));
     out.set("url", Value("https://www.youtube.com/watch?v=" + *video_id));
     out.set("ie_key", Value("Youtube"));
     out.set("id", Value(clip_id));
     out.set("media_type", Value("clip"));
-    if (clip_data) {
-        const Value* start = jget(*clip_data, "startTimeMs");
-        const Value* end = jget(*clip_data, "endTimeMs");
-        if (start) out.set("section_start", Value(int_or_none(*start).value_or(0) / 1000.0));
-        if (end) out.set("section_end", Value(int_or_none(*end).value_or(0) / 1000.0));
-    }
+    const Value* start = clip_data ? jget(*clip_data, "startTimeMs") : nullptr;
+    const Value* end = clip_data ? jget(*clip_data, "endTimeMs") : nullptr;
+    auto start_ms = start ? int_or_none(*start) : std::nullopt;
+    auto end_ms = end ? int_or_none(*end) : std::nullopt;
+    if (!start_ms || !end_ms)
+        throw ExtractorError("Unable to extract clip data");
+    out.set("section_start", Value(*start_ms / 1000.0));
+    out.set("section_end", Value(*end_ms / 1000.0));
     Value::Array sort_fields;
     for (const char* f : {"proto:https", "quality", "res", "fps", "hdr:12", "source",
                           "vcodec", "channels", "acodec", "lang"})
@@ -485,7 +503,7 @@ IE_CLASS(PacktPubIE, "PacktPub",
 IE_END
 
 IE_CLASS(PacktPubCourseIE, "PacktPubCourse",
-         R"RE((?P<url>https?://(?:(?:www\.)?packtpub\.com/mapt|subscription\.packtpub\.com)/video/[^/]+/(?P<id>\d+))$)RE")
+         R"RE((?P<url>https?://(?:(?:www\.)?packtpub\.com/mapt|subscription\.packtpub\.com)/video/[^/]+/(?P<id>\d+)))RE")
     auto groups = match_valid_url(url).first;
     std::string course_url = groups["url"];
     std::string course_id = groups["id"];

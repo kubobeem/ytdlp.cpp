@@ -1,7 +1,14 @@
 // Port of yt_dlp/postprocessor/exec.py. See the header.
 #include "pp_exec.hpp"
 
+#include <cstdlib>
+
 #include "process_runner.hpp"
+#include "youtubedl.hpp"  // prepare_outtmpl exec validation/expansion
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
 
 namespace ytdlp {
 
@@ -30,6 +37,21 @@ std::string escape_double_quoted(const std::string& s) {
     return out;
 }
 
+// The shell for --exec. /bin/sh does not exist on Android/Termux
+// (there is no /bin; the shell is $PREFIX/bin/sh). termux-exec's
+// LD_PRELOAD usually rewrites the execve, but only while that
+// preload survives into this process -- resolve $PREFIX first so
+// --exec works either way.
+std::string shell_path() {
+#if defined(__unix__) || defined(__APPLE__)
+    if (const char* prefix = std::getenv("PREFIX"); prefix && *prefix) {
+        std::string candidate = std::string(prefix) + "/bin/sh";
+        if (::access(candidate.c_str(), X_OK) == 0) return candidate;
+    }
+#endif
+    return "/bin/sh";
+}
+
 }  // namespace
 
 int run_shell_command(const std::string& cmd) {
@@ -49,7 +71,17 @@ int run_shell_command(const std::string& cmd) {
     opts.inherit_stdin = true;
     opts.timeout = std::chrono::milliseconds(0);  // user's own
     // interactive command; no runner-imposed limit
-    ProcessResult r = run_process({"/bin/sh", "-c", cmd}, opts);
+#if defined(_WIN32)
+    // Upstream shell=True uses cmd.exe on Windows; /bin/sh only
+    // exists under MSYS2. COMSPEC is the user's own shell path.
+    const char* comspec = std::getenv("COMSPEC");
+    ProcessResult r = run_process(
+        {comspec && *comspec ? comspec : "cmd.exe", "/C", cmd}, opts);
+#else
+    // shell_path() resolves $PREFIX/bin/sh on Termux/Android,
+    // where /bin/sh does not exist.
+    ProcessResult r = run_process({shell_path(), "-c", cmd}, opts);
+#endif
     if (r.returncode < 0) return 1;  // shell could not be started
     return r.returncode;             // exit code, or 128+signal
 }
@@ -164,6 +196,34 @@ ExecAfterDownloadPP::ExecAfterDownloadPP(PpYdl* ydl, std::vector<std::string> ex
     deprecation_warning("yt_dlp.postprocessor.ExecAfterDownloadPP is deprecated "
                         "and may be removed in a future version. Use "
                         "yt_dlp.postprocessor.ExecPP instead");
+}
+
+std::optional<std::string> validate_exec_template(const std::string& cmd) {
+    try {
+        YoutubeDL ydl;
+        OuttmplOptions o;
+        o.exec = true;
+        ydl.prepare_outtmpl(cmd, Value::object({}), o);
+    } catch (const std::exception& ex) {
+        return ex.what();
+    }
+    return std::nullopt;
+}
+
+std::string expand_exec_template(const std::string& cmd, const Value& info) {
+    YoutubeDL ydl;
+    OuttmplOptions o;
+    o.exec = true;
+    auto [tmpl, dict] = ydl.prepare_outtmpl(cmd, info.shallow_copy(), o);
+    if (dict.is_object() && !dict.as_object().empty())
+        return YoutubeDL::percent_format(YoutubeDL::escape_outtmpl(tmpl),
+                                         dict);
+    // No replacements: ExecPP's {} filepath substitution (quoted
+    // for its shell context). A PpYdl with no prepare_outtmpl
+    // callback takes exactly that fallback path.
+    PpYdl pp_ydl;
+    ExecPP pp(&pp_ydl, {});
+    return pp.parse_cmd(cmd, info);
 }
 
 }  // namespace ytdlp

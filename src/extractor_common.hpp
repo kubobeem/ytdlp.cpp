@@ -22,8 +22,10 @@
 //  - _hidden_inputs strips HTML comments with a manual scan instead of
 //    the (?!<!--) lookahead regex; nested '<!--' restarts the comment
 //    the same way re.search would find the next start.
-//  - _extract_chapters_from_description matches per line instead of
-//    (?m); equivalent for ^...$ patterns.
+//  - _extract_chapters_from_description emulates (?m) findall by
+//    trying each line start against the remaining text, so the
+//    separator \s can cross newlines exactly like Python (a bare
+//    timestamp line takes the next line as its title).
 //  - Non-fatal warnings go through the injected WarnFn (default: drop).
 //    Python appends bug_reports_message() to the warning; that text is
 //    not added here.
@@ -221,10 +223,13 @@ std::optional<std::string> availability(const std::optional<bool>& is_private = 
 // ---- Chapters ----
 
 // Python: _extract_chapters_helper. chapters are (start_time, title)
-// pairs; returns the validated chapter list (possibly empty), or
-// nullopt when duration is missing. strict=false sorts by start_time.
+// pairs (title nullopt -> JSON null, like a missing simpleText);
+// returns the validated chapter list (possibly empty), or nullopt
+// when duration is missing or zero (Python: `if not duration`).
+// strict=false sorts by start_time.
 std::optional<Value> extract_chapters_helper(
-    const std::vector<std::pair<std::optional<double>, std::string>>& chapter_list,
+    const std::vector<std::pair<std::optional<double>,
+                                std::optional<std::string>>>& chapter_list,
     const std::optional<double>& duration, bool strict = true, WarnFn warn = nullptr);
 // Python: _extract_chapters_from_description.
 std::optional<Value> extract_chapters_from_description(const std::string& description,
@@ -233,6 +238,14 @@ std::optional<Value> extract_chapters_from_description(const std::string& descri
 
 // ---- JSON (_parse_json / _search_json / _search_nextjs_data) ----
 
+// Direct parse of untrusted text outside parse_json_ie, with
+// the same construction caps (1M nodes / 64 MiB decoded
+// strings per document, drawn from the ambient extraction
+// budget's shared JSON pool when installed).  Throws
+// std::invalid_argument on malformed input or budget excess,
+// like plain parse_json.  Use instead of parse_json for any
+// site-controlled text.
+Value parse_json_capped(const std::string& text);
 std::optional<Value> parse_json_ie(const std::string& json_string,
                                    const std::optional<std::string>& video_id = std::nullopt,
                                    const JsonTransform& transform = nullptr,

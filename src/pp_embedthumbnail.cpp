@@ -62,12 +62,25 @@ EmbedThumbnailPP::EmbedThumbnailPP(PpYdl* ydl, bool already_have_thumbnail, Proc
       already_have_thumbnail_(already_have_thumbnail),
       atomicparsley_path_(std::move(atomicparsley_path)) {}
 
+namespace {
+// AtomicParsley has no '--' separator in the upstream argv shape,
+// so a relative path starting with '-' would be parsed as an
+// option (argv injection via a crafted filename). Prefixing
+// './' keeps it a plain path argument without changing which
+// file is opened. Absolute paths never start with '-'.
+std::string ap_path_arg(const std::string& path) {
+    if (!path.empty() && path.front() == '-') return "./" + path;
+    return path;
+}
+}  // namespace
+
 bool EmbedThumbnailPP::run_atomicparsley(const std::string& atomicparsley,
                                          const std::string& thumbnail_filename,
                                          const std::string& filepath,
                                          const std::string& temp_filename) {
-    std::vector<std::string> cmd = {atomicparsley, filepath, "--artwork", thumbnail_filename,
-                                    "-o", temp_filename};
+    std::vector<std::string> cmd = {atomicparsley, ap_path_arg(filepath), "--artwork",
+                                    ap_path_arg(thumbnail_filename), "-o",
+                                    ap_path_arg(temp_filename)};
     std::vector<std::string> extra = configuration_args("AtomicParsley");
     cmd.insert(cmd.end(), extra.begin(), extra.end());
     write_debug("AtomicParsley command line: " + shell_quote(cmd));
@@ -188,9 +201,37 @@ std::pair<std::vector<std::string>, Value> EmbedThumbnailPP::run_impl(Value info
     std::string ext = lower_str(info.get_string("ext"));
     if (!ext.empty() && ext.front() == '.') ext.erase(ext.begin());
     if (ext.empty()) ext = lower_str(file_ext(filename));
+    // Claimed copy of the thumbnail, used only when the plain
+    // conversion target already exists (see below); removed on
+    // every exit path.
+    struct SrcCleanup {
+        std::string path;
+        ~SrcCleanup() {
+            if (!path.empty()) remove_quietly(path);
+        }
+    } src_cleanup;
     if (ext != "mkv" && ext != "mka" && thumbnail_ext != "jpg" && thumbnail_ext != "jpeg" &&
         thumbnail_ext != "png") {
-        thumbnail_filename = convertor.convert_thumbnail(thumbnail_filename, "png");
+        // Already-exists avoidance: convert_thumbnail writes to
+        // replace_extension(thumb, "png"), which may be a user's
+        // own cover.png; upstream overwrites it and then deletes
+        // it after embedding. Convert a claimed copy instead so
+        // the existing file is neither overwritten nor deleted.
+        std::string conv_target = replace_extension(thumbnail_filename, "png");
+        std::error_code ec;
+        if (conv_target != thumbnail_filename && fs::exists(conv_target, ec)) {
+            ClaimedTempFile src_tmp = claim_temp_file(thumbnail_filename, "embed-thumb-src");
+            if (src_tmp.path.empty() || !copy_into_claimed_temp(thumbnail_filename, src_tmp)) {
+                if (!src_tmp.path.empty()) remove_quietly(src_tmp.path);
+                report_warning("Skipping embedding the thumbnail because a "
+                               "temporary file could not be created.");
+                return {{}, info};
+            }
+            src_cleanup.path = src_tmp.path;
+            thumbnail_filename = convertor.convert_thumbnail(src_tmp.path, "png");
+        } else {
+            thumbnail_filename = convertor.convert_thumbnail(thumbnail_filename, "png");
+        }
         thumbnail_ext = "png";
     }
 

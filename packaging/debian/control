@@ -1,0 +1,21 @@
+Source: ytdlp-cpp
+Section: video
+Priority: optional
+Maintainer: kubobeem <TODO@example.invalid>
+Build-Depends: debhelper-compat (= 13),
+ cmake,
+ libssl-dev
+Standards-Version: 4.7.2
+Homepage: https://github.com/kubobeem/ytdlp.cpp
+Rules-Requires-Root: no
+
+Package: ytdlp-cpp
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: ffmpeg, libcurl4t64 | libcurl4 | curl
+Description: C++17 port of yt-dlp (standalone CLI)
+ Extractors, downloaders and utilities from yt-dlp, brought
+ over as a native command-line program with no Python runtime
+ dependency. Merging and subtitle/thumbnail embedding use
+ ffmpeg when present; HTTP fetching dlopens libcurl and falls
+ back to the curl command.

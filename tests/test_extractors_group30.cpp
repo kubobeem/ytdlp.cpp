@@ -316,6 +316,16 @@ static void test_soundcloud() {
              std::string("SoundcloudUserPermalink"));
     CHECK_EQ(sc_ie_key("scsearch2:test query"),
              std::string("SoundcloudSearch"));
+    // Python lookaheads: stations/track* is not a track URL, while
+    // <user>/tracks/<token> is (reserved word only as whole rest).
+    // No Soundcloud extractor matches stations/track-foo/bar
+    // (TrackStation needs stations/track/<user>/<id>), so dispatch
+    // falls through to Generic, as upstream (GenericIE._VALID_URL
+    // is '.*' and it is registered last).
+    CHECK_EQ(sc_ie_key("https://soundcloud.com/stations/track-foo/bar"),
+             std::string("Generic"));
+    CHECK_EQ(sc_ie_key("https://soundcloud.com/testuser/tracks/my-token"),
+             std::string("Soundcloud"));
 
     // ---- track (resolve + transcodings) ----
     {

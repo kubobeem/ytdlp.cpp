@@ -13,8 +13,10 @@
 // tests/test_format_sorter.cpp.
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "infodict.hpp"
@@ -87,9 +89,23 @@ private:
         Value value;
         std::string display;
     };
+    // need_display=false skips formatting Resolved::display (the
+    // per-format ordered-field path discards it).
     Resolved resolve_field_value(const std::string& field, const Value& value,
-                                 bool convert_none = false);
+                                 bool convert_none = false, bool need_display = true);
     Value get_field_setting(const std::string& field, const std::string& key);
+    // Same lookup + lazy-default/deprecation side effects as
+    // get_field_setting, but returns a pointer into the shared settings
+    // table instead of copying the value. The pointer is invalidated by
+    // any later insertion into the same field's property object (or a
+    // new field, for the property object itself), so callers must use
+    // it before the next settings mutation.
+    const Value* field_setting_ptr(const std::string& field, const std::string& key);
+    // Index of each field in the shared settings object. Entries are
+    // only ever appended (never erased or reordered), so a cached index
+    // stays valid for the life of the process; the key is still checked
+    // on every use and the cache rebuilt on mismatch.
+    std::unordered_map<std::string, std::size_t> field_index_;
     std::string get_field_string(const std::string& field, const std::string& key);
     bool get_field_bool(const std::string& field, const std::string& key);
     FormatFieldPref calculate_field_preference_from_value(

@@ -14,7 +14,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <regex>
+#include <chrono>
+#include <climits>
+#include <thread>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -284,7 +289,9 @@ std::string sanitize_filename(const std::string& s, bool restricted, std::option
         work = from_cps(cps);
     }
     // Handle timestamps: [0-9]+(?::[0-9]+)+ -> ':' becomes '_'
-    {
+    // The pattern requires a ':', so without one the regex scan
+    // (sregex_iterator: dozens of allocs per value) is a no-op.
+    if (work.find(':') != std::string::npos) {
         static const std::regex ts_re(R"([0-9]+(?::[0-9]+)+)");
         std::string out;
         size_t pos = 0;
@@ -393,7 +400,20 @@ std::vector<std::string> sanitize_path_parts_impl(const std::vector<std::string>
             if (is_control_char((unsigned char)c) ||
                 std::string("/<>:\"\\|?*").find(c) != std::string::npos)
                 c = '#';
-        if (!p.empty() && (p.back() == ' ' || p.back() == '.')) p.back() = '#';
+        if (!p.empty() && (p.back() == ' ' || p.back() == '.')) {
+            p.back() = '#';
+        } else if (p.size() >= 2) {
+            // Upstream's [\s.]$ is Unicode-aware: a trailing NBSP /
+            // ideographic space / line separator also becomes '#'.
+            auto cps = to_cps(p);
+            uint32_t last = cps.empty() ? 0 : cps.back();
+            if (last == 0x00A0 || last == 0x1680 || (last >= 0x2000 && last <= 0x200A) ||
+                last == 0x2028 || last == 0x2029 || last == 0x202F || last == 0x205F ||
+                last == 0x3000) {
+                cps.back() = '#';
+                p = from_cps(cps);
+            }
+        }
         out.push_back(neutralize_reserved_name(p, '#'));
     }
     return out;
@@ -452,13 +472,17 @@ std::string sanitize_path(const std::string& s_in, bool force, bool windows) {
         parts = split_bs(normed.size() > 4 ? normed.substr(4) : "");
     } else if (normed.rfind("\\\\", 0) == 0) {
         auto all = split_bs(normed);
-        // "\\server\share\" / "\\?\UNC\" / "\\?\C:\" -- keep both
-        // leading backslashes (the old construction dropped one).
-        root = "\\\\";
-        for (size_t i = 2; i < 4 && i < all.size(); ++i) {
-            if (!all[i].empty() || i + 1 < all.size()) root += all[i] + "\\";
+        // Upstream: root = '\\'.join(parts[:4]) + '\\' -- this also
+        // gives the short-UNC forms ("\\\\" -> 3 backslashes,
+        // "\\server\" -> "\\server\\") their trailing backslash.
+        root.clear();
+        size_t take = std::min<size_t>(4, all.size());
+        for (size_t i = 0; i < take; ++i) {
+            if (i) root += "\\";
+            root += all[i];
         }
-        parts.assign(all.begin() + std::min<size_t>(4, all.size()), all.end());
+        root += "\\";
+        parts.assign(all.begin() + take, all.end());
         rooted = true;
     } else if (normed.size() >= 2 && normed[1] == ':') {
         size_t offset = (normed.size() >= 3 && normed[2] == '\\') ? 3 : 2;
@@ -552,36 +576,60 @@ std::string subtitles_filename(const std::string& filename, const std::string& s
 // POSIX only); utils_misc.hpp declares it. Do not redefine it here.
 
 std::vector<Value> ordered_set_values(const std::vector<Value>& items) {
+    // Hash each item's dump() once; rescanning `out` (with a dump()
+    // per comparison) was O(n^2).  A lone item never reached the
+    // dump() comparison, so keep that case throw-free (non-finite).
+    if (items.size() <= 1) return items;
     std::vector<Value> out;
-    for (const Value& v : items) {
-        bool seen = false;
-        for (const Value& o : out) if (o.dump() == v.dump()) { seen = true; break; }
-        if (!seen) out.push_back(v);
-    }
+    out.reserve(items.size());
+    std::unordered_set<std::string> seen;
+    seen.reserve(items.size() * 2);
+    for (const Value& v : items)
+        if (seen.insert(v.dump()).second) out.push_back(v);
     return out;
 }
 
 Value merge_dicts(const std::vector<Value>& dicts) {
-    Value merged = Value::object({});
+    // Index merged keys instead of Value::find/set per key (each a
+    // linear scan, so merging many keys was O(n^2)).
+    Value::Object merged;
+    std::unordered_map<std::string, size_t> index;
     for (const Value& d : dicts) {
         if (!d.is_object()) continue;
         for (auto& kv : d.as_object()) {
-            const Value* cur = merged.find(kv.first);
+            auto it = index.find(kv.first);
+            const Value* cur = it == index.end() ? nullptr : &merged[it->second].second;
             bool first = (kv.second.is_null() == false && cur == nullptr);
             bool empty_str = kv.second.is_string() && cur && cur->is_string() && cur->as_string().empty();
-            if (first || empty_str) merged.set(kv.first, kv.second);
+            if (first) {
+                index.emplace(kv.first, merged.size());
+                merged.emplace_back(kv.first, kv.second);
+            } else if (empty_str) {
+                merged[it->second].second = kv.second;
+            }
         }
     }
-    return merged;
+    return Value(std::move(merged));
 }
 Value filter_dict(const Value& dct, const std::function<bool(const std::string&, const Value&)>& cond) {
-    Value out = Value::object({});
-    if (!dct.is_object()) return out;
+    Value::Object out;
+    if (!dct.is_object()) return Value(std::move(out));
+    // Index kept keys instead of Value::set per key (linear scan
+    // each, O(n^2) on a large dict); duplicate keys still replace
+    // in place at their first position, like set().
+    std::unordered_map<std::string, size_t> index;
+    index.reserve(dct.as_object().size() * 2);
     for (auto& kv : dct.as_object()) {
         bool keep = cond ? cond(kv.first, kv.second) : !kv.second.is_null();
-        if (keep) out.set(kv.first, kv.second);
+        if (!keep) continue;
+        auto it = index.find(kv.first);
+        if (it != index.end()) out[it->second].second = kv.second;
+        else {
+            index.emplace(kv.first, out.size());
+            out.emplace_back(kv.first, kv.second);
+        }
     }
-    return out;
+    return Value(std::move(out));
 }
 Value variadic(const Value& x, const std::string& blocked) {
     if (x.is_array()) return x;
@@ -1241,19 +1289,30 @@ std::vector<Value> InAdvancePagedList::getslice_impl(long long start, std::optio
 }
 
 // ---- RetryManager ----
+int sanitize_retry_count(double value, int cap) {
+    if (cap < 0) cap = 0;
+    if (std::isnan(value) || value <= 0) return 0;  // -inf too
+    if (value >= static_cast<double>(cap)) return cap;  // +inf too
+    return static_cast<int>(value);  // 0 < value < cap: truncates
+}
 RetryManager::RetryManager(int retries, ErrorCallback error_callback)
-    : retries_(retries), callback_(std::move(error_callback)) {}
+    : retries_(retries < 0 ? 0 : retries),
+      callback_(std::move(error_callback)) {}
 bool RetryManager::next() {
     if (state_ == State::kSet) {
         if (callback_) callback_(error_, attempt_, retries_);
         if (attempt_ > retries_) return false;
         state_ = State::kFresh;
-        ++attempt_;
+        // Saturate: retries == INT_MAX ("infinite") must not
+        // overflow attempt_ into UB after INT_MAX failures.
+        if (attempt_ < INT_MAX) ++attempt_;
         return true;
     }
     if (state_ == State::kNone) {
         state_ = State::kFresh;
-        ++attempt_;
+        // Saturate: retries == INT_MAX ("infinite") must not
+        // overflow attempt_ into UB after INT_MAX failures.
+        if (attempt_ < INT_MAX) ++attempt_;
         return true;
     }
     return false;
@@ -1278,9 +1337,13 @@ void report_retry(const std::string& e, int count, int retries, std::optional<do
         return;
     }
     if (warn) warn(e + ". Retrying (" + std::to_string(count) + "/" + std::to_string(retries) + ")...");
-    if (sleep_seconds && *sleep_seconds > 0) {
-        if (info) info("Sleeping " + std::to_string(*sleep_seconds) + " seconds ...");
-        usleep((useconds_t)(*sleep_seconds * 1000000));
+    // inf/nan/huge retry-sleep values must not hang forever or
+    // overflow the sleep call; cap like the CLI sleep options.
+    if (sleep_seconds && std::isfinite(*sleep_seconds) &&
+        *sleep_seconds > 0) {
+        double secs = std::min(*sleep_seconds, 86400.0);
+        if (info) info("Sleeping " + std::to_string(secs) + " seconds ...");
+        std::this_thread::sleep_for(std::chrono::duration<double>(secs));
     }
 }
 

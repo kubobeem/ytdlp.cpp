@@ -226,6 +226,12 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
             bool cr_sane = cr_start && cr_end && *cr_end >= *cr_start &&
                            (!content_len || *content_len > *cr_end);
             if (cr_sane && range_start == cr_start &&
+                // Byte-range fragment: the slice must end
+                // exactly where the (possibly chunked)
+                // request ended; a shorter Content-Range is
+                // a truncated fragment, not a complete one.
+                (!expected_range_ || !range_end ||
+                 cr_end == range_end) &&
                 (!ctx.chunk_size || cr_end == range_end ||
                  // File ends inside the chunk: total == range_end is
                  // the boundary (cr_end == total-1 < range_end).
@@ -239,11 +245,44 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
                                                                ? LLONG_MAX
                                                                : *req_end + 1);
                     else
-                        end_excl = content_len ? *content_len : *req_end + 1;
+                        end_excl = content_len
+                                       ? *content_len
+                                       : (*req_end == LLONG_MAX
+                                              ? LLONG_MAX
+                                              : *req_end + 1);
                     ctx.data_len = end_excl - (req_start ? *req_start : 0);
                     if (ctx.data_len && *ctx.data_len < 0) ctx.data_len = std::nullopt;
                 }
                 return;
+            }
+            if (expected_range_) {
+                // No proof this body is the requested slice.
+                // The one safe Range-ignored shape is a
+                // from-zero request whose whole body is
+                // exactly the fragment (or open-ended from
+                // zero): that body is the slice.  Anything
+                // else is discarded unread-but-charged and
+                // retried with the .part resume state kept,
+                // so retry exhaustion fails the fragment
+                // instead of appending wrong bytes.
+                auto cl = parse_ll_opt(
+                    ctx.data->get_header("Content-length"));
+                if (*range_start == 0 &&
+                    (!expected_range_->second ||
+                     (cl && *cl == *expected_range_->second -
+                                        expected_range_->first))) {
+                    ctx.content_len = cl;
+                    ctx.data_len = cl;
+                    return;
+                }
+                note_unread_body(ctx.data);
+                throw RetryDownload{
+                    "Content-Range mismatch for byte-range "
+                    "fragment (requested bytes=" +
+                    std::to_string(*range_start) + "-" +
+                    (range_end ? std::to_string(*range_end)
+                               : std::string()) +
+                    ")"};
             }
             if (*range_start > 0) report_unable_to_resume();
             ctx.resume_len = 0;
@@ -258,6 +297,18 @@ void HttpFD::establish_connection(Ctx& ctx, const std::string& url,
         // still 0.
         note_unread_body(err.response);
         if (err.status == 416) {
+            if (expected_range_) {
+                // The no-Range fallback body is the whole
+                // resource, never this fragment's slice,
+                // and the already-downloaded rename would
+                // promote a short .part: neither may stand
+                // in for the fragment.  Retry, then fail.
+                throw RetryDownload{
+                    "416 for byte-range fragment (requested "
+                    "bytes=" +
+                    std::to_string(range_start.value_or(0)) +
+                    "-)"};
+            }
             try {
                 // Preserve proxies/extensions on the retry (only the
                 // Range header is dropped, via the original headers).
@@ -335,7 +386,14 @@ bool HttpFD::download_inner(Ctx& ctx, const Value& info_dict, bool is_test) {
 
     if (is_test && (!data_len || *data_len > kTestFileSize)) data_len = kTestFileSize;
 
-    if (data_len) *data_len += ctx.resume_len;
+    if (data_len) {
+        // Content-Length can be LLONG_MAX; adding the resume
+        // length overflowed (UB) and wrapped negative, which
+        // also defeated the max_filesize pre-check below.
+        *data_len = *data_len > LLONG_MAX - ctx.resume_len
+                        ? LLONG_MAX
+                        : *data_len + ctx.resume_len;
+    }
 
     auto max_filesize = filesize_limit_param(params_, "max_filesize");
     // Resuming an already over-limit .part can only produce an
@@ -716,14 +774,24 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
                 cs = dopts->get_number("http_chunk_size", 0);
             }
         }
-        chunk_size = (long long)cs;
+        // downloader_options is extractor-controlled: a huge,
+        // negative or non-finite chunk size must not reach the
+        // cast / uniform_int_distribution in establish_connection.
+        chunk_size = (!std::isfinite(cs) || cs <= 0)
+                         ? 0
+                         : (long long)std::min(cs, 9.0e18);
     } else {
         chunk_size = kTestFileSize;
     }
 
     ctx.open_mode = "wb";
     ctx.resume_len = 0;
-    ctx.block_size = (long long)param_number("buffersize", 1024);
+    {
+        double bs = param_number("buffersize", 1024);
+        ctx.block_size = (!std::isfinite(bs) || bs < 1)
+                             ? 1024
+                             : (long long)std::min(bs, 268435456.0);
+    }
     ctx.start_time = now_seconds();
 
     if (param_bool("continuedl", true)) {
@@ -734,10 +802,10 @@ bool HttpFD::real_download(const std::string& filename, const Value& info_dict) 
     }
     ctx.is_resume = ctx.resume_len > 0;
 
-    int retries = 0;
-    double retries_param = param_number("retries", 0);
-    if (std::isinf(retries_param)) retries = INT32_MAX;
-    else retries = (int)retries_param;
+    // +inf/huge = INT_MAX ("infinite", as before); nan/-inf/
+    // negative = 0; fractional truncates.  No UB cast.
+    int retries = sanitize_retry_count(param_number("retries", 0),
+                                       INT32_MAX);
 
     RetryManager rm(retries, [&](const std::string& err, int count, int retries_) {
         report_retry(err, count, retries_);

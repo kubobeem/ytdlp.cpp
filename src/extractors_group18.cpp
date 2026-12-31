@@ -1111,8 +1111,17 @@ IE_CLASS(ACastIE, "ACast",
     return acast_extract_episode(episode, show ? acast_show_info(*show) : Value::object({}));
 IE_END
 
-IE_CLASS(ACastChannelIE, "ACastChannel",
-         R"(https?://(?:(?:(?:www|shows)\.)?acast\.com/|play\.acast\.com/s/)(?P<id>[^/#?]+))")
+class ACastChannelIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "ACastChannel"; }
+    std::string valid_url() const override {
+        return R"(https?://(?:(?:(?:www|shows)\.)?acast\.com/|play\.acast\.com/s/)(?P<id>[^/#?]+))";
+    }
+    // Python suitable(): episode URLs belong to ACastIE.
+    bool suitable(const std::string& url) const override {
+        return !ACastIE().suitable(url) && InfoExtractor::suitable(url);
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string show_slug = match_id(url).value_or("");
     Value show = acast_call_api(ctx, show_slug, show_slug);
     Value show_info = acast_show_info(show);

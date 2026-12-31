@@ -46,6 +46,7 @@ std::vector<uint8_t> to_bytes(const std::string& s) { return {s.begin(), s.end()
 struct FakeOpener {
     std::map<std::string, std::vector<uint8_t>> bodies;
     std::map<std::string, std::string> redirects;
+    std::map<std::string, std::string> content_types;
     std::vector<std::string> requested;
 
     UrlOpener as_opener() {
@@ -57,9 +58,12 @@ struct FakeOpener {
             std::string final_url = url;
             auto rit = redirects.find(url);
             if (rit != redirects.end()) final_url = rit->second;
-            return std::make_shared<Response>(
-                it->second, final_url,
-                std::vector<std::pair<std::string, std::string>>{}, 200);
+            std::vector<std::pair<std::string, std::string>> hdrs;
+            auto cit = content_types.find(url);
+            if (cit != content_types.end())
+                hdrs.emplace_back("Content-Type", cit->second);
+            return std::make_shared<Response>(it->second, final_url,
+                                              hdrs, 200);
         };
     }
 };
@@ -526,6 +530,164 @@ int main() {
         long_iv.set("hls_aes",
                     Value::object({{"iv", Value("0x0000000000000000000000000000000001")}}));
         CHECK_THROWS(fd.build_fragments(man, "https://x/v.m3u8", long_iv, 0, frags));
+    }
+
+    // ---- manifest Content-Type gate + size cap ----
+    {
+        std::string dir = tmpdir("ctgate");
+        FakeOpener opener;
+        opener.bodies["https://x/dir/v.m3u8"] = to_bytes(kManifest3);
+        opener.content_types["https://x/dir/v.m3u8"] = "text/html";
+        FakeRunner runner;
+        HlsFD fd(YdlHooks(), Value::object({}), opener.as_opener(),
+                 runner.as_runner());
+        // Valid playlist body, HTML Content-Type: refused
+        // before any segment fetch.
+        CHECK(!fd.real_download(dir + "/out.mp4",
+                                base_info("https://x/dir/v.m3u8")));
+        CHECK_EQ(opener.requested.size(), 1u);
+    }
+    {
+        std::string dir = tmpdir("oversize");
+        FakeOpener opener;
+        FakeRunner runner;
+        HlsFD fd(YdlHooks(), Value::object({}), opener.as_opener(),
+                 runner.as_runner());
+        Value info2 = base_info("https://x/dir/v.m3u8");
+        info2.set("hls_media_playlist_data",
+                  Value(std::string((32u << 20) + 1, 'x')));
+        CHECK(!fd.real_download(dir + "/out.mp4", info2));
+        CHECK(opener.requested.empty());
+    }
+    // ---- duplicate key attributes / KEYFORMAT judgment ----
+    {
+        // A benign second URI/KEYFORMAT must not hide a DRM
+        // first occurrence (upstream regex sees the first).
+        CHECK(HlsFD::has_drm(
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"skd://x\","
+            "URI=\"https://x/k\"\nseg.ts\n"));
+        CHECK(HlsFD::has_drm(
+            "#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"skd://x\","
+            "URI=\"https://x/k\"\nseg.ts\n"));
+        CHECK(HlsFD::has_drm(
+            "#EXT-X-KEY:METHOD=SAMPLE-AES,"
+            "KEYFORMAT=\"com.apple.streamingkeydelivery\","
+            "KEYFORMAT=\"identity\",URI=\"https://x/k\"\nseg.ts\n"));
+        // A bad METHOD in either duplicate position fails
+        // closed (upstream only catches the first position).
+        CHECK(!HlsFD::can_download(
+            "#EXT-X-KEY:METHOD=SAMPLE-AES,METHOD=AES-128,"
+            "URI=\"https://x/k\"\nseg.ts\n", plain));
+        CHECK(!HlsFD::can_download(
+            "#EXT-X-KEY:METHOD=AES-128,METHOD=SAMPLE-AES,"
+            "URI=\"https://x/k\"\nseg.ts\n", plain));
+        CHECK(HlsFD::can_download(
+            "#EXT-X-KEY:METHOD=AES-128,METHOD=AES-128,"
+            "URI=\"https://x/k\"\nseg.ts\n", plain));
+        // Non-identity KEYFORMAT: the key is not a raw AES-128
+        // key, so delegate; identity is fine.  Unknown
+        // keyformat is not by itself has_drm (upstream parity).
+        CHECK(!HlsFD::has_drm(
+            "#EXT-X-KEY:METHOD=AES-128,"
+            "KEYFORMAT=\"com.example.drm\",URI=\"https://x/k\"\n"
+            "seg.ts\n"));
+        CHECK(!HlsFD::can_download(
+            "#EXT-X-KEY:METHOD=AES-128,"
+            "KEYFORMAT=\"com.example.drm\",URI=\"https://x/k\"\n"
+            "seg.ts\n", plain));
+        CHECK(HlsFD::can_download(
+            "#EXT-X-KEY:METHOD=AES-128,KEYFORMAT=\"identity\","
+            "URI=\"https://x/k\"\nseg.ts\n", plain));
+        // SESSION-KEY in a media playlist is judged, not ignored.
+        CHECK(!HlsFD::can_download(
+            "#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,"
+            "URI=\"https://x/k\"\nseg.ts\n", plain));
+        CHECK(HlsFD::can_download(
+            "#EXT-X-SESSION-KEY:METHOD=AES-128,"
+            "URI=\"https://x/k\"\nseg.ts\n", plain));
+    }
+
+    // ---- build_fragments: relative-URL fast join equivalence ----
+    // Plain relative segments take a prefix-concatenation fast
+    // path; everything else must keep the general urljoin result.
+    {
+        HlsFD fd;
+        std::vector<Fragment> frags;
+        auto build1 = [&](const std::string& seg,
+                          const std::string& man_url =
+                              "https://cdn.example.com/vod/movie/index.m3u8",
+                          const Value* info = nullptr) {
+            frags.clear();
+            bool ok = fd.build_fragments(
+                "#EXTM3U\n#EXTINF:6,\n" + seg + "\n", man_url,
+                info ? *info : plain, 0,
+                frags);
+            return ok && frags.size() == 1 ? frags[0].url
+                                           : std::string("<fail>");
+        };
+        const std::string dir = "https://cdn.example.com/vod/movie/";
+        CHECK_EQ(build1("seg000001.ts"), dir + "seg000001.ts");
+        CHECK_EQ(build1("sub/seg.ts"), dir + "sub/seg.ts");
+        CHECK_EQ(build1("seg.ts?token=abc&exp=123"),
+                 dir + "seg.ts?token=abc&exp=123");
+        CHECK_EQ(build1("seg.ts?"), dir + "seg.ts");  // empty query dropped
+        CHECK_EQ(build1("seg.ts?a=/b:c"), dir + "seg.ts?a=/b:c");
+        // General-path shapes keep urljoin semantics.
+        CHECK_EQ(build1("../seg.ts"), "https://cdn.example.com/vod/seg.ts");
+        CHECK_EQ(build1("./seg.ts"), dir + "seg.ts");
+        CHECK_EQ(build1("a//b.ts"), dir + "a/b.ts");
+        CHECK_EQ(build1("a/./b.ts"), dir + "a/b.ts");
+        CHECK_EQ(build1("/abs/seg.ts"), "https://cdn.example.com/abs/seg.ts");
+        CHECK_EQ(build1("//other.example/seg.ts"),
+                 "https://other.example/seg.ts");
+        CHECK_EQ(build1("https://other.example/a/seg.ts?x=1"),
+                 "https://other.example/a/seg.ts?x=1");
+        CHECK_EQ(build1("HTTP://other.example/seg.ts"),
+                 "HTTP://other.example/seg.ts");
+        CHECK_EQ(build1("https://other.example/seg.ts", "file:///tmp/v.m3u8"),
+                 "https://other.example/seg.ts");
+        CHECK_EQ(build1("seg.ts;params"), dir + "seg.ts;params");
+        CHECK_EQ(build1("seg.ts#frag"), dir + "seg.ts#frag");
+        // ':' before any '/' is a scheme to urlparse: not joined.
+        CHECK_EQ(build1("seg.ts?a=b:c"), "<fail>");
+        CHECK_EQ(build1("a:b.ts"), "<fail>");
+        // Tab is stripped by urlparse, so this joins as seg1.ts.
+        CHECK_EQ(build1("seg\t1.ts"), dir + "seg1.ts");
+        // Base without a directory / with a query of its own.
+        CHECK_EQ(build1("seg.ts", "https://cdn.example.com/index.m3u8"),
+                 "https://cdn.example.com/seg.ts");
+        CHECK_EQ(build1("seg.ts",
+                        "https://cdn.example.com/vod/index.m3u8?token=x"),
+                 "https://cdn.example.com/vod/seg.ts");
+        // Extra segment query: appended fast when the segment has
+        // no query, merged by the general path when it has one.
+        Value extra = base_info("https://cdn.example.com/vod/index.m3u8");
+        extra.set("extra_param_to_segment_url", Value("token=abc&exp=9"));
+        CHECK_EQ(build1("seg.ts", "https://cdn.example.com/vod/index.m3u8",
+                        &extra),
+                 "https://cdn.example.com/vod/seg.ts?exp=9&token=abc");
+        CHECK_EQ(build1("seg.ts?token=old",
+                        "https://cdn.example.com/vod/index.m3u8", &extra),
+                 "https://cdn.example.com/vod/seg.ts?token=abc&exp=9");
+        // Many fragments: indices, sequences and URLs stay exact.
+        std::string man = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n"
+                          "#EXT-X-MEDIA-SEQUENCE:100\n";
+        for (int i = 0; i < 20000; ++i)
+            man += "#EXTINF:6,\nseg" + std::to_string(i) + ".ts\n";
+        frags.clear();
+        CHECK(fd.build_fragments(
+            man, "https://cdn.example.com/vod/index.m3u8", plain, 0, frags));
+        CHECK_EQ(frags.size(), (size_t)20000);
+        CHECK_EQ(frags.front().url, "https://cdn.example.com/vod/seg0.ts");
+        CHECK_EQ(frags.back().url,
+                 "https://cdn.example.com/vod/seg19999.ts");
+        CHECK_EQ(frags.back().frag_index, 20000);
+        CHECK_EQ(frags.back().media_sequence, 100 + 19999);
+        auto counts = HlsFD::count_fragments(man);
+        CHECK_EQ(counts.first, 20000);
+        CHECK_EQ(counts.second, 0);
+        CHECK(HlsFD::can_download(man, plain));
+        CHECK(!HlsFD::has_drm(man));
     }
 
     return test_finish("downloader_hls");

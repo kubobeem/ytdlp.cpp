@@ -256,6 +256,37 @@ int main() {
             CHECK(!parse_xml("<root xmlns=\"" + huge_uri +
                              "\"><a/></root>"));
         }
+        // Expanded-name cache: a near-cap URI over many
+        // children must not copy/hash the URI per child
+        // (244 KiB in took 10.9 s before the cache).
+        {
+            std::string uri =
+                "urn:" + std::string(4000, 'u');
+            std::string doc_text =
+                "<root xmlns=\"" + uri + "\">";
+            for (int i = 0; i < 60000; ++i)
+                doc_text += "<a/>";
+            doc_text += "</root>";
+            auto doc_ns = parse_xml(doc_text);
+            CHECK(doc_ns &&
+                  doc_ns->children.size() == 60000u);
+            CHECK(doc_ns->children[0].tag.same_copy(
+                doc_ns->children[59999].tag));
+        }
+        // A long undeclared prefix deep in the tree walks
+        // the namespace stack per element; that work is
+        // charged, so the parse refuses instead of
+        // amplifying CPU past the budget.
+        {
+            std::string prefix(1000, 'p');
+            std::string doc_text = "<root>";
+            for (int i = 0; i < 200; ++i) doc_text += "<d>";
+            for (int i = 0; i < 2000; ++i)
+                doc_text += "<" + prefix + ":a/>";
+            for (int i = 0; i < 200; ++i) doc_text += "</d>";
+            doc_text += "</root>";
+            CHECK(!parse_xml(doc_text));
+        }
         // Attribute flood is charged too.
         {
             std::string doc_text = "<root";
@@ -315,6 +346,89 @@ int main() {
         CHECK_THROWS(extract_f4m_formats(bad.fetch, "https://example.com/bad.f4m", "vid1",
                                          bad, ManifestOpts{}));
     }
+    // ---- F4M parity details (oracle: _parse_f4m_formats) ----
+    {
+        ManifestDeps deps;
+        const std::string ns1 = "xmlns=\"http://ns.adobe.com/f4m/1.0\"";
+        // join_nonempty(f4m_id, tbr or i) drops falsy parts:
+        // no bitrate at index 0 -> '', bitrate 0 at index 1 -> '1'.
+        auto fmts = parse_f4m_formats(
+            must_parse("<manifest " + ns1 + "><media url=\"a.mp4\"/>"
+                       "<media bitrate=\"0\" url=\"b.mp4\"/>"
+                       "<media bitrate=\"8_00\" url=\"c.mp4\"/></manifest>"),
+            "https://example.com/dir/manifest.f4m", "vid1", deps);
+        CHECK_EQ(fmts.size(), 3u);
+        CHECK_EQ(fmts[0].get_string("format_id"), "");
+        CHECK_EQ(fmts[1].get_string("format_id"), "1");
+        CHECK_EQ(fmts[1].get_number("tbr"), 0.0);
+        // int('8_00') == 800 in Python.
+        CHECK_EQ(fmts[2].get_string("format_id"), "800");
+        CHECK_EQ(fmts[2].get_number("tbr"), 800.0);
+        ManifestOpts hds;
+        hds.f4m_id = "hds";
+        auto one = parse_f4m_formats(
+            must_parse("<manifest " + ns1 + "><media url=\"a.mp4\"/></manifest>"),
+            "https://example.com/dir/manifest.f4m", "vid1", deps, hds);
+        CHECK_EQ(one[0].get_string("format_id"), "hds");
+        // manifest_url is reassigned per entry: later relative
+        // entries resolve against the previous entry's directory.
+        auto chain = parse_f4m_formats(
+            must_parse("<manifest " + ns1 + ">"
+                       "<media bitrate=\"1\" url=\"sub/a.mp4\"/>"
+                       "<media bitrate=\"2\" url=\"b.mp4\"/>"
+                       "<media bitrate=\"3\" url=\"https://other.example.com/x/y.mp4\"/>"
+                       "<media bitrate=\"4\" url=\"c.mp4\"/></manifest>"),
+            "https://example.com/dir/manifest.f4m", "vid1", deps);
+        CHECK_EQ(chain.size(), 4u);
+        CHECK_EQ(chain[0].get_string("url"), "https://example.com/dir/sub/a.mp4");
+        CHECK_EQ(chain[1].get_string("url"), "https://example.com/dir/sub/b.mp4");
+        CHECK_EQ(chain[3].get_string("url"), "https://other.example.com/x/c.mp4");
+        // An empty 1.0 baseURL/mimeType shadows the 2.0 element
+        // (xpath_text first-element-wins, empty text -> None).
+        auto shadow = parse_f4m_formats(
+            must_parse("<manifest " + ns1 +
+                       " xmlns:f2=\"http://ns.adobe.com/f4m/2.0\">"
+                       "<baseURL/><f2:baseURL>https://cdn2.example.com/v</f2:baseURL>"
+                       "<mimeType/><f2:mimeType>audio/mp4</f2:mimeType>"
+                       "<media bitrate=\"1\" url=\"a.mp4\"/></manifest>"),
+            "https://example.com/dir/manifest.f4m", "vid1", deps);
+        CHECK_EQ(shadow.size(), 1u);
+        CHECK_EQ(shadow[0].get_string("url"), "https://example.com/dir/a.mp4");
+        CHECK(shadow[0].find("vcodec")->is_null());
+        // Sub-manifest recursion propagates fatal and drops
+        // m3u8_id; a single child keeps its format_id when the
+        // parent bitrate is 0 (falsy), inheriting tbr/width.
+        const std::string child =
+            "<manifest " + ns1 + "><bootstrapInfo>AAAA</bootstrapInfo>"
+            "<media url=\"v\"/></manifest>";
+        auto sub_deps = deps_for(
+            {{"https://example.com/dir/child.f4m", child}});
+        ManifestOpts popts;
+        popts.f4m_id = "hds";
+        popts.m3u8_id = "hls";
+        auto merged = parse_f4m_formats(
+            must_parse("<manifest " + ns1 +
+                       "><media bitrate=\"0\" width=\"640\" url=\"child.f4m\"/></manifest>"),
+            "https://example.com/dir/manifest.f4m", "vid1", sub_deps, popts);
+        CHECK_EQ(merged.size(), 1u);
+        CHECK_EQ(merged[0].get_string("format_id"), "hds");
+        CHECK_EQ(merged[0].get_number("tbr"), 0.0);
+        CHECK_EQ(merged[0].get_number("width"), 640.0);
+        // Fatal parent + missing child manifest -> throw;
+        // non-fatal parent -> empty.
+        ManifestDeps empty_deps = deps_for({});
+        CHECK_THROWS(parse_f4m_formats(
+            must_parse("<manifest " + ns1 +
+                       "><media bitrate=\"1\" url=\"gone.f4m\"/></manifest>"),
+            "https://example.com/dir/manifest.f4m", "vid1", empty_deps));
+        ManifestOpts nf;
+        nf.fatal = false;
+        CHECK(parse_f4m_formats(
+                  must_parse("<manifest " + ns1 +
+                             "><media bitrate=\"1\" url=\"gone.f4m\"/></manifest>"),
+                  "https://example.com/dir/manifest.f4m", "vid1", empty_deps, nf)
+                  .empty());
+    }
     // ---- MPD: SegmentTemplate ----
     {
         ManifestDeps deps;
@@ -362,6 +476,36 @@ int main() {
             CHECK_EQ(en->as_array()[0].get_string("url"),
                      "https://cdn.example.com/subs/en.vtt");
             CHECK_EQ(en->as_array()[0].get_string("ext"), "vtt");
+        }
+    }
+    // ---- MPD: attribute-heavy Representation + $Number%05d$ ----
+    {
+        // >16 attributes exercises attr_ptr's map fallback;
+        // the width spec exercises template spec parsing.
+        std::string mpd =
+            "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+            "mediaPresentationDuration=\"PT12S\" type=\"static\"><Period>"
+            "<AdaptationSet mimeType=\"video/mp4\" contentType=\"video\">"
+            "<SegmentTemplate timescale=\"1\" duration=\"6\" "
+            "media=\"seg-$Number%05d$.m4s\" initialization=\"init.m4s\"/>"
+            "<Representation id=\"v1\" bandwidth=\"1000000\" width=\"640\" "
+            "height=\"360\" codecs=\"avc1.4d401e\" frameRate=\"30\"";
+        for (int i = 0; i < 14; ++i)
+            mpd += " data-x" + std::to_string(i) + "=\"y\"";
+        mpd += "/></AdaptationSet></Period></MPD>";
+        ManifestDeps deps;
+        auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+            must_parse(mpd), std::nullopt, "",
+            "https://example.com/manifest.mpd", deps);
+        CHECK_EQ(fmts.size(), 1u);
+        if (!fmts.empty()) {
+            CHECK_EQ(fmts[0].get_string("format_id"), "v1");
+            CHECK_EQ(fmts[0].get_number("width"), 640.0);
+            const Value* frags = fmts[0].find("fragments");
+            CHECK(frags != nullptr && frags->as_array().size() == 3u);
+            if (frags && frags->as_array().size() == 3u)
+                CHECK_EQ(frags->as_array()[1].get_string("path"),
+                         "seg-00001.m4s");
         }
     }
     // ---- MPD: SegmentTimeline ($Time$) ----
@@ -437,6 +581,171 @@ int main() {
         auto nodur = extract_mpd_vod_duration(deps.fetch, "https://example.com/nope.mpd",
                                               "vid1", deps);
         CHECK(!nodur);
+    }
+    // ---- MPD: oracle parity edges (upstream _parse_mpd_periods) ----
+    {
+        // Each fixture below was diffed against the pinned
+        // yt-dlp _parse_mpd_periods/_merge_mpd_periods output.
+        auto mpd1 = [](const std::string& inner,
+                       const std::string& mpd_attrs =
+                           "mediaPresentationDuration=\"PT60S\" type=\"static\"") {
+            return "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" " + mpd_attrs +
+                   "><Period>" + inner + "</Period></MPD>";
+        };
+        auto frag_path = [](const Value& f, size_t i) {
+            const Value* fr = f.find("fragments");
+            if (!fr || i >= fr->as_array().size()) return std::string("<none>");
+            const Value& e = fr->as_array()[i];
+            return e.find("path") ? e.get_string("path") : e.get_string("url");
+        };
+        auto frag_count = [](const Value& f) {
+            const Value* fr = f.find("fragments");
+            return fr ? fr->as_array().size() : size_t(0);
+        };
+        ManifestDeps deps;
+
+        // Period duration="PT0S" falls back to the MPD duration
+        // (Python: parse_duration(...) or mpd_duration).
+        {
+            auto doc = must_parse(
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+                "mediaPresentationDuration=\"PT60S\" type=\"static\">"
+                "<Period duration=\"PT0S\"><AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate duration=\"6\" media=\"seg-$Number$.m4s\" "
+                "initialization=\"init.m4s\"/>"
+                "<Representation id=\"v1\" bandwidth=\"1000000\" codecs=\"avc1.4d401e\"/>"
+                "</AdaptationSet></Period></MPD>");
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/manifest.mpd", deps);
+            CHECK_EQ(fmts.size(), 1u);
+            CHECK_EQ(frag_count(fmts[0]), 11u);  // init + 60/6
+        }
+        // PT0S with no MPD duration: the period duration is
+        // learned from the first representation's fragments and
+        // drives the second representation's $Number$ count.
+        {
+            auto doc = must_parse(
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\">"
+                "<Period duration=\"PT0S\">"
+                "<AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate timescale=\"1\" media=\"a-$Time$.m4s\">"
+                "<SegmentTimeline><S t=\"0\" d=\"10\" r=\"2\"/></SegmentTimeline>"
+                "</SegmentTemplate>"
+                "<Representation id=\"v1\" bandwidth=\"1000000\" codecs=\"avc1.4d401e\"/>"
+                "</AdaptationSet>"
+                "<AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate duration=\"10\" media=\"b-$Number$.m4s\"/>"
+                "<Representation id=\"v2\" bandwidth=\"500000\" codecs=\"avc1.4d401e\"/>"
+                "</AdaptationSet></Period></MPD>");
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/manifest.mpd", deps);
+            CHECK_EQ(fmts.size(), 2u);
+            CHECK_EQ(frag_count(fmts[1]), 3u);
+            CHECK_EQ(frag_path(fmts[1], 2), "b-3.m4s");
+        }
+        // SegmentList duration="0": fragments carry no duration
+        // key (Python: if segment_duration:).
+        {
+            auto doc = must_parse(mpd1(
+                "<AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentList timescale=\"1\" duration=\"0\">"
+                "<Initialization sourceURL=\"init.m4s\"/>"
+                "<SegmentURL media=\"a.m4s\"/><SegmentURL media=\"b.m4s\"/>"
+                "</SegmentList>"
+                "<Representation id=\"v1\" bandwidth=\"1000000\" codecs=\"avc1.4d401e\"/>"
+                "</AdaptationSet>"));
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/manifest.mpd", deps);
+            CHECK_EQ(frag_count(fmts[0]), 3u);
+            const Value* fr = fmts[0].find("fragments");
+            CHECK(fr && fr->as_array()[1].find("duration") == nullptr);
+        }
+        // Literal initialization template, no bandwidth: still
+        // used as the first fragment.
+        {
+            auto doc = must_parse(mpd1(
+                "<AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate duration=\"6\" media=\"s-$Number$.m4s\" "
+                "initialization=\"init-literal.m4s\"/>"
+                "<Representation id=\"v1\" codecs=\"avc1.4d401e\"/>"
+                "</AdaptationSet>"));
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/manifest.mpd", deps);
+            CHECK_EQ(frag_count(fmts[0]), 11u);
+            CHECK_EQ(frag_path(fmts[0], 0), "init-literal.m4s");
+        }
+        // application/x-rawcc classifies as text via its scodec.
+        {
+            auto doc = must_parse(mpd1(
+                "<AdaptationSet mimeType=\"application/x-rawcc\">"
+                "<Representation id=\"r\" bandwidth=\"1000\" codecs=\"c608\">"
+                "<BaseURL>https://cdn.example.com/x</BaseURL></Representation>"
+                "</AdaptationSet>"));
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/manifest.mpd", deps);
+            CHECK(fmts.empty());
+            const Value* und = subs.find("und");
+            CHECK(und && und->as_array().size() == 1u);
+            if (und && und->as_array().size() == 1u)
+                CHECK_EQ(und->as_array()[0].get_string("url"),
+                         "https://cdn.example.com/x");
+        }
+        // Empty mpd_id does not prefix format_id (Python: if mpd_id:).
+        {
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                must_parse(kMpdSingle), std::optional<std::string>(""), "",
+                "https://example.com/manifest.mpd", deps);
+            CHECK_EQ(fmts[0].get_string("format_id"), "v1");
+        }
+        // $RepresentationID$ with no representation id stays literal.
+        {
+            auto doc = must_parse(mpd1(
+                "<AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate duration=\"30\" "
+                "media=\"$RepresentationID$/s-$Number$.m4s\"/>"
+                "<Representation bandwidth=\"1000\" codecs=\"avc1.4d401e\"/>"
+                "</AdaptationSet>"));
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/manifest.mpd", deps);
+            CHECK_EQ(frag_path(fmts[0], 0), "$RepresentationID$/s-1.m4s");
+        }
+        // Python % formatting in $...%<spec>$ templates, and
+        // '$$' collapsing non-overlapping ('$$$' -> '$$').
+        {
+            struct Case { const char* media; const char* first; };
+            const Case cases[] = {
+                {"s-$Number%-5d$.m4s", "s-1    .m4s"},
+                {"s-$Number%+d$.m4s", "s-+1.m4s"},
+                {"s-$Number% d$.m4s", "s- 1.m4s"},
+                {"s-$Number%.5d$.m4s", "s-00001.m4s"},
+                {"s-$Number%05s$.m4s", "s-    1.m4s"},
+                {"s-$$$-$Number$.m4s", "s-$$-1.m4s"},
+                {"s-$$$$-$Number$.m4s", "s-$$-1.m4s"},
+            };
+            for (const Case& c : cases) {
+                auto doc = must_parse(mpd1(
+                    "<AdaptationSet mimeType=\"video/mp4\">"
+                    "<SegmentTemplate duration=\"30\" media=\"" +
+                    std::string(c.media) +
+                    "\"/>"
+                    "<Representation id=\"v1\" bandwidth=\"1000000\" "
+                    "codecs=\"avc1.4d401e\"/></AdaptationSet>"));
+                auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                    doc, std::nullopt, "", "https://example.com/manifest.mpd",
+                    deps);
+                CHECK_EQ(frag_path(fmts[0], 0), std::string(c.first));
+            }
+            // Hex/octal conversions with a start number > 9.
+            auto doc = must_parse(mpd1(
+                "<AdaptationSet mimeType=\"video/mp4\">"
+                "<SegmentTemplate startNumber=\"250\" duration=\"30\" "
+                "media=\"s-$Number%#08x$.m4s\"/>"
+                "<Representation id=\"v1\" bandwidth=\"1000000\" "
+                "codecs=\"avc1.4d401e\"/></AdaptationSet>"));
+            auto [fmts, subs] = parse_mpd_formats_and_subtitles(
+                doc, std::nullopt, "", "https://example.com/manifest.mpd", deps);
+            CHECK_EQ(frag_path(fmts[0], 0), "s-0x0000fa.m4s");
+        }
     }
     // ---- SMIL ----
     {
@@ -527,6 +836,56 @@ int main() {
             live, "https://example.com/live.ism/Manifest", "mss", nullptr);
         CHECK(lf.empty());
         CHECK(ls.as_object().empty());
+        // ISM parity edges (upstream _parse_ism_formats_and_subtitles):
+        // empty FourCC falls back to AudioTag, an over-long FourCC
+        // does not, {bitrate} inserts the raw Bitrate attribute,
+        // c t="0" keeps the previous fragment time, an empty Url
+        // pattern resolves to the manifest URL, and tbr is floor
+        // division (Python //), and a 65-char Language still maps
+        // through short2long on its first 2 chars.
+        {
+            XmlNode edge = must_parse(R"XML(<SmoothStreamingMedia Duration="600000000" TimeScale="10000000">
+  <StreamIndex Type="audio" Url="QualityLevels({bitrate})/Fragments(audio={start time})" Name="audio" Language="enxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx">
+    <QualityLevel Bitrate="00128000" FourCC="" AudioTag="255" SamplingRate="48000"/>
+    <QualityLevel Bitrate="64000" FourCC="XXXXXXXXXXXXXXXXX" AudioTag="255"/>
+    <c t="20000000" d="20000000"/>
+    <c t="0" d="20000000"/>
+  </StreamIndex>
+  <StreamIndex Type="video" Url="" Name="neg" Language="und">
+    <QualityLevel Bitrate="-1500" FourCC="H264"/>
+    <c t="0" d="20000000"/>
+  </StreamIndex>
+</SmoothStreamingMedia>)XML");
+            auto [ef, es] = parse_ism_formats_and_subtitles(
+                edge, "https://example.com/manifest.ism/Manifest", "mss",
+                nullptr);
+            CHECK_EQ(ef.size(), 2u);
+            CHECK(es.as_object().empty());
+            const Value* ea = find_format(ef, "mss-audio-128");
+            CHECK(ea != nullptr);
+            if (ea) {
+                CHECK_EQ(ea->get_string("acodec"), "AACL");
+                CHECK_EQ(ea->get_string("language"), "eng");
+                const Value* frags = ea->find("fragments");
+                CHECK(frags != nullptr && frags->as_array().size() == 2u);
+                if (frags && frags->as_array().size() == 2u) {
+                    CHECK_EQ(frags->as_array()[0].get_string("url"),
+                             "https://example.com/manifest.ism/QualityLevels(00128000)/Fragments(audio=20000000)");
+                    CHECK_EQ(frags->as_array()[1].get_string("url"),
+                             "https://example.com/manifest.ism/QualityLevels(00128000)/Fragments(audio=40000000)");
+                }
+            }
+            const Value* en = find_format(ef, "mss-neg--2");
+            CHECK(en != nullptr);
+            if (en) {
+                CHECK_EQ(en->get_number("tbr"), -2.0);
+                const Value* frags = en->find("fragments");
+                CHECK(frags != nullptr && frags->as_array().size() == 1u);
+                if (frags && frags->as_array().size() == 1u)
+                    CHECK_EQ(frags->as_array()[0].get_string("url"),
+                             "https://example.com/manifest.ism/Manifest");
+            }
+        }
     }
     // ---- Akamai ----
     {

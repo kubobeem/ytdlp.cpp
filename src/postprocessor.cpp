@@ -1,7 +1,7 @@
 // Port of yt_dlp/postprocessor/common.py. See the header for the
 // deliberate differences from Python.
 #include "postprocessor.hpp"
-#include <regex>
+#include "pp_metadataparser.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -206,7 +206,14 @@ void PostProcessor::delete_downloaded_files(const std::vector<std::string>& file
         return;
     }
     for (const auto& f : files) {
-        if (!f.empty()) std::filesystem::remove(f);
+        // Best-effort cleanup (upstream try_remove suppresses
+        // OSError): a missing/swapped temp must not throw out
+        // of post-processing. remove() unlinks a symlink
+        // itself, never its target.
+        if (!f.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+        }
     }
 }
 
@@ -224,7 +231,9 @@ bool restrict_to(const PpYdl* ydl, const Value& info, bool video, bool audio, bo
     const Value* ac = info.find("acodec");
     if (!vc || !vc->is_string() || vc->as_string() != "none") {
         format_type = "video";
-    } else if (ac && ac->is_string() && ac->as_string() != "none") {
+    } else if (!(ac && ac->is_string() && ac->as_string() == "none")) {
+        // Upstream: 'audio' if acodec != 'none' -- a missing/None
+        // acodec counts as audio, not images.
         format_type = "audio";
     } else {
         format_type = "images";
@@ -308,7 +317,15 @@ std::vector<std::string> cli_configuration_args(const Value& argdict,
 
 void write_xattr(const std::string& path, const std::string& key,
                  const std::vector<uint8_t>& value) {
+#if defined(__APPLE__)
+    // macOS setxattr takes (path, name, value, size, position,
+    // options); the 5-argument Linux form does not compile here.
+    if (::setxattr(path.c_str(), key.c_str(), value.data(), value.size(),
+                   0, 0) == 0)
+        return;
+#else
     if (::setxattr(path.c_str(), key.c_str(), value.data(), value.size(), 0) == 0) return;
+#endif
     int e = errno;
     throw XAttrMetadataError(e, std::strerror(e));
 }
@@ -358,94 +375,44 @@ std::string url_encode(const std::vector<std::pair<std::string, std::string>>& p
 }
 
 
+// The pure helpers below delegate to MetadataParserPP, the actual
+// port of metadataparser.py. They used to be a second, divergent
+// implementation on std::regex: ECMAScript replacement syntax
+// ($1 instead of \1 / \g<name>), no (?i) or named groups, ASCII
+// \w (unicode field names never matched), raw named-group
+// formats silently doing nothing, duplicate fields last-wins
+// instead of raising, and an unbounded backtracker on
+// user-supplied --replace-in-metadata patterns ((a+)+$ over 40
+// chars did not finish in 60 s). Delegation keeps one semantics:
+// invalid formats/patterns raise std::invalid_argument like
+// MetadataFromFieldPP.to_action / validate_action upstream,
+// instead of silently leaving info unchanged.
 std::string metadata_field_to_template(const std::string& tmpl) {
-  if (std::regex_match(tmpl, std::regex("[a-zA-Z_]+")))
-    return "%(" + tmpl + ")s";
-  return tmpl;
+  return MetadataParserPP::field_to_template(tmpl);
 }
 
 std::string metadata_format_to_regex(const std::string& fmt) {
-  if (std::regex_match(fmt, std::regex(R"(\w+)")))
-    return"(?s)(.+)";
-  static const std::regex kField(R"(%\((\w+)\)s)");
-  if (!std::regex_search(fmt, kField)) return fmt;
-  std::string out;
-  size_t last = 0;
-  for (auto it = std::sregex_iterator(fmt.begin(), fmt.end(), kField);
-       it != std::sregex_iterator(); ++it) {
-    auto match = *it;
-    out += std::regex_replace(
-        fmt.substr(last, match.position() - last),
-        std::regex(R"([.^$|()\[\]{}*+?\\])"), R"(\\$&)");
-    out += "(.+)";
-    last = match.position() + match.length();
-  }
-  out += std::regex_replace(fmt.substr(last),
-                            std::regex(R"([.^$|()\[\]{}*+?\\])"),
-                            R"(\\$&)");
-  return out;
+  return MetadataParserPP::format_to_regex(fmt);
 }
 
 Value metadata_parse_from_field(
     Value info, const std::vector<std::string>& formats,
     const std::function<std::string(const std::string&, const Value&)>&
         evaluate) {
-  for (const auto& format : formats) {
-    size_t colon = std::string::npos;
-    for (size_t i = 0; i < format.size(); ++i) {
-      if (format[i] == ':' && (i == 0 || format[i - 1] != '\\')) {
-        colon = i;
-        break;
-      }
-    }
-    if (colon == std::string::npos) continue;
-    std::string from = format.substr(0, colon);
-    std::string to = format.substr(colon + 1);
-    std::string unescaped;
-    for (size_t i = 0; i < from.size(); ++i) {
-      if (from[i] == '\\' && i + 1 < from.size() && from[i + 1] == ':')
-        continue;
-      unescaped += from[i];
-    }
-    std::string data = evaluate(metadata_field_to_template(unescaped),
-                                info);
-    std::string pattern = metadata_format_to_regex(to);
-    std::vector<std::string> names;
-    static const std::regex kName(R"(%\((\w+)\)s)");
-    for (auto it = std::sregex_iterator(to.begin(), to.end(), kName);
-         it != std::sregex_iterator(); ++it)
-      names.push_back((*it)[1].str());
-    if (names.empty() &&
-        std::regex_match(to, std::regex(R"(\w+)")))
-      names.push_back(to);
-    try {
-      std::smatch match;
-      if (!std::regex_search(data, match, std::regex(pattern)))
-        continue;
-      for (size_t i = 0; i < names.size() && i + 1 < match.size();
-           ++i) {
-        if (match[i + 1].matched && !match[i + 1].str().empty())
-          info.set(names[i], Value(match[i + 1].str()));
-      }
-    } catch (const std::regex_error&) {
-      continue;
-    }
-  }
-  return info;
+  PpYdl ydl;
+  ydl.evaluate_outtmpl = evaluate;
+  MetadataFromFieldPP pp(&ydl, formats);
+  return pp.run_wrapped(std::move(info)).second;
 }
 
 Value metadata_replace_in_field(Value info, const std::string& field,
                                 const std::string& search,
                                 const std::string& replace) {
-  const Value* val = info.find(field);
-  if (!val || !val->is_string()) return info;
-  try {
-    info.set(field, Value(std::regex_replace(val->as_string(),
-                                             std::regex(search),
-                                             replace)));
-  } catch (const std::regex_error&) {
-  }
-  return info;
+  PpYdl ydl;
+  MetadataParserPP pp(
+      &ydl, {{MetadataParserPP::ActionKind::Replace,
+              {field, search, replace}}});
+  return pp.run_wrapped(std::move(info)).second;
 }
 
 bool sponsorblock_category_known(const std::string& category) {
@@ -477,7 +444,12 @@ bool sponsorblock_segment_keep(double start, double end,
   double diff = video_duration > 0
                     ? std::abs(duration - video_duration)
                     : 0;
-  if (end <= start) return diff < 1;
+  // Match SponsorBlockPP::sponsor_chapters_from_segments: an
+  // inverted interval (incl. start past the snapped end, or a
+  // segment wholly before 0) is dropped, never kept; a
+  // zero-length point segment is kept only on a duration match.
+  if (end < start) return false;
+  if (end == start) return diff < 1;
   return diff < 1 || (diff < 5 && diff / (end - start) < 0.05);
 }
 }  // namespace ytdlp

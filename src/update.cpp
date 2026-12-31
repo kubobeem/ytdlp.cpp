@@ -1,5 +1,6 @@
 // Port of yt_dlp/update.py. See update.hpp for the deliberate differences.
 #include "update.hpp"
+#include "infodict.hpp"
 #include "safe_parse.hpp"
 
 #include "process_runner.hpp"
@@ -313,7 +314,21 @@ std::string auto_exe_path(const UpdaterConfig& config) {
     ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
         buf[n] = '\0';
-        return std::string(buf);
+        std::string exe(buf);
+#ifdef __ANDROID__
+        // Termux's system-linker-exec runs the binary through
+        // /system/bin/linker64, so /proc/self/exe names the linker,
+        // not us; termux-exec exports the real path. Only trust it
+        // in exactly that situation (never as a general override:
+        // this path is what --update would overwrite).
+        std::string base = exe.substr(exe.rfind('/') + 1);
+        if (base == "linker" || base == "linker64") {
+            if (const char* real = std::getenv("TERMUX_EXEC__PROC_SELF_EXE");
+                real && real[0] == '/')
+                return std::string(real);
+        }
+#endif
+        return exe;
     }
 #else
     (void)config;
@@ -446,7 +461,9 @@ std::string system_identifier() {
     }
     std::string arch = sizeof(void*) == 8 ? "64bit" : "32bit";
     std::string libc;
-#ifdef _CS_GNU_LIBC_VERSION
+#if defined(__ANDROID__)
+    libc = ", bionic";
+#elif defined(_CS_GNU_LIBC_VERSION)
     char glibc_buf[64];
     if (::confstr(_CS_GNU_LIBC_VERSION, glibc_buf, sizeof(glibc_buf)) > 0) {
         // confstr returns e.g. "glibc 2.39"
@@ -476,7 +493,9 @@ std::string native_exe_variant() {
     if (platform.size() > 2 && platform.compare(platform.size() - 2, 2, "32") == 0)
         platform.resize(platform.size() - 2);
     bool glibc = true;
-#ifdef _CS_GNU_LIBC_VERSION
+#if defined(_CS_GNU_LIBC_VERSION) && !defined(__ANDROID__)
+    // confstr() does not exist in bionic; the macro guard already
+    // kept this from compiling there, keep it explicit.
     char glibc_buf[64];
     glibc = ::confstr(_CS_GNU_LIBC_VERSION, glibc_buf, sizeof(glibc_buf)) > 0;
 #endif
@@ -491,6 +510,13 @@ std::string native_exe_variant() {
     } else {
         suffix = "_" + machine;
     }
+#ifdef __ANDROID__
+    // Bionic is neither glibc nor musl: a linux_*/musllinux_* release
+    // binary cannot run here, so name a variant with no published
+    // asset and let the updater refuse instead of replacing a
+    // Termux source build with a glibc binary.
+    return "android" + suffix + "_exe";
+#endif
     if (platform == "darwin") {
         // mac_ver() check is unavailable here; plain darwin (the
         // '_legacy' branch needs macOS < 10.15, untestable on Linux).
@@ -614,6 +640,174 @@ std::string shell_quote_argv(const std::vector<std::string>& argv) {
         out += shell_quote_one(argv[i]);
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// ytdlp.cpp's own GitHub releases: asset selection + SHA256SUMS check.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A release tag we are willing to build an asset name from:
+// optional 'v', then dotted digits only (v0.1.4, 0.1.4). Anything
+// else (slashes, spaces, suffixes) is rejected so a hostile or
+// malformed API response cannot smuggle a path into the filename
+// the verified archive is saved under.
+bool valid_own_tag(const std::string& tag) {
+    std::string t = tag;
+    if (!t.empty() && (t[0] == 'v' || t[0] == 'V')) t = t.substr(1);
+    if (t.empty() || t.front() == '.' || t.back() == '.') return false;
+    bool prev_dot = false;
+    for (char c : t) {
+        if (c == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+        } else if (c >= '0' && c <= '9') {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool safe_asset_name(const std::string& name) {
+    if (name.empty() || name == "." || name == "..") return false;
+    for (unsigned char c : name) {
+        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+std::optional<std::string> own_release_asset_name(const std::string& tag,
+                                                  const std::string& os,
+                                                  const std::string& arch) {
+    if (!valid_own_tag(tag)) return std::nullopt;
+    std::string o = to_lower(os);
+    std::string a = to_lower(arch);
+    std::string suffix;
+    if (o == "linux") {
+        if (a == "x86_64" || a == "amd64")
+            suffix = "linux-x86_64.tar.gz";
+        else if (a == "aarch64" || a == "arm64")
+            suffix = "linux-arm64.tar.gz";
+        else
+            return std::nullopt;
+    } else if (o == "windows" || o == "win32" || o == "win") {
+        if (a == "x86_64" || a == "amd64")
+            suffix = "windows-x86_64.zip";
+        else
+            return std::nullopt;  // no windows-arm64 asset is published
+    } else {
+        return std::nullopt;
+    }
+    return "ytdlp-cpp-" + tag + "-" + suffix;
+}
+
+std::optional<std::string> native_own_release_asset_name(
+    const std::string& tag) {
+#if defined(_WIN32)
+    return own_release_asset_name(tag, "windows",
+                                  sizeof(void*) == 8 ? "x86_64" : "x86");
+#elif defined(__linux__)
+    struct utsname u;
+    std::string machine = "x86_64";
+    if (::uname(&u) == 0) machine = u.machine;
+    return own_release_asset_name(tag, "linux", machine);
+#else
+    return std::nullopt;
+#endif
+}
+
+std::optional<OwnRelease> parse_own_release(const std::string& json) {
+    Value v;
+    try {
+        // Bounded parse: the release JSON is network input.
+        v = parse_json_budgeted(json, 100000, 4u << 20);
+    } catch (...) {
+        return std::nullopt;
+    }
+    if (!v.is_object()) return std::nullopt;
+    OwnRelease rel;
+    rel.tag = v.get_string("tag_name");
+    if (!valid_own_tag(rel.tag)) return std::nullopt;
+    rel.version = rel.tag;
+    if (!rel.version.empty() &&
+        (rel.version[0] == 'v' || rel.version[0] == 'V'))
+        rel.version = rel.version.substr(1);
+    rel.html_url = v.get_string("html_url");
+    const Value* assets = v.find("assets");
+    if (!assets || !assets->is_array()) return std::nullopt;
+    for (const Value& a : assets->as_array()) {
+        if (!a.is_object()) return std::nullopt;
+        ReleaseAsset asset;
+        asset.name = a.get_string("name");
+        asset.url = a.get_string("browser_download_url");
+        if (!safe_asset_name(asset.name)) return std::nullopt;
+        // Release assets are served from github.com (redirecting
+        // to a signed CDN URL, which the HTTP layer follows).
+        // Anything else in the API response is not trusted.
+        if (!starts_with(asset.url, "https://github.com/"))
+            return std::nullopt;
+        if (const Value* size = a.find("size");
+            size && size->is_number() && size->as_number() >= 0)
+            asset.size = static_cast<long long>(size->as_number());
+        for (const ReleaseAsset& seen : rel.assets)
+            if (seen.name == asset.name) return std::nullopt;  // duplicate
+        rel.assets.push_back(std::move(asset));
+    }
+    return rel;
+}
+
+std::optional<ReleaseAsset> select_release_asset(const OwnRelease& release,
+                                                 const std::string& name) {
+    for (const ReleaseAsset& asset : release.assets)
+        if (asset.name == name) return asset;
+    return std::nullopt;
+}
+
+std::optional<std::pair<ReleaseAsset, ReleaseAsset>> select_own_release_assets(
+    const OwnRelease& release, const std::string& os,
+    const std::string& arch) {
+    auto name = own_release_asset_name(release.tag, os, arch);
+    if (!name) return std::nullopt;
+    auto asset = select_release_asset(release, *name);
+    auto sums = select_release_asset(release, "SHA256SUMS");
+    if (!asset || !sums) return std::nullopt;
+    return std::make_pair(*asset, *sums);
+}
+
+std::optional<std::string> sha256sums_entry(const std::string& sums_text,
+                                            const std::string& filename) {
+    if (!safe_asset_name(filename)) return std::nullopt;
+    std::optional<std::string> found;
+    for (const std::string& line : split_lines(sums_text)) {
+        if (line.empty()) continue;
+        // "<hash>  <name>" or "<hash> *<name>" (sha256sum output).
+        if (line.size() < 67) continue;
+        std::string name = line.substr(66);
+        if (name != filename) continue;
+        if (found) return std::nullopt;  // duplicate entry: ambiguous
+        if (line[64] != ' ' || (line[65] != ' ' && line[65] != '*'))
+            return std::nullopt;
+        std::string hash = to_lower(line.substr(0, 64));
+        bool hex = std::all_of(hash.begin(), hash.end(), [](char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        });
+        if (!hex) return std::nullopt;
+        found = hash;
+    }
+    return found;
+}
+
+bool verify_sha256sums_entry(const std::vector<uint8_t>& bytes,
+                             const std::string& sums_text,
+                             const std::string& filename) {
+    auto expected = sha256sums_entry(sums_text, filename);
+    if (!expected) return false;
+    return sha256_hex(bytes) == *expected;
 }
 
 // ---------------------------------------------------------------------------
@@ -907,7 +1101,12 @@ std::optional<std::string> Updater::process_update_spec(const std::string& lockf
         if (!matches) continue;
 
         if (is_version_string(tag)) {
-            if (!exact_) return tag;
+            if (!exact_) {
+                // A remote lock spec must never downgrade a
+                // non-exact update below the running version.
+                if (!version_compare(tag, current_version())) return std::nullopt;
+                return tag;
+            }
             if (version_compare(tag, resolved_tag)) return resolved_tag;
         } else if (tag != resolved_tag) {
             continue;
@@ -1014,13 +1213,20 @@ std::optional<UpdateInfo> Updater::query_update(bool output) {
             std::vector<uint8_t> hashes = download_asset("SHA2-256SUMS", *result_tag);
             std::string binary = binary_name().value_or("");
             for (const auto& ln : split_lines(bytes_to_string(hashes))) {
-                if (!binary.empty() && ln.size() >= binary.size() &&
-                    ln.compare(ln.size() - binary.size(), binary.size(), binary) == 0) {
-                    std::istringstream iss(ln);
-                    std::string first;
-                    if (iss >> first) checksum = first;
-                    break;
-                }
+                std::istringstream iss(ln);
+                std::string first, file;
+                if (!(iss >> first >> file)) continue;
+                // Exact asset-name match only: a suffix match lets
+                // e.g. "evil-yt-dlp_linux" shadow "yt-dlp_linux".
+                if (binary.empty() || (file != binary && file != "*" + binary))
+                    continue;
+                std::string lower = to_lower(first);
+                bool hex64 = lower.size() == 64 &&
+                             std::all_of(lower.begin(), lower.end(), [](char c) {
+                                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                             });
+                if (hex64) checksum = lower;
+                break;
             }
             if (!checksum.has_value() && ydl_.report_warning) {
                 ydl_.report_warning(
@@ -1068,6 +1274,18 @@ bool Updater::update(const std::optional<UpdateInfo>& update_info) {
     std::optional<std::string> err = is_non_updateable();
     if (err.has_value()) {
         report_error(*err, true);
+        return false;
+    }
+
+    // Fail closed before touching the filesystem or network:
+    // never install an unverified binary, and never trust a
+    // caller-supplied asset name over this variant's own.
+    if (!info.checksum.has_value() || info.checksum->empty()) {
+        report_error("No checksum available for the requested update; refusing to install an unverified executable", true);
+        return false;
+    }
+    if (info.binary_name != binary_name()) {
+        report_error("Update asset does not match this executable variant", true);
         return false;
     }
 
@@ -1137,10 +1355,7 @@ bool Updater::update(const std::optional<UpdateInfo>& update_info) {
         return false;
     }
 
-    if (!info.checksum.has_value()) {
-        block_restart(
-            "Automatically restarting into unverified builds is disabled for security reasons");
-    } else if (sha256_hex(newcontent) != *info.checksum) {
+    if (sha256_hex(newcontent) != to_lower(*info.checksum)) {
         report_network_error("verify the new executable", ";", info.tag);
         return false;
     }

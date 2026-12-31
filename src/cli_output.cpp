@@ -59,6 +59,7 @@
 #include "extractor_base.hpp"
 #include "process_runner.hpp"
 #include "http_fetcher.hpp"
+#include "utils_misc.hpp"
 #include "utils_errors.hpp"
 
 
@@ -129,19 +130,36 @@ constexpr size_t kMaxMetadataValue = 4096;
 // metadata value at expansion time, so title="../../etc/passwd"
 // or title="..\\..\\evil" can never become directory structure.
 // The template's own literal '/' separators are untouched.
-std::string sanitize_metadata_value(std::string val) {
+// With --restrict-filenames the value additionally goes
+// through upstream sanitize_filename(restricted=true):
+// ASCII-only, no spaces or '&'.
+std::string sanitize_metadata_value(std::string val, bool restrict) {
+    if (val.size() > kMaxMetadataValue) val.resize(kMaxMetadataValue);
+    if (restrict) val = sanitize_filename(val, true);
     for (char& c : val) {
         unsigned char u = static_cast<unsigned char>(c);
         if (c == '/' || c == '\\' || u < 0x20 || u == 0x7f) c = '_';
     }
     if (val == "." || val == "..") return "_";
-    if (val.size() > kMaxMetadataValue) val.resize(kMaxMetadataValue);
     return val;
 }
+std::string expand_output_template_impl(const std::string& tmpl,
+                                        const Value& info,
+                                        const Value& format,
+                                        bool restrict);
 }  // namespace cli_detail
 
 std::string expand_output_template(const std::string& tmpl, const Value& info,
                                    const Value& format) {
+    return cli_detail::expand_output_template_impl(tmpl, info, format,
+                                                   false);
+}
+
+namespace cli_detail {
+std::string expand_output_template_impl(const std::string& tmpl,
+                                        const Value& info,
+                                        const Value& format,
+                                        bool restrict) {
     std::string out;
     for (size_t i = 0; i < tmpl.size();) {
         if (out.size() >= kMaxExpandedTemplate) break;
@@ -209,7 +227,7 @@ std::string expand_output_template(const std::string& tmpl, const Value& info,
                 val = buf;
             }
         }
-        if (conv == 's') val = sanitize_metadata_value(std::move(val));
+        if (conv == 's') val = sanitize_metadata_value(std::move(val), restrict);
         if (precision >= 0 && conv == 's' &&
             static_cast<long>(val.size()) > precision)
             val = val.substr(0, static_cast<size_t>(precision));
@@ -222,6 +240,7 @@ std::string expand_output_template(const std::string& tmpl, const Value& info,
     }
     return out;
 }
+}  // namespace cli_detail
 
 namespace cli_detail {
 // Extension from metadata: alphanumerics only, capped. A hostile
@@ -251,6 +270,73 @@ bool is_drive_component(const std::string& c) {
            c[1] == ':';
 }
 
+// --no-windows-filenames: upstream sanitizes only minimally
+// (the '/' in a field value). The traversal boundary is not
+// loosened: separators, control bytes, "."/".." and Windows
+// device names are still neutralized, and the component is
+// still length-capped; other punctuation (':', '*', ...) is
+// kept as upstream keeps it on POSIX.
+std::string sanitize_component_minimal(const std::string& s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7f || c == '/' || c == '\\')
+            out += '_';
+        else
+            out += static_cast<char>(c);
+    }
+    if (out.empty() || out == "." || out == "..") return "_";
+    std::string stem = lower(out.substr(0, out.find('.')));
+    static const char* reserved[] = {"con", "prn", "aux", "nul",
+                                     "conin$", "conout$", "clock$"};
+    for (const char* r : reserved)
+        if (stem == r) { out = "_" + out; break; }
+    if ((stem.size() == 4 &&
+         (stem.compare(0, 3, "com") == 0 ||
+          stem.compare(0, 3, "lpt") == 0) &&
+         std::isdigit(static_cast<unsigned char>(stem[3]))))
+        out = "_" + out;
+    if (out.size() > 200) {
+        size_t cut = 200;
+        while (cut > 0 &&
+               (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80)
+            --cut;
+        out = out.substr(0, cut);
+    }
+    return out.empty() ? "_" : out;
+}
+
+// --trim-filenames: upstream trims the whole prepared
+// filename (template directories included, --paths home not
+// yet joined) to LENGTH code points before the last two
+// dot-separated extensions.
+std::string trim_filename(const std::string& filename, long length) {
+    std::vector<std::string> ext;
+    std::string rest = filename;
+    for (int k = 0; k < 2; ++k) {
+        size_t dot = rest.rfind('.');
+        if (dot == std::string::npos) break;
+        ext.push_back(rest.substr(dot + 1));
+        rest = rest.substr(0, dot);
+    }
+    std::reverse(ext.begin(), ext.end());
+    size_t i = 0;
+    long count = 0;
+    while (i < rest.size() && count < length) {
+        ++i;
+        while (i < rest.size() &&
+               (static_cast<unsigned char>(rest[i]) & 0xC0) == 0x80)
+            ++i;
+        ++count;
+    }
+    std::string out = rest.substr(0, i);
+    for (const std::string& e : ext) {
+        if (e.empty()) continue;
+        if (!out.empty()) out += '.';
+        out += e;
+    }
+    return out;
+}
+
 // Expand + sanitize each path component; append .ext when the
 // template has no %(ext)s (yt-dlp does the same).
 //
@@ -264,8 +350,12 @@ bool is_drive_component(const std::string& c) {
 // template literally starts with one, and every other component
 // is filename-sanitized.
 std::string output_path_for(const std::string& tmpl, const Value& info,
-                            const Value& format) {
-    std::string expanded = expand_output_template(tmpl, info, format);
+                            const Value& format, const CliOptions* opts) {
+    bool restrict = opts && opts->restrict_filenames;
+    bool minimal = opts && opts->windows_filenames &&
+                   !*opts->windows_filenames && !restrict;
+    std::string expanded =
+        expand_output_template_impl(tmpl, info, format, restrict);
     std::string ext = sanitize_ext(fstr(format, "ext"));
     if (ext.empty()) ext = sanitize_ext(fstr(info, "ext"));
     if (tmpl.find("%(ext)s") == std::string::npos && !ext.empty()) {
@@ -296,6 +386,7 @@ std::string output_path_for(const std::string& tmpl, const Value& info,
         std::string clean;
         if (comp == ".." && tmpl_has_dotdot) clean = comp;
         else if (comp == "." && tmpl_has_dot) clean = comp;
+        else if (minimal) clean = sanitize_component_minimal(comp);
         else clean = sanitize_filename_component(comp);
         if (!out.empty() && out.back() != '/') out += '/';
         out += clean;
@@ -305,7 +396,37 @@ std::string output_path_for(const std::string& tmpl, const Value& info,
         !out.empty() && out.back() != '/')
         out += "/video";
     if (out.empty() || out.back() == '/') out += "video";
+    if (opts && opts->trim_filenames > 0) {
+        out = trim_filename(out, opts->trim_filenames);
+        if (out.empty() || out.back() == '/') out += "video";
+    }
+    // --paths home: prepended unless the template already
+    // produced an absolute/drive path (upstream ignores
+    // --paths then) or stdout ("-").
+    if (opts && out != "-" && !tmpl_absolute && !tmpl_drive) {
+        auto it = opts->paths.find("home");
+        if (it != opts->paths.end()) {
+            std::string home = expand_path(trim(it->second));
+            while (home.size() > 1 && home.back() == '/')
+                home.pop_back();
+            if (!home.empty() && home != ".") out = home + "/" + out;
+        }
+    }
     return out;
+}
+
+std::string effective_output_template(const CliOptions& opts) {
+    const std::string& tmpl = opts.output_template;
+    bool absolute = !tmpl.empty() && (tmpl[0] == '/' || tmpl[0] == '\\');
+    bool drive = tmpl.size() >= 3 &&
+                 is_drive_component(tmpl.substr(0, 2)) &&
+                 (tmpl[2] == '/' || tmpl[2] == '\\');
+    auto it = opts.paths.find("home");
+    if (absolute || drive || it == opts.paths.end()) return tmpl;
+    std::string home = expand_path(trim(it->second));
+    while (home.size() > 1 && home.back() == '/') home.pop_back();
+    if (home.empty() || home == ".") return tmpl;
+    return home + "/" + tmpl;
 }
 
 // Final containment check: the resolved output path must stay
@@ -664,14 +785,19 @@ std::optional<Value> select_format(const std::vector<Value>& formats,
 std::string format_info_summary(const Value& info,
                                 const std::string& extractor) {
     std::string out;
-    std::string id = fstr(info, "id");
-    std::string title = fstr(info, "title");
-    out += "[" + (extractor.empty() ? std::string("Generic") : extractor) + "] ";
+    std::string id = sanitize_log_text(fstr(info, "id"));
+    std::string title = sanitize_log_text(fstr(info, "title"));
+    out += "[" +
+           (extractor.empty() ? std::string("Generic")
+                              : sanitize_log_text(extractor)) +
+           "] ";
     if (!id.empty()) out += id + ": ";
     out += title.empty() ? "(no title)" : title;
     out += "\n";
     auto line = [&](const char* label, const std::string& val) {
-        if (!val.empty()) out += std::string("  ") + label + ": " + val + "\n";
+        if (!val.empty())
+            out += std::string("  ") + label + ": " +
+                   sanitize_log_text(val) + "\n";
     };
     line("Uploader", fstr(info, "uploader").empty()
                          ? fstr(info, "channel")
@@ -690,8 +816,9 @@ std::string format_info_summary(const Value& info,
         auto best = select_format(formats, "best", &err);
         std::string desc = std::to_string(formats.size()) + " available";
         if (best) {
-            desc += ", best: " + fstr(*best, "format_id") + " " +
-                    fstr(*best, "ext");
+            desc += ", best: " +
+                    sanitize_log_text(fstr(*best, "format_id")) + " " +
+                    sanitize_log_text(fstr(*best, "ext"));
             if (fnum(*best, "height") > 0)
                 desc += " " + std::to_string(static_cast<long long>(fnum(*best, "width"))) +
                         "x" + std::to_string(static_cast<long long>(fnum(*best, "height")));
@@ -705,7 +832,8 @@ std::string format_info_summary(const Value& info,
 
 std::string format_format_table(const Value& info) {
     auto formats = info_formats(info);
-    std::string out = "Available formats for " + fstr(info, "id") + ":\n";
+    std::string out = "Available formats for " +
+                      sanitize_log_text(fstr(info, "id")) + ":\n";
     if (formats.empty()) return out + "  (none)\n";
     struct Row { std::vector<std::string> cells; };
     std::vector<Row> rows;
@@ -732,11 +860,14 @@ std::string format_format_table(const Value& info) {
         if (size.empty() && fnum(f, "filesize_approx") > 0)
             size = "~" + human_bytes(fnum(f, "filesize_approx"));
         std::string tbr = fnum(f, "tbr") > 0
-                              ? std::to_string(static_cast<long long>(fnum(f, "tbr"))) + "k"
+                              ? std::to_string(static_cast<long long>(std::min(fnum(f, "tbr"), 9.0e18))) + "k"
                               : "";
-        rows.push_back({{fstr(f, "format_id"), fstr(f, "ext"), res, fps, size,
-                         tbr, format_protocol(f), fstr(f, "vcodec"),
-                         fstr(f, "acodec"), fstr(f, "format_note")}});
+        rows.push_back({{sanitize_log_text(fstr(f, "format_id")),
+                         sanitize_log_text(fstr(f, "ext")), res, fps, size,
+                         tbr, sanitize_log_text(format_protocol(f)),
+                         sanitize_log_text(fstr(f, "vcodec")),
+                         sanitize_log_text(fstr(f, "acodec")),
+                         sanitize_log_text(fstr(f, "format_note"))}});
     }
     size_t cols = rows[0].cells.size();
     std::vector<size_t> width(cols, 0);
@@ -832,7 +963,13 @@ HlsPlaylist parse_hls_playlist(const std::string& text,
             if (!attrs["URI"].empty())
                 pl.init_url = resolve_url(base_url, attrs["URI"]);
         } else if (starts_with(line, "#EXT-X-MEDIA-SEQUENCE:")) {
-            try { pl.media_sequence = std::stoll(trim(line.substr(22))); } catch (...) {}
+            try {
+                // Clamp like the HLS downloader (2^62): seq+i in
+                // the IV derivation overflowed at LLONG_MAX.
+                long long seq = std::stoll(trim(line.substr(22)));
+                if (seq >= 0 && seq <= 4611686018427387904LL)
+                    pl.media_sequence = seq;
+            } catch (...) {}
         } else if (line == "#EXT-X-ENDLIST") {
             pl.ended = true;
         }

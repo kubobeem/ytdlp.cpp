@@ -108,7 +108,8 @@ IE_CLASS(YoutubeShortsAudioPivotIE, "YoutubeShortsAudioPivot",
     pb.push_back(0x1a);
     pb.push_back(0x0b);
     append_id();
-    std::string bp = url_quote(base64_encode_bytes(pb), "");
+    // Upstream urllib.parse.quote defaults to safe='/'.
+    std::string bp = url_quote(base64_encode_bytes(pb), "/");
     return url_result(
         "https://www.youtube.com/feed/sfv_audio_pivot?bp=" + bp,
         "YoutubeTab");

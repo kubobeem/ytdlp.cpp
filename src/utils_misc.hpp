@@ -186,6 +186,18 @@ protected:
     std::vector<Value> getslice_impl(long long start, std::optional<long long> end) override;
 };
 
+// Numeric retry-count params (retries / fragment_retries /
+// file_access_retries) arrive as doubles and may be inf/nan/huge/
+// negative/fractional.  Convert without UB, with one semantics
+// everywhere: +inf (upstream "infinite") and any finite value at
+// or above `cap` become `cap`; nan, -inf and values <= 0 become 0
+// (one attempt, fail-closed); other values truncate toward zero
+// like Python int().  Callers pick the cap: INT_MAX keeps the
+// http "infinite" behaviour, fragment/file-access loops use a
+// finite cap so a garbage or infinite count cannot spin forever
+// spawning work per fragment/file.
+int sanitize_retry_count(double value, int cap);
+
 // RetryManager: `while (rm.next()) { try {...} catch (...) { rm.set_error(...); } }`
 class RetryManager {
 public:

@@ -26,7 +26,6 @@ static std::string sensitive_str(const HTTPHeaderDict& h) {
     return out;
 }
 
-using Proxies = std::map<std::string, std::optional<std::string>>;
 
 int main() {
     // ---- remove_dot_segments (RFC 3986 5.2.4, as probed) ----
@@ -290,6 +289,21 @@ int main() {
         CHECK(!should_strip_sensitive_headers("https://example.com:443/a", "https://example.com/b"));
     }
 
+    // ---- https downgrade / redirect+retry clamps ----
+    {
+        CHECK(is_https_downgrade("https://example.com/a", "http://example.com/b"));
+        CHECK(is_https_downgrade("https://example.com/a", "http://other.com/b"));
+        CHECK(!is_https_downgrade("http://example.com/a", "https://example.com/b"));
+        CHECK(!is_https_downgrade("https://example.com/a", "https://example.com/b"));
+        CHECK(!is_https_downgrade("https://example.com/a", "file:///etc/passwd"));
+        CHECK_EQ(clamp_max_redirects(-5), 0L);
+        CHECK_EQ(clamp_max_redirects(10), 10L);
+        CHECK_EQ(clamp_max_redirects(100000), 30L);
+        CHECK_EQ(clamp_http_retries(0), 1);
+        CHECK_EQ(clamp_http_retries(3), 3);
+        CHECK_EQ(clamp_http_retries(100000), 10);
+    }
+
 
     // ---- parse_url_authority / is_http_or_https_url / headers ----
     {
@@ -331,6 +345,77 @@ int main() {
         CHECK(!valid_http_header_value(std::string("x\0y", 3)));
         CHECK(valid_http_headers({{"Accept", "*/*"}}));
         CHECK(!valid_http_headers({{"Accept", "x\ny"}}));
+    }
+
+    // ---- getproxies_from_environment / resolve_proxies ----
+    // Oracle: CPython urllib.request.getproxies_environment +
+    // YoutubeDL.proxies, probed 2026-12-31 (fixture env only).
+    {
+        auto env = getproxies_from_environment(
+            {{"http_proxy", "http://a:1"}, {"https_proxy", "http://b:2"},
+             {"no_proxy", "example.com,.foo.com"},
+             {"all_proxy", "socks5://c:3"}, {"ftp_proxy", "http://d:4"}});
+        CHECK_EQ(env.size(), size_t(5));
+        CHECK_EQ(env.at("no").value_or(""), "example.com,.foo.com");
+        CHECK_EQ(env.at("all").value_or(""), "socks5://c:3");
+        CHECK_EQ(env.at("ftp").value_or(""), "http://d:4");
+        // Uppercase works; lowercase wins over uppercase.
+        auto both = getproxies_from_environment(
+            {{"HTTP_PROXY", "http://upper:2"}, {"http_proxy", "http://lower:1"},
+             {"NO_PROXY", "EXAMPLE.com"}});
+        CHECK_EQ(both.at("http").value_or(""), "http://lower:1");
+        CHECK_EQ(both.at("no").value_or(""), "EXAMPLE.com");
+        // Empty values are skipped; lowercase empty removes uppercase.
+        CHECK(getproxies_from_environment(
+                  {{"http_proxy", ""}, {"https_proxy", ""}, {"no_proxy", ""}})
+                  .empty());
+        CHECK(getproxies_from_environment(
+                  {{"HTTP_PROXY", "http://upper:2"}, {"http_proxy", ""}})
+                  .empty());
+        // CGI: REQUEST_METHOD drops uppercase HTTP_PROXY only.
+        auto cgi = getproxies_from_environment(
+            {{"REQUEST_METHOD", "GET"}, {"HTTP_PROXY", "http://a:1"},
+             {"https_proxy", "http://b:2"}});
+        CHECK(!cgi.count("http"));
+        CHECK_EQ(cgi.at("https").value_or(""), "http://b:2");
+        auto cgi_lower = getproxies_from_environment(
+            {{"REQUEST_METHOD", "GET"}, {"http_proxy", "http://a:1"}});
+        CHECK_EQ(cgi_lower.at("http").value_or(""), "http://a:1");
+        // resolve: explicit param wins over env; "" -> __noproxy__.
+        auto expl = resolve_proxies(std::string("socks5://h:1080"),
+                                    {{"http_proxy", "http://a:1"},
+                                     {"no_proxy", "example.com"}});
+        CHECK_EQ(expl.size(), size_t(1));
+        CHECK_EQ(expl.at("all").value_or(""), "socks5://h:1080");
+        CHECK_EQ(resolve_proxies(std::string(""), {}).at("all").value_or(""),
+                 "__noproxy__");
+        // resolve env: http -> https compat fallback, unless https
+        // is set (incl. __noproxy__ opt-out) or http is empty.
+        auto fb = resolve_proxies(std::nullopt, {{"http_proxy", "http://a:1"},
+                                                 {"https_proxy", ""}});
+        CHECK_EQ(fb.at("https").value_or(""), "http://a:1");
+        auto optout = resolve_proxies(
+            std::nullopt,
+            {{"http_proxy", "http://a:1"}, {"HTTPS_PROXY", "__noproxy__"}});
+        CHECK_EQ(optout.at("https").value_or(""), "__noproxy__");
+        CHECK(resolve_proxies(std::nullopt, {{"http_proxy", ""}}).empty());
+    }
+
+    // ---- redact_proxy_url ----
+    {
+        CHECK_EQ(redact_proxy_url("http://user:secret@proxy:8080"),
+                 "http://user:***@proxy:8080");
+        CHECK_EQ(redact_proxy_url("socks5://user:p%40ss@127.0.0.1:1080/"),
+                 "socks5://user:***@127.0.0.1:1080/");
+        CHECK_EQ(redact_proxy_url("user:secret@proxy:3128"),
+                 "user:***@proxy:3128");
+        CHECK_EQ(redact_proxy_url("http://proxy:8080"), "http://proxy:8080");
+        CHECK_EQ(redact_proxy_url("127.0.0.1:3128"), "127.0.0.1:3128");
+        CHECK_EQ(redact_proxy_url("__noproxy__"), "__noproxy__");
+        CHECK_EQ(redact_proxy_url("example.com"), "example.com");
+        // '@' in path/query is not userinfo.
+        CHECK_EQ(redact_proxy_url("http://proxy:8080/a:b@c"),
+                 "http://proxy:8080/a:b@c");
     }
 
     return test_finish("test_utils_networking");

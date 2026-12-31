@@ -190,16 +190,24 @@ bool OptValue::operator==(const OptValue& other) const {
     return false;
 }
 std::string OptValue::python_repr_str(const std::string& s) {
-    std::string out = "'";
+    // CPython repr quote selection: prefer ', but use " when the
+    // string contains ' and no " (escaping the ' instead would
+    // also break shlex re-parsing of !r/!a alias expansions:
+    // ascii(shlex.quote("\u00e9")) is "'\\xe9'" in double quotes).
+    char quote = (s.find('\'') != std::string::npos &&
+                  s.find('"') == std::string::npos)
+                     ? '"'
+                     : '\'';
+    std::string out(1, quote);
     for (char c : s) {
-        if (c == '\'') out += "\\'";
+        if (c == quote) out += std::string("\\") + c;
         else if (c == '\\') out += "\\\\";
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
         else if (c == '\t') out += "\\t";
         else out += c;
     }
-    out += "'";
+    out += quote;
     return out;
 }
 namespace {
@@ -534,6 +542,18 @@ std::string get_executable_path(const Env& env, const std::string& override_path
         if (n > 0) {
             buf[n] = '\0';
             exe = buf;
+#ifdef __ANDROID__
+            // Termux system-linker-exec: /proc/self/exe names
+            // /system/bin/linker64; the real path is exported by
+            // termux-exec (see http_redirect.cpp).
+            std::string base = exe.substr(exe.rfind('/') + 1);
+            if (base == "linker" || base == "linker64") {
+                if (const char* real =
+                        std::getenv("TERMUX_EXEC__PROC_SELF_EXE");
+                    real && real[0] == '/')
+                    exe = real;
+            }
+#endif
         }
 #elif defined(__APPLE__)
         char buf[4096];
@@ -711,14 +731,57 @@ double parse_optparse_float(const std::string& raw, const std::string& opt) {
 }
 
 // Python str.format mini-implementation for --alias validation/expansion.
-// Supports {n}, {} (auto-numbered), {name} (error: no kwargs), !s/!r/!a
-// conversions and a simple [[fill]align][width] spec for strings.
+// Supports {n}, {} (auto-numbered; mixing auto/manual is an error like
+// CPython), {name} (error: no kwargs), attribute/index access on the
+// string value ({0[0]}, {0.x} errors), !s/!r/!a conversions and the
+// string subset of the format spec ([[fill]align][0][width][.prec][s]).
 struct FormatField {
-    std::string name;        // "" = auto
+    std::string name;        // base name; "" = auto
+    std::string access;      // trailing ".attr" / "[key]" chain, may be ""
     std::string conversion;  // "", "s", "r", "a"
-    std::string spec;        // "" or e.g. ">10", "<8"
+    std::string spec;
     bool auto_number = false;
 };
+
+// Index of the '}' closing the field opened at fmt[open]=='{', counting
+// nested '{' in the format spec (e.g. "{0:{1}}").
+size_t format_field_close(const std::string& fmt, size_t open) {
+    int depth = 0;
+    for (size_t i = open; i < fmt.size(); ++i) {
+        if (fmt[i] == '{') ++depth;
+        else if (fmt[i] == '}' && --depth == 0) return i;
+    }
+    throw std::invalid_argument("Single '{' encountered in format string");
+}
+
+FormatField parse_format_inner(const std::string& inner) {
+    FormatField f;
+    // '!' conversion and ':' spec start only outside [..] access.
+    size_t bang = std::string::npos, colon = std::string::npos;
+    int bracket = 0;
+    for (size_t i = 0; i < inner.size(); ++i) {
+        char c = inner[i];
+        if (c == '[') ++bracket;
+        else if (c == ']') --bracket;
+        else if (bracket == 0 && c == '!' && bang == std::string::npos &&
+                 colon == std::string::npos) bang = i;
+        else if (bracket == 0 && c == ':' && colon == std::string::npos) colon = i;
+    }
+    size_t name_end = std::min(bang, colon);
+    std::string field = inner.substr(0, name_end);
+    size_t cut = field.find_first_of(".[");
+    f.name = field.substr(0, cut);
+    if (cut != std::string::npos) f.access = field.substr(cut);
+    if (bang != std::string::npos) {
+        size_t conv_end = (colon == std::string::npos) ? inner.size() : colon;
+        f.conversion = inner.substr(bang + 1, conv_end - (bang + 1));
+        if (f.conversion != "s" && f.conversion != "r" && f.conversion != "a")
+            throw std::invalid_argument("unknown conversion specifier " + f.conversion);
+    }
+    if (colon != std::string::npos) f.spec = inner.substr(colon + 1);
+    f.auto_number = f.name.empty();
+    return f;
+}
 
 std::vector<FormatField> parse_format_fields(const std::string& fmt) {
     std::vector<FormatField> fields;
@@ -726,34 +789,12 @@ std::vector<FormatField> parse_format_fields(const std::string& fmt) {
     while (i < fmt.size()) {
         char c = fmt[i];
         if (c == '{') {
-            if (i + 1 < fmt.size() && fmt[i + 1] == '{') {
-                i += 2;
-                continue;
-            }
-            size_t close = fmt.find('}', i + 1);
-            if (close == std::string::npos)
-                throw std::invalid_argument("Single '{' encountered in format string");
-            std::string inner = fmt.substr(i + 1, close - (i + 1));
-            FormatField f;
-            size_t bang = inner.find('!');
-            size_t colon = inner.find(':');
-            size_t name_end = std::min(bang, colon);
-            f.name = inner.substr(0, name_end);
-            if (bang != std::string::npos) {
-                size_t conv_end = (colon == std::string::npos) ? inner.size() : colon;
-                f.conversion = inner.substr(bang + 1, conv_end - (bang + 1));
-                if (f.conversion != "s" && f.conversion != "r" && f.conversion != "a")
-                    throw std::invalid_argument("unknown conversion");
-            }
-            if (colon != std::string::npos) f.spec = inner.substr(colon + 1);
-            if (f.name.empty()) f.auto_number = true;
-            fields.push_back(f);
+            if (i + 1 < fmt.size() && fmt[i + 1] == '{') { i += 2; continue; }
+            size_t close = format_field_close(fmt, i);
+            fields.push_back(parse_format_inner(fmt.substr(i + 1, close - (i + 1))));
             i = close + 1;
         } else if (c == '}') {
-            if (i + 1 < fmt.size() && fmt[i + 1] == '}') {
-                i += 2;
-                continue;
-            }
+            if (i + 1 < fmt.size() && fmt[i + 1] == '}') { i += 2; continue; }
             throw std::invalid_argument("Single '}' encountered in format string");
         } else {
             ++i;
@@ -762,100 +803,241 @@ std::vector<FormatField> parse_format_fields(const std::string& fmt) {
     return fields;
 }
 
-std::string apply_format_spec(const std::string& val, const std::string& spec) {
-    if (spec.empty()) return val;
-    // [[fill]align][width] -- only the string subset
+// Length in Unicode code points (UTF-8 lead bytes); invalid bytes count 1.
+size_t utf8_len(const std::string& s) {
+    size_t n = 0;
+    for (unsigned char c : s) if ((c & 0xC0) != 0x80) ++n;
+    return n;
+}
+std::string utf8_truncate(const std::string& s, size_t max_cp) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) {
+            if (n == max_cp) return s.substr(0, i);
+            ++n;
+        }
+    }
+    return s;
+}
+std::string utf8_at(const std::string& s, size_t idx) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.size();) {
+        size_t j = i + 1;
+        while (j < s.size() && ((unsigned char)s[j] & 0xC0) == 0x80) ++j;
+        if (n == idx) return s.substr(i, j - i);
+        ++n; i = j;
+    }
+    throw std::invalid_argument("string index out of range");
+}
+
+std::string apply_format_spec(const std::string& val_in, const std::string& spec) {
+    if (spec.empty()) return val_in;
+    std::string val = val_in;
     char fill = ' ';
     char align = '<';
+    bool explicit_fill = false;
     size_t i = 0;
-    if (spec.size() >= 2 &&
-        (spec[1] == '<' || spec[1] == '>' || spec[1] == '^' || spec[1] == '=')) {
-        fill = spec[0];
-        align = spec[1];
-        i = 2;
-    } else if (!spec.empty() &&
-               (spec[0] == '<' || spec[0] == '>' || spec[0] == '^' ||
-                spec[0] == '=')) {
-        align = spec[0];
-        i = 1;
+    auto is_align = [](char c) { return c == '<' || c == '>' || c == '^' || c == '='; };
+    if (spec.size() >= 2 && is_align(spec[1]) && spec[0] != '{' && spec[0] != '}') {
+        fill = spec[0]; align = spec[1]; explicit_fill = true; i = 2;
+    } else if (!spec.empty() && is_align(spec[0])) {
+        align = spec[0]; i = 1;
+    }
+    if (align == '=')
+        throw std::invalid_argument("'=' alignment not allowed in string format specifier");
+    if (i < spec.size() && (spec[i] == '+' || spec[i] == '-' || spec[i] == ' '))
+        throw std::invalid_argument("Sign not allowed in string format specifier");
+    if (i < spec.size() && spec[i] == '#')
+        throw std::invalid_argument("Alternate form (#) not allowed in string format specifier");
+    // Leading 0 before width: zero fill (format('ab', '07') == 'ab00000').
+    if (i + 1 < spec.size() && spec[i] == '0' &&
+        std::isdigit((unsigned char)spec[i + 1])) {
+        if (!explicit_fill) fill = '0';
+        ++i;
     }
     // Saturating parse + cap: "{0:>99999999}" in an --alias must
     // not allocate ~100 MB (or wrap size_t) of padding.
     constexpr size_t kMaxFormatWidth = 4096;
     size_t width = 0;
     while (i < spec.size() && std::isdigit((unsigned char)spec[i])) {
-        if (width <= kMaxFormatWidth)
-            width = width * 10 + (size_t)(spec[i] - '0');
+        if (width <= kMaxFormatWidth) width = width * 10 + (size_t)(spec[i] - '0');
         ++i;
     }
     if (width > kMaxFormatWidth) width = kMaxFormatWidth;
-    if (i != spec.size())
-        throw std::invalid_argument("unsupported format spec " + spec);
-    if (val.size() >= width) return val;
-    size_t pad = width - val.size();
+    if (i < spec.size() && (spec[i] == ',' || spec[i] == '_'))
+        throw std::invalid_argument("Cannot specify '" + std::string(1, spec[i]) +
+                                    "' with 's'.");
+    if (i < spec.size() && spec[i] == '.') {
+        ++i;
+        if (i >= spec.size() || !std::isdigit((unsigned char)spec[i]))
+            throw std::invalid_argument("Format specifier missing precision");
+        size_t prec = 0;
+        while (i < spec.size() && std::isdigit((unsigned char)spec[i])) {
+            if (prec <= kMaxFormatWidth) prec = prec * 10 + (size_t)(spec[i] - '0');
+            ++i;
+        }
+        val = utf8_truncate(val, prec);
+    }
+    if (i < spec.size()) {
+        if (spec[i] == 's' && i + 1 == spec.size()) {
+            // ok
+        } else {
+            throw std::invalid_argument("Unknown format code '" +
+                                        spec.substr(i, 1) +
+                                        "' for object of type 'str'");
+        }
+    }
+    size_t len = utf8_len(val);
+    if (len >= width) return val;
+    size_t pad = width - len;
     if (align == '<') return val + std::string(pad, fill);
     if (align == '>') return std::string(pad, fill) + val;
+    // CPython format '^' alignment: extra pad goes right
+    // (format('ab', '*^7') == '**ab***'; unlike str.center).
     size_t left = pad / 2;
-    return std::string(pad - left, fill) + val + std::string(left, fill);
+    return std::string(left, fill) + val + std::string(pad - left, fill);
+}
+
+// ascii() conversion: repr with non-ASCII escaped.
+std::string ascii_repr_str(const std::string& s) {
+    // Same CPython quote selection as python_repr_str above.
+    char quote = (s.find('\'') != std::string::npos &&
+                  s.find('"') == std::string::npos)
+                     ? '"'
+                     : '\'';
+    std::string out(1, quote);
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            if (c == (unsigned char)quote)
+                out += std::string("\\") + (char)c;
+            else if (c == '\\') out += "\\\\";
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else if (c == '\t') out += "\\t";
+            else if (c < 0x20 || c == 0x7F) {
+                char buf[8]; std::snprintf(buf, sizeof(buf), "\\x%02x", c); out += buf;
+            } else out += (char)c;
+            ++i;
+            continue;
+        }
+        uint32_t cp = 0; size_t n = 0;
+        if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
+        bool ok = n && i + n <= s.size();
+        if (ok) for (size_t k = 1; k < n; ++k) {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) { ok = false; break; }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok) {  // invalid byte: escape it alone
+            char buf[8]; std::snprintf(buf, sizeof(buf), "\\x%02x", c); out += buf;
+            ++i; continue;
+        }
+        char buf[16];
+        if (cp < 0x100) std::snprintf(buf, sizeof(buf), "\\x%02x", cp);
+        else if (cp < 0x10000) std::snprintf(buf, sizeof(buf), "\\u%04x", cp);
+        else std::snprintf(buf, sizeof(buf), "\\U%08x", cp);
+        out += buf;
+        i += n;
+    }
+    out += quote;
+    return out;
+}
+
+// Apply a ".attr" / "[key]" access chain to a string value, CPython-style.
+std::string apply_format_access(std::string val, const std::string& access) {
+    size_t i = 0;
+    while (i < access.size()) {
+        if (access[i] == '.') {
+            size_t j = access.find_first_of(".[", i + 1);
+            std::string attr = access.substr(i + 1, j - (i + 1));
+            if (attr == "__class__") val = "<class 'str'>";
+            else throw std::invalid_argument("'str' object has no attribute '" + attr + "'");
+            i = (j == std::string::npos) ? access.size() : j;
+        } else if (access[i] == '[') {
+            size_t close = access.find(']', i + 1);
+            if (close == std::string::npos)
+                throw std::invalid_argument("expected ']' before end of string");
+            std::string key = access.substr(i + 1, close - (i + 1));
+            bool digits = !key.empty() &&
+                std::all_of(key.begin(), key.end(),
+                            [](char ch) { return std::isdigit((unsigned char)ch); });
+            if (!digits)
+                throw std::invalid_argument("string indices must be integers, not 'str'");
+            size_t idx = 0;
+            for (char ch : key) if (idx <= val.size()) idx = idx * 10 + (size_t)(ch - '0');
+            val = utf8_at(val, idx);
+            i = close + 1;
+        } else {
+            throw std::invalid_argument("expected '.' or '[' in format field");
+        }
+    }
+    return val;
 }
 
 std::string format_python(const std::string& fmt, const std::vector<std::string>& args) {
     std::string out;
     size_t i = 0;
     size_t auto_idx = 0;
+    int numbering = 0;  // 1 = automatic, 2 = manual
     while (i < fmt.size()) {
         char c = fmt[i];
         if (c == '{') {
             if (i + 1 < fmt.size() && fmt[i + 1] == '{') {
-                out += '{';
-                i += 2;
-                continue;
+                out += '{'; i += 2; continue;
             }
-            size_t close = fmt.find('}', i + 1);
-            if (close == std::string::npos)
-                throw std::invalid_argument("Single '{' encountered in format string");
-            std::string inner = fmt.substr(i + 1, close - (i + 1));
-            FormatField f;
-            size_t bang = inner.find('!');
-            size_t colon = inner.find(':');
-            size_t name_end = std::min(bang, colon);
-            f.name = inner.substr(0, name_end);
-            if (bang != std::string::npos) {
-                size_t conv_end = (colon == std::string::npos) ? inner.size() : colon;
-                f.conversion = inner.substr(bang + 1, conv_end - (bang + 1));
+            size_t close = format_field_close(fmt, i);
+            FormatField f = parse_format_inner(fmt.substr(i + 1, close - (i + 1)));
+            if (f.auto_number) {
+                if (numbering == 2)
+                    throw std::invalid_argument(
+                        "cannot switch from manual field specification to "
+                        "automatic field numbering");
+                numbering = 1;
+            } else {
+                if (numbering == 1)
+                    throw std::invalid_argument(
+                        "cannot switch from automatic field numbering to "
+                        "manual field specification");
+                numbering = 2;
             }
-            if (colon != std::string::npos) f.spec = inner.substr(colon + 1);
             std::string val;
-            if (f.name.empty()) {
+            if (f.auto_number) {
                 if (auto_idx >= args.size())
-                    throw std::invalid_argument("tuple index out of range");
+                    throw std::invalid_argument(
+                        "Replacement index " + std::to_string(auto_idx) +
+                        " out of range for positional args tuple");
                 val = args[auto_idx++];
             } else if (!f.name.empty() &&
                        std::all_of(f.name.begin(), f.name.end(),
                                    [](char ch) { return std::isdigit((unsigned char)ch); })) {
-                // Saturating parse: a huge index is out of range,
-                // not a std::stoul out_of_range escape.
                 size_t idx = 0;
-                for (char ch : f.name) {
-                    if (idx <= args.size())
-                        idx = idx * 10 + (size_t)(ch - '0');
-                }
+                for (char ch : f.name)
+                    if (idx <= args.size()) idx = idx * 10 + (size_t)(ch - '0');
                 if (idx >= args.size())
-                    throw std::invalid_argument("tuple index out of range");
+                    throw std::invalid_argument(
+                        "Replacement index " + f.name +
+                        " out of range for positional args tuple");
                 val = args[idx];
             } else {
                 throw std::invalid_argument("'" + f.name + "'");
             }
+            val = apply_format_access(val, f.access);
             if (f.conversion == "r") val = OptValue::python_repr_str(val);
-            else if (f.conversion == "a") val = OptValue::python_repr_str(val);
-            val = apply_format_spec(val, f.spec);
+            else if (f.conversion == "a") val = ascii_repr_str(val);
+            // Nested replacement fields in the spec are expanded with the
+            // same args (CPython: "{0:{1}}" needs a second argument).
+            std::string spec = f.spec;
+            if (spec.find('{') != std::string::npos)
+                spec = format_python(spec, args);
+            val = apply_format_spec(val, spec);
             out += val;
             i = close + 1;
         } else if (c == '}') {
             if (i + 1 < fmt.size() && fmt[i + 1] == '}') {
-                out += '}';
-                i += 2;
-                continue;
+                out += '}'; i += 2; continue;
             }
             throw std::invalid_argument("Single '}' encountered in format string");
         } else {
@@ -1500,19 +1682,38 @@ void OptionParser::cb_create_alias(const OptionDef& def, const std::string& opt_
     for (size_t i = 0; i < fields.size(); ++i)
         ids.insert(fields[i].auto_number ? std::to_string(i) : fields[i].name);
     size_t nargs = ids.size();
-    std::vector<std::string> probe;
-    for (size_t i = 0; i < nargs; ++i) probe.push_back(std::to_string(i));
-    try {
-        (void)format_python(opts_str, probe);
-    } catch (const std::invalid_argument& err) {
-        throw OptionValueError("wrong " + opt_str + " OPTIONS formatting; " + err.what());
-    }
+    // No probe format with short placeholder values here: a valid
+    // index access like {0[1]} would fail on "0" at definition
+    // time. Upstream validates by formatting the help text with
+    // ARG0..ARGn below, which still rejects {0[9]}, {0.x}, mixed
+    // numbering, etc. at definition time.
     if (!alias_group_added_) alias_group_added_ = true;
     std::vector<std::string> alias_strs;
     for (const auto& part : split_keep_empty(aliases_str, ',')) {
         std::string p = trim_ascii(part);
-        if (p.empty()) continue;
-        alias_strs.push_back(starts_with(p, "-") ? p : "--" + p);
+        // Upstream does not skip empty names: '' becomes '--', which
+        // optparse then rejects. Validate like optparse
+        // Option._check_opt_strings so bad aliases fail at definition
+        // time instead of silently registering an unusable option.
+        std::string s = starts_with(p, "-") ? p : "--" + p;
+        auto invalid = [&](const std::string& why) {
+            return OptionValueError("wrong " + opt_str + " formatting; " + why);
+        };
+        if (s.size() < 2)
+            throw invalid("invalid option string '" + s +
+                          "': must be at least two characters long");
+        if (starts_with(s, "--")) {
+            if (s.size() == 2)
+                throw invalid("invalid short option string '--': must be of "
+                              "the form -x, (x any non-dash char)");
+            if (s[2] == '-')
+                throw invalid("invalid long option string '" + s +
+                              "': must start with --, followed by non-dash");
+        } else if (s.size() != 2) {
+            throw invalid("invalid long option string '" + s +
+                          "': must start with --, followed by non-dash");
+        }
+        alias_strs.push_back(s);
     }
     std::vector<std::string> argnames;
     for (size_t i = 0; i < nargs; ++i) argnames.push_back("ARG" + std::to_string(i));
@@ -1530,7 +1731,7 @@ void OptionParser::cb_create_alias(const OptionDef& def, const std::string& opt_
     try {
         alias_def.help = format_python(opts_str, argnames);
     } catch (const std::invalid_argument& err) {
-        throw OptionValueError("wrong " + opt_str + " formatting; " + err.what());
+        throw OptionValueError("wrong " + opt_str + " OPTIONS formatting; " + err.what());
     }
     alias_def.callback = "_alias_callback";
     alias_def.cb.alias_opts = opts_str;
@@ -1551,14 +1752,22 @@ void OptionParser::cb_alias(const OptionDef& def, const std::string& opt_str,
     if (def.nargs == 1 && !values.empty()) vals = {values[0]};
     else if (def.nargs > 1) vals = values;
     std::string expanded;
-    if (vals.empty()) {
-        expanded = def.cb.alias_opts;
-    } else {
-        std::vector<std::string> quoted;
-        for (const auto& v : vals) quoted.push_back(shlex_quote(v));
-        expanded = format_python(def.cb.alias_opts, quoted);
+    std::vector<std::string> tokens;
+    try {
+        if (vals.empty()) {
+            expanded = def.cb.alias_opts;
+        } else {
+            std::vector<std::string> quoted;
+            for (const auto& v : vals) quoted.push_back(shlex_quote(v));
+            expanded = format_python(def.cb.alias_opts, quoted);
+        }
+        tokens = shlex_split(expanded, false);
+    } catch (const std::invalid_argument& err) {
+        // e.g. an unclosed quote in the alias body: a usage
+        // error, not an uncaught abort (cf. cb_create_alias).
+        throw OptionValueError("wrong " + opt_str +
+                               " OPTIONS formatting; " + err.what());
     }
-    std::vector<std::string> tokens = shlex_split(expanded, false);
     run.rargs.insert(run.rargs.begin(), tokens.begin(), tokens.end());
 }
 
@@ -2031,9 +2240,39 @@ std::string decode_utf32(const std::string& bytes, bool big_endian) {
     return out;
 }
 // utils.determine_file_encoding + decode (UTF-8 is passed through).
+bool valid_utf8(const std::string& s) {
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { ++i; continue; }
+        size_t n; uint32_t cp, min_cp;
+        if ((c & 0xE0) == 0xC0) { n = 2; cp = c & 0x1F; min_cp = 0x80; }
+        else if ((c & 0xF0) == 0xE0) { n = 3; cp = c & 0x0F; min_cp = 0x800; }
+        else if ((c & 0xF8) == 0xF0) { n = 4; cp = c & 0x07; min_cp = 0x10000; }
+        else return false;
+        if (i + n > s.size()) return false;
+        for (size_t k = 1; k < n; ++k) {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (cp < min_cp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            return false;
+        i += n;
+    }
+    return true;
+}
+std::string require_utf8(const std::string& bytes) {
+    // Upstream decodes with the declared/preferred encoding and raises
+    // on invalid bytes; passing them through would silently mojibake
+    // option values instead of failing the config parse.
+    if (!valid_utf8(bytes))
+        throw std::invalid_argument(
+            "'utf-8' codec can't decode config file bytes");
+    return bytes;
+}
 std::string decode_config_bytes(const std::string& bytes) {
     if (bytes.size() >= 3 && bytes.compare(0, 3, "\xEF\xBB\xBF") == 0)
-        return bytes.substr(3);
+        return require_utf8(bytes.substr(3));
     if (bytes.size() >= 4 && bytes.compare(0, 4, "\x00\x00\xFE\xFF") == 0)
         return decode_utf32(bytes.substr(4), true);
     if (bytes.size() >= 4 && bytes.compare(0, 4, "\xFF\xFE\x00\x00") == 0)
@@ -2042,22 +2281,34 @@ std::string decode_config_bytes(const std::string& bytes) {
         return decode_utf16(bytes.substr(2), false);
     if (bytes.size() >= 2 && bytes.compare(0, 2, "\xFE\xFF") == 0)
         return decode_utf16(bytes.substr(2), true);
-    // '# coding: <enc>' declaration, searched in the first 512 bytes
-    // with NUL bytes stripped (Python: re (?m)^#\s*coding\s*:\s*(\S+)\s*$).
+    // '# coding: <enc>' declaration. Upstream determine_file_encoding
+    // uses re.match on the first 512 bytes (NULs stripped), so only a
+    // declaration on the very first line counts.
     std::string head = bytes.substr(0, 512);
     head.erase(std::remove(head.begin(), head.end(), '\0'), head.end());
+    std::string first_line = head.substr(0, head.find('\n'));
+    if (!first_line.empty() && first_line.back() == '\r') first_line.pop_back();
     static const std::regex coding_re(R"(^#\s*coding\s*:\s*(\S+)\s*$)");
-    for (const auto& line : split_keep_empty(head, '\n')) {
-        std::smatch m;
-        if (std::regex_match(line, m, coding_re)) {
-            std::string enc = to_lower_ascii(m[1].str());
-            if (enc == "utf-16" || enc == "utf-16-le") return decode_utf16(bytes, false);
-            if (enc == "utf-16-be") return decode_utf16(bytes, true);
-            // ASCII-compatible encodings (utf-8, latin-1, ...): passthrough
-            return bytes;
+    std::smatch m;
+    if (std::regex_match(first_line, m, coding_re)) {
+        std::string enc = to_lower_ascii(m[1].str());
+        if (enc == "utf-16" || enc == "utf-16-le") return decode_utf16(bytes, false);
+        if (enc == "utf-16-be") return decode_utf16(bytes, true);
+        if (enc == "utf-32" || enc == "utf-32-le") return decode_utf32(bytes, false);
+        if (enc == "utf-32-be") return decode_utf32(bytes, true);
+        if (enc == "utf-8" || enc == "utf8" || enc == "ascii" || enc == "us-ascii")
+            return require_utf8(bytes);
+        if (enc == "latin-1" || enc == "iso-8859-1" || enc == "iso8859-1" ||
+            enc == "windows-1252" || enc == "cp1252") {
+            // Transcode to UTF-8 so option values match upstream's
+            // decoded strings (cp1252 0x80-0x9F approximated as latin-1).
+            std::string out;
+            for (unsigned char c : bytes) append_utf8(out, c);
+            return out;
         }
+        throw std::invalid_argument("unknown encoding: " + enc);
     }
-    return bytes;
+    return require_utf8(bytes);
 }
 
 }  // namespace
@@ -2182,7 +2433,8 @@ std::vector<std::string> Config::hide_login_info(std::vector<std::string> opts) 
     // -vpSECRET). Over-masking in a debug dump is safe; leaking
     // a password is not.
     static const std::vector<std::string> kPrivateLong = {
-        "--password", "--username", "--video-password", "--ap-password",
+        "--password", "--username", "--twofactor", "--netrc-cmd",
+        "--video-password", "--ap-password",
         "--ap-username", "--client-certificate-password"};
     auto is_private_long = [&](const std::string& name) {
         for (const auto& p : kPrivateLong) {
@@ -2215,7 +2467,7 @@ std::vector<std::string> Config::hide_login_info(std::vector<std::string> opts) 
         if (o.size() >= 2 && o[0] == '-') {
             for (size_t j = 1; j < o.size(); ++j) {
                 char c = o[j];
-                if (c == 'p' || c == 'u') {
+                if (c == 'p' || c == 'u' || c == '2') {
                     if (j + 1 < o.size())
                         o = o.substr(0, j + 1) + "PRIVATE";
                     else if (i + 1 < opts.size())

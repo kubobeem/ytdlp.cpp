@@ -1,3 +1,4 @@
+#include <vector>
 #include "utils_str.hpp"
 #include "safe_parse.hpp"
 #include "infodict.hpp"
@@ -8,6 +9,7 @@
 #include <limits>
 #include <regex>
 #include <sstream>
+#include <unordered_map>
 
 namespace ytdlp {
 namespace {
@@ -72,9 +74,22 @@ size_t string_end(const std::string& s, size_t pos) {
 std::string linear_replace_fn(
     const std::string& s, const char* pattern,
     const std::function<std::string(const RegexMatch&)>& fn) {
-    auto re = LinearRegex::compile(pattern, false);
+    // Patterns are fixed literals at the call sites in this file;
+    // cache the compiled program by literal address so js_to_json
+    // does not recompile up to six patterns on every call (and on
+    // every recursion). thread_local: no lock, no shared state.
+    // Budget/deadline/empty-match semantics below are unchanged.
+    static thread_local std::unordered_map<const char*,
+                                           std::optional<LinearRegex>>
+        cache;
+    auto it = cache.find(pattern);
+    if (it == cache.end())
+        it = cache.emplace(pattern, LinearRegex::compile(pattern, false))
+                 .first;
+    const auto& re = it->second;
     if (!re) return s;
     std::string out;
+    out.reserve(s.size());
     size_t last = 0;
     RegexMatch m;
     // One allowance for the whole replacement loop: each
@@ -98,38 +113,36 @@ std::string linear_replace_fn(
     return out;
 }
 
-std::string regex_replace_fn(const std::string& s, const std::regex& re,
-                             const std::function<std::string(const std::smatch&)>& fn) {
-    std::string out;
-    auto it = std::sregex_iterator(s.begin(), s.end(), re);
-    size_t last = 0;
-    for (auto itr = it; itr != std::sregex_iterator(); ++itr) {
-        auto m = *itr;
-        out += s.substr(last, (size_t)m.position() - last);
-        out += fn(m);
-        last = (size_t)m.position() + m.length();
-    }
-    out += s.substr(last);
-    return out;
-}
-
 }  // namespace
 
 std::string truncate_string(const std::string& s, size_t left, size_t right) {
-    // Overflow-safe form of s.size() <= left + right (left/right may be
-    // SIZE_MAX from a hostile/buggy caller).
-    if (s.size() <= left || s.size() - left <= right) return s;
-    // Here right < s.size(), so the tail slice cannot underflow.
+    // Python truncate_string counts code points, not bytes. Decode
+    // UTF-8 code point boundaries; invalid bytes count as one each
+    // and are never merged into a neighbouring sequence.
+    std::vector<size_t> bounds;  // byte offset of each code point
+    for (size_t i = 0; i < s.size();) {
+        bounds.push_back(i);
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        size_t len = c < 0x80 ? 1 : c < 0xC2 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 1;
+        if (len > 1) {
+            if (i + len > s.size()) len = 1;
+            else
+                for (size_t k = 1; k < len; ++k)
+                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) { len = 1; break; }
+        }
+        i += len;
+    }
+    size_t n = bounds.size();
+    // Overflow-safe form of n <= left + right.
+    if (n <= left || n - left <= right) return s;
+    auto byte_at = [&](size_t cp) { return cp < n ? bounds[cp] : s.size(); };
     if (left < 3) {
-        // The ellipsis does not fit in `left`; hard-truncate instead of
-        // computing left - 3 (size_t underflow). Result stays within
-        // left + right bytes.
-        std::string out = s.substr(0, left);
-        if (right) out += s.substr(s.size() - right);
+        std::string out = s.substr(0, byte_at(left));
+        if (right) out += s.substr(byte_at(n - right));
         return out;
     }
-    std::string out = s.substr(0, left - 3) + "...";
-    if (right) out += s.substr(s.size() - right);
+    std::string out = s.substr(0, byte_at(left - 3)) + "...";
+    if (right) out += s.substr(byte_at(n - right));
     return out;
 }
 std::string remove_quotes(const std::string& s) {
@@ -146,15 +159,41 @@ std::string remove_end(const std::string& s, const std::string& end) {
 }
 
 std::string uppercase_escape(const std::string& s) {
-    return regex_replace_fn(s, std::regex(R"(\U[0-9a-fA-F]{8})"), [](const std::smatch& m) {
-        unsigned long cp = std::stoul(m.str().substr(2), nullptr, 16);
-        std::string out;
-        if (cp < 0x80) out += (char)cp;
-        else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
-        else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
-        else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
-        return out;
-    });
+    // Hand scan instead of building a std::regex per call. The old
+    // pattern R"(\U[0-9a-fA-F]{8})" matches a literal 'U' followed
+    // by 8 hex digits (the backslash is not part of the match and
+    // stays in the output); preserve that exactly, including the
+    // UTF-8 encoding formula for code points past U+10FFFF.
+    if (s.find('U') == std::string::npos) return s;
+    auto hexv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == 'U' && i + 8 < s.size()) {
+            unsigned long cp = 0;
+            bool hex = true;
+            for (size_t j = 1; j <= 8; ++j) {
+                int v = hexv(s[i + j]);
+                if (v < 0) { hex = false; break; }
+                cp = (cp << 4) | static_cast<unsigned long>(v);
+            }
+            if (hex) {
+                if (cp < 0x80) out += (char)cp;
+                else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+                else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+                else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 0x3F)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+                i += 9;
+                continue;
+            }
+        }
+        out += s[i++];
+    }
+    return out;
 }
 std::string lowercase_escape(const std::string& s) {
     // Hand-rolled scan: std::regex (ECMAScript) rejects the \u escape
@@ -243,7 +282,7 @@ std::string quote_posix_one(const std::string& a) {
     bool safe = true;
     for (char ch : a) {
         unsigned char c = (unsigned char)ch;
-        if (!is_ascii_alnum(c) && std::string("@%_+=:,./-").find(ch) == std::string::npos) {
+        if (!is_ascii_alnum(c) && std::string_view("@%_+=:,./-").find(ch) == std::string::npos) {
             safe = false;
             break;
         }
@@ -287,7 +326,7 @@ std::string quote_cmd_one(const std::string& a) {
     bool safe = true;
     for (char ch : a) {
         unsigned char c = (unsigned char)ch;
-        if (!is_ascii_alnum(c) && std::string("_./\\:+-=").find(ch) == std::string::npos) {
+        if (!is_ascii_alnum(c) && std::string_view("_./\\:+-=").find(ch) == std::string::npos) {
             safe = false;
             break;
         }
@@ -360,25 +399,68 @@ int qualities_quality(const std::vector<std::string>& quality_ids, const std::st
 }
 
 std::map<std::string, std::string> parse_m3u8_attributes(const std::string& attrib) {
-    // Linear engine: the value runs are unbounded and the
-    // attribute line is server-controlled, so std::regex recursed
-    // once per character of a long value and segfaulted.
+    // Hand scan with the exact leftmost-match semantics of the
+    // regex this used to compile and run per attribute line,
+    //   ([^=,\s]+)=("(?:[^"\\]|\\.)*"|[^,]*)
+    // searched repeatedly from the end of the previous match.
+    // (std::regex before that recursed once per character of a
+    // long value and segfaulted; the linear engine still paid a
+    // Pike-VM search plus a chrono deadline per STREAM-INF /
+    // MEDIA / KEY line, which dominates master playlists and
+    // key-rotating media playlists.)  The scan is linear: a key
+    // run not followed by '=' cannot match from any start inside
+    // the run either, so it is skipped whole.
     std::map<std::string, std::string> out;
-    static const auto re = LinearRegex::compile(
-        R"(([^=,\s]+)=("(?:[^"\\]|\\.)*"|[^,]*))", false);
-    if (!re) return out;
-    RegexMatch m;
-    size_t off = 0;
-    size_t budget = LinearRegex::step_budget(attrib.size());
-    auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::seconds(20);
-    while (re->search(attrib, off, m, &budget, &deadline)) {
-        std::string v = m[2].str();
-        if (v.size() >= 2 && v[0] == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
-        out[m[1].str()] = v;
-        size_t next = static_cast<size_t>(m.position()) +
-                      static_cast<size_t>(m.length());
-        off = next > off ? next : off + 1;
+    const size_t n = attrib.size();
+    size_t pos = 0;
+    while (pos < n) {
+        unsigned char c = (unsigned char)attrib[pos];
+        if (c == '=' || c == ',' || std::isspace(c)) {
+            ++pos;
+            continue;
+        }
+        size_t key_end = pos;
+        while (key_end < n) {
+            unsigned char k = (unsigned char)attrib[key_end];
+            if (k == '=' || k == ',' || std::isspace(k)) break;
+            ++key_end;
+        }
+        if (key_end >= n || attrib[key_end] != '=') {
+            pos = key_end;  // no start inside this run can match
+            continue;
+        }
+        size_t v = key_end + 1;
+        size_t value_end = v;
+        bool quoted = false;
+        if (v < n && attrib[v] == '"') {
+            size_t i = v + 1;
+            while (i < n) {
+                if (attrib[i] == '\\') {
+                    // \\. needs a following non-newline char;
+                    // otherwise the quoted alternative fails and
+                    // the [^,]* fallback below takes the value.
+                    if (i + 1 >= n || attrib[i + 1] == '\n') break;
+                    i += 2;
+                } else if (attrib[i] == '"') {
+                    quoted = true;
+                    value_end = i + 1;
+                    break;
+                } else {
+                    ++i;
+                }
+            }
+        }
+        if (!quoted) {
+            // [^,]* alternative (also the fallback when a quoted
+            // value never closes).
+            value_end = v;
+            while (value_end < n && attrib[value_end] != ',') ++value_end;
+        }
+        std::string value = quoted
+                                ? attrib.substr(v + 1, value_end - v - 2)
+                                : attrib.substr(v, value_end - v);
+        out[attrib.substr(pos, key_end - pos)] = std::move(value);
+        pos = value_end;
     }
     return out;
 }
@@ -460,8 +542,21 @@ std::optional<std::string> decode_packed_codes(const std::string& code) {
         if (!parts[c].empty()) {
             std::string from = e(c);
             if (from.empty()) continue;
+            // Skip the whole-payload copy when `from` never occurs
+            // at a word boundary (common: most words are absent).
+            bool any = false;
+            for (size_t i = 0; i + from.size() <= p.size(); ++i) {
+                if (p.compare(i, from.size(), from) == 0 &&
+                    (i == 0 || !(std::isalnum((unsigned char)p[i-1]) || p[i-1] == '_')) &&
+                    (i + from.size() >= p.size() || !(std::isalnum((unsigned char)p[i+from.size()]) || p[i+from.size()] == '_'))) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) continue;
             // word-boundary replace of `from` with parts[c]
             std::string out;
+            out.reserve(p.size());
             size_t i = 0;
             while (i < p.size()) {
                 if (p.compare(i, from.size(), from) == 0 &&

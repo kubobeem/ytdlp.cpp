@@ -390,6 +390,21 @@ class ParseRulesTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.parse(["!uk"])
 
+    def test_combining_mark_label_accepted(self):
+        # Balinese label from the current upstream list: the
+        # final character is a combining mark (Mn), which
+        # Python's \w excludes, so RULE_RE alone rejected a
+        # legitimate rule and the whole update with it.
+        rule = "ᬩᬮᬶ.id"
+        version, icann, private = self.parse([rule])
+        self.assertEqual(icann, [rule])
+        self.assertEqual(psl.to_alabel(rule), "xn--9tfky.id")
+        # A leading mark, or punctuation after one, is not
+        # a label.
+        for bad in ("ᬶabc.id", "ᬩᬮᬶ!.id", "-ᬩᬮᬶ.id"):
+            with self.assertRaises(ValueError, msg=bad):
+                self.parse([bad])
+
     def test_markup_and_quotes_rejected(self):
         for rule in ('co.uk")PSL"', "<script>.uk", "co uk",
                      "co_uk.example"):

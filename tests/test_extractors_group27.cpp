@@ -295,6 +295,8 @@ static ExtractContext ctx_for(const Value& params = Value::object({})) {
             return FetchResult{url.find("v5pv5f") != std::string::npos ? kRumbleEmbedJson : kRumbleEmbedLiveJson, url};
         if (starts_with(url, "https://www.rumble.com/vdmum1-moose-the-dog.html"))
             return FetchResult{kRumblePage, url};
+        if (starts_with(url, "https://rumble.com/c/Endless"))
+            return FetchResult{kRumbleChP1, url};
         if (starts_with(url, "https://rumble.com/c/Styxhexenhammer666")) {
             if (contains(url, "page=3")) return std::nullopt;
             if (contains(url, "page=2")) return FetchResult{kRumbleChP2, url};
@@ -843,6 +845,12 @@ int main() {
         CHECK_EQ(entry_str(info, 0, "url"), "https://rumble.com/vabc123-test-video.html");
         CHECK_EQ(entry_str(info, 1, "url"), "https://rumble.com/vdef456-other.html");
         CHECK_EQ(entry_str(info, 2, "url"), "https://rumble.com/vghi789-third.html");
+    }
+    {
+        // Safety cap: a fetcher that never fails stops at 1000
+        // pages (2 entries per fixture page).
+        auto info = extract_url("https://rumble.com/c/Endless", ctx);
+        CHECK_EQ(arr_size(info, "entries"), 2000);
     }
     // ---- twitcasting (Wave 2) ----
     {

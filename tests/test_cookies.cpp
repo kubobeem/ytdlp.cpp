@@ -1191,6 +1191,17 @@ static void test_ip_domain_and_edges() {
     CHECK(is_public_suffix_domain("github.io"));
     CHECK(!is_public_suffix_domain("example.com.kp"));
     CHECK(!is_public_suffix_domain("city.kawasaki.jp"));  // exception
+    CHECK(!is_public_suffix_domain("www.city.kawasaki.jp"));
+    CHECK(is_public_suffix_domain("foo.kawasaki.jp"));  // wildcard
+    CHECK(!is_public_suffix_domain("a.foo.sch.uk"));
+    // Malformed domains fail closed instead of missing every
+    // exact/wildcard probe and reading as registrable.
+    CHECK(is_public_suffix_domain("..foo.sch.uk"));
+    CHECK(is_public_suffix_domain("foo..sch.uk"));
+    CHECK(is_public_suffix_domain("co.uk.."));
+    CHECK(is_public_suffix_domain("foo.sch.uk "));
+    CHECK(is_public_suffix_domain("foo*.sch.uk"));
+    CHECK(!is_public_suffix_domain("www.example.com"));
     CHECK(is_ip_like_domain("127.0.0.1"));
     CHECK(is_ip_like_domain(".127"));
     CHECK(!is_ip_like_domain("example.com"));

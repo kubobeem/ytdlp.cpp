@@ -5507,6 +5507,11 @@ public:
         return std::string(kCPinterestBaseRe) +
                R"RE(/(?P<username>[^/]+)/(?P<id>[^/?#&]+))RE";
     }
+    // Python: suitable() is False when PinterestIE matches.
+    bool suitable(const std::string& url) const override {
+        return !PinterestIE().suitable(url) &&
+               InfoExtractor::suitable(url);
+    }
     Value real_extract(const std::string& url,
                        ExtractContext& ctx) override {
         auto [groups, positional] = match_valid_url(url);

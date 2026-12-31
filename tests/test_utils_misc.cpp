@@ -1,6 +1,9 @@
 // Tests for utils_misc (yt_dlp/utils/_utils.py misc helpers), translated
 // from test/test_utils.py.
+#include <climits>
+#include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include "test_common.hpp"
@@ -233,6 +236,13 @@ static void test_sanitize_path_hardening() {
     CHECK_EQ(sp("\\\\.\\PhysicalDrive0"), "\\\\#\\PhysicalDrive0");
     CHECK_EQ(sp("\\\\?\\C:\\CON.txt"), "\\\\?\\C:\\CON#.txt");
     CHECK_EQ(sp(".."), "..");
+    // Trailing Unicode whitespace becomes '#' (upstream [\\s.]$).
+    CHECK_EQ(sp("abc\xc2\xa0/def"), "abc#\\def");        // NBSP
+    CHECK_EQ(sanitize_path("abc\xe3\x80\x80/def", true), "abc#/def");  // U+3000
+    // Short UNC roots keep upstream's trailing backslash count.
+    CHECK_EQ(sp("\\\\"), "\\\\\\");
+    CHECK_EQ(sp("\\\\server\\"), "\\\\server\\\\");
+    CHECK_EQ(sp("\\\\server\\share\\abc"), "\\\\server\\share\\abc");
 }
 
 static void test_expand_path() {
@@ -611,6 +621,27 @@ static void test_retry_join_format() {
         if (attempts2 == 1) rm2.set_error("boom");
     }
     CHECK_EQ(attempts2, 2);
+    // sanitize_retry_count: one semantics for inf/nan/huge/
+    // negative/fractional retry params, no UB cast.
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    CHECK_EQ(sanitize_retry_count(inf, INT_MAX), INT_MAX);
+    CHECK_EQ(sanitize_retry_count(inf, 10000), 10000);
+    CHECK_EQ(sanitize_retry_count(-inf, INT_MAX), 0);
+    CHECK_EQ(sanitize_retry_count(nan, 10000), 0);
+    CHECK_EQ(sanitize_retry_count(1e100, INT_MAX), INT_MAX);
+    CHECK_EQ(sanitize_retry_count(1e100, 10000), 10000);
+    CHECK_EQ(sanitize_retry_count(-5, 10000), 0);
+    CHECK_EQ(sanitize_retry_count(-0.5, 10000), 0);
+    CHECK_EQ(sanitize_retry_count(0, 10000), 0);
+    CHECK_EQ(sanitize_retry_count(2.9, 10000), 2);
+    CHECK_EQ(sanitize_retry_count(0.9, 10000), 0);
+    CHECK_EQ(sanitize_retry_count(10, 10000), 10);
+    // Negative RetryManager count behaves as 0 (one attempt).
+    RetryManager rm_neg(-5, [&](const std::string&, int, int) { ++calls; });
+    int attempts_neg = 0;
+    while (rm_neg.next()) { ++attempts_neg; rm_neg.set_error("boom"); }
+    CHECK_EQ(attempts_neg, 1);
     bool warned = false;
     report_retry("oops", 0, 3, std::nullopt, [&](const std::string&) { warned = true; }, nullptr);
     CHECK(warned);

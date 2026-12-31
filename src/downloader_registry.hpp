@@ -4,9 +4,10 @@
 //
 // Python returns downloader classes; C++ returns canonical names:
 //   "http" (HttpFD), "hls" (HlsFD), "ffmpeg" (FFmpegFD), "dash"
-//   (DashSegmentsFD), "f4m" (F4mFD), "ism" (IsmFD), external exe
-//   names ("curl", "axel", "wget", "aria2c", "httpie"), and the
-//   unported names ("rtmp", "mhtml", "niconico_live", "fc2_live",
+//   (DashSegmentsFD), "f4m" (F4mFD), "ism" (IsmFD), "mhtml"
+//   (MhtmlFD), external exe names ("curl", "axel", "wget",
+//   "aria2c", "httpie"), and the
+//   unported names ("rtmp", "niconico_live", "fc2_live",
 //   "websocket_frag", "youtube_live_chat", "bunnycdn", "soopvod").
 // get_suitable_downloader_name returns "" for Python's None.
 //
@@ -45,7 +46,7 @@ std::string get_suitable_downloader_name(const Value& info, const Value& params,
 // Factory: build the downloader for a name from
 // get_suitable_downloader_name / protocol_map /
 // get_external_downloader_name.  Returns nullptr for unported
-// downloaders (rtmp, mhtml, niconico_live, fc2_live,
+// downloaders (rtmp, niconico_live, fc2_live,
 // websocket_frag, youtube_live_chat, bunnycdn, soopvod) and for
 // names not yet wired up (dash/f4m/ism until their modules land
 // land -- see README).  `jar` mirrors ydl.cookiejar.
@@ -53,5 +54,13 @@ std::unique_ptr<FileDownloader> make_downloader(const std::string& name, YdlHook
                                                 const Value& params, UrlOpener urlopen,
                                                 ProcessRunner runner = default_process_runner(),
                                                 std::shared_ptr<YoutubeDLCookieJar> jar = nullptr);
+// exe_path: the --downloader name/path as given ("/opt/my-curl");
+// external downloaders probe and run that path instead of the
+// canonical executable name.
+std::unique_ptr<FileDownloader> make_downloader(const std::string& name, YdlHooks hooks,
+                                                const Value& params, UrlOpener urlopen,
+                                                ProcessRunner runner,
+                                                std::shared_ptr<YoutubeDLCookieJar> jar,
+                                                const std::string& exe_path);
 
 }  // namespace ytdlp

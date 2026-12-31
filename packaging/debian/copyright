@@ -1,0 +1,12 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: ytdlp-cpp
+Source: https://github.com/kubobeem/ytdlp.cpp
+
+Files: *
+Copyright: kubobeem
+License: Unlicense
+
+License: Unlicense
+ This is free and unencumbered software released into the
+ public domain; the full text ships as LICENSE in the upstream
+ source and in the package doc directory.

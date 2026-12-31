@@ -26,9 +26,11 @@
 // ".." are rejected; the temp file is O_EXCL|O_NOFOLLOW with a unique
 // random name and open()-mode permissions (no umask() call); remove()
 // validates the normalised path (refuses "/", system dirs, $HOME and
-// its ancestors, a bare ".cache", and a symlinked/non-directory
-// root) and deletes fd-relative (openat/unlinkat, O_NOFOLLOW per
-// component; Windows falls back to remove_all by name); JSON
+// its ancestors, a bare ".cache", an empty/"."/".." final component,
+// and a symlinked/non-directory root) and deletes fd-relative
+// (openat/unlinkat, O_NOFOLLOW per component, never crossing into a
+// mounted subtree; Windows falls back to remove_all by name); a
+// symlinked section directory is refused by store()/load(); JSON
 // nesting is capped and oversized version components take
 // the corrupt-cache warning path instead of escaping load().
 #pragma once

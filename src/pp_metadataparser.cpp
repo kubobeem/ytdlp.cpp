@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -1721,6 +1722,125 @@ std::pair<std::string, int> PyRegex::subn_inner(const std::string& replacement,
     out += text.substr(last);
     return {out, n};
 }
+namespace {
+
+// Python repr() of a str, for the screen/debug messages that use
+// {value!r} upstream: single quotes unless the value contains a
+// single quote but no double quote, backslash/newline/tab escapes,
+// other control bytes as \xNN. Non-ASCII (UTF-8) passes through,
+// like Python's printable-Unicode repr.
+std::string py_repr(const std::string& s) {
+    char quote = '\'';
+    if (s.find('\'') != std::string::npos &&
+        s.find('"') == std::string::npos)
+        quote = '"';
+    std::string out(1, quote);
+    for (unsigned char c : s) {
+        if (c == quote || c == '\\') {
+            out += '\\';
+            out += static_cast<char>(c);
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c < 0x20 || c == 0x7f) {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "\\x%02x", c);
+            out += buf;
+        } else {
+            out += static_cast<char>(c);
+        }
+    }
+    out += quote;
+    return out;
+}
+
+// Python str() of an info value for the evaluate_outtmpl fallback:
+// bool is True/False (not 1/0 or NA), containers use repr form.
+std::string py_str_value(const Value& v) {
+    if (v.is_string()) return v.as_string();
+    if (v.is_bool()) return v.as_bool() ? "True" : "False";
+    if (v.is_number()) return v.dump();
+    if (v.is_array()) {
+        std::string out = "[";
+        bool first = true;
+        for (const auto& item : v.as_array()) {
+            if (!first) out += ", ";
+            first = false;
+            out += item.is_string() ? py_repr(item.as_string())
+                                    : py_str_value(item);
+        }
+        return out + "]";
+    }
+    if (v.is_object()) {
+        std::string out = "{";
+        bool first = true;
+        for (const auto& [k, item] : v.as_object()) {
+            if (!first) out += ", ";
+            first = false;
+            out += py_repr(k) + ": " +
+                   (item.is_string() ? py_repr(item.as_string())
+                                     : py_str_value(item));
+        }
+        return out + "}";
+    }
+    return "NA";  // None: evaluate_outtmpl's default NA
+}
+
+// Python re.compile rejects duplicate group names and names that
+// are not identifiers, and does not accept the (?<name>...) form
+// at all. PyRegex itself stays lenient because extractor ports
+// rely on it (e.g. merged alternations reusing (?P<mid>...)), so
+// the check lives here, on the user-supplied metadata actions,
+// where validate_action must raise like upstream. Non-ASCII name
+// bytes are accepted as an approximation of str.isidentifier()
+// (the same approximation is_word_char makes for \w); every
+// ASCII violation (empty, digit-led, punctuation) is caught.
+void validate_metadata_groups(const PyRegex& re,
+                              const std::string& pattern) {
+    std::map<std::string, bool> seen;
+    for (const std::string& name : re.group_names()) {
+        bool bad = name.empty() ||
+                   (name[0] >= '0' && name[0] <= '9');
+        for (unsigned char c : name) {
+            if (c < 0x80 && !is_word_char(c)) bad = true;
+        }
+        if (bad)
+            throw std::invalid_argument("bad character in group name '" +
+                                        name + "'");
+        if (seen.count(name))
+            throw std::invalid_argument("redefinition of group name '" +
+                                        name + "'");
+        seen[name] = true;
+    }
+    // (?<name>...) outside escapes/character classes.
+    bool in_class = false;
+    for (size_t i = 0; i + 2 < pattern.size(); ++i) {
+        char c = pattern[i];
+        if (c == '\\') {
+            ++i;
+            continue;
+        }
+        if (in_class) {
+            if (c == ']') in_class = false;
+            continue;
+        }
+        if (c == '[') {
+            in_class = true;
+            continue;
+        }
+        if (c == '(' && pattern[i + 1] == '?' && pattern[i + 2] == '<' &&
+            i + 3 < pattern.size() && pattern[i + 3] != '=' &&
+            pattern[i + 3] != '!')
+            throw std::invalid_argument(
+                "unknown extension ?< in metadata regex");
+    }
+}
+
+}  // namespace
+
 std::string MetadataParserPP::format_to_regex(const std::string& fmt) {
     if (fullmatch_word(fmt)) {
         return "(?s)(?P<" + fmt + ">.+)";
@@ -1744,8 +1864,13 @@ std::string MetadataParserPP::format_to_regex(const std::string& fmt) {
 }
 
 std::string MetadataParserPP::field_to_template(const std::string& tmpl) {
-    bool plain = !tmpl.empty();
-    for (unsigned char c : tmpl) {
+    // re.match(r'[a-zA-Z_]+$', tmpl): '$' also matches just before
+    // a single trailing newline, so "title\n" is a plain field
+    // name upstream and becomes "%(title\n)s".
+    std::string core = tmpl;
+    if (!core.empty() && core.back() == '\n') core.pop_back();
+    bool plain = !core.empty();
+    for (unsigned char c : core) {
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')) plain = false;
     }
     if (plain) return "%(" + tmpl + ")s";
@@ -1762,6 +1887,7 @@ MetadataParserPP::Action MetadataParserPP::interpretter(const std::string& inp,
         if (err) throw std::invalid_argument(*err);
     }
     PyRegex out_re(format_to_regex(out));
+    validate_metadata_groups(out_re, out_re.pattern());
     std::string repr = "interpret(" + inp + ", " + out + ")";
     return Action{[this, tmpl, out_re, inp, out](Value& info) {
                       std::string data;
@@ -1770,15 +1896,24 @@ MetadataParserPP::Action MetadataParserPP::interpretter(const std::string& inp,
                       } else {
                           data = evaluate_outtmpl_fallback(tmpl, info);
                       }
-                      write_debug("Searching for '" + out_re.pattern() + "' in '" + tmpl + "'");
+                      write_debug("Searching for " + py_repr(out_re.pattern()) +
+                                  " in " + py_repr(tmpl));
                       std::map<std::string, std::string> groups;
                       if (!out_re.search(data, groups)) {
-                          to_screen("Could not interpret '" + inp + "' as '" + out + "'");
+                          to_screen("Could not interpret " + py_repr(inp) +
+                                    " as " + py_repr(out));
                           return;
                       }
-                      for (const auto& [attr, value] : groups) {
-                          info.set(attr, Value(value));
-                          to_screen("Parsed " + attr + " from '" + tmpl + "': '" + value + "'");
+                      // groupdict() order is definition order, not
+                      // alphabetical: info insertion order and the
+                      // Parsed messages follow it upstream.
+                      for (const std::string& attr : out_re.group_names()) {
+                          auto it = groups.find(attr);
+                          if (it == groups.end()) continue;
+                          info.set(attr, Value(it->second));
+                          to_screen("Parsed " + attr + " from " +
+                                    py_repr(tmpl) + ": " +
+                                    py_repr(it->second));
                       }
                   },
                   repr};
@@ -1788,6 +1923,7 @@ MetadataParserPP::Action MetadataParserPP::replacer(const std::string& field,
                                                     const std::string& search,
                                                     const std::string& replace) {
     PyRegex search_re(search);
+    validate_metadata_groups(search_re, search);
     std::string repr = "replace(" + field + ", " + search + ", " + replace + ")";
     return Action{[this, field, search_re, search, replace](Value& info) {
                       const Value* val = info.find(field);
@@ -1796,22 +1932,32 @@ MetadataParserPP::Action MetadataParserPP::replacer(const std::string& field,
                           return;
                       }
                       if (!val->is_string()) {
-                          report_warning("Cannot replace in field " + field + " since it is a " +
-                                         (val->is_number()   ? "float"
-                                          : val->is_bool()   ? "bool"
-                                          : val->is_array()  ? "list"
-                                          : val->is_object() ? "dict"
-                                                             : "value"));
+                          // type(val).__name__: numbers are doubles
+                          // here, and integral ones dump as ints
+                          // (infodict.hpp), so they report as int.
+                          const char* type_name =
+                              val->is_bool()    ? "bool"
+                              : val->is_array() ? "list"
+                              : val->is_object()
+                                  ? "dict"
+                                  : (std::isfinite(val->as_number()) &&
+                                     val->as_number() ==
+                                         std::trunc(val->as_number()))
+                                        ? "int"
+                                        : "float";
+                          report_warning("Cannot replace in field " + field +
+                                         " since it is a " + type_name);
                           return;
                       }
-                      write_debug("Replacing all '" + search + "' in " + field + " with '" +
-                                  replace + "'");
+                      write_debug("Replacing all " + py_repr(search) + " in " +
+                                  field + " with " + py_repr(replace));
                       auto [replaced, n] = search_re.subn(replace, val->as_string());
                       info.set(field, Value(replaced));
                       if (n) {
-                          to_screen("Changed " + field + " to: '" + replaced + "'");
+                          to_screen("Changed " + field + " to: " + replaced);
                       } else {
-                          to_screen("Did not find '" + search + "' in " + field);
+                          to_screen("Did not find " + py_repr(search) +
+                                    " in " + field);
                       }
                   },
                   repr};
@@ -1856,9 +2002,8 @@ std::string MetadataParserPP::evaluate_outtmpl_fallback(const std::string& tmpl,
     while (find_outtmpl_field(tmpl, last, fb, fe, field) != std::string::npos) {
         out += tmpl.substr(last, fb - last);
         const Value* v = info.find(field);
-        if (v && v->is_string()) out += v->as_string();
-        else if (v && v->is_number()) out += v->dump();
-        else out += "NA";
+        // %(field)s is str(value); missing/None is the NA default.
+        out += v ? py_str_value(*v) : "NA";
         last = fe;
     }
     out += tmpl.substr(last);

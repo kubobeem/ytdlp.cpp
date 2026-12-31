@@ -398,15 +398,40 @@ bool valid_section(const std::string& section) {
     return true;
 }
 
-std::string read_file(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open file: " + path);
-    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-}
-
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
 #endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
+std::string read_file(const std::string& path) {
+    // O_NOFOLLOW: a cache entry swapped for a symlink must
+    // not make load() read (and trust) an outside file.
+    // Size cap: a planted huge entry must not OOM the load
+    // path (legit entries are JSON metadata, far below).
+    constexpr size_t kMaxCacheBytes = 256u << 20;
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) throw std::runtime_error("cannot open file: " + path);
+    std::string out;
+    char buf[65536];
+    for (;;) {
+        ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            throw std::runtime_error("cannot read file: " + path);
+        }
+        if (n == 0) break;
+        if (out.size() + static_cast<size_t>(n) > kMaxCacheBytes) {
+            ::close(fd);
+            throw std::runtime_error("cache file too large: " + path);
+        }
+        out.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return out;
+}
 
 // Atomic JSON write: uniquely named temp file in the same dir + rename.
 // The temp file is created with O_CREAT|O_EXCL|O_NOFOLLOW so a
@@ -483,7 +508,8 @@ void write_json_file_atomic(const std::string& content, const std::string& fn) {
 // never followed. Returns false with errno in *err_out on failure;
 // ENOENT means the entry vanished concurrently (not an error for
 // the caller at the root).
-bool remove_tree_at(int parent_fd, const std::string& name, int depth, int* err_out) {
+bool remove_tree_at(int parent_fd, const std::string& name, int depth, int* err_out,
+                    dev_t root_dev = 0) {
     if (depth > 512) {
         *err_out = ENAMETOOLONG;
         return false;
@@ -500,6 +526,24 @@ bool remove_tree_at(int parent_fd, const std::string& name, int depth, int* err_
         }
         *err_out = errno;
         return false;
+    }
+    {
+        // Never cross into a mounted/bind-mounted subtree: its
+        // contents are not part of the cache tree the user named,
+        // and emptying it before rmdir() fails with EBUSY would
+        // widen the deletion beyond the validated root.
+        struct stat dst {};
+        if (::fstat(fd, &dst) != 0) {
+            *err_out = errno;
+            ::close(fd);
+            return false;
+        }
+        if (depth == 0) root_dev = dst.st_dev;
+        else if (dst.st_dev != root_dev) {
+            *err_out = EXDEV;
+            ::close(fd);
+            return false;
+        }
     }
     DIR* dir = ::fdopendir(fd);
     if (!dir) {
@@ -528,14 +572,19 @@ bool remove_tree_at(int parent_fd, const std::string& name, int depth, int* err_
             return false;
         }
         bool ok;
+        if (S_ISDIR(st.st_mode) && st.st_dev != root_dev) {
+            *err_out = EXDEV;  // mounted subtree: refuse, see above
+            ::closedir(dir);
+            return false;
+        }
         if (S_ISDIR(st.st_mode)) {
-            ok = remove_tree_at(dir_fd, entry, depth + 1, err_out);
+            ok = remove_tree_at(dir_fd, entry, depth + 1, err_out, root_dev);
         } else if (::unlinkat(dir_fd, entry.c_str(), 0) == 0) {
             ok = true;
         } else if (errno == EISDIR) {
             // Swapped for a directory after fstatat: recurse (the
             // O_NOFOLLOW open inside still refuses a symlink).
-            ok = remove_tree_at(dir_fd, entry, depth + 1, err_out);
+            ok = remove_tree_at(dir_fd, entry, depth + 1, err_out, root_dev);
         } else if (errno == ENOENT) {
             ok = true;
         } else {
@@ -587,6 +636,21 @@ int remove_cache_tree(const std::vector<std::string>& comps, int* err_out) {
     return -1;
 }
 #endif  // !_WIN32
+
+// The section directory is an internal name, never a user-chosen
+// path: a symlink planted there would redirect store()/load()
+// outside the cache root (create_directories + atomic rename
+// follow it). Refuse it; a symlinked cache ROOT stays allowed
+// (the user named it with --cache-dir, as upstream). The check
+// is by name, so a swap after it remains a TOCTOU window for a
+// writer who already controls the cache root.
+bool section_dir_is_symlink(const std::string& fn) {
+    std::error_code ec;
+    auto parent = std::filesystem::path(fn).parent_path();
+    return !parent.empty() &&
+           std::filesystem::is_symlink(
+               std::filesystem::symlink_status(parent, ec));
+}
 
 }  // namespace
 
@@ -642,10 +706,24 @@ void Cache::store(const std::string& section, const std::string& key,
         validate_json(data_json);  // throws invalid_argument on bad data
         wrapped = "{\"yt-dlp_version\": \"" + std::string(kYtDlpVersion) +
                   "\", \"data\": " + data_json + "}";
+        if (section_dir_is_symlink(fn))
+            throw std::runtime_error("cache section directory is a symlink");
         std::filesystem::path dir = std::filesystem::path(fn).parent_path();
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (ec) throw std::runtime_error("cannot create directory " + dir.string() + ": " + ec.message());
+        // Refuse a symlinked section dir: create_directories
+        // happily follows one, and the atomic write would
+        // then land outside the cache root. (The root itself
+        // may legitimately be a symlink; the section level
+        // we created must not be.)
+        {
+            std::error_code sec_ec;
+            auto lst = std::filesystem::symlink_status(dir, sec_ec);
+            if (sec_ec || !std::filesystem::is_directory(lst) ||
+                std::filesystem::is_symlink(lst))
+                throw std::runtime_error("cache section dir is not a real directory: " + dir.string());
+        }
         cb_.write_debug("Saving " + section + "." + key + " to cache");
         write_json_file_atomic(wrapped, fn);
     } catch (const std::exception& e) {
@@ -661,6 +739,7 @@ std::optional<std::string> Cache::load(const std::string& section, const std::st
     }
     if (!config_.enabled) return std::nullopt;
     std::string fn = cache_filename(section, key, dtype);
+    if (section_dir_is_symlink(fn)) return std::nullopt;
     std::string content;
     try {
         content = read_file(fn);
@@ -777,6 +856,24 @@ void Cache::remove() {
         throw std::runtime_error("Not removing directory " + cachedir +
                                  " - this does not look like a cache dir");
     };
+    {
+        // A root ending in "." or ".." names its parent/cwd, not
+        // a cache dir of its own: ".", ".." and "cache/.." used
+        // to delete the cwd/parent tree whenever an ancestor
+        // component contained "cache" (measured). Upstream
+        // refuses "."/".." by its substring test but accepts
+        // "cache/.."; refusing all three is deliberate. Empty
+        // is refused for the same reason (it resolves to cwd).
+        std::string trimmed = cachedir;
+        while (trimmed.size() > 1 &&
+               (trimmed.back() == '/' || trimmed.back() == '\\'))
+            trimmed.pop_back();
+        size_t slash = trimmed.find_last_of("/\\");
+        std::string last = slash == std::string::npos
+                               ? trimmed
+                               : trimmed.substr(slash + 1);
+        if (trimmed.empty() || last == "." || last == "..") refuse();
+    }
     if (ec || abs.empty() || abs == abs.root_path()) refuse();
     std::vector<std::string> comps;
     for (const auto& part : abs) {

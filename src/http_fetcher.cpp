@@ -50,6 +50,8 @@ HttpSession::HttpSession(const HttpOptions& opts)
     : impl_(std::make_shared<Impl>()) {
     impl_->opts = opts;
     impl_->jar = std::make_shared<SessionJar>(opts.cookie_jar);
+    impl_->throttle = std::make_shared<RequestThrottle>(
+        opts.sleep_interval_requests);
 }
 
 std::shared_ptr<YoutubeDLCookieJar> HttpSession::cookie_jar() {
@@ -59,7 +61,9 @@ std::shared_ptr<YoutubeDLCookieJar> HttpSession::cookie_jar() {
 WebpageFetcher HttpSession::fetcher() {
     HttpOptions opts = impl_->opts;
     auto jar = impl_->jar;
-    return [opts, jar](const FetchRequest& req) -> std::optional<FetchResult> {
+    auto throttle = impl_->throttle;
+    return [opts, jar, throttle](const FetchRequest& req)
+               -> std::optional<FetchResult> {
         auto p = prepare(req, opts, jar.get());
         if (!p) return std::nullopt;
         std::int64_t cap =
@@ -71,7 +75,7 @@ WebpageFetcher HttpSession::fetcher() {
         if (req.max_bytes >= 0 && (cap < 0 || req.max_bytes < cap))
             cap = req.max_bytes;
         auto resp = raw_fetch(*p, opts, nullptr, "", nullptr,
-                              jar.get(), nullptr, cap, true);
+                              jar.get(), nullptr, cap, true, throttle);
         if (req.max_bytes >= 0) {
             // Report what was downloaded even on failure, so
             // the caller's byte pool is charged for an error
@@ -98,19 +102,33 @@ WebpageFetcher HttpSession::fetcher() {
                 return out;
             }
             out.content = resp->body;
+            out.content_type = resp->content_type;
             return out;
         }
         if (!resp || resp->body_overflow || resp->network_error)
             return std::nullopt;
         if (resp->status >= 400) return std::nullopt;
-        return FetchResult{resp->body, resp->final_url};
+        // Report the cumulative chain cost even uncapped:
+        // charging only content.size() made redirect/retry
+        // intermediate bodies free to any caller that does
+        // account by downloaded_bytes.
+        FetchResult out;
+        out.content = resp->body;
+        out.final_url = resp->final_url;
+        out.downloaded_bytes =
+            resp->downloaded_bytes >= 0
+                ? static_cast<long long>(resp->downloaded_bytes)
+                : static_cast<long long>(resp->body.size());
+        out.content_type = resp->content_type;
+        return out;
     };
 }
 
 std::optional<std::string> HttpSession::get_bytes(
     const std::string& url,
     const std::map<std::string, std::string>& headers,
-    std::int64_t max_bytes) {
+    std::int64_t max_bytes, std::int64_t* downloaded_bytes) {
+    if (downloaded_bytes) *downloaded_bytes = 0;
     FetchRequest req;
     req.url = url;
     req.headers = headers;
@@ -121,7 +139,13 @@ std::optional<std::string> HttpSession::get_bytes(
     std::int64_t cap = o.max_get_bytes > 0 ? o.max_get_bytes : -1;
     if (max_bytes >= 0 && (cap < 0 || max_bytes < cap)) cap = max_bytes;
     auto resp = raw_fetch(*p, o, nullptr, "", nullptr,
-                          impl_->jar.get(), nullptr, cap, true);
+                          impl_->jar.get(), nullptr, cap, true,
+                          impl_->throttle);
+    if (downloaded_bytes && resp)
+        *downloaded_bytes = resp->downloaded_bytes >= 0
+                                ? resp->downloaded_bytes
+                                : static_cast<std::int64_t>(
+                                      resp->body.size());
     if (!resp || resp->body_overflow || resp->network_error)
         return std::nullopt;
     if (resp->status >= 400) return std::nullopt;
@@ -130,18 +154,60 @@ std::optional<std::string> HttpSession::get_bytes(
 
 std::optional<std::string> http_get_bytes(
     const std::string& url, const std::map<std::string, std::string>& headers,
-    const HttpOptions& opts, std::int64_t max_bytes) {
-    return HttpSession(opts).get_bytes(url, headers, max_bytes);
+    const HttpOptions& opts, std::int64_t max_bytes,
+    std::int64_t* downloaded_bytes) {
+    return HttpSession(opts).get_bytes(url, headers, max_bytes,
+                                       downloaded_bytes);
 }
 
 
+std::optional<std::string> proxy_for_url(const HttpOptions& opts,
+                                         const std::string& url) {
+    if (!opts.proxies_set) return std::nullopt;
+    auto proxies = opts.proxies;
+    HTTPHeaderDict headers;
+    clean_proxies(proxies, headers);
+    try {
+        auto selected = select_proxy(url, proxies);
+        return selected.value_or("");
+    } catch (const std::exception&) {
+        // Unparseable target/no list: fail closed to direct only
+        // when no proxy was configured at all; a configured proxy
+        // must not silently leak the real IP, so hand curl an
+        // unusable proxy and let the transfer fail.
+        for (const auto& [k, v] : proxies)
+            if (k != "no" && v && !v->empty()) return std::string("http://");
+        return std::string("");
+    }
+}
+
 double RequestThrottle::delay_for_next(double now_sec) {
+    std::lock_guard<std::mutex> lock(mu_);
     if (interval_ <= 0) return 0;
     double delay = 0;
     if (last_start_ >= 0 && now_sec < last_start_ + interval_)
         delay = last_start_ + interval_ - now_sec;
     last_start_ = now_sec + delay;
     return delay;
+}
+
+bool RequestThrottle::wait(std::atomic<bool>* abort_flag) {
+    if (interval_ <= 0)
+        return !(abort_flag && abort_flag->load());
+    using namespace std::chrono;
+    double now = duration<double>(
+                     steady_clock::now().time_since_epoch())
+                     .count();
+    double delay = delay_for_next(now);
+    // Sleep in slices so a cancelled download / hedge loser does
+    // not sit out a long interval (validated up to 86400s).
+    while (delay > 0) {
+        if (abort_flag && abort_flag->load()) return false;
+        double slice = std::min(delay, 0.01);
+        std::this_thread::sleep_for(duration<double>(slice));
+        delay -= slice;
+    }
+    return !(abort_flag && abort_flag->load());
 }
 
 WebpageFetcher make_http_fetcher(const HttpOptions& opts) {

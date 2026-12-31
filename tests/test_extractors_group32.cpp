@@ -913,11 +913,11 @@ static void test_bilibili_c() {
     CHECK_EQ(bb3t_ie_key("https://www.bilibili.tv/EN/video/2019955076"),
              std::string("BiliIntl"));
     CHECK_EQ(bb3t_ie_key("https://www.bilibili.tv/en/play/34613"),
-             std::string("biliIntl:series"));
+             std::string("BiliIntlSeries"));
     CHECK_EQ(bb3t_ie_key("https://www.bilibili.tv/en/media/1048837"),
-             std::string("biliIntl:series"));
+             std::string("BiliIntlSeries"));
     CHECK_EQ(bb3t_ie_key("https://www.biliintl.com/EN/play/34613"),
-             std::string("biliIntl:series"));
+             std::string("BiliIntlSeries"));
     CHECK_EQ(bb3t_ie_key("https://live.bilibili.com/196"),
              std::string("BiliLive"));
     CHECK_EQ(bb3t_ie_key("https://live.bilibili.com/blanc/196"),

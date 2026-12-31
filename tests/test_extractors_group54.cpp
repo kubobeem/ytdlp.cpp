@@ -132,6 +132,40 @@ int main() {
             CHECK_EQ(strf(info, "title"), "User");
             CHECK_EQ(arr_size(info, "entries"), 1);
         }
+        {
+            // SNS suitable() overrides vs upstream (worker2 audit):
+            // lookahead / exclusion semantics, no network.
+            auto ie_of = [](const char* key) -> InfoExtractor* {
+                for (auto& e : all_extractors())
+                    if (e->ie_key() == key) return e.get();
+                return nullptr;
+            };
+            struct Case { const char* key; const char* url; bool want; };
+            const Case cases[] = {
+                {"minds:channel", "https://www.minds.com/api/v1/x", false},
+                {"minds:channel", "https://www.minds.com/api", true},
+                {"minds:channel", "https://www.minds.com/ottman", true},
+                {"minds:channel", "https://www.minds.com/archive/view/1", false},
+                {"VKUserVideos", "https://vk.com/video/@user?z=video1_2", false},
+                {"VKUserVideos", "https://vk.com/video/@user?section=all", true},
+                {"VKUserVideos", "https://vk.com/video/@user#x?z=video", true},
+                {"VKUserVideos", "https://vkvideo.ru/playlist/-1_2?z=video", true},
+                {"PinterestCollection", "https://www.pinterest.com/pin/123/", false},
+                {"PinterestCollection", "https://www.pinterest.ca/user/board/", true},
+                {"TwitchVideos", "https://www.twitch.tv/chan/videos?filter=clips", false},
+                {"TwitchVideos", "https://www.twitch.tv/chan/videos", true},
+                {"TwitchStream", "https://www.twitch.tv/chan/videos", false},
+                {"TwitchStream", "https://www.twitch.tv/chan/clip/Slug", false},
+                {"TwitchStream", "https://www.twitch.tv/chan", true},
+                {"LinkedInLearningCourse", "https://www.linkedin.com/learning/course/video", false},
+                {"LinkedInLearningCourse", "https://www.linkedin.com/learning/course", true},
+            };
+            for (const auto& c : cases) {
+                InfoExtractor* ie = ie_of(c.key);
+                CHECK(ie != nullptr);
+                if (ie) CHECK_EQ(ie->suitable(c.url), c.want);
+            }
+        }
     } catch (const std::exception& e) {
         fprintf(stderr, "EXC: %s\n", e.what());
         return 1;

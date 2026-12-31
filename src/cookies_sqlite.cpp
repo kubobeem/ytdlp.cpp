@@ -76,8 +76,12 @@ struct SqliteApi {
 
     bool load() {
         static const char* const kNames[] = {
-            "libsqlite3.so.0", "libsqlite3.so", "msys-sqlite3-0.dll",
-            "sqlite3.dll", "libsqlite3-0.dll"};
+            "libsqlite3.so.0", "libsqlite3.so",
+            // macOS: system libsqlite3 (dyld shared cache); the
+            // bare name is not in dyld's default search path for
+            // dlopen, so the absolute path is the one that hits.
+            "libsqlite3.dylib", "/usr/lib/libsqlite3.dylib",
+            "msys-sqlite3-0.dll", "sqlite3.dll", "libsqlite3-0.dll"};
         // Bundled copy next to the exe first, by full path: the
         // Windows zip ships msys-sqlite3-0.dll there, and the
         // MSYS2 runtime's dlopen search (LD_LIBRARY_PATH, then

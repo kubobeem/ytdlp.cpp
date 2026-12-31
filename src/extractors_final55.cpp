@@ -572,11 +572,20 @@ IE_CLASS(MLBIE, "MLB",
     return mlb_base_extract(ctx, *video, *video, "date", subtitles);
 IE_END
 
-// Python overrides suitable() to defer to MLBIE; InfoExtractor::suitable
-// is not virtual here, so MLBIE is registered first instead (direct
-// suitable() calls on MLBVideo therefore differ from Python).
-IE_CLASS(MLBVideoIE, "MLBVideo",
-         R"RE(https?://(?:www\.)?mlb\.com/(?:[^/]+/)*video/(?P<id>[^/?&#]+))RE")
+// Python overrides suitable() to defer to MLBIE; ported here
+// (InfoExtractor::suitable is virtual). MLBIE is also registered
+// first, as belt-and-braces.
+class MLBVideoIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "MLBVideo"; }
+    std::string valid_url() const override {
+        return R"RE(https?://(?:www\.)?mlb\.com/(?:[^/]+/)*video/(?P<id>[^/?&#]+))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        // Python: False if MLBIE.suitable(url) else super().suitable(url)
+        return !MLBIE().suitable(url) && InfoExtractor::suitable(url);
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string display_id = match_id(url).value_or("");
     std::string query =
         "{\n  mediaPlayback(ids: \"" + display_id +
@@ -601,7 +610,8 @@ IE_CLASS(MLBVideoIE, "MLBVideo",
     // never returns it, so subtitles is None; replicated faithfully.
     return mlb_base_extract(ctx, video, feeds->as_array()[0], "timestamp",
                             Value());
-IE_END
+    }
+};
 
 // MLBTVIE: login (_perform_login / netrc / device-id cache) is not
 // ported; a placeholder access token, device id and session id are
@@ -1522,7 +1532,8 @@ void register_final55_extractors(
     out.push_back(std::make_shared<ImgurGalleryIE>());
     out.push_back(std::make_shared<ImgurAlbumIE>());
     out.push_back(std::make_shared<ImgurIE>());
-    // MLB before MLBVideo: Python's suitable() override defers to MLB.
+    // MLB before MLBVideo (belt-and-braces; MLBVideoIE::suitable
+    // now defers to MLBIE itself, as upstream).
     out.push_back(std::make_shared<MLBIE>());
     out.push_back(std::make_shared<MLBVideoIE>());
     out.push_back(std::make_shared<MLBTVIE>());

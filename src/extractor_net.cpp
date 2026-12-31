@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <set>
 #include <string_view>
@@ -15,6 +16,7 @@
 #include "traversal.hpp"
 #include "utils_html.hpp"
 #include "utils_misc.hpp"
+#include "utils_networking.hpp"  // strip_sensitive_headers_cross_origin
 #include "utils_parse.hpp"
 #include "utils_str.hpp"
 #include "utils_url.hpp"
@@ -198,10 +200,21 @@ std::optional<FetchResult> request_webpage_budgeted(
     const std::optional<std::string>& data,
     const std::map<std::string, std::string>& headers,
     const std::map<std::string, std::string>& query,
-    const ManifestBudgetPtr& budget, WarnFn2 warn) {
-    if (!budget)
-        return request_webpage(fetch, url, video_id, errnote, fatal,
-                               data, headers, query);
+    const ManifestBudgetPtr& budget, WarnFn2 warn,
+    ManifestKind expected, long long max_doc_bytes) {
+    if (!budget) {
+        // No shared pool: a manifest fetch still gets its
+        // per-document cap and Content-Type gate from a
+        // local budget, instead of bypassing both.  Only a
+        // plain (non-manifest) validation fetch stays plain.
+        if (expected == ManifestKind::Unknown && max_doc_bytes < 0)
+            return request_webpage(fetch, url, video_id, errnote,
+                                   fatal, data, headers, query);
+        return request_webpage_budgeted(
+            fetch, url, video_id, errnote, fatal, data, headers,
+            query, std::make_shared<ManifestBudget>(), warn,
+            expected, max_doc_bytes);
+    }
     // Charge the hop before fetching: the count is what stops
     // a branching manifest fetching without bound, and it
     // must bind before the network work happens, not after.
@@ -220,6 +233,8 @@ std::optional<FetchResult> request_webpage_budgeted(
     // document is discarded when it overruns, which bounds
     // the total at the pool plus one document.
     req.max_bytes = budget->hop_bytes_left;
+    if (max_doc_bytes >= 0 && max_doc_bytes < req.max_bytes)
+        req.max_bytes = max_doc_bytes;
     auto res = fetch(req);
     if (!res) {
         // No body was reported; a fetcher honouring max_bytes
@@ -232,10 +247,15 @@ std::optional<FetchResult> request_webpage_budgeted(
                 false, "", video_id);
         return std::nullopt;
     }
-    long long downloaded =
-        res->downloaded_bytes >= 0
-            ? res->downloaded_bytes
-            : static_cast<long long>(res->content.size());
+    // Charge at least the body actually retained: a fetcher
+    // reporting fewer downloaded bytes than it returned
+    // (decompressed size, a partial count, a lying fixture)
+    // must not make the retained document cheaper than it
+    // is, or repeated fetches retain unbounded bytes against
+    // a pool that only ever saw the reported count.
+    long long downloaded = static_cast<long long>(res->content.size());
+    if (res->downloaded_bytes > downloaded)
+        downloaded = res->downloaded_bytes;
     bool within_pool = budget->take_hop_bytes(warn, downloaded);
     if (res->failed) {
         if (fatal)
@@ -245,6 +265,30 @@ std::optional<FetchResult> request_webpage_budgeted(
         return std::nullopt;
     }
     if (!within_pool) return std::nullopt;
+    if (max_doc_bytes >= 0 && downloaded > max_doc_bytes) {
+        // A fetcher that ignored the cap: the bytes are
+        // charged above, the document is discarded.  Like a
+        // pool refusal this is truncation, not a fetch
+        // failure, so it does not throw even when fatal.
+        warn_or_drop(warn,
+                     "Manifest document exceeds the " +
+                         std::to_string(max_doc_bytes) +
+                         "-byte per-manifest limit; ignoring it");
+        return std::nullopt;
+    }
+    if (!manifest_content_type_acceptable(expected,
+                                          res->content_type)) {
+        // Name only the classified kinds, never the raw
+        // header: it is attacker-controlled and unbounded.
+        warn_or_drop(
+            warn,
+            std::string("Manifest Content-Type is ") +
+                manifest_kind_name(classify_manifest_content_type(
+                    res->content_type)) +
+                ", not " + manifest_kind_name(expected) +
+                "; ignoring it");
+        return std::nullopt;
+    }
     return res;
 }
 
@@ -289,7 +333,7 @@ std::optional<std::string> download_xml(
     if (!budget) budget = ambient_manifest_budget();
     auto res = request_webpage_budgeted(fetch, url, video_id, errnote,
                                         fatal, data, headers, query,
-                                        budget, warn);
+                                        budget, warn, ManifestKind::Xml);
     if (!res) return std::nullopt;
     return res->content;
 }
@@ -346,7 +390,8 @@ bool is_valid_url(const WebpageFetcher& fetch, const std::string& url,
         // reported as an invalid URL like a failed fetch.
         auto res = request_webpage_budgeted(
             fetch, u, video_id, std::nullopt, true, std::nullopt,
-            headers, {}, budget, warn);
+            headers, {}, budget, warn, ManifestKind::Unknown,
+            -1);  // plain entry, not a manifest: pool only
         return res.has_value();
     } catch (const ExtractorError& e) {
         if (screen) screen((video_id ? *video_id + ": " : "") + item + " URL is invalid, skipping: " + e.cause);
@@ -1178,6 +1223,81 @@ std::string join_id(const std::vector<std::optional<std::string>>& parts) {
     return join_nonempty(parts, "-");
 }
 
+// Hand scans for the two regexes the STREAM-INF loop used to
+// compile (PyRegex construction, not the cached form) and run for
+// every variant of a master playlist.  Each is the exact
+// leftmost-match semantics of its pattern on one line / URL.
+
+// (?P<width>\d+)[xX](?P<height>\d+) searched in `s`.  On a match
+// the digit runs are returned as views (the caller stoll()s them,
+// preserving the old overflow behaviour).  Skipping a whole digit
+// run that is not followed by [xX]<digit> is safe: a match
+// starting inside the run would need the same [xX] and the same
+// following character, and the run's own start is leftmost.
+bool scan_resolution(std::string_view s, std::string_view& width,
+                     std::string_view& height) {
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] < '0' || s[i] > '9') {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < s.size() && s[j] >= '0' && s[j] <= '9') ++j;
+        if (j + 1 < s.size() && (s[j] == 'x' || s[j] == 'X') &&
+            s[j + 1] >= '0' && s[j + 1] <= '9') {
+            size_t k = j + 1;
+            while (k < s.size() && s[k] >= '0' && s[k] <= '9') ++k;
+            width = s.substr(i, j - i);
+            height = s.substr(j + 1, k - (j + 1));
+            return true;
+        }
+        i = j;
+    }
+    return false;
+}
+
+// audio.*?(?:%3D|=)(\d+)(?:-video.*?(?:%3D|=)(\d+))? searched in
+// `s` (a variant URL, so no newline for '.' to stop at).  The
+// lazy .*? makes the first '=' / "%3D" that is followed by a
+// digit win; the optional -video group must start immediately
+// after the audio digits and likewise takes its first
+// '=' / "%3D" followed by a digit, or is absent.
+bool scan_usp_bitrates(std::string_view s, std::string_view& abr,
+                       std::optional<std::string_view>& vbr) {
+    auto digits_after_eq = [](std::string_view t, size_t from,
+                              std::string_view& digits, size_t& end) {
+        for (size_t i = from; i < t.size(); ++i) {
+            size_t d = std::string_view::npos;
+            if (t[i] == '=')
+                d = i + 1;
+            else if (t[i] == '%' && i + 2 < t.size() &&
+                     t.compare(i, 3, "%3D") == 0)
+                d = i + 3;
+            if (d == std::string_view::npos || d >= t.size() ||
+                t[d] < '0' || t[d] > '9')
+                continue;
+            size_t k = d;
+            while (k < t.size() && t[k] >= '0' && t[k] <= '9') ++k;
+            digits = t.substr(d, k - d);
+            end = k;
+            return true;
+        }
+        return false;
+    };
+    size_t audio = s.find("audio");
+    if (audio == std::string_view::npos) return false;
+    size_t end = 0;
+    if (!digits_after_eq(s, audio + 5, abr, end)) return false;
+    vbr = std::nullopt;
+    if (s.compare(end, 6, "-video") == 0) {
+        std::string_view v;
+        size_t vend = 0;
+        if (digits_after_eq(s, end + 6, v, vend)) vbr = v;
+    }
+    return true;
+}
+
 }  // namespace
 
 std::optional<double> parse_m3u8_vod_duration(
@@ -1190,14 +1310,39 @@ std::optional<double> parse_m3u8_vod_duration(
         if (!starts_with_view(line, "#EXTINF:")) return true;
         std::string_view rest = line.substr(8);
         size_t comma = rest.find(',');
-        std::string num(rest.substr(0, comma));
+        std::string_view num = rest.substr(0, comma);
+        // Python float() parses the whole token and int(inf/nan)
+        // raises; fail closed instead of a prefix parse ("10abc"
+        // -> 10) or a UB cast of a non-finite total.  from_chars
+        // on the view first (no per-fragment copy, no locale);
+        // anything it does not consume whole (leading space/'+',
+        // trailing space) falls back to stod with the same
+        // whole-token + finite checks.
+        double value = 0;
+        auto res = std::from_chars(num.data(), num.data() + num.size(),
+                                   value);
+        if (res.ec == std::errc() &&
+            res.ptr == num.data() + num.size()) {
+            if (std::isfinite(value)) total += value;
+            return true;
+        }
         try {
-            total += std::stod(num);
+            std::string num_str(num);
+            size_t used = 0;
+            double v = std::stod(num_str, &used);
+            while (used < num_str.size() &&
+                   (num_str[used] == ' ' || num_str[used] == '\t' ||
+                    num_str[used] == '\r'))
+                ++used;
+            if (used == num_str.size() && std::isfinite(v))
+                total += v;
         } catch (...) {
             // Python would raise here; treat a bad duration as 0 for this line.
         }
         return true;
     });
+    if (!std::isfinite(total) || total > 9.0e15 || total < -9.0e15)
+        return std::nullopt;
     long long total_int = static_cast<long long>(total);
     return total_int == 0 ? std::nullopt : std::optional<double>(static_cast<double>(total_int));
 }
@@ -1285,7 +1430,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             if (!budget->take_format(warn, (long long)url.size()))
                 break;
             Value f = Value::object({
-                {"format_id", Value(join_id({opts.m3u8_id, idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt}))},
+                {"format_id", Value(join_id({opts.m3u8_id, (idx && *idx != 0) ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt}))},
                 {"format_index", opt_ll(idx)},
                 {"url", Value(url)},
                 {"ext", opt_str(opts.ext)},
@@ -1330,7 +1475,10 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         const std::string* media_type = get("TYPE");
         const std::string* group_id = get("GROUP-ID");
         const std::string* name = get("NAME");
-        if (!media_type || !group_id || !name) return;
+        // Python: if not (media_type and group_id and name): return
+        if (!media_type || media_type->empty() || !group_id ||
+            group_id->empty() || !name || name->empty())
+            return;
         // Only the first entry of a group is ever read back
         // (stream name / audio URI); retaining every MEDIA line's
         // attribute map kept a second copy of the playlist.  The
@@ -1348,7 +1496,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         }
         if (*media_type == "SUBTITLES") {
             const std::string* uri = get("URI");
-            if (!uri) return;
+            if (!uri || uri->empty()) return;  // Python: if not media.get('URI')
             const std::string* language = get("LANGUAGE");
             if (!budget->take_format(
                     warn, (long long)(uri->size() + base.size() +
@@ -1358,12 +1506,16 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             std::string url = format_url(*uri);
             auto ext = determine_ext(url);
             std::string ext_s = ext.value_or("");
-            Value sub = Value::object({{"url", Value(url)}, {"ext", Value(ext_s)}});
+            // determine_ext -> None upstream, not "".
+            Value sub = Value::object(
+                {{"url", Value(url)},
+                 {"ext", ext ? Value(ext_s) : Value()}});
             if (ext_s == "m3u8") {
                 sub.set("ext", Value("vtt"));
                 sub.set("protocol", Value("m3u8_native"));
             }
-            std::string lang = language ? *language : "und";
+            std::string lang =
+                (language && !language->empty()) ? *language : "und";
             auto lit = subtitle_langs.find(lang);
             if (lit != subtitle_langs.end()) {
                 subtitles.as_object()[lit->second]
@@ -1381,7 +1533,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         }
         if (*media_type != "VIDEO" && *media_type != "AUDIO") return;
         const std::string* media_url = get("URI");
-        if (!media_url) return;
+        if (!media_url || media_url->empty()) return;  // Python: if media_url:
         // The format is charged in the index loop below, before
         // the format dict copies manifest_url.  NAME is retained
         // twice (format_id and format_note) and GROUP-ID twice
@@ -1412,12 +1564,14 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             if (!budget->take_format(warn, retained)) break;
             Value f = Value::object({
                 {"format_id", Value(join_id({opts.m3u8_id, *group_id, *name,
-                                             idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt}))},
+                                             (idx && *idx != 0) ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt}))},
                 {"format_note", Value(*name)},
                 {"format_index", opt_ll(idx)},
                 {"url", Value(manifest_url)},
                 {"manifest_url", opt_str(m3u8_url)},
-                {"language", language ? Value(*language) : Value()},
+                {"language",
+                 (language && !language->empty()) ? Value(*language)
+                                                  : Value()},
                 {"ext", opt_str(opts.ext)},
                 {"protocol", Value(opts.entry_protocol)},
                 {"preference", opt_num(opts.preference)},
@@ -1437,14 +1591,20 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
     // VIDEO group it references) copied into every variant's
     // format_id was previously charged nothing at all.
     auto stream_name_ptr = [&]() -> const std::string* {
+        // Python truthiness: an empty NAME falls through to the
+        // VIDEO rendition group, an empty VIDEO id is no group,
+        // and an empty rendition NAME falls back to the group id.
         auto it = last_stream_inf.find("NAME");
-        if (it != last_stream_inf.end()) return &it->second;
+        if (it != last_stream_inf.end() && !it->second.empty())
+            return &it->second;
         auto vg = last_stream_inf.find("VIDEO");
-        if (vg == last_stream_inf.end()) return nullptr;
+        if (vg == last_stream_inf.end() || vg->second.empty())
+            return nullptr;
         auto git = groups.find(vg->second);
         if (git == groups.end() || git->second.empty()) return &vg->second;
         auto name_it = git->second[0].find("NAME");
-        if (name_it != git->second[0].end()) return &name_it->second;
+        if (name_it != git->second[0].end() && !name_it->second.empty())
+            return &name_it->second;
         return &vg->second;
     };
 
@@ -1454,6 +1614,14 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
         return true;
     });
     for_each_line(m3u8_doc, [&](std::string_view line) {
+        // Once no format can be charged, every remaining variant
+        // is skipped by the can_take_format gate below without a
+        // warning or any other side effect -- but only after its
+        // STREAM-INF attributes were parsed and its URL joined.
+        // Stop the scan instead: a master with tens of thousands
+        // of variants past the format cap cost a full attribute
+        // parse + urljoin per dead variant.
+        if (budget->format_budget_spent()) return false;
         if (starts_with_view(line, "#EXT-X-STREAM-INF:")) {
             last_stream_inf = parse_m3u8_attributes(std::string(line.substr(18)));
         } else if (!line.empty() && line[0] == '#' ) {
@@ -1464,9 +1632,11 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             size_t s = line.find_first_not_of(" \t\r");
             size_t e = line.find_last_not_of(" \t\r");
             std::string stream_line(line.substr(s, e - s + 1));
-            auto get_inf = [&](const char* k) -> std::optional<std::string> {
+            // Borrow attribute values in place instead of copying
+            // each one out per variant.
+            auto get_inf = [&](const char* k) -> const std::string* {
                 auto it = last_stream_inf.find(k);
-                return it == last_stream_inf.end() ? std::nullopt : std::optional<std::string>(it->second);
+                return it == last_stream_inf.end() ? nullptr : &it->second;
             };
             auto bw = get_inf("AVERAGE-BANDWIDTH");
             if (!bw || bw->empty()) bw = get_inf("BANDWIDTH");
@@ -1475,6 +1645,10 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             auto tbr_v = (bw && bw->size() <= 64)
                              ? float_or_none(Value(*bw), 1000)
                              : std::optional<double>();
+            // BANDWIDTH=inf/nan: upstream crashes formatting the
+            // format_id; fail closed to no tbr instead of storing
+            // a non-finite number (invalid JSON downstream).
+            if (tbr_v && !std::isfinite(*tbr_v)) tbr_v = std::nullopt;
             std::string manifest_url = format_url(stream_line);
             // Charge every attribute value the format may retain
             // a copy of (NAME in format_id, CODECS split into
@@ -1488,8 +1662,10 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
             const std::string* stream_name =
                 opts.live ? nullptr : stream_name_ptr();
             long long group_name_bytes = 0;
+            auto name_attr = last_stream_inf.find("NAME");
             if (stream_name &&
-                last_stream_inf.find("NAME") == last_stream_inf.end() &&
+                (name_attr == last_stream_inf.end() ||
+                 name_attr->second.empty()) &&
                 last_stream_inf.count("VIDEO") &&
                 stream_name != &last_stream_inf["VIDEO"])
                 group_name_bytes = (long long)stream_name->size();
@@ -1514,13 +1690,19 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 if (!budget->take_format(warn, retained)) break;
                 std::vector<std::optional<std::string>> fid_parts = {
                     opts.m3u8_id, std::nullopt,
-                    idx ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt};
+                    (idx && *idx != 0) ? std::optional<std::string>(std::to_string(*idx)) : std::nullopt};
                 if (!opts.live) {
                     if (stream_name) {
                         fid_parts[1] = *stream_name;
                     } else {
-                        long long fallback = tbr_v ? static_cast<long long>(*tbr_v)
-                                                   : static_cast<long long>(formats.size());
+                        // Python: '%d' % (tbr or len(formats)) --
+                        // tbr == 0 is falsy, and a huge tbr must
+                        // not overflow the cast.
+                        long long fallback =
+                            (tbr_v && *tbr_v != 0 &&
+                             std::fabs(*tbr_v) <= 9.0e15)
+                                ? static_cast<long long>(*tbr_v)
+                                : static_cast<long long>(formats.size());
                         fid_parts[1] = std::to_string(fallback);
                     }
                 }
@@ -1535,7 +1717,8 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                          auto v = get_inf("FRAME-RATE");
                          if (!v) return Value();
                          auto d = float_or_none(Value(*v));
-                         return d ? Value(*d) : Value();
+                         return (d && std::isfinite(*d)) ? Value(*d)
+                                                         : Value();
                      }()},
                     {"protocol", Value(opts.entry_protocol)},
                     {"preference", opt_num(opts.preference)},
@@ -1543,41 +1726,77 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                     {"has_drm", Value(has_drm)},
                 });
                 auto yt_id = get_inf("YT-EXT-AUDIO-CONTENT-ID");
-                if (yt_id) {
+                if (yt_id && !yt_id->empty()) {
                     size_t dot = yt_id->find('.');
                     f.set("language", Value(dot == std::string::npos ? *yt_id : yt_id->substr(0, dot)));
                 }
-                auto resolution = get_inf("RESOLUTION");
-                if (resolution) {
-                    PyRegex res_rx(R"((?P<width>\d+)[xX](?P<height>\d+))");
-                    RegexMatch m;
-                    if (res_rx.search_match(*resolution, m) && m.size() >= 3) {
-                        f.set("width", Value(static_cast<double>(std::stoll(m[1].str()))));
-                        f.set("height", Value(static_cast<double>(std::stoll(m[2].str()))));
+                if (const std::string* resolution =
+                        get_inf("RESOLUTION")) {
+                    std::string_view width, height;
+                    if (scan_resolution(*resolution, width, height)) {
+                        // Saturate instead of std::stoll, which
+                        // threw out_of_range on a >19-digit
+                        // RESOLUTION (Python int is unbounded;
+                        // the cap is a documented divergence).
+                        auto saturating =
+                            [](std::string_view digits) {
+                                double v = 0;
+                                for (char c : digits) {
+                                    v = v * 10 + (c - '0');
+                                    if (v >= 1.0e15) return 1.0e15;
+                                }
+                                return v;
+                            };
+                        f.set("width", Value(saturating(width)));
+                        f.set("height", Value(saturating(height)));
                     }
                 }
                 {
-                    PyRegex usp_rx(R"(audio.*?(?:%3D|=)(\d+)(?:-video.*?(?:%3D|=)(\d+))?)");
-                    RegexMatch m;
-                    if (usp_rx.search_match(f.find("url")->as_string(), m) && m.size() >= 2) {
-                        auto abr = float_or_none(Value(m[1].str()), 1000);
+                    std::string_view abr_s;
+                    std::optional<std::string_view> vbr_s;
+                    if (scan_usp_bitrates(
+                            f.find("url")->as_string(), abr_s,
+                            vbr_s)) {
+                        auto abr = float_or_none(
+                            Value(std::string(abr_s)), 1000);
+                        if (abr && !std::isfinite(*abr))
+                            abr = std::nullopt;
                         std::optional<double> vbr;
-                        if (m.size() >= 3 && m[2].matched) vbr = float_or_none(Value(m[2].str()), 1000);
+                        if (vbr_s)
+                            vbr = float_or_none(
+                                Value(std::string(*vbr_s)), 1000);
+                        if (vbr && !std::isfinite(*vbr))
+                            vbr = std::nullopt;
                         f.set("vbr", opt_num(vbr));
                         f.set("abr", opt_num(abr));
                     }
                 }
-                auto codecs = parse_codecs(get_inf("CODECS").value_or(""));
+                const std::string* codecs_s = get_inf("CODECS");
+                auto codecs = parse_codecs(codecs_s ? *codecs_s : "");
                 if (codecs.present) {
-                    if (codecs.vcodec) f.set("vcodec", Value(*codecs.vcodec));
-                    if (codecs.acodec) f.set("acodec", Value(*codecs.acodec));
+                    // Upstream parse_codecs fills the missing
+                    // side with 'none' (audio-only CODECS must
+                    // yield vcodec='none' so ext becomes m4a and
+                    // the AUDIO-group logic below does not claim
+                    // it) and always carries dynamic_range; the
+                    // two-unknown fallback carries neither fill
+                    // nor dynamic_range.
+                    f.set("vcodec",
+                          Value(codecs.vcodec.value_or("none")));
+                    f.set("acodec",
+                          Value(codecs.acodec.value_or("none")));
                     if (codecs.scodec) f.set("scodec", Value(*codecs.scodec));
-                    if (codecs.dynamic_range) f.set("dynamic_range", Value(*codecs.dynamic_range));
+                    if (!codecs.two_unknown)
+                        f.set("dynamic_range",
+                              codecs.dynamic_range
+                                  ? Value(*codecs.dynamic_range)
+                                  : Value());
                 }
                 auto audio_group_id = get_inf("AUDIO");
                 const Value* vcodec_v = f.find("vcodec");
                 std::string vcodec_s = (vcodec_v && vcodec_v->is_string()) ? vcodec_v->as_string() : "";
-                if (audio_group_id && codecs.present && vcodec_s != "none") {
+                if (audio_group_id && !audio_group_id->empty() &&
+                    codecs.present && vcodec_s != "none") {
                     f.set("_audio_group_id", Value(*audio_group_id));
                     auto git = groups.find(*audio_group_id);
                     if (git != groups.end() && !git->second.empty()) {
@@ -1590,15 +1809,18 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 }
                 auto progressive_uri = get_inf("PROGRESSIVE-URI");
                 formats.push_back(std::move(f));
-                if (progressive_uri &&
+                if (progressive_uri && !progressive_uri->empty() &&
                     budget->take_format(
                         warn, manifest_retained_estimate(formats.back()) +
                                   (long long)progressive_uri->size())) {
                     Value http_f = formats.back().deep_copy();
                     http_f.erase("manifest_url");
                     std::string fid = formats.back().get_string("format_id");
-                    size_t hls_pos = fid.find("hls-");
-                    if (hls_pos != std::string::npos) fid.replace(hls_pos, 4, "http-");
+                    // Python str.replace replaces every occurrence.
+                    for (size_t hls_pos = fid.find("hls-");
+                         hls_pos != std::string::npos;
+                         hls_pos = fid.find("hls-", hls_pos + 5))
+                        fid.replace(hls_pos, 4, "http-");
                     http_f.set("format_id", Value(fid));
                     http_f.set("protocol", Value("http"));
                     http_f.set("url", Value(*progressive_uri));
@@ -1621,7 +1843,7 @@ std::pair<std::vector<Value>, Value> parse_m3u8_formats_and_subtitles(
                 video_with_group.push_back(&fmt);
             }
         }
-        std::sort(video_with_group.begin(), video_with_group.end(),
+        std::stable_sort(video_with_group.begin(), video_with_group.end(),
                   [](const Value* a, const Value* b) {
                       double ta = a->get_number("tbr", 0), tb = b->get_number("tbr", 0);
                       if (ta != tb) return ta < tb;
@@ -1696,7 +1918,8 @@ std::pair<std::vector<Value>, Value> extract_m3u8_formats_and_subtitles(
     auto response = request_webpage_budgeted(
         fetch, m3u8_url, video_id,
         errnote.value_or("Failed to download m3u8 information"),
-        opts.fatal, data, headers, query, budget, warn);
+        opts.fatal, data, headers, query, budget, warn,
+        ManifestKind::Hls);
     if (!response) return {{}, Value::object({})};
     if (response->content.size() < 7 || response->content.compare(0, 7, "#EXTM3U") != 0) {
         std::string msg = "Response data has no m3u header";
@@ -1767,9 +1990,26 @@ std::pair<std::vector<Value>, Value> extract_m3u8_formats_and_subtitles(
                 budget->take_hop(warn);  // emit the one warning
                 return std::nullopt;
             }
+            // The master-scoped headers/data/query must not be
+            // resent to a variant playlist on another origin
+            // (playlist URLs are attacker-controllable): strip
+            // sensitive headers cross-origin and drop the POST
+            // body / query (token carriers) unless the variant
+            // is same-origin with the master URL.
+            UrlAuthority master_auth = parse_url_authority(m3u8_url);
+            UrlAuthority variant_auth = parse_url_authority(manifest_url);
+            bool same_origin = master_auth.valid && variant_auth.valid &&
+                               master_auth.scheme == variant_auth.scheme &&
+                               master_auth.host == variant_auth.host &&
+                               master_auth.port == variant_auth.port;
             auto doc = request_webpage_budgeted(
                 fetch, manifest_url, video_id, std::nullopt,
-                opts.fatal, data, headers, query, budget, warn);
+                opts.fatal, same_origin ? data : std::nullopt,
+                strip_sensitive_headers_cross_origin(headers, m3u8_url,
+                                                     manifest_url),
+                same_origin ? query
+                            : std::map<std::string, std::string>{},
+                budget, warn, ManifestKind::Hls);
             if (!doc) {
                 cache->emplace(key, std::nullopt);
                 return std::nullopt;

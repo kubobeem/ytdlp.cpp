@@ -4,6 +4,7 @@
 // validate() (their _send() is a documented stub).
 #include "test_common.hpp"
 #include "../src/networking.hpp"
+#include "../src/http_internal.hpp"
 
 #include <map>
 #include <memory>
@@ -88,6 +89,24 @@ public:
     std::vector<std::pair<ImpersonateTarget, std::string>> supported_target_map() const override {
         return {{ImpersonateTarget("chrome", "131", "macos", "14"), "chrome131"},
                 {ImpersonateTarget("firefox", "133", "macos", "14"), "firefox133"}};
+    }
+
+protected:
+    std::shared_ptr<Response> _send(const Request&) override {
+        return std::make_shared<Response>(
+            std::vector<uint8_t>{'i', 'm', 'p'}, "http://example.com/", std::vector<std::pair<std::string, std::string>>{});
+    }
+};
+
+// Impersonate handler with no supported targets at all: a
+// requested target must be rejected, not silently dropped.
+class EmptyImpRH : public ImpersonateRequestHandler {
+public:
+    using ImpersonateRequestHandler::ImpersonateRequestHandler;
+    std::string rh_name() const override { return "EmptyImp"; }
+    std::string rh_key() const override { return "EmptyImp"; }
+    std::optional<std::set<std::string>> supported_url_schemes() const override {
+        return std::set<std::string>{"http", "https"};
     }
 
 protected:
@@ -458,6 +477,18 @@ static void test_impersonate_handler() {
         auto headers = noimp.get_impersonate_headers(rr);
         CHECK(!headers.empty());
     }
+    {
+        // Empty supported-target map: both a per-request target
+        // and a handler-level target are explicit errors.
+        EmptyImpRH empty;
+        Request r("http://example.com/");
+        r.extensions().impersonate = ImpersonateTarget("chrome");
+        CHECK_THROWS(empty.validate(r));
+        EmptyImpRH empty_imp(HandlerLogger(), ImpersonateTarget("chrome"));
+        CHECK_THROWS(empty_imp.validate(Request("http://example.com/")));
+        // No impersonation requested: still validates.
+        empty.validate(Request("http://example.com/"));
+    }
 }
 
 static void test_helper() {
@@ -592,6 +623,19 @@ static void test_stubs() {
         Request r3("https://example.com/");
         r3.extensions().impersonate = ImpersonateTarget("tor");
         CHECK_EQ(rh.get_request_target(r3)->str(), "tor-14.5:macos-14");
+        // The table above is known targets only: the transport
+        // is not linked, so even a tabled target is unavailable
+        // and validate() must say so before any send.
+        CHECK(!CurlCFFIRH::kTransportAvailable);
+        Request imp("https://example.com/");
+        imp.extensions().impersonate = ImpersonateTarget("chrome");
+        CHECK_THROWS(rh.validate(imp));
+        CurlCFFIRH rh_imp(HandlerLogger(), ImpersonateTarget("chrome"));
+        CHECK_THROWS(rh_imp.validate(Request("https://example.com/")));
+        // A target outside the table is likewise explicit.
+        Request bad_imp("https://example.com/");
+        bad_imp.extensions().impersonate = ImpersonateTarget("netscape");
+        CHECK_THROWS(rh.validate(bad_imp));
         CHECK_THROWS(rh.send(Request("https://example.com/")));
     }
     {
@@ -677,6 +721,50 @@ static void test_urllib_redirect() {
         CHECK(!is_sensitive_http_header_name("Accept-Encoding"));
     }
     {
+        // CLI/fragment sub-request scoping: sensitive headers
+        // scoped to the base origin must not ride cross-origin
+        // (HLS segment/key, fragment, sidecar URLs are
+        // attacker-controlled); same origin keeps them, and an
+        // unknown base strips (fail-closed).
+        std::map<std::string, std::string> h = {
+            {"Authorization", "Bearer x"},
+            {"Cookie", "sid=1"},
+            {"X-Api-Key", "k"},
+            {"User-Agent", "ua"},
+            {"Referer", "https://cdn.example.com/watch?t=secret"},
+        };
+        auto cross = strip_sensitive_headers_cross_origin(
+            h, "https://cdn.example.com/list.m3u8",
+            "https://evil.example.net/seg1.ts");
+        CHECK(cross.count("Authorization") == 0);
+        CHECK(cross.count("Cookie") == 0);
+        CHECK(cross.count("X-Api-Key") == 0);
+        CHECK_EQ(cross["User-Agent"], "ua");
+        CHECK_EQ(cross["Referer"], "https://cdn.example.com/");
+        auto same = strip_sensitive_headers_cross_origin(
+            h, "https://cdn.example.com/list.m3u8",
+            "https://cdn.example.com/seg1.ts");
+        CHECK_EQ(same["Authorization"], "Bearer x");
+        CHECK_EQ(same["Referer"],
+                 "https://cdn.example.com/watch?t=secret");
+        // Downgrade and port change are cross-origin too.
+        CHECK(strip_sensitive_headers_cross_origin(
+                  h, "https://cdn.example.com/a",
+                  "http://cdn.example.com/b")
+                  .count("Authorization") == 0);
+        CHECK(strip_sensitive_headers_cross_origin(
+                  h, "https://cdn.example.com/a",
+                  "https://cdn.example.com:8443/b")
+                  .count("Authorization") == 0);
+        // Unknown/unparseable base: strip, never pass through.
+        CHECK(strip_sensitive_headers_cross_origin(
+                  h, "", "https://cdn.example.com/seg1.ts")
+                  .count("Authorization") == 0);
+        CHECK(strip_sensitive_headers_cross_origin(
+                  h, "not a url", "https://cdn.example.com/seg1.ts")
+                  .count("Cookie") == 0);
+    }
+    {
         // 307 keeps POST + body.
         Request req("http://example.com/a", std::vector<uint8_t>{'x'}, HTTPHeaderDict(),
                     {}, {}, std::optional<std::string>("POST"));
@@ -741,7 +829,35 @@ static void test_urllib_redirect() {
     }
 }
 
+static void test_header_budget_and_deadline() {
+    using namespace http_detail;
+    RawResponse r;
+    CHECK(account_header_line(r, kMaxResponseHeaderBytes));
+    CHECK(!account_header_line(r, 1));
+    CHECK(r.header_overflow);
+    RawResponse r2;
+    for (size_t i = 0; i < kMaxSetCookiesPerResponse; ++i) {
+        CHECK(account_set_cookie(r2));
+        r2.set_cookies.push_back("a=b");
+    }
+    CHECK(!account_set_cookie(r2));
+    HttpOptions o;
+    CHECK_EQ(deadline_remaining_ms(o), -1L);
+    o.deadline = std::chrono::steady_clock::now() -
+                 std::chrono::seconds(1);
+    CHECK_EQ(deadline_remaining_ms(o), 0L);
+    o.deadline = std::chrono::steady_clock::now() +
+                 std::chrono::seconds(30);
+    long ms = deadline_remaining_ms(o);
+    CHECK(ms > 29000 && ms <= 30000);
+    // Same jar, two wrappers: one shared mutex.
+    auto jar = std::make_shared<YoutubeDLCookieJar>();
+    SessionJar a(jar), b(jar);
+    CHECK(a.mu == b.mu);
+}
+
 int main() {
+    test_header_budget_and_deadline();
     test_exceptions();
     test_impersonate_target();
     test_request();

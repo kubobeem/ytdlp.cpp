@@ -67,7 +67,10 @@ int main() {
         // need elapsed > GRACE_PERIOD (1s) for ETA; speed should be set already
         CHECK(p.speed().value().has_value());
         if (p.speed().value()) CHECK(*p.speed().value() > 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        // 80+950=1030ms total: just past GRACE_PERIOD (1s).
+        // sleep_for never returns early, so the margin only
+        // needs to cover the construction-to-first-update gap.
+        std::this_thread::sleep_for(std::chrono::milliseconds(950));
         p.update(21000);
         CHECK(p.speed().value().has_value() && *p.speed().value() > 0);
         // ETA is a smoothed value; after grace period it should be set (not None)

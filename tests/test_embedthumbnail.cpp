@@ -400,5 +400,87 @@ int main() {
         fs::remove_all(dir);
     }
 
+    {
+        // restrict_to(images=False): vcodec='none' with acodec
+        // missing is audio in Python (None != 'none'), so the
+        // embed runs; only vcodec == acodec == 'none' (images)
+        // is skipped.
+        std::string dir = tmpdir("restrict");
+        std::string file = dir + "/song.mp3", thumb = dir + "/cover.jpg";
+        write_file(file, "audio");
+        write_file(thumb, "jpgdata");
+        PpYdl ydl;
+        FakeRunner fake;
+        EmbedThumbnailPP pp(&ydl, false, fake.as_runner());
+        Value info = info_with_thumb(file, "mp3", thumb);
+        info.set("vcodec", Value("none"));
+        pp.run_wrapped(info);
+        CHECK(!fake.calls.empty());
+        write_file(thumb, "jpgdata");
+        FakeRunner fake2;
+        EmbedThumbnailPP pp2(&ydl, false, fake2.as_runner());
+        Value info2 = info_with_thumb(file, "mp3", thumb);
+        info2.set("vcodec", Value("none"));
+        info2.set("acodec", Value("none"));
+        pp2.run_wrapped(info2);
+        CHECK(fake2.calls.empty());
+        fs::remove_all(dir);
+    }
+    {
+        // AtomicParsley argv injection: relative paths starting
+        // with '-' must not reach AP as options.
+        PpYdl ydl;
+        FakeRunner fake;
+        EmbedThumbnailPP pp(&ydl, false, fake.as_runner(),
+                            std::string("AtomicParsley"));
+        std::string dir = tmpdir("ap_dash");
+        std::string tmp = dir + "/out.mp4";
+        CHECK(pp.run_atomicparsley("AtomicParsley", "-cover.jpg",
+                                   "-evil.mp4", tmp));
+        bool dashed = false, prefixed = false;
+        for (const auto& c : fake.calls) {
+            if (has_arg(c, "-evil.mp4") || has_arg(c, "-cover.jpg"))
+                dashed = true;
+            if (has_arg(c, "./-evil.mp4") &&
+                has_pair(c, "--artwork", "./-cover.jpg"))
+                prefixed = true;
+        }
+        CHECK(!dashed);
+        CHECK(prefixed);
+        fs::remove_all(dir);
+    }
+    {
+        // Already-exists: converting cover.webp -> cover.png
+        // must not overwrite (then delete) a user's cover.png.
+        std::string dir = tmpdir("ae_convert");
+        std::string file = dir + "/song.mp3", thumb = dir + "/cover.webp";
+        write_file(file, "audio");
+        write_file(thumb, std::string("RIFF\x00\x00\x00\x00WEBP", 12) + "data");
+        write_file(dir + "/cover.png", "keep-me");
+        PpYdl ydl;
+        FakeRunner fake;
+        EmbedThumbnailPP pp(&ydl, false, fake.as_runner());
+        pp.run_wrapped(info_with_thumb(file, "mp3", thumb));
+        CHECK_EQ(read_file(dir + "/cover.png"), "keep-me");
+        CHECK(!fs::exists(thumb));
+        fs::remove_all(dir);
+    }
+    {
+        // Already-exists: fixup_webp renaming cover.jpg (webp
+        // content) must not overwrite a user's cover.webp.
+        std::string dir = tmpdir("ae_fixup");
+        std::string file = dir + "/song.mp3", thumb = dir + "/cover.jpg";
+        write_file(file, "audio");
+        write_file(thumb, std::string("RIFF\x00\x00\x00\x00WEBP", 12) + "data");
+        write_file(dir + "/cover.webp", "keep-me");
+        PpYdl ydl;
+        FakeRunner fake;
+        EmbedThumbnailPP pp(&ydl, false, fake.as_runner());
+        pp.run_wrapped(info_with_thumb(file, "mp3", thumb));
+        CHECK_EQ(read_file(dir + "/cover.webp"), "keep-me");
+        CHECK(!fs::exists(thumb));
+        fs::remove_all(dir);
+    }
+
     return test_finish("embedthumbnail");
 }

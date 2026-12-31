@@ -1074,6 +1074,12 @@ int main() {
     CHECK(find_extractor("https://boxcast.tv/view-embed/abc-def123") != nullptr);
     CHECK(find_extractor("https://www.bpb.de/mediathek/297/x") != nullptr);
     CHECK(find_extractor("https://shows.acast.com/sparpodcast/episodes/abc") != nullptr);
+    // ACastChannel suitable() excludes episode URLs (Python override).
+    CHECK_EQ(find_extractor("https://shows.acast.com/sparpodcast/episodes/abc")
+                 ->ie_key(),
+             "ACast");
+    CHECK_EQ(find_extractor("https://shows.acast.com/sparpodcast")->ie_key(),
+             "ACastChannel");
     CHECK(find_extractor("https://www.acfun.cn/v/ac35457073") != nullptr);
     CHECK(find_extractor("https://wyborcza.pl/video/26207634") != nullptr);
     CHECK(find_extractor("https://audycje.tokfm.pl/podcast/91275,x") != nullptr);

@@ -308,12 +308,30 @@ Value minds_feed(ExtractContext& ctx, const std::string& feed_id,
         jstr(*feed, "briefdescription"));
 }
 
-// Deviation: negative lookahead unsupported; Minds/MindsGroup register
-// first so newsfeed/media/groups still win, api/archive may misroute.
-IE_CLASS(MindsChannelIE, "minds:channel",
-         R"RE(https?://(?:www\.)?minds\.com/(?P<id>[^/?&#]+))RE")
-    return minds_feed(ctx, *match_id(url), "channel", "channel");
-IE_END
+// Upstream _VALID_URL carries a negative lookahead
+// (?!(?:newsfeed|media|api|archive|groups)/) that PyRegex cannot
+// express; suitable() below restores it exactly (the bare segment
+// without a trailing slash, e.g. minds.com/api, still matches).
+class MindsChannelIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "minds:channel"; }
+    std::string valid_url() const override {
+        return R"RE(https?://(?:www\.)?minds\.com/(?P<id>[^/?&#]+))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        if (!InfoExtractor::suitable(url)) return false;
+        size_t host = url.find("minds.com/");
+        if (host == std::string::npos) return false;
+        std::string rest = url.substr(host + 10);
+        for (const char* seg :
+             {"newsfeed/", "media/", "api/", "archive/", "groups/"})
+            if (rest.rfind(seg, 0) == 0) return false;
+        return true;
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
+        return minds_feed(ctx, *match_id(url), "channel", "channel");
+    }
+};
 
 IE_CLASS(MindsGroupIE, "minds:group",
          R"RE(https?://(?:www\.)?minds\.com/groups/profile/(?P<id>[0-9]+))RE")

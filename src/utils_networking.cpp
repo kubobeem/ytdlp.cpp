@@ -11,6 +11,12 @@
 #include <regex>
 #include <stdexcept>
 
+#if defined(__unix__) || defined(__APPLE__)
+extern char** environ;
+#elif defined(_WIN32)
+extern char** _environ;
+#endif
+
 namespace ytdlp {
 namespace {
 
@@ -673,6 +679,15 @@ bool valid_http_header_value(const std::string& value) {
     return true;
 }
 
+bool is_hop_by_hop_header_name(const std::string& name) {
+    std::string n = to_lower_ascii(name);
+    return n == "host" || n == "content-length" ||
+           n == "transfer-encoding" || n == "connection" ||
+           n == "te" || n == "trailer" || n == "upgrade" ||
+           n == "proxy-connection" || n == "expect" ||
+           n == "proxy-authorization" || n == "keep-alive";
+}
+
 bool valid_http_headers(const std::map<std::string, std::string>& headers) {
     for (const auto& [name, value] : headers) {
         if (!valid_http_header_name(name) || !valid_http_header_value(value))
@@ -877,6 +892,84 @@ HTTPHeaderDict std_headers() {
     });
 }
 
+// ---------- proxy environment / redaction ----------
+
+std::string redact_proxy_url(const std::string& proxy) {
+    size_t auth_begin = 0;
+    size_t scheme = proxy.find("://");
+    if (scheme != std::string::npos) auth_begin = scheme + 3;
+    else if (proxy.rfind("//", 0) == 0) auth_begin = 2;
+    size_t auth_end = proxy.find_first_of("/?#", auth_begin);
+    if (auth_end == std::string::npos) auth_end = proxy.size();
+    size_t at = proxy.rfind('@', auth_end == 0 ? 0 : auth_end - 1);
+    if (at == std::string::npos || at < auth_begin || at >= auth_end)
+        return proxy;
+    size_t colon = proxy.find(':', auth_begin);
+    if (colon == std::string::npos || colon > at) return proxy;
+    return proxy.substr(0, colon + 1) + "***" + proxy.substr(at);
+}
+
+std::vector<std::pair<std::string, std::string>> current_environment() {
+    std::vector<std::pair<std::string, std::string>> out;
+#if defined(__unix__) || defined(__APPLE__)
+    char** envp = environ;
+#elif defined(_WIN32)
+    char** envp = _environ;
+#else
+    char** envp = nullptr;
+#endif
+    for (char** e = envp; e && *e; ++e) {
+        std::string kv = *e;
+        size_t eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        out.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+    }
+    return out;
+}
+
+Proxies getproxies_from_environment(
+    const std::vector<std::pair<std::string, std::string>>& env) {
+    struct Entry { std::string name, value, proxy_name; };
+    std::vector<Entry> entries;
+    Proxies proxies;
+    bool request_method = false;
+    for (const auto& [name, value] : env) {
+        if (name == "REQUEST_METHOD") request_method = true;
+        if (name.size() > 5 && name[name.size() - 6] == '_' &&
+            to_lower_ascii(name.substr(name.size() - 5)) == "proxy") {
+            std::string proxy_name =
+                to_lower_ascii(name.substr(0, name.size() - 6));
+            entries.push_back({name, value, proxy_name});
+            if (!value.empty()) proxies[proxy_name] = value;
+        }
+    }
+    if (request_method) proxies.erase("http");
+    for (const auto& e : entries) {
+        if (e.name.size() >= 6 &&
+            e.name.compare(e.name.size() - 6, 6, "_proxy") == 0) {
+            if (!e.value.empty()) proxies[e.proxy_name] = e.value;
+            else proxies.erase(e.proxy_name);
+        }
+    }
+    return proxies;
+}
+
+Proxies resolve_proxies(
+    const std::optional<std::string>& param_proxy,
+    const std::vector<std::pair<std::string, std::string>>& env) {
+    if (param_proxy.has_value()) {
+        return {{"all", param_proxy->empty()
+                             ? std::optional<std::string>("__noproxy__")
+                             : param_proxy}};
+    }
+    Proxies proxies = getproxies_from_environment(env);
+    // compat: http_proxy also serves https unless https is set
+    // (HTTPS_PROXY=__noproxy__ opts back out via clean_proxies).
+    if (proxies.count("http") && !proxies.count("https"))
+        proxies["https"] = proxies["http"];
+    return proxies;
+}
+
 // ---------- clean_proxies / clean_headers ----------
 
 std::optional<std::string> parse_proxy_scheme(const std::string& proxy) {
@@ -889,7 +982,8 @@ std::optional<std::string> parse_proxy_scheme(const std::string& proxy) {
         return std::nullopt;  // _splittype matched but no '//': authority
     }
     if (rest.size() < 2 || rest[1] != '/') {
-        throw std::invalid_argument("proxy URL with no authority: '" + proxy + "'");
+        throw std::invalid_argument("proxy URL with no authority: '" +
+                                     redact_proxy_url(proxy) + "'");
     }
     return scheme;
 }
@@ -1113,6 +1207,26 @@ bool should_strip_sensitive_headers(const std::string& old_url, const std::strin
     return false;
 }
 
+bool is_https_downgrade(const std::string& old_url,
+                        const std::string& new_url) {
+    UrlAuthority o = parse_url_authority(old_url);
+    UrlAuthority n = parse_url_authority(new_url);
+    return o.valid && n.valid && o.scheme == "https" &&
+           n.scheme == "http";
+}
+
+long clamp_max_redirects(long value) {
+    if (value < 0) return 0;
+    if (value > 30) return 30;
+    return value;
+}
+
+int clamp_http_retries(int value) {
+    if (value < 1) return 1;
+    if (value > 10) return 10;
+    return value;
+}
+
 bool is_referer_header_name(const std::string& name) {
     std::string n;
     for (unsigned char c : name) n += (char)std::tolower(c);
@@ -1168,6 +1282,27 @@ bool is_sensitive_http_header_name(const std::string& name) {
     for (const char* safe : kSafe)
         if (n == safe) return false;
     return true;
+}
+
+std::map<std::string, std::string> strip_sensitive_headers_cross_origin(
+    const std::map<std::string, std::string>& headers,
+    const std::string& base_url, const std::string& target_url) {
+    UrlAuthority base = parse_url_authority(base_url);
+    UrlAuthority target = parse_url_authority(target_url);
+    if (base.valid && target.valid && base.scheme == target.scheme &&
+        base.host == target.host && base.port == target.port)
+        return headers;
+    std::map<std::string, std::string> out;
+    for (const auto& kv : headers) {
+        if (is_sensitive_http_header_name(kv.first)) continue;
+        if (is_referer_header_name(kv.first)) {
+            if (auto r = referer_for_target(kv.second, target_url))
+                out[kv.first] = *r;
+            continue;
+        }
+        out[kv.first] = kv.second;
+    }
+    return out;
 }
 
 }  // namespace ytdlp

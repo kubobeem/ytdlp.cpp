@@ -1,8 +1,10 @@
 #include "extractor_manifests.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <list>
 #include <memory>
@@ -66,6 +68,7 @@ Value num_or_null(const std::optional<double>& d) {
 Value ll_or_null(const std::optional<long long>& v) {
     return v ? Value(static_cast<double>(*v)) : Value();
 }
+long long clamp_ll_from_double(double v);  // defined with the MPD helpers below
 bool starts_with(const std::string& s, const std::string& p) {
     return s.rfind(p, 0) == 0;
 }
@@ -206,6 +209,16 @@ Hash128 hash128_of(std::string_view sv) {
 // Attribute value without copying it (XmlNode::attr copies);
 // nullptr when absent.  The pointer borrows from the XML tree.
 const std::string* attr_ptr(const XmlNode& node, const char* name) {
+    // attrib.find(name) constructs a temporary XmlSharedString
+    // key (a heap allocation) for every lookup, and manifest
+    // parsing does ~15 lookups per representation/track.
+    // Elements carry a handful of attributes, so scan them in
+    // place; fall back to the map for attribute-heavy elements.
+    if (node.attrib.size() <= 16) {
+        for (const auto& kv : node.attrib)
+            if (kv.first.str() == name) return &kv.second;
+        return nullptr;
+    }
     auto it = node.attrib.find(name);
     return it == node.attrib.end() ? nullptr : &it->second;
 }
@@ -230,7 +243,7 @@ void append_formats(std::vector<Value>& out, std::vector<Value>&& sub) {
 std::optional<std::pair<XmlNode, std::string>> download_xml_doc(
     const WebpageFetcher& fetch, const std::string& url,
     const std::optional<std::string>& video_id, bool fatal, bool fix_ampersands,
-    ManifestBudgetPtr budget, WarnFn2 warn) {
+    ManifestBudgetPtr budget, WarnFn2 warn, ManifestKind expected) {
     if (!budget) budget = ambient_manifest_budget();
     // Fetch once (the budgeted fetch carries the final URL
     // after redirects, like Python's urlh.url, and charges
@@ -238,7 +251,7 @@ std::optional<std::pair<XmlNode, std::string>> download_xml_doc(
     // parse the body as XML.
     auto handle = request_webpage_budgeted(
         fetch, url, video_id, std::nullopt, fatal, std::nullopt,
-        {}, {}, budget, warn);
+        {}, {}, budget, warn, expected);
     if (!handle) return std::nullopt;
     std::string text = std::move(handle->content);
     if (fix_ampersands) text = trim_str(fix_xml_ampersands(text));
@@ -301,9 +314,13 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
     // allocation the cap exists to refuse, once per nesting level.
     std::optional<std::string> manifest_base_url;
     {
+        // xpath_text([1.0, 2.0], default=None): the first
+        // element present wins, even when its text is empty
+        // (then the result is None); it does not fall through
+        // to the 2.0 element.
         const XmlNode* base_el =
             manifest.find_child("{http://ns.adobe.com/f4m/1.0}baseURL");
-        if (!base_el || base_el->text.empty())
+        if (!base_el)
             base_el =
                 manifest.find_child("{http://ns.adobe.com/f4m/2.0}baseURL");
         if (base_el && !base_el->text.empty()) {
@@ -333,28 +350,60 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
 
     std::optional<std::string> vcodec;
     {
+        // Same xpath_text first-element-wins rule as baseURL.
         const XmlNode* mime_el =
             manifest.find_child("{http://ns.adobe.com/f4m/1.0}mimeType");
-        if (!mime_el || mime_el->text.empty())
+        if (!mime_el)
             mime_el =
                 manifest.find_child("{http://ns.adobe.com/f4m/2.0}mimeType");
         if (mime_el && starts_with(mime_el->text, "audio/"))
             vcodec = "none";
     }
 
+    // Python reassigns manifest_url for every set-level media
+    // entry, so a later relative entry resolves against the
+    // previous entry's resolved URL (its directory), not the
+    // original manifest URL, when there is no baseURL.  Keep
+    // that resolved URL across iterations; until the first
+    // entry resolves, borrow manifest_url without copying it
+    // (a long signed URL copied per entry before any charge
+    // was the amplification the budget exists to stop).
+    std::optional<std::string> resolved_url;
+    // int_or_none via Python int(): underscores between digits
+    // are accepted (int('8_00') == 800); py_int rejects them.
+    auto ion_f4m_attr = [](const XmlNode& node, const char* name) {
+        const std::string* s = attr_ptr(node, name);
+        if (!s || s->size() > kMaxNumericAttrBytes) return ion_attr(node, name);
+        if (s->find('_') == std::string::npos) return ion_attr(node, name);
+        std::string cleaned;
+        cleaned.reserve(s->size());
+        for (size_t k = 0; k < s->size(); ++k) {
+            if ((*s)[k] == '_') {
+                bool prev_digit =
+                    k > 0 && std::isdigit(static_cast<unsigned char>((*s)[k - 1]));
+                bool next_digit = k + 1 < s->size() &&
+                                  std::isdigit(static_cast<unsigned char>((*s)[k + 1]));
+                if (!prev_digit || !next_digit) return ion_attr(node, name);
+                continue;
+            }
+            cleaned += (*s)[k];
+        }
+        return int_or_none(Value(cleaned));
+    };
     for (size_t i = 0; i < media_nodes.size(); ++i) {
         const XmlNode& media_el = *media_nodes[i];
-        auto tbr = ion_attr(media_el, "bitrate");
-        auto width = ion_attr(media_el, "width");
-        auto height = ion_attr(media_el, "height");
-        std::string format_id = join_nonempty(
-            {opts.f4m_id, tbr ? std::optional<std::string>(std::to_string(*tbr))
-                              : std::optional<std::string>(std::to_string(i))},
-            "-");
-        // Not copied from manifest_url yet: with a long signed
-        // manifest URL and many media entries, that copy per
-        // entry happened before any charge.  The bootstrap path
-        // below fills it in after charging for its size.
+        auto tbr = ion_f4m_attr(media_el, "bitrate");
+        auto width = ion_f4m_attr(media_el, "width");
+        auto height = ion_f4m_attr(media_el, "height");
+        // Python: join_nonempty(f4m_id, tbr or i), and
+        // join_nonempty drops falsy values, so a missing/zero
+        // bitrate at index 0 yields just f4m_id (or '').
+        std::optional<std::string> id_part;
+        if (tbr && *tbr != 0)
+            id_part = std::to_string(*tbr);
+        else if (i != 0)
+            id_part = std::to_string(i);
+        std::string format_id = join_nonempty({opts.f4m_id, id_part}, "-");
         std::string cur_manifest_url;
         if (!bootstrap_info) {
             const std::string* media_url_ptr = nullptr;
@@ -369,10 +418,12 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
             // exhausts it instead of recursing without bound.
             // Direct formats below charge their own slot; the
             // sub-parsers charge theirs.
+            const std::string& prev_url =
+                resolved_url ? *resolved_url : manifest_url;
             long long hop_bytes =
                 size_of(manifest_base_url) +
                 static_cast<long long>(media_url_ptr->size()) +
-                static_cast<long long>(manifest_url.size());
+                static_cast<long long>(prev_url.size());
             if (!budget->take_retained(deps.warn, hop_bytes)) continue;
             std::optional<std::string> media_url = *media_url_ptr;
             cur_manifest_url =
@@ -381,12 +432,16 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
                     : ((manifest_base_url && !manifest_base_url->empty()
                             ? *manifest_base_url
                             : [&] {
-                                  size_t slash = manifest_url.rfind('/');
+                                  size_t slash = prev_url.rfind('/');
                                   return slash == std::string::npos
-                                             ? manifest_url
-                                             : manifest_url.substr(0, slash);
+                                             ? prev_url
+                                             : prev_url.substr(0, slash);
                               }()) +
                        "/" + *media_url);
+            // Python's manifest_url reassignment: this entry's
+            // resolved URL is the next entry's resolution base,
+            // including f4m/m3u8 sub-manifest entries.
+            resolved_url = cur_manifest_url;
             auto ext = det_ext(cur_manifest_url);
             // A sub-manifest entry's fetch charges one hop
             // plus its bytes inside extract_f4m_formats /
@@ -399,7 +454,11 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
             // returns no formats and the entry is not demoted
             // to a direct format below.
             if (ext && *ext == "f4m") {
-                ManifestOpts sub = sub_opts(opts);
+                // Python recurses with fatal=fatal (not forced
+                // False) and does not pass m3u8_id down.
+                ManifestOpts sub = opts;
+                sub.fatal = fatal;
+                sub.m3u8_id = std::nullopt;
                 auto f4m_formats = extract_f4m_formats(deps.fetch, cur_manifest_url,
                                                        video_id, deps, sub);
                 if (f4m_formats.size() == 1) {
@@ -415,7 +474,8 @@ std::vector<Value> parse_f4m_formats(const XmlNode& manifest,
                     or_parent(f, "tbr", tbr);
                     or_parent(f, "width", width);
                     or_parent(f, "height", height);
-                    if (tbr) f.set("format_id", Value(format_id));
+                    // Python: format_id kept unless tbr is truthy.
+                    if (tbr && *tbr != 0) f.set("format_id", Value(format_id));
                     f.set("vcodec", str_or_null(vcodec));
                 }
                 append_formats(formats, std::move(f4m_formats));
@@ -476,7 +536,7 @@ std::vector<Value> extract_f4m_formats(const WebpageFetcher& fetch,
     // format cap used to download their manifests anyway).
     if (budget_of(deps)->format_budget_spent()) return {};
     auto res = download_xml_doc(fetch, manifest_url, video_id, fatal, true,
-                     budget_of(deps), deps.warn);
+                     budget_of(deps), deps.warn, ManifestKind::F4m);
     if (!res) return {};
     return parse_f4m_formats(res->first, res->second, video_id, deps, opts);
 }
@@ -672,7 +732,7 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
                     static_cast<long long>(streamer.size() + src->size())))
                 continue;
             ++rtmp_count;
-            long long fid_n = bitrate ? static_cast<long long>(*bitrate) : rtmp_count;
+            long long fid_n = bitrate ? clamp_ll_from_double(*bitrate) : rtmp_count;
             formats.push_back(Value::object({
                 {"url", Value(streamer)},
                 {"play_path", Value(*src)},
@@ -712,7 +772,7 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
                             subtitle_index);
             if (m3u8_formats.size() == 1) {
                 ++m3u8_count;
-                long long fid_n = bitrate ? static_cast<long long>(*bitrate) : m3u8_count;
+                long long fid_n = bitrate ? clamp_ll_from_double(*bitrate) : m3u8_count;
                 m3u8_formats[0].set("format_id", Value("hls-" + std::to_string(fid_n)));
                 m3u8_formats[0].set("tbr", num_or_null(bitrate));
                 m3u8_formats[0].set("width", ll_or_null(width));
@@ -767,7 +827,7 @@ std::pair<std::vector<Value>, Value> parse_smil_formats_and_subtitles(
                 continue;
             ++http_count;
             long long fid_n = (bitrate && *bitrate != 0)
-                                  ? static_cast<long long>(*bitrate)
+                                  ? clamp_ll_from_double(*bitrate)
                                   : http_count;
             formats.push_back(Value::object({
                 {"url", Value(src_url)},
@@ -860,7 +920,7 @@ std::pair<std::vector<Value>, Value> extract_smil_formats_and_subtitles(
     if (budget_of(deps)->format_budget_spent())
         return {{}, Value::object({})};
     auto res = download_xml_doc(fetch, smil_url, video_id, fatal, false,
-                     budget_of(deps), deps.warn);
+                     budget_of(deps), deps.warn, ManifestKind::Smil);
     if (!res) return {{}, Value::object({})};
     return parse_smil_formats_and_subtitles(res->first, res->second, video_id, deps, opts);
 }
@@ -881,7 +941,7 @@ Value extract_smil_info(const WebpageFetcher& fetch, const std::string& smil_url
                         const ManifestDeps& deps, const ManifestOpts& opts) {
     bool fatal = opts.fatal && !deps.ignore_no_formats_error;
     auto res = download_xml_doc(fetch, smil_url, video_id, fatal, false,
-                     budget_of(deps), deps.warn);
+                     budget_of(deps), deps.warn, ManifestKind::Smil);
     if (!res) return Value::object({});
     return parse_smil(res->first, res->second, video_id, deps, opts);
 }
@@ -936,16 +996,29 @@ struct MsInfo {
 // only blows up later as a repeat count. Clamp instead of letting
 // std::stoll throw out of the parser.
 long long parse_ll_saturating(const std::string& s, long long fallback = 0) {
+    constexpr long long kSat = 4000000000000LL;
     try {
         size_t used = 0;
         long long v = std::stoll(s, &used);
         (void)used;
-        return v;
+        // In-range-but-huge values (r=LLONG_MAX) used to pass
+        // through and overflow at r+1 / segment arithmetic;
+        // saturate like sat_add_ll does.
+        return v > kSat ? kSat : (v < -kSat ? -kSat : v);
     } catch (const std::out_of_range&) {
-        return (!s.empty() && s[0] == '-') ? -4000000000000LL : 4000000000000LL;
+        size_t i = s.find_first_not_of(" \t\r\n");
+        return (i != std::string::npos && s[i] == '-') ? -kSat : kSat;
     } catch (...) {
         return fallback;
     }
+}
+// double -> long long clamped, for bitrate/duration fields that
+// arrive as 1e308-scale doubles (cast would be UB).
+long long clamp_ll_from_double(double v) {
+    if (!std::isfinite(v)) return 0;
+    if (v > 9.0e18) return 9000000000000000000LL;
+    if (v < -9.0e18) return -9000000000000000000LL;
+    return static_cast<long long>(v);
 }
 // a + b saturated to +-4e12 (manifest counts/times never legitimately
 // approach this; it only keeps hostile values out of UB territory).
@@ -955,6 +1028,17 @@ long long sat_add_ll(long long a, long long b) {
     if (b < 0 && a < -kSat - b) return -kSat;
     long long v = a + b;
     return v > kSat ? kSat : (v < -kSat ? -kSat : v);
+}
+// Python // is floor division; C++ / truncates toward zero.
+// b != 0 at every call site.  __int128 keeps LLONG_MIN / -1 out
+// of UB; the result is clamped back to long long.
+long long floor_div_ll(long long a, long long b) {
+    __int128 q = static_cast<__int128>(a) / b;
+    __int128 r = static_cast<__int128>(a) % b;
+    if (r != 0 && ((r < 0) != (b < 0))) --q;
+    if (q > LLONG_MAX) return LLONG_MAX;
+    if (q < LLONG_MIN) return LLONG_MIN;
+    return static_cast<long long>(q);
 }
 double parse_double_or(const std::string& s, double fallback = 0) {
     try {
@@ -1036,18 +1120,20 @@ std::optional<std::string> prepare_template(
     }
     out = re_sub("\\$(" + alt + ")\\$", "%(\\1)d", out);
     out = re_sub("\\$(" + alt + ")%([^$]+)\\$", "%(\\1)\\2", out);
-    // "$$" -> "$" until no pair remains, i.e. each run of '$'
-    // collapses to one. Single pass: in-place replace is
-    // quadratic on a template made of nothing but "$$" pairs.
+    // Python: t.replace('$$', '$') -- non-overlapping, so a
+    // run of n '$' becomes ceil(n/2), not one ('$$$' -> '$$').
+    // Single pass: in-place replace is quadratic on a template
+    // made of nothing but "$$" pairs.
     if (out.find("$$") != std::string::npos) {
         std::string collapsed;
         collapsed.reserve(out.size());
         for (size_t i = 0; i < out.size();) {
-            collapsed += out[i];
             if (out[i] == '$') {
-                while (i < out.size() && out[i] == '$') ++i;
+                size_t run = 0;
+                while (i < out.size() && out[i] == '$') { ++i; ++run; }
+                collapsed.append((run + 1) / 2, '$');
             } else {
-                ++i;
+                collapsed += out[i++];
             }
         }
         out = std::move(collapsed);
@@ -1055,8 +1141,139 @@ std::optional<std::string> prepare_template(
     return out;
 }
 
-std::string apply_template(const std::string& tmpl,
-                           const std::map<std::string, long long>& vals) {
+// Template values as a tiny view list, not std::map: fragment
+// generation built a heap-node map per fragment just to pass
+// two or three numbers in.
+using TemplateVals =
+    std::initializer_list<std::pair<std::string_view, long long>>;
+long long template_val(TemplateVals vals, std::string_view name) {
+    for (const auto& kv : vals)
+        if (kv.first == name) return kv.second;
+    return 0;
+}
+
+// One %(Name)<spec><conv> placeholder, formatted like
+// Python's % operator on an int (the only values MPD
+// templates substitute): flags -/+/' '/0/#, width, precision
+// and the d/i/u/o/x/X/s/c/f/e/g conversions.  Width and
+// precision come from the manifest, so both are capped at
+// 32: $Number%999999999d$ must not allocate a gigabyte of
+// padding per fragment (Python would; the budget charges
+// the capped length, see template_expanded_length).
+std::string format_template_value(std::string_view spec, char conv,
+                                  long long v) {
+    bool left = false, plus = false, space = false, zero = false,
+         alt = false;
+    long long width = 0, prec = -1;
+    size_t i = 0;
+    for (; i < spec.size(); ++i) {
+        char c = spec[i];
+        if (c == '-') left = true;
+        else if (c == '+') plus = true;
+        else if (c == ' ') space = true;
+        else if (c == '0') zero = true;
+        else if (c == '#') alt = true;
+        else break;
+    }
+    for (; i < spec.size() && std::isdigit(static_cast<unsigned char>(spec[i])); ++i) {
+        width = width * 10 + (spec[i] - '0');
+        if (width > 32) width = 32;
+    }
+    if (i < spec.size() && spec[i] == '.') {
+        prec = 0;
+        for (++i; i < spec.size() &&
+                  std::isdigit(static_cast<unsigned char>(spec[i])); ++i) {
+            prec = prec * 10 + (spec[i] - '0');
+            if (prec > 32) prec = 32;
+        }
+    }
+    // Any remaining spec characters (length modifiers h/l,
+    // '*', ...) are ignored, as Python ignores h/l.
+    auto pad = [&](std::string body, bool zero_pad) {
+        if (static_cast<long long>(body.size()) >= width) return body;
+        std::string fill(static_cast<size_t>(width) - body.size(),
+                         zero_pad ? '0' : ' ');
+        return left ? body + fill : fill + body;
+    };
+    if (conv == 's' || conv == 'r' || conv == 'a') {
+        std::string body = std::to_string(v);
+        if (prec >= 0 && static_cast<long long>(body.size()) > prec)
+            body.resize(static_cast<size_t>(prec));
+        return pad(body, false);  // Python ignores 0/+/' ' for %s
+    }
+    if (conv == 'c') {
+        std::string body;
+        if (v >= 0 && v <= 0x10FFFF) {  // Python raises outside
+            if (v < 0x80) {
+                body += static_cast<char>(v);
+            } else if (v < 0x800) {
+                body += static_cast<char>(0xC0 | (v >> 6));
+                body += static_cast<char>(0x80 | (v & 0x3F));
+            } else if (v < 0x10000) {
+                body += static_cast<char>(0xE0 | (v >> 12));
+                body += static_cast<char>(0x80 | ((v >> 6) & 0x3F));
+                body += static_cast<char>(0x80 | (v & 0x3F));
+            } else {
+                body += static_cast<char>(0xF0 | (v >> 18));
+                body += static_cast<char>(0x80 | ((v >> 12) & 0x3F));
+                body += static_cast<char>(0x80 | ((v >> 6) & 0x3F));
+                body += static_cast<char>(0x80 | (v & 0x3F));
+            }
+        }
+        return pad(body, false);
+    }
+    if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+        conv == 'g' || conv == 'G') {
+        std::string fmt = "%";
+        if (left) fmt += '-';
+        if (plus) fmt += '+';
+        if (space) fmt += ' ';
+        if (alt) fmt += '#';
+        if (zero) fmt += '0';
+        if (width > 0) fmt += std::to_string(width);
+        if (prec >= 0) fmt += "." + std::to_string(prec);
+        fmt += conv;
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), fmt.c_str(),
+                      static_cast<double>(v));
+        return buf;
+    }
+    // Integer conversions d/i/u/o/x/X.
+    unsigned long long mag =
+        v < 0 ? 0ULL - static_cast<unsigned long long>(v)
+              : static_cast<unsigned long long>(v);
+    unsigned base = (conv == 'o') ? 8 : (conv == 'x' || conv == 'X') ? 16 : 10;
+    std::string digits;
+    if (mag == 0) digits = "0";  // Python: '%.0d' % 0 == '0'
+    while (mag > 0) {
+        unsigned d = static_cast<unsigned>(mag % base);
+        digits += static_cast<char>(d < 10 ? '0' + d
+                                           : (conv == 'X' ? 'A' : 'a') + d - 10);
+        mag /= base;
+    }
+    std::reverse(digits.begin(), digits.end());
+    if (prec > static_cast<long long>(digits.size()))
+        digits.insert(0, static_cast<size_t>(prec) - digits.size(), '0');
+    std::string prefix;
+    if (v < 0) prefix = "-";
+    else if (plus) prefix = "+";
+    else if (space) prefix = " ";
+    if (alt && conv == 'o') prefix += "0o";
+    if (alt && (conv == 'x' || conv == 'X'))
+        prefix += (conv == 'X' ? "0X" : "0x");
+    std::string body = prefix + digits;
+    if (zero && !left && static_cast<long long>(body.size()) < width)
+        body.insert(prefix.size(),
+                    static_cast<size_t>(width) - body.size(), '0');
+    return pad(body, false);
+}
+
+bool is_template_conv(char c) {
+    return std::string_view("diouxXscfeEgGraA").find(c) !=
+           std::string_view::npos;
+}
+
+std::string apply_template(const std::string& tmpl, TemplateVals vals) {
     std::string out;
     // The result is close to the template length (identifiers swap
     // for short digit strings); reserve it, capped so a hostile
@@ -1072,48 +1289,35 @@ std::string apply_template(const std::string& tmpl,
         if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] == '(') {
             size_t close = tmpl.find(')', i + 2);
             if (close == std::string::npos) { out += tmpl[i++]; continue; }
-            std::string name = tmpl.substr(i + 2, close - (i + 2));
+            std::string_view name(tmpl.data() + i + 2, close - (i + 2));
             size_t j = close + 1;
-            std::string spec;
-            while (j < tmpl.size() && std::string("diouxX").find(tmpl[j]) == std::string::npos)
-                spec += tmpl[j++];
-            if (j >= tmpl.size()) { out += tmpl.substr(i, close + 1 - i); i = close + 1; continue; }
-            long long v = 0;
-            auto it = vals.find(name);
-            if (it != vals.end()) v = it->second;
-            std::string num = std::to_string(v);
-            // Width / zero-pad from the spec (e.g. "05", "8"). The
-            // width comes from the manifest template, so cap it:
-            // $Number%999999999d$ must not allocate a gigabyte of
-            // padding per fragment. 32 is far above any real width.
-            bool zero_pad = !spec.empty() && spec[0] == '0';
-            long long width = 0;
-            for (char c : spec) {
-                if (!std::isdigit(static_cast<unsigned char>(c))) continue;
-                width = width * 10 + (c - '0');
-                if (width > 32) width = 32;
-            }
-            if (width > 0 && static_cast<long long>(num.size()) < width) {
-                bool neg = !num.empty() && num[0] == '-';
-                std::string body = neg ? num.substr(1) : num;
-                std::string pad(static_cast<size_t>(width) - num.size(),
-                                zero_pad ? '0' : ' ');
-                num = neg ? "-" + pad + body : pad + body;
-            }
-            out += num;
+            while (j < tmpl.size() && !is_template_conv(tmpl[j]))
+                ++j;
+            std::string_view spec(tmpl.data() + close + 1,
+                                  j - (close + 1));
+            if (j >= tmpl.size()) { out.append(tmpl, i, close + 1 - i); i = close + 1; continue; }
+            long long v = template_val(vals, name);
+            out += format_template_value(spec, tmpl[j], v);
             i = j + 1;
             continue;
         }
-        out += tmpl[i++];
+        if (tmpl[i] == '%') { out += tmpl[i++]; continue; }
+        size_t pct = tmpl.find('%', i);
+        if (pct == std::string::npos) {
+            out.append(tmpl, i, std::string::npos);
+            break;
+        }
+        out.append(tmpl, i, pct - i);
+        i = pct;
     }
     return out;
 }
 
 // Length of apply_template(tmpl, vals) without building it, mirroring
-// its parsing (including the width cap at 32), so the fragment
+// its parsing (including the width/precision caps), so the fragment
 // budget can be charged the expanded URL length before allocating.
-long long template_expanded_length(
-    const std::string& tmpl, const std::map<std::string, long long>& vals) {
+long long template_expanded_length(const std::string& tmpl,
+                                   TemplateVals vals) {
     long long total = 0;
     for (size_t i = 0; i < tmpl.size();) {
         if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] == '%') {
@@ -1124,27 +1328,20 @@ long long template_expanded_length(
         if (tmpl[i] == '%' && i + 1 < tmpl.size() && tmpl[i + 1] == '(') {
             size_t close = tmpl.find(')', i + 2);
             if (close == std::string::npos) { total += 1; ++i; continue; }
-            std::string name = tmpl.substr(i + 2, close - (i + 2));
+            std::string_view name(tmpl.data() + i + 2, close - (i + 2));
             size_t j = close + 1;
-            std::string spec;
-            while (j < tmpl.size() && std::string("diouxX").find(tmpl[j]) == std::string::npos)
-                spec += tmpl[j++];
+            while (j < tmpl.size() && !is_template_conv(tmpl[j]))
+                ++j;
+            std::string_view spec(tmpl.data() + close + 1,
+                                  j - (close + 1));
             if (j >= tmpl.size()) {
                 total += static_cast<long long>(close + 1 - i);
                 i = close + 1;
                 continue;
             }
-            long long v = 0;
-            auto it = vals.find(name);
-            if (it != vals.end()) v = it->second;
-            long long num_len = static_cast<long long>(std::to_string(v).size());
-            long long width = 0;
-            for (char c : spec) {
-                if (!std::isdigit(static_cast<unsigned char>(c))) continue;
-                width = width * 10 + (c - '0');
-                if (width > 32) width = 32;
-            }
-            total += width > num_len ? width : num_len;
+            long long v = template_val(vals, name);
+            total += static_cast<long long>(
+                format_template_value(spec, tmpl[j], v).size());
             i = j + 1;
             continue;
         }
@@ -1154,13 +1351,22 @@ long long template_expanded_length(
     return total;
 }
 
+// Namespace-expanded MPD tag names, built once per parse.
+// add_ns("SegmentList") etc. rebuilt (and heap-allocated) the
+// same "{uri}name" string for every representation.
+struct MpdTags {
+    std::string segment_timeline, s, initialization, segment_list,
+        segment_url, segment_template, content_protection, base_url,
+        period, adaptation_set, representation;
+};
+
 MsInfo extract_multisegment_info(const XmlNode& element, const MsInfo& parent,
-                                 const std::function<std::string(const std::string&)>& add_ns) {
+                                 const MpdTags& tags) {
     MsInfo ms = parent;
     auto extract_common = [&](const XmlNode& source) {
-        const XmlNode* timeline = source.find_child(add_ns("SegmentTimeline"));
+        const XmlNode* timeline = source.find_child(tags.segment_timeline);
         if (timeline) {
-            auto s_els = timeline->find_children(add_ns("S"));
+            auto s_els = timeline->find_children(tags.s);
             if (!s_els.empty()) {
                 ms.total_number = 0;
                 auto segs = std::make_shared<std::vector<SegS>>();
@@ -1194,18 +1400,18 @@ MsInfo extract_multisegment_info(const XmlNode& element, const MsInfo& parent,
             ms.segment_duration = parse_double_or(*v);
     };
     auto extract_init = [&](const XmlNode& source) {
-        const XmlNode* init = source.find_child(add_ns("Initialization"));
+        const XmlNode* init = source.find_child(tags.initialization);
         if (init) {
             if (const std::string* u = attr_ptr(*init, "sourceURL"))
                 ms.initialization_url =
                     std::make_shared<const std::string>(*u);
         }
     };
-    const XmlNode* seg_list = element.find_child(add_ns("SegmentList"));
+    const XmlNode* seg_list = element.find_child(tags.segment_list);
     if (seg_list) {
         extract_common(*seg_list);
         extract_init(*seg_list);
-        auto urls = seg_list->find_children(add_ns("SegmentURL"));
+        auto urls = seg_list->find_children(tags.segment_url);
         if (!urls.empty()) {
             auto seg_urls =
                 std::make_shared<std::vector<std::string>>();
@@ -1217,7 +1423,7 @@ MsInfo extract_multisegment_info(const XmlNode& element, const MsInfo& parent,
             ms.segment_urls = std::move(seg_urls);
         }
     } else {
-        const XmlNode* tmpl = element.find_child(add_ns("SegmentTemplate"));
+        const XmlNode* tmpl = element.find_child(tags.segment_template);
         if (tmpl) {
             extract_common(*tmpl);
             if (const std::string* m = attr_ptr(*tmpl, "media"))
@@ -1300,9 +1506,12 @@ static_assert(kRepIdSentinel.size() == 18, "same length as the token");
 
 long long approx_expanded(const PreparedTemplate& entry,
                           const std::optional<std::string>& rep_id) {
+    // No representation id: Python leaves $RepresentationID$
+    // in the template verbatim, so it still costs its length.
     return entry.approx_expanded_base +
            entry.rep_token_count *
-               static_cast<long long>(rep_id ? rep_id->size() : 0);
+               static_cast<long long>(rep_id ? rep_id->size()
+                                             : kRepIdSentinel.size());
 }
 
 // The prepared template for one representation: the cached
@@ -1335,7 +1544,7 @@ const std::string* materialize_template(
     }
     if (!entry.prepared) return nullptr;
     if (entry.rep_token_count == 0) return &*entry.prepared;
-    std::string id = rep_id.value_or("");
+    std::string id = rep_id.value_or("$RepresentationID$");
     // Escape '%' so apply_template renders the id literally.
     std::string escaped;
     escaped.reserve(id.size());
@@ -1456,7 +1665,7 @@ struct TemplateCache {
         bool init_kind,
         const std::shared_ptr<const std::string>& src,
         const std::vector<std::string>& identifiers,
-        const std::map<std::string, long long>& approx_vals,
+        TemplateVals approx_vals,
         ManifestBudgetPtr budget, WarnFn2 warn,
         const std::optional<std::string>& rep_id) {
         auto& index = init_kind ? init_index : media_index;
@@ -1547,7 +1756,7 @@ struct TemplateCache {
     }
     const PreparedTemplate& media_for(
         const std::shared_ptr<const std::string>& src,
-        const std::map<std::string, long long>& approx_vals,
+        TemplateVals approx_vals,
         ManifestBudgetPtr budget, WarnFn2 warn,
         const std::optional<std::string>& rep_id) {
         return get(false, src, {"Number", "Bandwidth", "Time"},
@@ -1555,7 +1764,7 @@ struct TemplateCache {
     }
     const PreparedTemplate& init_for(
         const std::shared_ptr<const std::string>& src,
-        const std::map<std::string, long long>& approx_vals,
+        TemplateVals approx_vals,
         ManifestBudgetPtr budget, WarnFn2 warn,
         const std::optional<std::string>& rep_id) {
         return get(true, src, {"Bandwidth"}, approx_vals, budget,
@@ -1577,8 +1786,14 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
         return out;
     auto ns = root_namespace(mpd_doc, "MPD");
     auto add_ns = [&](const std::string& p) { return xpath_ns(p, ns); };
+    const MpdTags tags{add_ns("SegmentTimeline"), add_ns("S"),
+                       add_ns("Initialization"), add_ns("SegmentList"),
+                       add_ns("SegmentURL"), add_ns("SegmentTemplate"),
+                       add_ns("ContentProtection"), add_ns("BaseURL"),
+                       add_ns("Period"), add_ns("AdaptationSet"),
+                       add_ns("Representation")};
     auto is_drm = [&](const XmlNode& el) {
-        return el.find_child(add_ns("ContentProtection")) != nullptr;
+        return el.find_child(tags.content_protection) != nullptr;
     };
 
     std::optional<double> mpd_duration;
@@ -1601,9 +1816,9 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
     // representations) for its BaseURL / ContentProtection
     // per representation was quadratic in the representation
     // count, and likewise Period/MPD per representation.
-    const std::string base_url_tag = add_ns("BaseURL");
+    const std::string& base_url_tag = tags.base_url;
     const XmlNode* mpd_base_el = mpd_doc.find_child(base_url_tag);
-    auto periods = mpd_doc.find_children(add_ns("Period"));
+    auto periods = mpd_doc.find_children(tags.period);
     for (size_t period_idx = 0; period_idx < periods.size(); ++period_idx) {
         const XmlNode& period = *periods[period_idx];
         MpdPeriod entry;
@@ -1624,13 +1839,16 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
         if (const std::string* d = attr_ptr(period, "duration");
             d && d->size() <= kMaxNumericAttrBytes)
             period_duration = parse_duration(*d);
-        if (!period_duration) period_duration = mpd_duration;
-        MsInfo period_ms = extract_multisegment_info(period, MsInfo{}, add_ns);
+        // Python: parse_duration(...) or mpd_duration -- a
+        // PT0S period duration falls back too.
+        if (!period_duration || *period_duration == 0)
+            period_duration = mpd_duration;
+        MsInfo period_ms = extract_multisegment_info(period, MsInfo{}, tags);
         const XmlNode* period_base_el = period.find_child(base_url_tag);
         SubtitleIndex subtitle_index;
 
-        for (const XmlNode* adaptation_set : period.find_children(add_ns("AdaptationSet"))) {
-            MsInfo adapt_ms = extract_multisegment_info(*adaptation_set, period_ms, add_ns);
+        for (const XmlNode* adaptation_set : period.find_children(tags.adaptation_set)) {
+            MsInfo adapt_ms = extract_multisegment_info(*adaptation_set, period_ms, tags);
             const XmlNode* adapt_base_el =
                 adaptation_set->find_child(base_url_tag);
             bool adapt_drm = is_drm(*adaptation_set);
@@ -1638,7 +1856,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
             // cached by attribute identity within the set.
             std::unordered_map<const std::string*, ParseCodecsResult>
                 codecs_cache;
-            for (const XmlNode* representation : adaptation_set->find_children(add_ns("Representation"))) {
+            for (const XmlNode* representation : adaptation_set->find_children(tags.representation)) {
                 // Representation attributes win over AdaptationSet
                 // ones, looked up in place: copying the merged
                 // attribute map per representation duplicated every
@@ -1697,6 +1915,10 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         content_type = "video";
                     } else if (codecs.acodec && *codecs.acodec != "none") {
                         content_type = "audio";
+                    } else if (rawcc && codec_str != "none") {
+                        // Python: codecs = {'scodec': codec_str},
+                        // which the scodec branch classifies text.
+                        content_type = "text";
                     } else if (codecs.scodec && *codecs.scodec != "none") {
                         content_type = "text";
                     } else {
@@ -1806,7 +2028,8 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                 };
                 auto bandwidth = ion_geta("bandwidth");
                 std::string format_id = representation_id.value_or(content_type);
-                if (mpd_id) format_id = *mpd_id + "-" + format_id;
+                if (mpd_id && !mpd_id->empty())
+                    format_id = *mpd_id + "-" + format_id;
 
                 Value f;
                 if (content_type == "video" || content_type == "audio") {
@@ -1875,7 +2098,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                 if (adapt_drm || is_drm(*representation))
                     f.set("has_drm", Value(true));
 
-                MsInfo rep_ms = extract_multisegment_info(*representation, adapt_ms, add_ns);
+                MsInfo rep_ms = extract_multisegment_info(*representation, adapt_ms, tags);
                 // Prepared templates come from the parse-wide
                 // cache (see TemplateCache).  The fragment budget
                 // is checked against the template's approximate
@@ -1884,12 +2107,26 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                 // afford one more fragment from this template,
                 // no preparation or copying happens at all.
                 bool init_charged = false;
-                if (rep_ms.initialization && bandwidth &&
+                // Python substitutes $Bandwidth$ with the
+                // bandwidth (None raises); a literal
+                // initialization template needs no bandwidth
+                // and is still used.  With a $Bandwidth$ token
+                // and no bandwidth, keep the inherited
+                // initialization_url instead of raising.
+                bool init_needs_bandwidth =
+                    rep_ms.initialization &&
+                    (rep_ms.initialization->find("$Bandwidth$") !=
+                         std::string::npos ||
+                     rep_ms.initialization->find("$Bandwidth%") !=
+                         std::string::npos);
+                long long bw = bandwidth.value_or(0);
+                if (rep_ms.initialization &&
+                    (bandwidth || !init_needs_bandwidth) &&
                     (rep_ms.media || rep_ms.has_segment_urls)) {
                     const PreparedTemplate& init_entry =
                         template_cache.init_for(
                             rep_ms.initialization,
-                            {{"Bandwidth", *bandwidth}}, budget,
+                            {{"Bandwidth", bw}}, budget,
                             deps.warn, representation_id);
                     const std::string* tmpl = nullptr;
                     std::optional<std::string> own_tmpl;
@@ -1920,13 +2157,13 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         // into a copy.  (Charged here, not below:
                         // expansion is the allocation.)
                         long long init_len = template_expanded_length(
-                            *tmpl, {{"Bandwidth", *bandwidth}});
+                            *tmpl, {{"Bandwidth", bw}});
                         if (budget->take_fragment(deps.warn, init_len)) {
                             init_charged = true;
                             rep_ms.initialization_url =
                                 std::make_shared<const std::string>(
                                     apply_template(
-                                        *tmpl, {{"Bandwidth", *bandwidth}}));
+                                        *tmpl, {{"Bandwidth", bw}}));
                         } else {
                             rep_ms.initialization_url.reset();
                         }
@@ -2037,7 +2274,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         long long total = rep_ms.total_number.value_or(0);
                         for (long long i = 0; i < total; ++i) {
                             long long n = sat_add_ll(rep_ms.start_number, i);
-                            std::map<std::string, long long> vals{
+                            TemplateVals vals{
                                 {"Number", n}, {"Bandwidth", bandwidth.value_or(0)}};
                             if (!budget->take_fragment(deps.warn,
                                              template_expanded_length(*media_template, vals)))
@@ -2056,7 +2293,7 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         std::optional<long long> segment_d;
                         long long segment_number = rep_ms.start_number;
                         auto add_segment = [&]() {
-                            std::map<std::string, long long> vals{
+                            TemplateVals vals{
                                 {"Time", segment_time},
                                 {"Bandwidth", bandwidth.value_or(0)},
                                 {"Number", segment_number}};
@@ -2082,7 +2319,10 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                                 segment_d = s.d;
                                 // r=-1 (or any negative) adds no repeats,
                                 // matching upstream range(r).
-                                long long count = s.r > 0 ? s.r + 1 : 1;
+                                long long count =
+                                    s.r > 0 ? (s.r == LLONG_MAX ? LLONG_MAX
+                                                                : s.r + 1)
+                                            : 1;
                                 for (long long i = 0; i < count; ++i) {
                                     if (i > 0)
                                         segment_time = sat_add_ll(
@@ -2113,7 +2353,10 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                         if (rep_ms.timescale != 0)
                             duration = static_cast<double>(s.d) / rep_ms.timescale;
                         // Upstream range(r + 1): r=-1 yields nothing here.
-                        long long count = s.r >= 0 ? s.r + 1 : 0;
+                        long long count =
+                            s.r >= 0
+                                ? (s.r == LLONG_MAX ? LLONG_MAX : s.r + 1)
+                                : 0;
                         for (long long i = 0; i < count; ++i) {
                             if (segment_index >= seg_urls.size()) break;
                             if (!budget->take_fragment(
@@ -2138,14 +2381,18 @@ std::vector<MpdPeriod> parse_mpd_periods(const XmlNode& mpd_doc,
                     for (const std::string& u : *rep_ms.segment_urls) {
                         if (!budget->take_fragment(deps.warn, (long long)u.size())) break;
                         Value frag = Value::object({{location_key(u), Value(u)}});
-                        if (segment_duration) frag.set("duration", Value(*segment_duration));
+                        // Python: if segment_duration: -- 0 omits
+                        // the key, unlike the timeline branch.
+                        if (segment_duration && *segment_duration != 0)
+                            frag.set("duration", Value(*segment_duration));
                         rep_ms.fragments.push_back(std::move(frag));
                     }
                 }
 
                 // Period duration from fragment durations, before
                 // the fragment list is moved into the format.
-                if (rep_ms.has_fragments && !period_duration) {
+                if (rep_ms.has_fragments &&
+                    (!period_duration || *period_duration == 0)) {
                     double sum = 0;
                     bool all = true;
                     for (const auto& fr : rep_ms.fragments) {
@@ -2359,7 +2606,7 @@ std::vector<MpdPeriod> extract_mpd_periods(const WebpageFetcher& fetch,
     bool fatal = opts.fatal && !deps.ignore_no_formats_error;
     if (budget_of(deps)->format_budget_spent()) return {};
     auto res = download_xml_doc(fetch, mpd_url, video_id, fatal, false,
-                     budget_of(deps), deps.warn);
+                     budget_of(deps), deps.warn, ManifestKind::Dash);
     if (!res) return {};
     std::string final_url = res->second;
     std::string mpd_base;
@@ -2394,13 +2641,13 @@ std::optional<long long> extract_mpd_vod_duration(
     const WebpageFetcher& fetch, const std::string& mpd_url,
     const std::optional<std::string>& video_id, const ManifestDeps& deps) {
     auto res = download_xml_doc(fetch, mpd_url, video_id, false, false,
-                     budget_of(deps), deps.warn);
+                     budget_of(deps), deps.warn, ManifestKind::Dash);
     if (!res) return std::nullopt;
     auto d = res->first.attr("mediaPresentationDuration");
     if (!d) return std::nullopt;
     auto dur = parse_duration(*d);
     if (!dur) return std::nullopt;
-    return static_cast<long long>(*dur);
+    return clamp_ll_from_double(*dur);
 }
 
 // ---- ISM / Smooth Streaming ----
@@ -2450,23 +2697,34 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
         }
         long long stream_timescale = ion_attr(*stream, "TimeScale").value_or(0);
         if (stream_timescale == 0) stream_timescale = timescale;
-        // duration * stream_timescale can overflow long long on
-        // hostile values; compute in double and clamp (the result
-        // only feeds durations/download params).
-        double stream_duration_d =
-            static_cast<double>(duration) * stream_timescale / timescale;
-        if (!(stream_duration_d > -4e12)) stream_duration_d = -4e12;
-        if (stream_duration_d > 4e12) stream_duration_d = 4e12;
-        long long stream_duration = static_cast<long long>(stream_duration_d);
+        // Upstream: duration * stream_timescale // timescale
+        // (exact floor division).  The product of two long longs
+        // fits in __int128; clamp to the same +-4e12 fail-closed
+        // bound the double computation used.
+        __int128 sd = static_cast<__int128>(duration) * stream_timescale;
+        __int128 sd_q = sd / timescale;
+        if (sd % timescale != 0 && ((sd < 0) != (timescale < 0))) --sd_q;
+        long long stream_duration =
+            sd_q > 4000000000000LL
+                ? 4000000000000LL
+                : (sd_q < -4000000000000LL
+                       ? -4000000000000LL
+                       : static_cast<long long>(sd_q));
         // Borrowed until charged per track below; the language
         // is a short code, so an over-long value is not copied
         // (or fed to the ISO lookup) at all.
         const std::string* stream_name_ptr = attr_ptr(*stream, "Name");
         const std::string* language_ptr = attr_ptr(*stream, "Language");
+        // An over-long Language is never copied, but upstream
+        // still maps it through short2long (first 2 chars, since
+        // its length is not 3); do the same on a 2-byte slice.
         std::string stream_language =
             language_ptr && language_ptr->size() <= 64
                 ? *language_ptr
-                : "und";
+                : (language_ptr
+                       ? iso639_short2long(language_ptr->substr(0, 2))
+                       : std::string());
+        if (stream_language.empty()) stream_language = "und";
         if (stream_language.size() != 3) {
             std::string l = iso639_short2long(stream_language);
             stream_language = l.empty() ? "und" : l;
@@ -2482,9 +2740,16 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
             // long shared value amplify before any charge.
             const std::string* fourcc_ptr = attr_ptr(*track, "FourCC");
             std::optional<std::string> fourcc;
-            if (fourcc_ptr && fourcc_ptr->size() <= 16)
+            // Upstream: track.get('FourCC') or
+            // KNOWN_TAGS.get(track.get('AudioTag')) -- a missing
+            // *or empty* FourCC falls back to AudioTag, while a
+            // present non-empty FourCC never does, however long
+            // it is (an over-long one stays nullopt here so the
+            // warning below does not echo it).
+            if (fourcc_ptr && !fourcc_ptr->empty() &&
+                fourcc_ptr->size() <= 16)
                 fourcc = *fourcc_ptr;
-            if (!fourcc) {
+            if (!fourcc_ptr || fourcc_ptr->empty()) {
                 static const std::map<std::string, std::string> kKnown = {
                     {"255", "AACL"}, {"65534", "EC-3"}};
                 const std::string* at = attr_ptr(*track, "AudioTag");
@@ -2495,12 +2760,12 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
             }
             if (!fourcc || (*fourcc != "H264" && *fourcc != "AVC1" && *fourcc != "AACL" &&
                             *fourcc != "TTML" && *fourcc != "EC-3")) {
-                if (warn) warn((fourcc ? *fourcc : std::string("null")) + " is not a supported codec");
+                if (warn) warn((fourcc ? *fourcc : std::string("None")) + " is not a supported codec");
                 continue;
             }
             auto bitrate_v = ion_attr(*track, "Bitrate");
             if (!bitrate_v) continue;  // Python raises KeyError
-            long long tbr = *bitrate_v / 1000;
+            long long tbr = floor_div_ll(*bitrate_v, 1000);  // Python //
             auto dim_attr = [&](const char* max_name,
                                 const char* name) {
                 const std::string* v = attr_ptr(*track, max_name);
@@ -2531,7 +2796,14 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
             // regex over the shared pattern per track was
             // quadratic in pattern length x track count), with
             // the expanded length checked before allocating.
-            std::string bitrate_str = std::to_string(*bitrate_v);
+            // Upstream re.sub(r'{[Bb]itrate}', track.attrib['Bitrate'],
+            // ...) inserts the raw attribute ("00128000", "+128000"),
+            // not the normalized integer.  ion_attr above already
+            // capped it at 128 bytes and proved it parses as an int,
+            // so it cannot carry re.sub replacement escapes.
+            const std::string* bitrate_raw = attr_ptr(*track, "Bitrate");
+            std::string bitrate_str =
+                bitrate_raw ? *bitrate_raw : std::to_string(*bitrate_v);
             long long bitrate_tokens = 0;
             for (const char* token : {"{bitrate}", "{Bitrate}"}) {
                 size_t pos = 0;
@@ -2563,7 +2835,14 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
                     track_url_pattern += (*url_pattern)[pos++];
                 }
             }
-            track_url_pattern = join_url(ism_url, track_url_pattern);
+            // urllib.parse.urljoin(base, "") is base; the utils
+            // urljoin port returns nullopt for an empty path, so
+            // an empty Url pattern is special-cased to the
+            // manifest URL (already charged in retained_estimate,
+            // and fragment URLs are charged by expanded length).
+            track_url_pattern = track_url_pattern.empty()
+                ? ism_url
+                : join_url(ism_url, track_url_pattern);
             if (track_url_pattern.size() > kMaxTemplateBytes) {
                 if (warn)
                     warn("ISM URL pattern expands too large; "
@@ -2594,7 +2873,11 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
             for (size_t fi = 0; fi < c_els.size() && !fragments_spent;
                  ++fi) {
                 const XmlNode* frag_el = c_els[fi];
-                if (auto t = ion_str(frag_el->attr("t"))) frag_time = *t;
+                // Upstream: int_or_none(t) or fragment_ctx['time']
+                // -- an explicit t="0" keeps the previous fragment
+                // time instead of resetting to 0.
+                if (auto t = ion_str(frag_el->attr("t")); t && *t != 0)
+                    frag_time = *t;
                 long long repeat = ion_str(frag_el->attr("r")).value_or(1);
                 if (repeat == 0) repeat = 1;
                 auto frag_duration = ion_str(frag_el->attr("d"));
@@ -2606,7 +2889,17 @@ std::pair<std::vector<Value>, Value> parse_ism_formats_and_subtitles(
                     } else {
                         next_time = stream_duration;
                     }
-                    frag_duration = (next_time - frag_time) / repeat;
+                    // next/frag are full-range ll attrs: the
+                    // subtraction (and LLONG_MIN / -1) overflowed.
+                    // Python // floors; C++ / truncates.
+                    __int128 diff = (__int128)next_time - frag_time;
+                    __int128 q = diff / repeat;
+                    if (diff % repeat != 0 &&
+                        (diff < 0) != (repeat < 0))
+                        --q;
+                    frag_duration = q > LLONG_MAX ? LLONG_MAX
+                                    : q < LLONG_MIN ? LLONG_MIN
+                                                    : (long long)q;
                 }
                 for (long long i = 0; i < repeat; ++i) {
                     // Charge the expanded URL length (pattern with
@@ -2715,7 +3008,7 @@ std::pair<std::vector<Value>, Value> extract_ism_formats_and_subtitles(
     if (budget_of(deps)->format_budget_spent())
         return {{}, Value::object({})};
     auto res = download_xml_doc(fetch, ism_url, video_id, fatal, false,
-                     budget_of(deps), deps.warn);
+                     budget_of(deps), deps.warn, ManifestKind::Ism);
     if (!res) return {{}, Value::object({})};
     return parse_ism_formats_and_subtitles(res->first, res->second, opts.ism_id, deps.warn,
                                            budget_of(deps));

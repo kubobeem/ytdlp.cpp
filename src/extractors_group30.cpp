@@ -452,7 +452,9 @@ struct SoundcloudBaseIE {
                 std::string protocol = "http";
                 if (const Value* fmt = sc_get(t, "format");
                     fmt && fmt->is_object()) {
-                    if (auto p = sc_str(*fmt, "protocol")) protocol = *p;
+                    // Python: protocol or 'http' (empty falls back).
+                    if (auto p = sc_str(*fmt, "protocol"); p && !p->empty())
+                        protocol = *p;
                 }
                 if (sc_starts_with(protocol, "ctr-") ||
                     sc_starts_with(protocol, "cbc-")) {
@@ -654,14 +656,56 @@ public:
 // Python's (?x) verbose pattern, flattened. Its negative lookaheads
 // (stations/track, reserved user resources, albums|sets|recommended
 // token) cannot be expressed: PyRegex rejects lookaround. The pattern
-// below drops them and registration order (Set / Related /
-// TrackStation / User before Soundcloud) provides the exclusions in
-// find_extractor dispatch; suitable() alone is broader than Python's.
+// below drops them and suitable() applies the exclusions instead;
+// registration order (Set / Related / TrackStation / User before
+// Soundcloud) also keeps dispatch routing.
 class SoundcloudIE : public InfoExtractor, public SoundcloudBaseIE {
 public:
     std::string ie_key() const override { return "Soundcloud"; }
     std::string valid_url() const override {
         return R"RE(^(?:https?://)?(?:(?:(?:www\.|m\.)?soundcloud\.com/(?P<uploader>[\w\d-]+)/(?P<title>[\w\d-]+)(?:/(?P<token>[^?]+?))?(?:[?].*)?$)|(?:api(?:-v2)?\.soundcloud\.com/tracks/(?:soundcloud%3Atracks%3A)?(?P<track_id>\d+)(?:/?\?secret_token=(?P<secret_token>[^&]+))?)))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        if (!InfoExtractor::suitable(url)) return false;
+        std::map<std::string, std::string> named;
+        try { named = match_valid_url(url).first; } catch (...) { return false; }
+        if (named.count("track_id") && !named["track_id"].empty())
+            return true;  // api tracks branch
+        // Path after soundcloud.com/ (scheme/host variants all end so).
+        size_t host = url.find("soundcloud.com/");
+        if (host == std::string::npos) return true;
+        std::string path = url.substr(host + 15);
+        // (?!stations/track) before the uploader.
+        if (path.rfind("stations/track", 0) == 0) return false;
+        std::string uploader =
+            named.count("uploader") ? named["uploader"] : "";
+        if (path.size() <= uploader.size() ||
+            path.compare(0, uploader.size(), uploader) != 0)
+            return true;
+        std::string rest = path.substr(uploader.size() + 1);
+        // (?!(?:tracks|albums|sets(?:/.+?)?|reposts|likes|spotlight|
+        // comments)/?(?:$|[?#])) before the title. sets/... is
+        // excluded at any depth; the others only as the whole rest.
+        if (rest == "sets" || rest.rfind("sets/", 0) == 0 ||
+            rest.rfind("sets?", 0) == 0 || rest.rfind("sets#", 0) == 0)
+            return false;
+        for (const char* word : {"tracks", "albums", "reposts", "likes",
+                                 "spotlight", "comments"}) {
+            std::string w = word;
+            if (rest == w || rest == w + "/" ||
+                rest.rfind(w + "?", 0) == 0 ||
+                rest.rfind(w + "#", 0) == 0 ||
+                rest.rfind(w + "/?", 0) == 0 ||
+                rest.rfind(w + "/#", 0) == 0)
+                return false;
+        }
+        // Token: (?!(?:albums|sets|recommended)) prefix exclusion.
+        if (named.count("token")) {
+            const std::string& token = named["token"];
+            for (const char* word : {"albums", "sets", "recommended"})
+                if (token.rfind(word, 0) == 0) return false;
+        }
+        return true;
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         auto groups = match_valid_url(url).first;
@@ -1800,7 +1844,7 @@ protected:
             // would re-request the same page forever if a page yields
             // nothing; break instead (deviation, avoids an infinite
             // loop on malformed/empty pages).
-            if (!cursor || cursor == prev_cursor) break;
+            if (!cursor || cursor->empty() || cursor == prev_cursor) break;
         }
         return entries;
     }
@@ -1832,15 +1876,16 @@ protected:
 };
 
 // ---- TwitchVideosIE ----
-// suitable() exclusion of clips/collections listings is handled by
-// registration order (see header note).
-
 class TwitchVideosIE : public TwitchVideosBaseIE {
 public:
     std::string ie_key() const override { return "TwitchVideos"; }
     std::string valid_url() const override {
         return R"RE(https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[^/]+)/(?:videos|profile))RE";
     }
+    // Python suitable() excludes clips/collections listings
+    // (defined below; checked by pattern here to avoid a
+    // forward-reference cycle in class order).
+    bool suitable(const std::string& url) const override;
 
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         std::string channel_name = match_id(url).value_or("");
@@ -1996,15 +2041,15 @@ protected:
 };
 
 // ---- TwitchStreamIE ----
-// suitable() exclusion of VOD/collection/videos/clips URLs is handled
-// by registering this extractor last (see header note).
-
 class TwitchStreamIE : public TwitchVideosBaseIE {
 public:
     std::string ie_key() const override { return "TwitchStream"; }
     std::string valid_url() const override {
         return R"RE(https?://(?:(?:(?:www|go|m)\.)?twitch\.tv/|player\.twitch\.tv/\?.*?\bchannel=)(?P<id>[^/#?]+))RE";
     }
+    // Python suitable() excludes VOD/collection/videos/clips
+    // URLs (defined after TwitchClipsIE below).
+    bool suitable(const std::string& url) const override;
 
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         std::string channel_name = tw_lower(match_id(url).value_or(""));
@@ -2319,6 +2364,22 @@ public:
     }
 };
 
+
+// Python suitable() overrides (see declarations above).
+inline bool TwitchVideosIE::suitable(const std::string& url) const {
+    return !TwitchVideosClipsIE().suitable(url) &&
+           !TwitchVideosCollectionsIE().suitable(url) &&
+           InfoExtractor::suitable(url);
+}
+inline bool TwitchStreamIE::suitable(const std::string& url) const {
+    return !TwitchVodIE().suitable(url) &&
+           !TwitchCollectionIE().suitable(url) &&
+           !TwitchVideosIE().suitable(url) &&
+           !TwitchVideosClipsIE().suitable(url) &&
+           !TwitchVideosCollectionsIE().suitable(url) &&
+           !TwitchClipsIE().suitable(url) &&
+           InfoExtractor::suitable(url);
+}
 
 // ---- openrec.py: OpenRecBaseIE / OpenRecIE / OpenRecCaptureIE /
 // OpenRecMovieIE / OpenRecPlaylistIE / OpenRecChannelIE /

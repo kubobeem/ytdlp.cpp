@@ -435,6 +435,14 @@ int main() {
         CHECK_EQ(dispatch_key("https://vimeo.com/nkistudio/videos"), "VimeoUser");
         CHECK_EQ(dispatch_key("https://vimeo.com/album/2632481"), "VimeoAlbum");
         CHECK_EQ(dispatch_key("https://vimeo.com/groups/meetup"), "VimeoGroups");
+        CHECK_EQ(dispatch_key("https://vimeo.com/9lives"), "VimeoUser");
+        CHECK_EQ(dispatch_key("https://vimeo.com/groups/meetup/videos"),
+                 "VimeoGroups");
+        CHECK_EQ(dispatch_key("https://vimeo.com/groups/meetup/foo"),
+                 "VimeoGroups");
+        CHECK_EQ(dispatch_key(
+                     "https://vimeo.com/groups/meetup/videos/123456"),
+                 "Vimeo");
         CHECK_EQ(dispatch_key("https://vimeo.com/user1/review/123/abcdef0123"),
                  "VimeoReview");
         CHECK_EQ(dispatch_key("https://vimeo.com/watchlater"), "VimeoWatchLater");
@@ -884,6 +892,16 @@ int main() {
         CHECK_EQ(entry_str(season, 1, "display_id"), "money-episode-1-the-draw");
         CHECK_EQ(entry_str(season, 2, "display_id"), "season-trailer");
         CHECK_EQ(entry_str(season, 2, "id"), "trailer-uuid");
+    }
+
+    // Kick reserved first segments (lookahead) via suitable().
+    {
+        CHECK(dispatch_key("https://kick.com/search") != "Kick");
+        CHECK(dispatch_key("https://kick.com/categories/x") != "Kick");
+        CHECK(dispatch_key("https://kick.com/auth") != "Kick");
+        CHECK(dispatch_key("https://kick.com/video") != "Kick");
+        CHECK_EQ(dispatch_key("https://kick.com/video-foo"), "Kick");
+        CHECK_EQ(dispatch_key("https://kick.com/searchfoo"), "Kick");
     }
 
     return test_finish("extractors_group29");

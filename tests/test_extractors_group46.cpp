@@ -37,8 +37,14 @@ static ExtractContext ctx_for() {
         std::string url = req.url;
         auto R = [&](const char* body) { return FetchResult{body, url}; };
         if (has(url, ".m3u8")) return R(kM3u8);
+        if (sw(url, "https://www.youtube.com/clip/emptyvid"))
+            return R(R"(<html><script>var ytInitialData = {"currentVideoEndpoint":{"watchEndpoint":{"videoId":""}},"engagementPanels":[]};</script></html>)");
+        if (sw(url, "https://www.youtube.com/clip/noloop"))
+            return R(R"(<html><script>var ytInitialData = {"currentVideoEndpoint":{"watchEndpoint":{"videoId":"ScPX26pdQik"}},"other":{"loopCommand":{"startTimeMs":"1","endTimeMs":"2"}},"engagementPanels":[]};</script></html>)");
+        if (sw(url, "https://www.youtube.com/clip/badtime"))
+            return R(R"(<html><script>var ytInitialData = {"currentVideoEndpoint":{"watchEndpoint":{"videoId":"ScPX26pdQik"}},"engagementPanels":[{"engagementPanelSectionListRenderer":{"content":{"clipSectionRenderer":{"clipAttributionRenderer":{"loopCommand":{"startTimeMs":"abc"}}}}}}]};</script></html>)");
         if (sw(url, "https://www.youtube.com/clip/"))
-            return R(R"(<html><script>var ytInitialData = {"currentVideoEndpoint":{"watchEndpoint":{"videoId":"ScPX26pdQik"}},"engagementPanels":[{"x":{"loopCommand":{"startTimeMs":"29000","endTimeMs":"39700"}}}]};</script></html>)");
+            return R(R"(<html><script>var ytInitialData = {"currentVideoEndpoint":{"watchEndpoint":{"videoId":"ScPX26pdQik"}},"engagementPanels":[{"engagementPanelSectionListRenderer":{"content":{"clipSectionRenderer":{"clipAttributionRenderer":{"onTap":{"commandExecutorCommand":{"commands":[{"loopCommand":{"startTimeMs":"29000","endTimeMs":"39700"}}]}}}}}}}]};</script></html>)");
         if (sw(url, "https://app-front-api.eggs.mu/v1/musics/"))
             return R(R"({"musicId":"song1","musicTitle":"Song Title","musicDataPath":"https://cdn.example.com/song.mp3","artist":{"artistName":"artist1","displayName":"Artist Name","artistId":"a1"},"imageDataPath":"https://cdn.example.com/i.jpg","numberOfMusicPlays":100,"numberOfLikes":5,"numberOfComments":2,"composer":"Composer","tags":["rock"],"releaseDate":"2024-01-01T00:00:00Z"})");
         if (sw(url, "https://app-front-api.eggs.mu/v1/artists/artist1/musics"))
@@ -71,7 +77,7 @@ int main() {
         try {
             extract_url("https://www.youtube.com/watch?feature=foo", ctx);
         } catch (const ExtractorError& e) {
-            threw = has(e.what(), "forget to quote");
+            threw = has(e.what(), "forget to quote") && e.expected;
         }
         CHECK(threw);
     }
@@ -80,7 +86,7 @@ int main() {
         try {
             extract_url("https://www.youtube.com/watch?v=N_708QY7Ob", ctx);
         } catch (const ExtractorError& e) {
-            threw = has(e.what(), "Incomplete YouTube ID");
+            threw = has(e.what(), "Incomplete YouTube ID") && e.expected;
         }
         CHECK(threw);
     }
@@ -90,6 +96,15 @@ int main() {
         CHECK_EQ(strf(info, "media_type"), "clip");
         CHECK_NEAR(numf(info, "section_start"), 29.0, 0.001);
         CHECK_NEAR(numf(info, "section_end"), 39.7, 0.001);
+    }
+    for (const char* bad_clip : {"emptyvid", "noloop", "badtime"}) {
+        bool threw = false;
+        try {
+            extract_url(std::string("https://www.youtube.com/clip/") + bad_clip, ctx);
+        } catch (const ExtractorError&) {
+            threw = true;
+        }
+        CHECK(threw);
     }
     {
         auto info = extract_url("https://eggs.mu/artist/artist1/song/abc-123", ctx);

@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <memory>
 #include <regex>
 #include <stdexcept>
+#include <unordered_map>
 
 #include "utils_errors.hpp"
 #include "utils_parse.hpp"
@@ -177,13 +179,25 @@ std::string py_float_str(double d) {
 }
 
 // Python re.match: match at the start of the string (not necessarily full).
+// Compiled patterns are cached per thread: the ordered-field tables hold
+// a fixed set of patterns, and compiling std::regex on every
+// (format, field, candidate) triple dominated sort time (~1.5 ms/format
+// on a 2000-format fixture). Invalid patterns cache as null and match
+// nothing, exactly like the previous compile-and-catch behaviour.
 bool re_match_at_start(const std::string& pattern, const std::string& text) {
-    try {
-        std::regex re("^(?:" + pattern + ")");
-        return std::regex_search(text, re);
-    } catch (const std::regex_error&) {
-        return false;
+    thread_local std::unordered_map<std::string, std::shared_ptr<const std::regex>> cache;
+    auto it = cache.find(pattern);
+    if (it == cache.end()) {
+        std::shared_ptr<const std::regex> re;
+        try {
+            re = std::make_shared<const std::regex>("^(?:" + pattern + ")");
+        } catch (const std::regex_error&) {
+            re = nullptr;
+        }
+        it = cache.emplace(pattern, std::move(re)).first;
     }
+    if (!it->second) return false;
+    return std::regex_search(text, *it->second);
 }
 
 bool value_in_list(const Value& v, const Value& list) {
@@ -225,26 +239,54 @@ Value& FormatSorter::shared_settings() {
     return settings;
 }
 
-bool format_pref_less(const FormatFieldPref& a, const FormatFieldPref& b) {
-    if (a.tag != b.tag) return a.tag < b.tag;
+namespace {
+
+// Three-way version of the tuple comparison below: -1 / 0 / +1.
+// A NaN mid compares unequal to everything yet neither less nor
+// greater; the previous two-call form reported such pairs as
+// equivalent without consulting `last`, and so does this one.
+int format_pref_compare(const FormatFieldPref& a, const FormatFieldPref& b) {
+    if (a.tag != b.tag) return a.tag < b.tag ? -1 : 1;
     if (a.mid != b.mid) {
         // Numbers sort below strings (Python: mixed str/num fields put
         // strings higher); null sorts lowest.
-        if (a.mid.is_null()) return true;
-        if (b.mid.is_null()) return false;
-        if (a.mid.is_number() && b.mid.is_number()) return a.mid.as_number() < b.mid.as_number();
-        if (a.mid.is_string() && b.mid.is_string()) return a.mid.as_string() < b.mid.as_string();
-        return a.mid.is_number();  // number < string
+        if (a.mid.is_null()) return -1;
+        if (b.mid.is_null()) return 1;
+        if (a.mid.is_number() && b.mid.is_number()) {
+            if (a.mid.as_number() < b.mid.as_number()) return -1;
+            if (b.mid.as_number() < a.mid.as_number()) return 1;
+            return 0;  // NaN involved: equivalent, `last` not consulted
+        }
+        if (a.mid.is_string() && b.mid.is_string()) {
+            int c = a.mid.as_string().compare(b.mid.as_string());
+            return c < 0 ? -1 : 1;  // unequal strings never compare 0
+        }
+        // number < string; any other unequal pair (bool/array/object
+        // mids from arbitrary sort fields) is equivalent, matching the
+        // previous `return a.mid.is_number()` in both directions.
+        if (a.mid.is_number()) return -1;
+        if (b.mid.is_number()) return 1;
+        return 0;
     }
-    return a.last < b.last;
+    if (a.last < b.last) return -1;
+    if (b.last < a.last) return 1;
+    return 0;
+}
+
+}  // namespace
+
+bool format_pref_less(const FormatFieldPref& a, const FormatFieldPref& b) {
+    return format_pref_compare(a, b) < 0;
 }
 
 bool format_prefs_less(const std::vector<FormatFieldPref>& a,
                        const std::vector<FormatFieldPref>& b) {
+    // Single pass: the previous form ran the per-field comparison
+    // twice (a<b, then b<a) for every field up to the first difference.
     size_t n = std::min(a.size(), b.size());
     for (size_t i = 0; i < n; ++i) {
-        if (format_pref_less(a[i], b[i])) return true;
-        if (format_pref_less(b[i], a[i])) return false;
+        int c = format_pref_compare(a[i], b[i]);
+        if (c != 0) return c < 0;
     }
     return a.size() < b.size();
 }
@@ -255,11 +297,29 @@ FormatSorter::FormatSorter(const Value& params, const std::vector<std::string>& 
     evaluate_params(params, field_preference);
 }
 
-Value FormatSorter::get_field_setting(const std::string& field, const std::string& key) {
+const Value* FormatSorter::field_setting_ptr(const std::string& field,
+                                             const std::string& key) {
     Value& settings = shared_settings();
-    Value* prop = settings.find(field);
+    Value::Object& obj = settings.as_object();
+    Value* prop = nullptr;
+    auto cached = field_index_.find(field);
+    if (cached != field_index_.end() && cached->second < obj.size() &&
+        obj[cached->second].first == field) {
+        prop = &obj[cached->second].second;
+    } else {
+        for (size_t i = 0; i < obj.size(); ++i) {
+            if (obj[i].first == field) {
+                prop = &obj[i].second;
+                field_index_[field] = i;
+                break;
+            }
+        }
+    }
     if (!prop) {
-        if (key == "forced" || key == "priority") return Value(false);
+        if (key == "forced" || key == "priority") {
+            static const Value kFalse(false);
+            return &kFalse;
+        }
         if (hooks_.deprecated_feature) {
             hooks_.deprecated_feature(
                 "Using arbitrary fields (" + field +
@@ -267,8 +327,11 @@ Value FormatSorter::get_field_setting(const std::string& field, const std::strin
         }
         settings.set(field, Value::object({}));
         prop = settings.find(field);
+        for (size_t i = 0; i < obj.size(); ++i) {
+            if (&obj[i].second == prop) field_index_[field] = i;
+        }
     }
-    if (const Value* v = prop->find(key)) return *v;
+    if (const Value* v = prop->find(key)) return v;
     Value def;
     if (key == "field") {
         std::string type = prop->get_string("type");
@@ -298,32 +361,41 @@ Value FormatSorter::get_field_setting(const std::string& field, const std::strin
         def = Value::array({Value()});
     }
     prop->set(key, def);
-    return def;
+    return prop->find(key);
+}
+
+Value FormatSorter::get_field_setting(const std::string& field, const std::string& key) {
+    return *field_setting_ptr(field, key);
 }
 
 std::string FormatSorter::get_field_string(const std::string& field, const std::string& key) {
-    Value v = get_field_setting(field, key);
-    return v.is_string() ? v.as_string() : std::string();
+    const Value* v = field_setting_ptr(field, key);
+    return v->is_string() ? v->as_string() : std::string();
 }
 
 bool FormatSorter::get_field_bool(const std::string& field, const std::string& key) {
-    Value v = get_field_setting(field, key);
-    return v.truthy();
+    return field_setting_ptr(field, key)->truthy();
 }
 
 FormatSorter::Resolved FormatSorter::resolve_field_value(const std::string& field,
-                                                         const Value& value_in, bool convert_none) {
+                                                         const Value& value_in, bool convert_none,
+                                                         bool need_display) {
     Value value = value_in;
     if (value.is_null()) {
         if (!convert_none) return {Value(), "None"};
     } else if (value.is_string()) {
-        value = Value(lower_ascii(value.as_string()));
+        std::string lowered = value.as_string();
+        for (char& c : lowered) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        value = Value(std::move(lowered));
     }
     // Python calls value.lower() first, so a non-string non-null value
     // raises AttributeError there; here it is passed through unchanged.
     std::string conversion = get_field_string(field, "convert");
     if (conversion == "ignore") return {Value(), "None"};
     if (conversion == "string") {
+        if (!need_display) return {value, std::string()};
         return {value, value.is_string() ? value.as_string()
                                          : value.is_number() ? py_float_str(value.as_number())
                                                              : "None"};
@@ -331,24 +403,29 @@ FormatSorter::Resolved FormatSorter::resolve_field_value(const std::string& fiel
     if (conversion == "float_none" || conversion == "float") {
         std::optional<double> d = float_or_none(value);
         if (!d) return {Value(), "None"};
-        return {Value(*d), py_float_str(*d)};
+        return {Value(*d), need_display ? py_float_str(*d) : std::string()};
     }
     if (conversion == "bytes") {
         if (!value.is_string()) return {Value(), "None"};
         std::optional<long long> n = parse_bytes(value.as_string());
         if (!n) return {Value(), "None"};
-        return {Value(static_cast<double>(*n)), std::to_string(*n)};
+        return {Value(static_cast<double>(*n)), need_display ? std::to_string(*n) : std::string()};
     }
     if (conversion == "order") {
-        Value order_list;
+        // Fetch "regex" first: its lazy-default insertion can
+        // reallocate the property object the order-list pointer
+        // below points into. No settings mutation happens after
+        // the list pointer is taken.
+        bool use_regex = get_field_bool(field, "regex");
+        const Value* order_list = nullptr;
         if (use_free_order_) {
-            Value of = get_field_setting(field, "order_free");
-            if (of.is_array() && !of.as_array().empty()) order_list = of;
+            const Value* of = field_setting_ptr(field, "order_free");
+            if (of->is_array() && !of->as_array().empty()) order_list = of;
         }
-        if (order_list.is_null()) order_list = get_field_setting(field, "order");
+        if (!order_list) order_list = field_setting_ptr(field, "order");
         static const Value::Array kEmptyArray;
         const Value::Array& list =
-            order_list.is_array() ? order_list.as_array() : kEmptyArray;
+            order_list->is_array() ? order_list->as_array() : kEmptyArray;
         double list_length = static_cast<double>(list.size());
         double empty_pos = list_length + 1;
         for (size_t i = 0; i < list.size(); ++i) {
@@ -357,7 +434,6 @@ FormatSorter::Resolved FormatSorter::resolve_field_value(const std::string& fiel
                 break;
             }
         }
-        bool use_regex = get_field_bool(field, "regex");
         double result;
         if (use_regex && !value.is_null()) {
             result = list_length - empty_pos;  // not in list
@@ -379,7 +455,8 @@ FormatSorter::Resolved FormatSorter::resolve_field_value(const std::string& fiel
                 }
             }
         }
-        return {Value(result), std::to_string(static_cast<long long>(result))};
+        return {Value(result),
+                need_display ? std::to_string(static_cast<long long>(result)) : std::string()};
     }
     // float_string (and anything else): str.isnumeric() is true for
     // ASCII digit strings only in this port (Python also accepts some
@@ -392,9 +469,10 @@ FormatSorter::Resolved FormatSorter::resolve_field_value(const std::string& fiel
         } catch (const std::out_of_range&) {
             d = HUGE_VAL;  // Python float('9' * 400) is inf, not an error
         }
-        return {Value(d), py_float_str(d)};
+        return {Value(d), need_display ? py_float_str(d) : std::string()};
     }
     shared_settings().find(field)->set("convert", Value("string"));
+    if (!need_display) return {value, std::string()};
     if (value.is_string()) return {value, value.as_string()};
     return {value, value.is_number() ? py_float_str(value.as_number()) : "None"};
 }
@@ -569,46 +647,56 @@ void FormatSorter::print_verbose_info() const {
 FormatFieldPref FormatSorter::calculate_field_preference_from_value(
     const std::string& field, const std::string& type, const Value& value_in) {
     Value value = value_in;
+    // Scalars are extracted from the settings table up front (same
+    // lookup order as before, so lazy-default insertions happen in
+    // the same sequence); no Value copies are taken per format.
     bool reverse = get_field_bool(field, "reverse");
     bool closest = get_field_bool(field, "closest");
-    Value limit = get_field_setting(field, "limit");
+    const Value* limit_v = field_setting_ptr(field, "limit");
+    bool limit_is_null = limit_v->is_null();
+    bool limit_is_number = limit_v->is_number();
+    double limit_num = limit_v->as_number();
 
     if (type == "extractor") {
-        Value maxv = get_field_setting(field, "max");
+        const Value* maxv = field_setting_ptr(field, "max");
         if (value.is_null() ||
-            (maxv.is_number() && value.is_number() && value.as_number() >= maxv.as_number())) {
+            (maxv->is_number() && value.is_number() && value.as_number() >= maxv->as_number())) {
             value = Value(-1);
         }
     } else if (type == "boolean") {
-        Value in_list = get_field_setting(field, "in_list");
-        Value not_in_list = get_field_setting(field, "not_in_list");
+        // Evaluate each list before fetching the next: a lazy-default
+        // insertion for the second can reallocate the property object
+        // the first pointer points into.
+        const Value* in_list = field_setting_ptr(field, "in_list");
         bool ok = true;
-        if (in_list.is_array()) ok = value_in_list(value, in_list);
-        if (ok && not_in_list.is_array()) ok = !value_in_list(value, not_in_list);
+        if (in_list->is_array()) ok = value_in_list(value, *in_list);
+        const Value* not_in_list = field_setting_ptr(field, "not_in_list");
+        if (ok && not_in_list->is_array()) ok = !value_in_list(value, *not_in_list);
         value = Value(ok ? 0 : -1);
     } else if (type == "ordered") {
-        value = resolve_field_value(field, value, true).value;
+        value = resolve_field_value(field, value, true, false).value;
     }
 
     std::optional<double> def;
-    Value defv = get_field_setting(field, "default");
-    if (defv.is_number()) def = defv.as_number();
+    const Value* defv = field_setting_ptr(field, "default");
+    if (defv->is_number()) def = defv->as_number();
     std::optional<double> val_num = float_or_none(value, 1, 1, def);
-    std::string convert = get_field_string(field, "convert");
-    bool is_num = convert != "string" && val_num.has_value();
+    const Value* convert_v = field_setting_ptr(field, "convert");
+    bool convert_is_string = convert_v->is_string() && convert_v->as_string() == "string";
+    bool is_num = !convert_is_string && val_num.has_value();
     if (is_num) value = Value(*val_num);
 
     if (value.is_null()) return FormatFieldPref{-10, Value(0), 0};
     if (!is_num) return FormatFieldPref{1, value, 0};
     double v = value.as_number();
     if (closest) {
-        double lim = limit.is_number() ? limit.as_number() : 0;
+        double lim = limit_is_number ? limit_num : 0;
         return FormatFieldPref{0, Value(-std::abs(v - lim)), reverse ? (v - lim) : (lim - v)};
     }
-    if (!reverse && (limit.is_null() || v <= limit.as_number())) {
+    if (!reverse && (limit_is_null || v <= limit_num)) {
         return FormatFieldPref{0, Value(v), 0};
     }
-    if (limit.is_null() || (reverse && v == limit.as_number()) || v > limit.as_number()) {
+    if (limit_is_null || (reverse && v == limit_num) || v > limit_num) {
         return FormatFieldPref{0, Value(-v), 0};
     }
     return FormatFieldPref{-1, Value(v), 0};
@@ -618,19 +706,25 @@ FormatFieldPref FormatSorter::calculate_field_preference(Value& format,
                                                          const std::string& field) {
     std::string type = get_field_string(field, "type");
     auto get_value = [&](const std::string& f) {
-        Value fv = get_field_setting(f, "field");
-        if (!fv.is_string()) return Value();
-        const Value* v = format.find(fv.as_string());
+        const Value* fv = field_setting_ptr(f, "field");
+        if (!fv->is_string()) return Value();
+        const Value* v = format.find(fv->as_string());
         return v ? *v : Value();
     };
     if (type == "multiple") {
-        Value fields_v = get_field_setting(field, "field");
-        std::vector<Value> vals;
-        if (fields_v.is_array()) {
-            for (const auto& f : fields_v.as_array()) {
-                if (f.is_string()) vals.push_back(get_value(f.as_string()));
+        // Copy subfield names first: get_value() can insert lazy
+        // defaults into the settings table, which must not invalidate
+        // the array being iterated.
+        std::vector<std::string> subfields;
+        const Value* fields_v = field_setting_ptr(field, "field");
+        if (fields_v->is_array()) {
+            for (const auto& f : fields_v->as_array()) {
+                if (f.is_string()) subfields.push_back(f.as_string());
             }
         }
+        std::vector<Value> vals;
+        vals.reserve(subfields.size());
+        for (const auto& f : subfields) vals.push_back(get_value(f));
         Value value;
         if (field == "aud_or_vid") {
             bool any = false;
@@ -666,6 +760,7 @@ FormatFieldPref FormatSorter::calculate_field_preference(Value& format,
 std::vector<FormatFieldPref> FormatSorter::calculate_preference(Value& format) {
     fill_sorting_fields(format);
     std::vector<FormatFieldPref> out;
+    out.reserve(order_.size());
     for (const auto& field : order_) out.push_back(calculate_field_preference(format, field));
     return out;
 }
@@ -681,7 +776,9 @@ void FormatSorter::sort_formats(Value& formats) {
                      [&](size_t a, size_t b) { return format_prefs_less(keys[a], keys[b]); });
     Value::Array sorted;
     sorted.reserve(arr.size());
-    for (size_t i : idx) sorted.push_back(arr[i]);
+    // idx is a permutation, so each element moves exactly once
+    // instead of being copied (string + shared_ptr refcounts).
+    for (size_t i : idx) sorted.push_back(std::move(arr[i]));
     arr = std::move(sorted);
 }
 

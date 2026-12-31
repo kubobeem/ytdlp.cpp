@@ -12,11 +12,19 @@
 //  - FFmpegFD piped input ('-' / 'pipe:' URLs, on_process_started):
 //    ProcessRunner cannot stream stdin, so the process runs with
 //    empty stdin.  Non-piped downloads are unaffected.
-//  - Credential argv exposure: curl (stdin/file), wget/aria2c
-//    (cookies file) and httpie (0600 --session-read-only file for
-//    sensitive headers) keep cookies out of argv. axel and ffmpeg
-//    offer no such channel, so their cookies/sensitive headers
-//    still go in argv and a one-time warning says so.  Sensitive
+//  - Credential argv exposure: curl (stdin/file cookies, 0600
+//    --config file for sensitive headers / credential proxy),
+//    wget/aria2c (cookies file, 0600 --config/--conf-path file
+//    for sensitive headers / credential proxy) and httpie
+//    (0600 --session-read-only file for sensitive headers) keep
+//    cookies and Authorization-class values out of argv.
+//    Ambient tool config is disabled (-q / --no-config /
+//    --no-conf) so a ~/.curlrc or ~/.wgetrc cannot inject
+//    options into an extractor-triggered download. axel and
+//    ffmpeg offer no such channel, so their cookies/sensitive
+//    headers still go in argv and a one-time warning says so
+//    (ffmpeg drops sensitive headers; only jar cookies ride).
+//    Sensitive
 //    headers use the shared allowlist
 //    (is_sensitive_http_header_name): anything not known-safe
 //    (X-Api-Key, X-Radiko-AuthToken, unknown custom headers, ...)
@@ -100,6 +108,11 @@ public:
     virtual std::string exe() const {
         return exe_path_.empty() ? exe_name() : exe_path_;
     }
+    // Preset the executable path (--downloader /opt/my-curl):
+    // available()/make_cmd then probe and run that path instead
+    // of the canonical name from PATH.  exe_name() stays
+    // canonical so configuration_args keys are unaffected.
+    void set_exe_path(const std::string& path) { exe_path_ = path; }
 
     // Supported protocols, e.g. ('http', 'https', 'ftp', 'ftps').
     virtual std::vector<std::string> supported_protocols() const;
@@ -199,6 +212,12 @@ protected:
     // /proc/<pid>/cmdline). Removed with the cookies temp file.
     std::string write_httpie_session(
         const std::vector<std::pair<std::string, std::string>>& headers);
+    // Write a tool config file (curl -K / wget --config /
+    // aria2c --conf-path) holding sensitive headers and/or a
+    // credential-bearing proxy to a fresh 0600 temp file and
+    // return its path, so the values never appear in argv.
+    // Removed with the cookies temp file.
+    std::string write_tool_config(const std::string& content);
     // axel and ffmpeg have no cookie/header file or stdin channel:
     // credentials can only go in argv. Warn once per instance so
     // the exposure is explicit instead of silent.
@@ -240,6 +259,7 @@ protected:
     bool capture_stderr_ = true;
     std::string cookies_tempfile_;
     std::string session_tempfile_;
+    std::string config_tempfile_;
     mutable bool argv_credential_warned_ = false;
     std::function<bool()> size_watchdog_;
     bool stdout_size_cap_ = false;

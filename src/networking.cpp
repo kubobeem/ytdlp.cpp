@@ -498,10 +498,12 @@ void RequestHandler::check_proxies(
         try {
             scheme = parse_proxy_scheme(*proxy_url);
         } catch (const std::invalid_argument& e) {
-            throw UnsupportedRequest("Invalid proxy url \"" + *proxy_url + "\": " + e.what());
+            throw UnsupportedRequest("Invalid proxy url \"" +
+                                     redact_proxy_url(*proxy_url) + "\": " + e.what());
         }
         if (!scheme)
-            throw UnsupportedRequest("Proxy \"" + *proxy_url + "\" missing scheme");
+            throw UnsupportedRequest("Proxy \"" + redact_proxy_url(*proxy_url) +
+                                     "\" missing scheme");
         std::string lower = *scheme;
         std::transform(lower.begin(), lower.end(), lower.begin(),
                        [](unsigned char c) { return std::tolower(c); });
@@ -708,7 +710,10 @@ void ImpersonateRequestHandler::_check_extensions(const Request& request,
     RequestHandler::_check_extensions(request, remaining);
     if (remaining.count("impersonate")) {
         remaining.erase("impersonate");
-        if (request.extensions().impersonate && !supported_targets().empty() &&
+        // An empty supported-target map means every requested
+        // target is unsupported; it must not let the request
+        // through to be sent without impersonation.
+        if (request.extensions().impersonate &&
             !is_supported_target(*request.extensions().impersonate))
             throw UnsupportedRequest("Unsupported impersonate target: " +
                                      request.extensions().impersonate->str());
@@ -717,7 +722,7 @@ void ImpersonateRequestHandler::_check_extensions(const Request& request,
 
 void ImpersonateRequestHandler::_validate(const Request& request) {
     RequestHandler::_validate(request);
-    if (impersonate_ && !supported_targets().empty() && !is_supported_target(*impersonate_))
+    if (impersonate_ && !is_supported_target(*impersonate_))
         throw UnsupportedRequest("Unsupported impersonate target: " + impersonate_->str());
 }
 
@@ -1157,6 +1162,20 @@ void CurlCFFIRH::_check_extensions(const Request& request, std::set<std::string>
     ImpersonateRequestHandler::_check_extensions(request, remaining);
     // CurlCFFIRH ignores legacy ssl options currently.
     for (const char* k : {"cookiejar", "timeout", "legacy_ssl"}) remaining.erase(k);
+}
+
+void CurlCFFIRH::_validate(const Request& request) {
+    ImpersonateRequestHandler::_validate(request);
+    // supported_target_map() is the known-target table only; the
+    // transport is not linked (kTransportAvailable == false), so
+    // even a target present in the table is unavailable here.
+    // Fail at validate() time, before any request is sent with
+    // the real TLS fingerprint.
+    if (request.extensions().impersonate || impersonate_)
+        throw UnsupportedRequest(
+            "Impersonation is not available in this build: "
+            "curl_cffi / curl-impersonate is not linked, so no "
+            "impersonate targets are available");
 }
 
 std::shared_ptr<Response> CurlCFFIRH::_send(const Request&) {

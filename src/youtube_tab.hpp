@@ -4,10 +4,12 @@
 // YoutubePlaylistIE) is NOT here yet. Deviations: approximate_date
 // and "now" are caller-injected (config/clock in Python); the
 // accessibility-label duration fallback regex is simplified to a
-// scan for "<n> <unit>" after "ago"; _grid_entries omits the generic
-// endpoint-URL branch (needs suitable() of Tab/Playlist/Video).
-// _shelf_entries shelf_url is always emitted when endpoint present
-// (urljoin of empty in Python is falsy only for missing endpoint);
+// scan for "<n> <unit>" after "ago"; _grid_entries generic
+// endpoint-URL branch reduces suitable()/_match_id of
+// Tab/Playlist/Video to common channel/handle/playlist/watch
+// shapes (no invidious/reserved-name table). _shelf_entries and
+// _hashtag_tile_entry keep Python urljoin(base, None) == base, so
+// a missing endpoint still yields the base-URL entry;
 // shortsLockup accessibilityText title fallback is simplified to a
 // ", ... views - play Short" suffix strip.
 #pragma once
@@ -51,7 +53,8 @@ std::optional<Value> youtube_music_responsive_list_entry(
 // _video_entry / _hashtag_tile_entry / _post_thread_entries /
 // _post_thread_continuation_entries / _report_history_entries.
 // Deviation: YoutubeIE.suitable/_match_id are reduced to the common
-// watch/youtu.be/shorts/live/embed URL shapes.
+// watch/youtu.be/shorts/live/embed URL shapes (list= exclusion and
+// 11-char ids kept).
 std::optional<Value> youtube_video_entry(const Value& renderer,
                                          bool approximate_date = false,
                                          long long now = 0);
@@ -103,17 +106,25 @@ std::optional<Value> youtube_extract_notification_renderer(
 std::vector<Value> youtube_extract_notification_menu(
     const Value& response, std::optional<Value>* continuation,
     bool approximate_date = false, long long now = 0);
-// _extract_metadata_from_tabs (core fields; banner/header
-// wildcard traversals simplified, divergence noted).
+// _extract_metadata_from_tabs (channel/community/post + playlist
+// header semantics; now=0 uses wall clock like upstream, fixtures
+// inject it for modified_date).
 Value youtube_extract_metadata_from_tabs(const std::string& item_id,
-                                         const Value& data);
+                                         const Value& data,
+                                         long long now = 0);
 // passthrough_smuggled_data inner _smuggle.
 Value youtube_smuggle_info(Value info, Value smuggled_data);
 // _empty_playlist / _search_results request data.
 Value youtube_empty_playlist(const std::string& item_id,
-                             const Value& data);
+                             const Value& data, long long now = 0);
 Value youtube_search_request_data(const std::string& query,
                                   const std::string& params);
+// _search_results response parsing: content_keys in upstream
+// order, first non-empty path wins, then _extract_entries.
+// Continuation (next page query) via out param, reset first.
+std::vector<Value> youtube_search_entries_from_response(
+    const Value& response, std::optional<Value>& continuation,
+    bool approximate_date = false, long long now = 0);
 // _reload_with_unavailable_videos query / _report_playlist_authcheck.
 bool youtube_is_playlist_data(const Value& data);
 Value youtube_reload_unavailable_query(const std::string& item_id);
@@ -125,4 +136,15 @@ std::string youtube_tabs_title(const Value& metadata,
 std::string youtube_tab_endpoint_name(const Value& resolve_response);
 int youtube_inline_playlist_start(
     const std::vector<std::string>& ids, const std::string& last_id);
+// _extract_inline_playlist next-page query construction from the
+// last playlistPanelVideoRenderer watchEndpoint (network paging
+// stays with the caller). index falls back to the video count.
+Value youtube_inline_playlist_query(const Value& playlist,
+                                    const std::string& playlist_id,
+                                    const std::string& last_id,
+                                    long long video_count);
+// _notification_menu_entries continuation query: ctoken from the
+// continuation renderer, empty object on the first page.
+Value youtube_notification_menu_query(
+    const std::optional<Value>& continuation);
 }  // namespace ytdlp

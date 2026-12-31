@@ -52,6 +52,23 @@ std::string tmpdir(const std::string& name) {
     return d.string();
 }
 
+// Poll a condition instead of sleeping a fixed worst case:
+// returns as soon as it holds (the common case is just past
+// the 300ms deadline), and only the cap is paid when the
+// mechanism under test is actually broken -- in which case
+// the caller's CHECK fails with the same assertion as before.
+template <typename Pred>
+bool wait_until(Pred pred, int cap_ms = 5000) {
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(cap_ms);
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() >= deadline)
+            return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+
 void write_file(const std::string& path, const std::string& content) {
     std::ofstream out(path, std::ios::binary);
     out << content;
@@ -59,7 +76,12 @@ void write_file(const std::string& path, const std::string& content) {
 
 std::string read_xattr(const std::string& path, const std::string& key) {
     char buf[8192];
+#if defined(__APPLE__)
+    // macOS getxattr takes (path, name, value, size, position, options).
+    ssize_t n = ::getxattr(path.c_str(), key.c_str(), buf, sizeof buf, 0, 0);
+#else
     ssize_t n = ::getxattr(path.c_str(), key.c_str(), buf, sizeof buf);
+#endif
     if (n < 0) return std::string("\x01<missing>");
     return std::string(buf, static_cast<size_t>(n));
 }
@@ -76,6 +98,18 @@ int main() {
     CHECK(parse_json("[1,2]").dump() == "[1,2]");
     CHECK(Value::object({{"x", Value(1)}}).dump() == "{\"x\":1}");
     CHECK_THROWS(parse_json("{bad"));
+    // Number range: strtod must not let overflow through as inf
+    // (dump() rejects non-finite), nor underflow to zero/subnormal;
+    // both were rejected by the old std::stod parse.
+    CHECK_THROWS(parse_json("1e999"));
+    CHECK_THROWS(parse_json("-1e999"));
+    CHECK_THROWS(parse_json("{\"x\":1e999}"));
+    CHECK_THROWS(parse_json("1e-999"));
+    CHECK_THROWS(parse_json("5e-324"));
+    CHECK(parse_json("1e308").as_number() == 1e308);
+    CHECK(parse_json("2.2250738585072014e-308").as_number() ==
+          2.2250738585072014e-308);
+    CHECK(parse_json("0e999").as_number() == 0);
     CHECK(Value("").truthy() == false);
     CHECK(Value(0).truthy() == false);
     CHECK(Value("x").truthy() == true);
@@ -278,8 +312,16 @@ int main() {
         CHECK_EQ(read_xattr(file, "user.dublincore.contributor"), "SomeOne");
         CHECK_EQ(read_xattr(file, "user.dublincore.format"), "mp4");
         CHECK_EQ(read_xattr(file, "user.dublincore.description"), "desc here");
+#if defined(__APPLE__)
+        // Apple key is darwin-only: on macOS it holds the plist-
+        // wrapped source URL.
+        CHECK(read_xattr(file, "com.apple.metadata:kMDItemWhereFroms")
+                  .find("<string>https://example.com/watch?v=1</string>") !=
+              std::string::npos);
+#else
         // Apple key is darwin-only: must not be written on Linux.
         CHECK_EQ(read_xattr(file, "com.apple.metadata:kMDItemWhereFroms"), "\x01<missing>");
+#endif
         fs::remove_all(dir);
     }
 
@@ -783,14 +825,16 @@ int main() {
     {
         // The deadline is enforced by the watchdog thread,
         // not only from write_stdin()/wait(): spawn with a
-        // 300 ms timeout, touch nothing for 900 ms, and the
-        // tree is already dead with timed_out() set.
+        // 300 ms timeout, touch nothing, and the tree is
+        // already dead with timed_out() set (polled, so this
+        // costs ~the deadline, not a fixed 900 ms).
         ProcessOptions opts;
         opts.timeout = std::chrono::milliseconds(300);
         auto child = spawn_streaming_child(
             {"/bin/sh", "-c", "cat > /dev/null; sleep 10"}, opts);
         CHECK(child.has_value());
-        std::this_thread::sleep_for(std::chrono::milliseconds(900));
+        if (child)
+            CHECK(wait_until([&] { return child->timed_out(); }));
         if (child) {
             CHECK(child->timed_out());
             auto t0 = std::chrono::steady_clock::now();
@@ -812,16 +856,23 @@ int main() {
         CHECK(idle_child.has_value());
         if (idle_child) {
             CHECK(idle_child->write_stdin("x", 1));
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(900));
+            CHECK(wait_until(
+                [&] { return idle_child->timed_out(); }));
             CHECK(idle_child->timed_out());
+            // timed_out() is set when the kill is initiated,
+            // not when it lands: wait() closes stdin first, and
+            // a cat that sees EOF before SIGKILL arrives exits
+            // 0, masking the 137. Give the kill time to land
+            // (the old fixed 900ms sleep hid this race).
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(250));
             CHECK_EQ(idle_child->wait(), 128 + 9);
         }
         // Steady writes keep the idle deadline from firing,
         // and closing stdin disarms it while the child
         // finishes.
         ProcessOptions steady;
-        steady.stream_idle_timeout = std::chrono::milliseconds(500);
+        steady.stream_idle_timeout = std::chrono::milliseconds(400);
         auto steady_child = spawn_streaming_child(
             {"/bin/sh", "-c", "cat > /dev/null"}, steady);
         CHECK(steady_child.has_value());
@@ -830,7 +881,7 @@ int main() {
             for (int i = 0; i < 10; ++i) {
                 ok &= steady_child->write_stdin("x", 1);
                 std::this_thread::sleep_for(
-                    std::chrono::milliseconds(100));
+                    std::chrono::milliseconds(60));
             }
             CHECK(ok);
             steady_child->close_stdin();
@@ -863,7 +914,9 @@ int main() {
             {"/bin/sh", "-c", "cat > /dev/null; sleep 10"}, watched);
         CHECK(watched_child.has_value());
         stop_flag.store(true);
-        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        if (watched_child)
+            CHECK(wait_until(
+                [&] { return watched_child->watchdog_killed(); }));
         if (watched_child) {
             CHECK(watched_child->watchdog_killed());
             CHECK_EQ(watched_child->wait(), 128 + 9);
@@ -874,14 +927,16 @@ int main() {
         // Longer deadline than the 300 ms above: spawn/exec
         // latency on MSYS2 can straddle 300 ms, which would
         // make the timeout legitimate rather than a race.
+        // 1200 ms keeps a 4x margin over that straddle while
+        // not parking the suite for 4.6 s.
         ProcessOptions clean_opts;
-        clean_opts.timeout = std::chrono::milliseconds(4000);
+        clean_opts.timeout = std::chrono::milliseconds(1200);
         auto clean =
             spawn_streaming_child({"/bin/true"}, clean_opts);
         CHECK(clean.has_value());
         if (clean) {
             std::this_thread::sleep_for(
-                std::chrono::milliseconds(4600));
+                std::chrono::milliseconds(1500));
             CHECK_EQ(clean->wait(), 0);
             CHECK(!clean->timed_out());
             CHECK(!clean->write_stdin("x", 1));

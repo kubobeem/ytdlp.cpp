@@ -1,9 +1,12 @@
 // Tests for src/cli.{hpp,cpp} + src/http_fetcher.hpp helpers.
 // Fixture fetchers only; no real site is contacted.
 #include "cli.hpp"
+#include "cli_internal.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -25,6 +28,7 @@
 #endif
 
 #include "http_fetcher.hpp"
+#include "update.hpp"
 #include "process_runner.hpp"
 #include "utils_networking.hpp"
 #include "test_common.hpp"
@@ -201,6 +205,25 @@ int main() {
         CHECK_EQ(r.options->urls.size(), 2u);
     }
     {
+        // --print/-O/--print-to-file/--no-simulate wiring.
+        auto r = parse_cli_args({"--print", "id,title", "-O",
+                                 "before_dl:%(title)s", "--print",
+                                 "post_process:filepath",
+                                 "--print-to-file", "video:id",
+                                 "ids.txt", "--no-simulate",
+                                 "https://a.example/"});
+        CHECK(r.options);
+        CHECK_EQ(r.options->print_templates.size(), 3u);
+        CHECK_EQ(r.options->print_templates[0].first, "video");
+        CHECK_EQ(r.options->print_templates[1].first, "before_dl");
+        CHECK_EQ(r.options->print_to_file.size(), 1u);
+        CHECK_EQ(r.options->print_to_file[0][2], "ids.txt");
+        CHECK(r.options->no_simulate);
+        auto bad = parse_cli_args({"--print", "bogus:id",
+                                   "https://a.example/"});
+        CHECK(!bad.options);
+    }
+    {
         auto r = parse_cli_args({"-f137", "-oout.mp4", "https://a.example/"});
         CHECK(r.options);
         CHECK_EQ(r.options->format_spec, "137");
@@ -239,6 +262,130 @@ int main() {
         CHECK(!parse_cli_args({"--max-filesize"}).options);
         auto r4 = parse_cli_args({"https://a.example/"});
         CHECK(r4.options && !r4.options->max_filesize);
+
+    {
+        // -N/--concurrent-fragments: strictly positive in every
+        // spelling; anything else is a parse error, never a
+        // silent fallback to sequential. (Optparse int syntax
+        // and the INT32_MAX cap are covered below.)
+        auto r = parse_cli_args({"https://a.example/"});
+        CHECK(r.options && r.options->concurrent_fragment_downloads == 1);
+        CHECK_EQ(parse_cli_args({"-N", "4", "https://a.example/"})
+                     .options->concurrent_fragment_downloads, 4);
+        CHECK_EQ(parse_cli_args({"-N4", "https://a.example/"})
+                     .options->concurrent_fragment_downloads, 4);
+        CHECK_EQ(parse_cli_args({"-jN8", "https://a.example/"})
+                     .options->concurrent_fragment_downloads, 8);
+        CHECK_EQ(parse_cli_args({"--concurrent-fragments", "16",
+                                 "https://a.example/"})
+                     .options->concurrent_fragment_downloads, 16);
+        CHECK_EQ(parse_cli_args({"--concurrent-fragments=32",
+                                 "https://a.example/"})
+                     .options->concurrent_fragment_downloads, 32);
+        // Large but valid: accepted, capped at 32 by consumers.
+        CHECK_EQ(parse_cli_args({"-N", "1000000", "https://a.example/"})
+                     .options->concurrent_fragment_downloads, 1000000);
+        for (const char* bad : {"0", "-1", "2.5", "4x", "",
+                                "inf", "nan"}) {
+            CHECK(!parse_cli_args({"--concurrent-fragments", bad,
+                                   "https://a.example/"}).options);
+            CHECK(!parse_cli_args({std::string("-N") + bad,
+                                   "https://a.example/"}).options);
+        }
+        CHECK(!parse_cli_args({"-N"}).options);
+        CHECK(!parse_cli_args({"--concurrent-fragments"}).options);
+        // Last spelling wins, like other store options.
+        CHECK_EQ(parse_cli_args({"-N", "2", "-N", "6",
+                                 "https://a.example/"})
+                     .options->concurrent_fragment_downloads, 6);
+    }
+        // Limits: --min-filesize shares parse_bytes with
+        // --max-filesize; the int options follow optparse
+        // type=int (0x/0b/0o/leading-0 octal/underscores/sign,
+        // decimal whitespace ok, signed/space-prefixed base
+        // prefixes invalid, out-of-int64 an explicit error).
+        auto rl = parse_cli_args({"--min-filesize", "50k",
+                                  "--min-views", "0x10",
+                                  "--max-views", "010",
+                                  "--age-limit", "0b10010",
+                                  "--max-downloads", "1_000",
+                                  "--break-per-input",
+                                  "https://a.example/"});
+        CHECK(rl.options && rl.options->min_filesize &&
+              *rl.options->min_filesize == 50 * 1024);
+        CHECK(rl.options && rl.options->min_views &&
+              *rl.options->min_views == 16);
+        CHECK(rl.options && rl.options->max_views &&
+              *rl.options->max_views == 8);
+        CHECK(rl.options && rl.options->age_limit &&
+              *rl.options->age_limit == 18);
+        CHECK(rl.options && rl.options->max_downloads &&
+              *rl.options->max_downloads == 1000);
+        CHECK(rl.options && rl.options->break_per_input);
+        auto rl2 = parse_cli_args({"--min-views=-1", "--max-views",
+                                   " 5", "--age-limit", "+7",
+                                   "--max-downloads", "0",
+                                   "--break-per-input",
+                                   "--no-break-per-input",
+                                   "https://a.example/"});
+        CHECK(rl2.options && rl2.options->min_views &&
+              *rl2.options->min_views == -1);
+        CHECK(rl2.options && rl2.options->max_views &&
+              *rl2.options->max_views == 5);
+        CHECK(rl2.options && rl2.options->age_limit &&
+              *rl2.options->age_limit == 7);
+        CHECK(rl2.options && rl2.options->max_downloads &&
+              *rl2.options->max_downloads == 0);
+        CHECK(rl2.options && !rl2.options->break_per_input);
+        for (const char* bad :
+             {"1.5", "inf", "nan", "08", "-0x10", " 0x10", "1__0",
+              "_10", "10_", "", "99999999999999999999"})
+            CHECK(!parse_cli_args({"--min-views", bad,
+                                   "https://a.example/"})
+                       .options);
+        CHECK(!parse_cli_args({"--min-filesize", "50KB",
+                               "https://a.example/"})
+                   .options);
+        CHECK(!parse_cli_args({"--min-filesize", "-5",
+                               "https://a.example/"})
+                   .options);
+        CHECK(!parse_cli_args({"--max-downloads"}).options);
+        // View/age skip reason: boundaries pass, missing
+        // fields never skip, upstream wording/order.
+        {
+            Value info = Value::object(
+                {{"title", Value("T")},
+                 {"view_count", Value(10)},
+                 {"age_limit", Value(18)}});
+            CliOptions o;
+            CHECK(!limits_skip_reason(info, o));
+            o.min_views = 10;
+            o.max_views = 10;
+            o.age_limit = 18;
+            CHECK(!limits_skip_reason(info, o));
+            o.min_views = 11;
+            auto reason = limits_skip_reason(info, o);
+            CHECK(reason && *reason ==
+                                "Skipping T, because it has not "
+                                "reached minimum view count (10/11)");
+            o.min_views.reset();
+            o.max_views = 9;
+            reason = limits_skip_reason(info, o);
+            CHECK(reason && *reason ==
+                                "Skipping T, because it has "
+                                "exceeded the maximum view count "
+                                "(10/9)");
+            o.max_views.reset();
+            o.age_limit = 17;
+            reason = limits_skip_reason(info, o);
+            CHECK(reason && *reason ==
+                                "Skipping \"T\" because it is age "
+                                "restricted");
+            Value bare = Value::object({{"id", Value("v1")}});
+            o.min_views = 100;
+            o.max_views = 1;
+            CHECK(!limits_skip_reason(bare, o));
+        }
         // --download-sections values are regex/time-ranges, not
         // numbers; they must not fall into the sleep parser.
         auto r5 = parse_cli_args({"--download-sections", "*10:15-inf",
@@ -257,8 +404,178 @@ int main() {
               r6.options->consoletitle &&
               r6.options->progress_with_newline &&
               !r6.options->continue_dl);
+        // --download-sections validation: malformed ranges,
+        // non-finite/oversized timestamps and bad chapter
+        // regexes fail at parse time, never silently download all.
+        CHECK(!parse_cli_args({"--download-sections", "*10", "u"}).options);
+        CHECK(!parse_cli_args({"--download-sections", "*-inf", "u"}).options);
+        CHECK(!parse_cli_args({"--download-sections", "*inf-20", "u"}).options);
+        CHECK(!parse_cli_args({"--download-sections", "*0-99999999999", "u"}).options);
+        CHECK(!parse_cli_args({"--download-sections", "[unclosed", "u"}).options);
+        CHECK(parse_cli_args({"--download-sections", "*-30--10",
+                              "--download-sections", "*from-url",
+                              "u"}).options.has_value());
+        {
+            // resolve_download_sections mirrors upstream
+            // download_range_func: chapters, ranges, from-url.
+            Value info = Value::object({});
+            info.set("duration", Value(100.0));
+            Value ch1 = Value::object({});
+            ch1.set("title", Value("Intro"));
+            ch1.set("start_time", Value(0.0));
+            ch1.set("end_time", Value(10.0));
+            Value ch2 = Value::object({});
+            ch2.set("title", Value("Main part"));
+            ch2.set("start_time", Value(10.0));
+            ch2.set("end_time", Value(90.0));
+            info.set("chapters", Value(Value::Array({ch1, ch2})));
+            std::string sec_err;
+            auto ranges = resolve_download_sections(
+                {"intro|Main", "*10:15-inf", "*-30--10"}, info,
+                &sec_err);
+            // "intro" is case-sensitive upstream: only Main hits.
+            CHECK(ranges && ranges->size() == 3);
+            if (ranges && ranges->size() == 3) {
+                CHECK((*ranges)[0].index == 1 &&
+                      (*ranges)[0].start_time == 10 &&
+                      (*ranges)[0].end_time == 90);
+                CHECK((*ranges)[1].start_time == 615);
+                CHECK((*ranges)[2].start_time == 70 &&
+                      (*ranges)[2].end_time == 90);
+            }
+            auto none = resolve_download_sections(
+                {"no-such-chapter"}, info, &sec_err);
+            CHECK(none && none->empty());
+            CHECK(!resolve_download_sections({"*20-10"}, info,
+                                             &sec_err));
+            Value url_info = Value::object({});
+            url_info.set("start_time", Value(5.0));
+            auto from_url = resolve_download_sections(
+                {"*from-url"}, url_info, &sec_err);
+            CHECK(from_url && from_url->size() == 1 &&
+                  (*from_url)[0].start_time == 5);
+            auto from_url_empty = resolve_download_sections(
+                {"*from-url"}, Value::object({}), &sec_err);
+            CHECK(from_url_empty && from_url_empty->size() == 1 &&
+                  (*from_url_empty)[0].start_time == 0);
+        // --downloader/--downloader-args: upstream dict-option
+        // semantics (oracle-checked against yt-dlp options.py).
+        {
+            auto d1 = parse_cli_args({"--downloader", "aria2c",
+                                      "--downloader",
+                                      "dash,m3u8:native",
+                                      "--external-downloader",
+                                      "http:/opt/my-curl", "u"});
+            CHECK(d1.options &&
+                  d1.options->external_downloader.size() == 4 &&
+                  d1.options->external_downloader["default"] ==
+                      "aria2c" &&
+                  d1.options->external_downloader["dash"] ==
+                      "native" &&
+                  d1.options->external_downloader["m3u8"] ==
+                      "native" &&
+                  d1.options->external_downloader["http"] ==
+                      "/opt/my-curl");
+            auto d2 = parse_cli_args(
+                {"--downloader-args",
+                 "aria2c:-x 16 --header \"X: a b\"",
+                 "--external-downloader-args", "ffmpeg_i1:-ss 5",
+                 "--downloader-args", "curl,wget:--foo", "u"});
+            CHECK(d2.options &&
+                  d2.options->external_downloader_args["aria2c"] ==
+                      std::vector<std::string>(
+                          {"-x", "16", "--header", "X: a b"}) &&
+                  d2.options->external_downloader_args["ffmpeg_i1"] ==
+                      std::vector<std::string>({"-ss", "5"}) &&
+                  d2.options->external_downloader_args["curl"] ==
+                      std::vector<std::string>({"--foo"}) &&
+                  d2.options->external_downloader_args["wget"] ==
+                      std::vector<std::string>({"--foo"}) &&
+                  d2.options->external_downloader_args_warning
+                      .empty());
+            // Bare args remap onto the default downloader with
+            // the upstream warning; without one they stay
+            // "default" (all external downloaders).
+            auto d3 = parse_cli_args({"--downloader-args", "-x 16",
+                                      "--downloader", "aria2c",
+                                      "u"});
+            CHECK(d3.options &&
+                  d3.options->external_downloader_args.count(
+                      "default") == 0 &&
+                  d3.options->external_downloader_args["aria2c"] ==
+                      std::vector<std::string>({"-x", "16"}) &&
+                  d3.options->external_downloader_args_warning
+                          .find("given to aria2c") !=
+                      std::string::npos);
+            auto d4 = parse_cli_args(
+                {"--downloader-args", "-x 16", "u"});
+            CHECK(d4.options &&
+                  d4.options->external_downloader_args["default"] ==
+                      std::vector<std::string>({"-x", "16"}) &&
+                  d4.options->external_downloader_args_warning
+                          .find("all external downloaders") !=
+                      std::string::npos);
+            // Unknown downloader / bad shlex are parse errors,
+            // never a silent native fallback.
+            CHECK(!parse_cli_args({"--downloader", "bogus", "u"})
+                       .options);
+            CHECK(!parse_cli_args(
+                       {"--downloader", "http:bogus", "u"})
+                       .options);
+            CHECK(!parse_cli_args({"--downloader=", "u"}).options);
+            CHECK(!parse_cli_args({"--downloader-args",
+                                   "aria2c:'unterminated", "u"})
+                       .options);
+            auto d5 = parse_cli_args({"--hls-prefer-ffmpeg", "u"});
+            CHECK(d5.options && d5.options->hls_prefer_native &&
+                  !*d5.options->hls_prefer_native);
+            auto d6 = parse_cli_args({"--hls-prefer-ffmpeg",
+                                      "--hls-prefer-native", "u"});
+            CHECK(d6.options && d6.options->hls_prefer_native &&
+                  *d6.options->hls_prefer_native);
+        }
+        }
         CHECK(!parse_cli_args({"--sleep-requests", "inf", "u"}).options);
+        // optparse semantics (oracle: yt-dlp 2026.12.12 create_parser):
+        // '--format=' is an empty value, not a missing one, so the
+        // next arg stays a URL.
+        auto ro7 = parse_cli_args({"--format=", "https://a.example/"});
+        CHECK(ro7.options && ro7.options->format_spec.empty() &&
+              ro7.options->urls.size() == 1);
+        // A flag given '=value' is an error, never silently accepted.
+        auto ro8 = parse_cli_args({"--help=x"});
+        CHECK(!ro8.options &&
+              ro8.error == "option --help does not take a value");
+        CHECK(!parse_cli_args({"--simulate=true", "u"}).options);
+        // Unique long-option prefixes resolve like optparse.
+        auto ro9 = parse_cli_args({"--list-forma", "https://a.example/"});
+        CHECK(ro9.options && ro9.options->list_formats);
+        auto ro10 = parse_cli_args({"--write-", "https://a.example/"});
+        CHECK(!ro10.options &&
+              ro10.error.rfind("ambiguous option: --write- (", 0) == 0);
+        auto ro11 = parse_cli_args({"--user-age", "UA/1.0",
+                                   "https://a.example/"});
+        CHECK(ro11.options && ro11.options->user_agent == "UA/1.0");
         CHECK(!parse_cli_args({"--socket-timeout", "1e100", "u"}).options);
+        // Batch-56 bounds kept, plus: empty/no-conversion values
+        // must not parse as 0, hex floats are not seconds, and a
+        // zero socket timeout must not become "no limit".
+        for (const char* bad : {"", "+", ".", "nan", "-inf", "0",
+                                "-1", "0x10", "86400.1", "1e999"}) {
+            CHECK(!parse_cli_args({"--socket-timeout", bad, "u"}).options);
+        }
+        CHECK(!parse_cli_args({"--socket-timeout=", "u"}).options);
+        CHECK(!parse_cli_args({"--sleep-requests", "", "u"}).options);
+        CHECK(!parse_cli_args({"--sleep-requests", "nan", "u"}).options);
+        auto r_timeout = parse_cli_args(
+            {"--socket-timeout", "0.5", "https://a.example/"});
+        CHECK(r_timeout.options &&
+              r_timeout.options->socket_timeout == 0.5 &&
+              r_timeout.options->urls.size() == 1);
+        auto r_timeout_max = parse_cli_args(
+            {"--socket-timeout=86400", "https://a.example/"});
+        CHECK(r_timeout_max.options &&
+              r_timeout_max.options->socket_timeout == 86400);
         CHECK(!parse_cli_args({"--sleep-requests", "soon",
                                "https://a.example/"}).options);
         auto r7 = parse_cli_args({"--add-metadata", "--add-chapters",
@@ -275,26 +592,442 @@ int main() {
               r7.options->audio_quality == "0" &&
               r7.options->remux_video == "mp4" &&
               r7.options->concat_playlist == "always");
+        // --add-metadata implies chapters/infojson (tri-state
+        // None upstream) unless explicitly disabled.
+        auto r7b = parse_cli_args({"--add-metadata",
+                                   "https://a.example/"});
+        CHECK(r7b.options && !r7b.options->add_chapters &&
+              !r7b.options->embed_info_json);
+        auto r7c = parse_cli_args({"--add-metadata",
+                                   "--no-embed-chapters",
+                                   "--no-embed-info-json",
+                                   "https://a.example/"});
+        CHECK(r7c.options && r7c.options->add_chapters &&
+              !*r7c.options->add_chapters &&
+              r7c.options->embed_info_json &&
+              !*r7c.options->embed_info_json);
         auto r8 = parse_cli_args({"--sponsorblock-mark", "all",
                                   "--parse-metadata", "title:%(artist)s",
                                   "--break-match-filters", "!is_live",
                                   "--print-traffic",
                                   "https://a.example/"});
         CHECK(r8.options &&
-              r8.options->sponsorblock_mark.size() == 1 &&
+              r8.options->sponsorblock_mark.size() == 11 &&
               r8.options->parse_metadata.size() == 1 &&
               r8.options->break_match_filters.size() == 1 &&
               r8.options->debug_printtraffic);
+        auto r8b = parse_cli_args(
+            {"--match-filters", "!is_live", "--match-filters",
+             "like_count > 100", "--download-archive", "arch.txt",
+             "--break-on-existing", "--break-on-reject",
+             "--force-write-archive", "https://a.example/"});
+        CHECK(r8b.options && r8b.options->match_filters.size() == 2 &&
+              r8b.options->download_archive == "arch.txt" &&
+              r8b.options->break_on_existing &&
+              r8b.options->break_on_reject &&
+              r8b.options->force_write_download_archive);
+        auto r8c = parse_cli_args(
+            {"--match-filters", "!is_live", "--no-match-filters",
+             "--download-archive", "arch.txt", "--no-download-archive",
+             "--break-on-existing", "--no-break-on-existing",
+             "https://a.example/"});
+        CHECK(r8c.options && r8c.options->match_filters.empty() &&
+              r8c.options->download_archive.empty() &&
+              !r8c.options->break_on_existing);
+        auto r8d = parse_cli_args(
+            {"--match-title", "cats", "--reject-title", "dogs",
+             "--min-views", "100", "--max-views", "1000",
+             "--age-limit", "18", "--break-per-input",
+             "https://a.example/"});
+        CHECK(r8d.options && r8d.options->match_title == "cats" &&
+              r8d.options->reject_title == "dogs" &&
+              r8d.options->min_views == 100 &&
+              r8d.options->max_views == 1000 &&
+              r8d.options->age_limit == 18 &&
+              r8d.options->break_per_url);
+        auto r8e = parse_cli_args(
+            {"--min-views", "abc", "https://a.example/"});
+        CHECK(!r8e.options);
+        // SponsorBlock category expansion (orderedSet_from_options):
+        // all/default aliases, -exclude, accumulation, validation.
+        {
+            auto m = parse_cli_args({"--sponsorblock-mark",
+                                     "all,-preview",
+                                     "--sponsorblock-remove", "default",
+                                     "--sponsorblock-chapter-title",
+                                     "SB %(name)s",
+                                     "https://a.example/"});
+            CHECK(m.options &&
+                  m.options->sponsorblock_mark.size() == 10 &&
+                  m.options->sponsorblock_remove.size() == 8 &&
+                  m.options->sponsorblock_chapter_title ==
+                      "SB %(name)s");
+            auto acc = parse_cli_args({"--sponsorblock-mark", "sponsor",
+                                       "--sponsorblock-mark",
+                                       "intro,-sponsor",
+                                       "https://a.example/"});
+            CHECK(acc.options &&
+                  acc.options->sponsorblock_mark.size() == 1 &&
+                  acc.options->sponsorblock_mark[0] == "intro");
+            CHECK(!parse_cli_args({"--sponsorblock-mark", "bogus",
+                                   "https://a.example/"})
+                       .options);
+            // poi_highlight/chapter are not removable upstream.
+            CHECK(!parse_cli_args({"--sponsorblock-remove", "chapter",
+                                   "https://a.example/"})
+                       .options);
+        }
+        // SponsorBlock fetch wiring (fixture deps, no network):
+        // mark categories fetch once and set sponsorblock_chapters;
+        // --no-sponsorblock and unsupported extractors never fetch;
+        // a failed fetch is fail-closed.
+        {
+            using namespace cli_detail;
+            int fetches = 0;
+            std::string seen_url;
+            CliDeps deps;
+            deps.fetch = [&](const FetchRequest& req)
+                -> std::optional<FetchResult> {
+                ++fetches;
+                seen_url = req.url;
+                CHECK(req.max_bytes == (8 << 20));
+                return FetchResult{
+                    R"([{"videoID":"vid1","segments":[{"category":"sponsor","actionType":"skip","segment":[10,20],"videoDuration":120,"description":""}]}])",
+                    req.url};
+            };
+            CliOptions o;
+            o.sponsorblock_mark = {"sponsor"};
+            Value info = Value::object({
+                {"id", Value("vid1")},
+                {"extractor_key", Value("Youtube")},
+                {"duration", Value(120)},
+            });
+            std::ostringstream out, err;
+            std::string error;
+            CHECK(apply_sponsorblock_fetch(info, "Youtube", o, deps,
+                                           out, err, &error));
+            CHECK_EQ(fetches, 1);
+            CHECK(seen_url.find("/api/skipSegments/") !=
+                  std::string::npos);
+            const Value* chs = info.find("sponsorblock_chapters");
+            CHECK(chs && chs->as_array().size() == 1);
+            CHECK_EQ(chs->as_array()[0].get_string("category"),
+                     "sponsor");
+            // --no-sponsorblock: no fetch.
+            o.no_sponsorblock = true;
+            Value info2 = info;
+            CHECK(apply_sponsorblock_fetch(info2, "Youtube", o, deps,
+                                           out, err, &error));
+            CHECK_EQ(fetches, 1);
+            o.no_sponsorblock = false;
+            // Unsupported extractor: no fetch, no chapters key.
+            Value info3 = Value::object({
+                {"id", Value("x")},
+                {"extractor_key", Value("Vimeo")},
+                {"duration", Value(10)},
+            });
+            CHECK(apply_sponsorblock_fetch(info3, "Vimeo", o, deps,
+                                           out, err, &error));
+            CHECK_EQ(fetches, 1);
+            CHECK(info3.find("sponsorblock_chapters") == nullptr);
+            // Fetch failure: fail-closed after retries.
+            CliDeps dead;
+            int dead_fetches = 0;
+            dead.fetch = [&](const FetchRequest&)
+                -> std::optional<FetchResult> {
+                ++dead_fetches;
+                return std::nullopt;
+            };
+            Value info4 = Value::object({
+                {"id", Value("vid1")},
+                {"extractor_key", Value("Youtube")},
+                {"duration", Value(120)},
+            });
+            CHECK(!apply_sponsorblock_fetch(info4, "Youtube", o, dead,
+                                            out, err, &error));
+            CHECK(!error.empty());
+            CHECK_EQ(dead_fetches, 4);  // 1 + extractor_retries(3)
+            // Invalid API base: rejected before any fetch.
+            o.sponsorblock_api = "https://user:pass@example.com";
+            CHECK(!apply_sponsorblock_fetch(info4, "Youtube", o, deps,
+                                            out, err, &error));
+            CHECK_EQ(fetches, 1);
+        }
         auto r9 = parse_cli_args({"--ap-list-mso", "--rm-cache-dir",
                                   "--list-impersonate-targets",
                                   "--extractor-descriptions",
                                   "--no-check-certificates",
                                   "https://a.example/"});
+        // --proxy: value, empty = direct, --proxy= must not eat URL.
+        auto rp = parse_cli_args({"--proxy", "socks5://u:p@127.0.0.1:1080",
+                                  "https://a.example/"});
+        CHECK(rp.options && rp.options->proxy &&
+              *rp.options->proxy == "socks5://u:p@127.0.0.1:1080" &&
+              rp.options->urls.size() == 1);
+        auto rp2 = parse_cli_args({"--proxy=", "https://a.example/"});
+        CHECK(rp2.options && rp2.options->proxy &&
+              rp2.options->proxy->empty() && rp2.options->urls.size() == 1);
+        auto rp3 = parse_cli_args({"--proxy", "", "https://a.example/"});
+        CHECK(rp3.options && rp3.options->proxy &&
+              rp3.options->proxy->empty());
+        CHECK(!parse_cli_args({"--proxy"}).options);
         CHECK(r9.options && r9.options->ap_list_mso &&
               r9.options->rm_cachedir &&
               r9.options->list_impersonate_targets &&
               r9.options->list_extractor_descriptions &&
               r9.options->no_check_certificate);
+        // --impersonate can never take effect in this build
+        // (no TLS-fingerprint transport linked): it must be an
+        // explicit unsupported error, not "unknown option" and
+        // never silently ignored. Covers the separate-value,
+        // inline, empty ("any client") and missing-value forms.
+        auto r_imp = parse_cli_args({"--impersonate", "chrome",
+                                     "https://a.example/"});
+        CHECK(!r_imp.options);
+        CHECK(r_imp.error.find("--impersonate is not supported") !=
+              std::string::npos);
+        CHECK(r_imp.error.find("no impersonate targets are available") !=
+              std::string::npos);
+        CHECK(!parse_cli_args({"--impersonate=chrome", "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"--impersonate=", "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"--impersonate"}).options);
+        // proxy_for_url: unset / direct / selected / no_proxy.
+        HttpOptions unset;
+        CHECK(!proxy_for_url(unset, "https://example.com/").has_value());
+        HttpOptions direct;
+        direct.proxies_set = true;
+        direct.proxies = resolve_proxies(std::string(""), {});
+        CHECK_EQ(proxy_for_url(direct, "https://example.com/").value_or("x"),
+                 "");
+        HttpOptions env;
+        env.proxies_set = true;
+        env.proxies = resolve_proxies(
+            std::nullopt, {{"http_proxy", "proxy:8080"},
+                           {"no_proxy", "example.com,.internal"}});
+        CHECK_EQ(proxy_for_url(env, "http://other.com/").value_or(""),
+                 "http://proxy:8080");
+        // https falls back to http_proxy; no_proxy bypasses both.
+        CHECK_EQ(proxy_for_url(env, "https://other.com/").value_or(""),
+                 "http://proxy:8080");
+        CHECK_EQ(proxy_for_url(env, "https://example.com/").value_or("x"),
+                 "");
+        CHECK_EQ(proxy_for_url(env, "https://a.internal/").value_or("x"),
+                 "");
+        HttpOptions socks;
+        socks.proxies_set = true;
+        socks.proxies = resolve_proxies(std::string("socks5://h:1080"), {});
+        CHECK_EQ(proxy_for_url(socks, "https://example.com/").value_or(""),
+                 "socks5h://h:1080");
+    }
+    {
+        // Retry/rate options: upstream numeric validation
+        // (oracle: pinned yt-dlp parse_options). Defaults are
+        // upstream's; inf/infinite only for retry counts.
+        auto d = parse_cli_args({"https://a.example/"});
+        CHECK(d.options && d.options->retries == 10 &&
+              d.options->fragment_retries == 10 &&
+              d.options->file_access_retries == 3 &&
+              d.options->extractor_retries == 3 &&
+              !d.options->ratelimit &&
+              !d.options->throttledratelimit &&
+              d.options->concurrent_fragment_downloads == 1 &&
+              d.options->retry_sleep.empty());
+        auto r = parse_cli_args({"-R", "3", "--fragment-retries=0",
+                                 "--file-access-retries", "infinite",
+                                 "--extractor-retries", "+5",
+                                 "-r", "50K", "--throttled-rate", "100K",
+                                 "-N4", "https://a.example/"});
+        CHECK(r.options && r.options->retries == 3 &&
+              r.options->fragment_retries == 0 &&
+              std::isinf(r.options->file_access_retries) &&
+              r.options->extractor_retries == 5 &&
+              r.options->ratelimit && *r.options->ratelimit == 51200 &&
+              r.options->throttledratelimit &&
+              *r.options->throttledratelimit == 102400 &&
+              r.options->concurrent_fragment_downloads == 4);
+        // Python int() syntax for retry counts.
+        CHECK(parse_cli_args({"--retries", " 1_000 ", "u"})
+                  .options->retries == 1000);
+        CHECK(parse_cli_args({"--retries", "-0", "u"})
+                  .options->retries == 0);
+        CHECK(std::isinf(parse_cli_args({"--retries", "inf", "u"})
+                             .options->retries));
+        for (const char* bad : {"-1", "1.5", "1e3", "Inf", "INFINITE",
+                                "infinity", "nan", "", "abc", "5x",
+                                "0x10", "_5", "5_", "5__0"})
+            CHECK(!parse_cli_args({"--retries", bad, "u"}).options);
+        CHECK(!parse_cli_args({"--retries=", "u"}).options);
+        CHECK(!parse_cli_args({"--retries"}).options);
+        CHECK(!parse_cli_args({"-R"}).options);
+        CHECK(!parse_cli_args({"-R=3", "u"}).options);
+        // Huge retry counts are accepted (capped in params).
+        CHECK(parse_cli_args(
+                  {"--retries", "999999999999999999999999", "u"})
+                  .options);
+        // Rates: parse_bytes, round-half-even, limit > 0 after
+        // rounding, throttled may be 0.
+        CHECK(*parse_cli_args({"--limit-rate", "4.2M", "u"})
+                   .options->ratelimit == 4404019);
+        CHECK(*parse_cli_args({"--rate-limit", "50 K", "u"})
+                   .options->ratelimit == 51200);
+        CHECK(*parse_cli_args({"-r50k", "u"}).options->ratelimit ==
+              51200);
+        CHECK(*parse_cli_args({"--limit-rate", "1.5", "u"})
+                   .options->ratelimit == 2);
+        CHECK(*parse_cli_args({"--limit-rate", "2.5", "u"})
+                   .options->ratelimit == 2);  // half-even
+        CHECK(*parse_cli_args({"--throttled-rate", "0", "u"})
+                   .options->throttledratelimit == 0);
+        CHECK(*parse_cli_args({"--throttled-rate", "0.5", "u"})
+                   .options->throttledratelimit == 0);
+        for (const char* bad : {"0", "0K", "0.5", "0.0001K", "-5",
+                                "inf", "nan", "1e3", "50KB", " 50K",
+                                "50K ", ".5K", "5.", "+5K", ""})
+            CHECK(!parse_cli_args({"--limit-rate", bad, "u"}).options);
+        for (const char* bad : {"-5", "inf", "nan", "50KB", ""})
+            CHECK(!parse_cli_args({"--throttled-rate", bad, "u"})
+                       .options);
+        // 1Y exceeds INT64_MAX upstream-accepted; capped here.
+        CHECK(*parse_cli_args({"--limit-rate", "1Y", "u"})
+                   .options->ratelimit == 9223372036854775807.0);
+        // Concurrent fragments: optparse int, strictly positive.
+        CHECK(parse_cli_args({"-N", "0x10", "u"})
+                  .options->concurrent_fragment_downloads == 16);
+        CHECK(parse_cli_args({"--concurrent-fragments", "010", "u"})
+                  .options->concurrent_fragment_downloads == 8);
+        CHECK(parse_cli_args({"-N", "0b101", "u"})
+                  .options->concurrent_fragment_downloads == 5);
+        CHECK(parse_cli_args({"-N", "999999999999999999999", "u"})
+                  .options->concurrent_fragment_downloads ==
+              2147483647LL);
+        for (const char* bad : {"0", "-1", "1.5", "inf", "nan", "08",
+                                "abc", ""})
+            CHECK(!parse_cli_args({"-N", bad, "u"}).options);
+        // Retry sleep: types, comma keys, empty erases, exprs.
+        auto s = parse_cli_args(
+            {"--retry-sleep", "5", "--retry-sleep",
+             "fragment:linear=1::2", "--retry-sleep",
+             "HTTP,file_access:exp=1:20:3", "u"});
+        CHECK(s.options && s.options->retry_sleep.size() == 3);
+        CHECK(s.options->retry_sleep.at("http").op == "exp" &&
+              s.options->retry_sleep.at("http").start == 1 &&
+              s.options->retry_sleep.at("http").limit == 20 &&
+              s.options->retry_sleep.at("http").step == 3);
+        CHECK(s.options->retry_sleep.at("fragment").op == "linear" &&
+              !s.options->retry_sleep.at("fragment").limit &&
+              s.options->retry_sleep.at("fragment").step == 2);
+        auto s2 = parse_cli_args({"--retry-sleep", "5",
+                                  "--retry-sleep", "fragment:2",
+                                  "--retry-sleep", "", "u"});
+        CHECK(s2.options && s2.options->retry_sleep.size() == 1 &&
+              s2.options->retry_sleep.count("fragment"));
+        CHECK(parse_cli_args({"--retry-sleep", "1:2", "u"})
+                  .options->retry_sleep.at("http")
+                  .limit == 2);
+        for (const char* bad : {"-1", "inf", "nan", "abc", "bogus:5",
+                                "linear=1:2:3:4", "linear=", ".5",
+                                "5.", "+5", "1e3", "1::", "86401",
+                                "linear=999999999999999999999"})
+            CHECK(!parse_cli_args({"--retry-sleep", bad, "u"})
+                       .options);
+        // Params encoding: defaults, caps, constant vs spec.
+        Value p = retry_rate_params(*d.options);
+        CHECK(p.find("retries")->as_number() == 10 &&
+              p.find("fragment_retries")->as_number() == 10 &&
+              p.find("file_access_retries")->as_number() == 3 &&
+              p.find("extractor_retries")->as_number() == 3 &&
+              p.find("concurrent_fragment_downloads")->as_number() ==
+                  1 &&
+              !p.find("ratelimit") &&
+              !p.find("retry_sleep_functions"));
+        auto inf = parse_cli_args({"--retries", "infinite",
+                                   "--fragment-retries", "inf",
+                                   "--retry-sleep", "5",
+                                   "--retry-sleep",
+                                   "fragment:linear=1::2",
+                                   "--retry-sleep", "extractor:0",
+                                   "-r", "50K", "u"});
+        Value p2 = retry_rate_params(*inf.options);
+        CHECK(p2.find("retries")->as_number() == 2147483647.0 &&
+              p2.find("fragment_retries")->as_number() ==
+                  2147483647.0 &&
+              p2.find("ratelimit")->as_number() == 51200);
+        const Value* rsf = p2.find("retry_sleep_functions");
+        CHECK(rsf && rsf->find("http")->as_number() == 5 &&
+              rsf->find("extractor")->as_number() == 0 &&
+              rsf->find("fragment")->is_object() &&
+              rsf->find("fragment")->find("op")->as_string() ==
+                  "linear");
+    }
+    {
+        // paths/filenames options are wired, not unknown.
+        auto r = parse_cli_args({"-P", "/dl", "-P", "temp:/tmp/t",
+                                 "--restrict-filenames",
+                                 "--windows-filenames",
+                                 "--trim-filenames", "12", "-w",
+                                 "https://a.example/"});
+        CHECK(r.options && r.options->paths.at("home") == "/dl" &&
+              r.options->paths.at("temp") == "/tmp/t" &&
+              r.options->restrict_filenames &&
+              r.options->windows_filenames &&
+              *r.options->windows_filenames &&
+              r.options->trim_filenames == 12 &&
+              r.options->no_overwrites &&
+              !r.options->force_overwrites);
+        auto r2 = parse_cli_args({"--paths=home,temp:/both",
+                                  "--no-restrict-filenames",
+                                  "--no-windows-filenames",
+                                  "--trim-file-names=0",
+                                  "--yes-overwrites", "--continue",
+                                  "https://a.example/"});
+        CHECK(r2.options && r2.options->paths.at("home") == "/both" &&
+              r2.options->paths.at("temp") == "/both" &&
+              !r2.options->restrict_filenames &&
+              r2.options->windows_filenames &&
+              !*r2.options->windows_filenames &&
+              r2.options->trim_filenames == 0 &&
+              r2.options->force_overwrites &&
+              !r2.options->continue_dl);
+        auto r3 = parse_cli_args({"--force-overwrites",
+                                  "--no-force-overwrites",
+                                  "https://a.example/"});
+        CHECK(r3.options && !r3.options->force_overwrites &&
+              !r3.options->no_overwrites);
+        // A colon in a plain path is not a type prefix.
+        auto r4 = parse_cli_args({"-P", "/tmp/a:b", "https://a.example/"});
+        CHECK(r4.options && r4.options->paths.at("home") == "/tmp/a:b");
+        // Unsupported --paths types and bad trim fail explicitly.
+        CHECK(!parse_cli_args({"-P", "subtitle:/s",
+                               "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"--trim-filenames", "-1",
+                               "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"--trim-filenames", "lots",
+                               "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"-P"}).options);
+        // --cache-dir / --no-cache-dir share one dest upstream:
+        // the last one wins, in both orders.
+        auto rc1 = parse_cli_args(
+            {"--cache-dir", "/tmp/c1", "https://a.example/"});
+        CHECK(rc1.options && rc1.options->cache_dir == "/tmp/c1" &&
+              !rc1.options->no_cache_dir);
+        auto rc2 = parse_cli_args(
+            {"--cache-dir=/tmp/c2", "--no-cache-dir", "https://a.example/"});
+        CHECK(rc2.options && rc2.options->no_cache_dir &&
+              rc2.options->cache_dir.empty());
+        auto rc3 = parse_cli_args(
+            {"--no-cache-dir", "--cache-dir", "/tmp/c3",
+             "https://a.example/"});
+        CHECK(rc3.options && !rc3.options->no_cache_dir &&
+              rc3.options->cache_dir == "/tmp/c3");
+        // Empty/missing values and values on flag options are
+        // explicit errors, never silently swallowed.
+        CHECK(!parse_cli_args({"--cache-dir"}).options);
+        CHECK(!parse_cli_args({"--cache-dir=", "https://a.example/"})
+                   .options);
+        CHECK(!parse_cli_args({"--no-cache-dir=x", "https://a.example/"})
+                   .options);
+        CHECK(!parse_cli_args({"--rm-cache-dir=x", "https://a.example/"})
+                   .options);
     }
     {
         // parse_url_authority fail-closed on over-long labels:
@@ -323,6 +1056,223 @@ int main() {
             "https://\xE4\xBE\x8B\xE3\x81\x88.example/");
         CHECK(idn.valid);
         CHECK(idn.host.rfind("xn--", 0) == 0);
+    }
+    {
+        // Network / geo options (upstream oracle: parseOpts).
+        auto n1 = parse_cli_args({"--proxy", "http://127.0.0.1:8080",
+                                  "--geo-verification-proxy",
+                                  "socks5://127.0.0.1:1080",
+                                  "--enable-file-urls",
+                                  "https://a.example/"});
+        CHECK(n1.options && n1.options->proxy &&
+              *n1.options->proxy == "http://127.0.0.1:8080" &&
+              n1.options->geo_verification_proxy &&
+              *n1.options->geo_verification_proxy ==
+                  "socks5://127.0.0.1:1080" &&
+              n1.options->enable_file_urls);
+        // --proxy= is explicit direct: empty value, next arg
+        // stays a URL (never consumed as the proxy value).
+        auto n2 = parse_cli_args({"--proxy=", "https://a.example/"});
+        CHECK(n2.options && n2.options->proxy &&
+              n2.options->proxy->empty() &&
+              n2.options->urls.size() == 1);
+        auto n3 = parse_cli_args({"--proxy", "", "https://a.example/"});
+        CHECK(n3.options && n3.options->proxy &&
+              n3.options->proxy->empty());
+        CHECK(!parse_cli_args({"--proxy"}).options);
+        CHECK(!parse_cli_args({"--proxy", "http://a b/",
+                               "https://a.example/"}).options);
+        // -4/-6/--source-address share one dest; last wins.
+        auto n4 = parse_cli_args({"-4", "https://a.example/"});
+        CHECK(n4.options && n4.options->source_address &&
+              *n4.options->source_address == "0.0.0.0");
+        auto n5 = parse_cli_args({"-4", "-6", "https://a.example/"});
+        CHECK(n5.options && n5.options->source_address &&
+              *n5.options->source_address == "::");
+        auto n6 = parse_cli_args({"--force-ipv4", "--source-address",
+                                  "::1", "https://a.example/"});
+        CHECK(n6.options && n6.options->source_address &&
+              *n6.options->source_address == "::1");
+        CHECK(!parse_cli_args({"--source-address", "eth0",
+                               "https://a.example/"}).options);
+        // --xff family: default/never/country/CIDR + aliases.
+        auto x1 = parse_cli_args({"--xff", "JP", "https://a.example/"});
+        CHECK(x1.options && x1.options->geo_bypass == "JP");
+        auto x2 = parse_cli_args(
+            {"--geo-bypass-ip-block", "203.0.113.0/24",
+             "https://a.example/"});
+        CHECK(x2.options &&
+              x2.options->geo_bypass == "203.0.113.0/24");
+        auto x3 = parse_cli_args({"--no-geo-bypass",
+                                  "https://a.example/"});
+        CHECK(x3.options && x3.options->geo_bypass == "never");
+        auto x4 = parse_cli_args({"--geo-bypass-country", "JP",
+                                  "--geo-bypass",
+                                  "https://a.example/"});
+        CHECK(x4.options && x4.options->geo_bypass == "default");
+        CHECK(!parse_cli_args({"--xff", "JPN",
+                               "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"--xff", "999.0.0.0/24",
+                               "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"--xff", "203.0.113.7",
+                               "https://a.example/"}).options);
+        // Unknown 2-letter code is accepted upstream.
+        CHECK(parse_cli_args({"--xff", "XX", "https://a.example/"})
+                  .options);
+        // --impersonate: explicit error, never silent.
+        auto im = parse_cli_args({"--impersonate", "chrome",
+                                  "https://a.example/"});
+        CHECK(!im.options &&
+              im.error.find("impersonate") != std::string::npos);
+
+    {
+        // Verbosity/display options (worker06): tri-state quiet /
+        // noprogress, templates, delta, color, pages.
+        auto r = parse_cli_args({"-qv", "https://a.example/"});
+        CHECK(r.options && r.options->quiet && *r.options->quiet &&
+              r.options->verbose);
+        auto r2 = parse_cli_args({"-q", "--no-quiet", "--no-progress",
+                                  "--progress", "--no-warnings",
+                                  "https://a.example/"});
+        CHECK(r2.options && r2.options->quiet && !*r2.options->quiet &&
+              r2.options->noprogress && !*r2.options->noprogress &&
+              r2.options->no_warnings);
+        auto r3 = parse_cli_args(
+            {"--progress-template", "DL %(progress.eta)s",
+             "--progress-template", "postprocess:PP %(info.id)s",
+             "--progress-template", "download,download-title:T",
+             "--progress-delta", "0.5", "--color", "stderr:always",
+             "--color", "never", "--dump-pages", "--write-pages",
+             "--load-pages", "https://a.example/"});
+        CHECK(r3.options &&
+              r3.options->progress_template.at("download") == "T" &&
+              r3.options->progress_template.at("download-title") == "T" &&
+              r3.options->progress_template.at("postprocess") ==
+                  "PP %(info.id)s" &&
+              r3.options->progress_delta == 0.5 &&
+              r3.options->color.at("stdout") == "never" &&
+              r3.options->color.at("stderr") == "never" &&
+              r3.options->dump_intermediate_pages &&
+              r3.options->write_pages && r3.options->load_pages);
+        auto r4 = parse_cli_args({"--no-colors", "--color",
+                                  "stdout:always", "https://a.example/"});
+        CHECK(r4.options && r4.options->color.at("stdout") == "always" &&
+              r4.options->color.at("stderr") == "no_color");
+        CHECK(!parse_cli_args({"--color", "bogus", "u"}).options);
+        CHECK(!parse_cli_args({"--color", "stderr:bogus", "u"}).options);
+        CHECK(!parse_cli_args({"--progress-delta", "-1", "u"}).options);
+        CHECK(!parse_cli_args({"--progress-delta", "nan", "u"}).options);
+        CHECK(!parse_cli_args({"--progress-delta", "inf", "u"}).options);
+        CHECK(!parse_cli_args({"--progress-delta", "soon", "u"}).options);
+    }
+    // ---- input/search options (oracle: 14 option cases) ----
+    {
+        auto r = parse_cli_args({"--no-playlist", "https://a.example/"});
+        CHECK(r.options && r.options->noplaylist);
+        r = parse_cli_args(
+            {"--no-playlist", "--yes-playlist", "https://a.example/"});
+        CHECK(r.options && !r.options->noplaylist);  // last wins
+        r = parse_cli_args(
+            {"--yes-playlist", "--no-playlist", "https://a.example/"});
+        CHECK(r.options && r.options->noplaylist);
+        r = parse_cli_args(
+            {"--force-generic-extractor", "https://a.example/"});
+        CHECK(r.options && r.options->force_generic_extractor);
+        CHECK(!parse_cli_args({"--force-generic-extractor=true",
+                               "https://a.example/"})
+                   .options);
+        CHECK(!parse_cli_args({"--no-playlist=true", "https://a.example/"})
+                   .options);
+        CHECK(!parse_cli_args({"--no-force-generic-extractor",
+                               "https://a.example/"})
+                   .options);
+        r = parse_cli_args({"--default-search", "auto", "python"});
+        CHECK(r.options && r.options->default_search &&
+              *r.options->default_search == "auto");
+        r = parse_cli_args({"--default-search=ytsearch5", "python"});
+        CHECK(r.options && r.options->default_search &&
+              *r.options->default_search == "ytsearch5");
+        // Explicit empty value does not consume the URL.
+        r = parse_cli_args({"--default-search=", "python"});
+        CHECK(r.options && r.options->default_search &&
+              r.options->default_search->empty());
+        CHECK_EQ(r.options->urls.size(), size_t(1));
+        // Missing value consumes the next arg, even "--".
+        r = parse_cli_args({"--default-search", "--", "python"});
+        CHECK(r.options && r.options->default_search &&
+              *r.options->default_search == "--");
+        r = parse_cli_args({"https://a.example/"});
+        CHECK(r.options && !r.options->default_search &&
+              !r.options->noplaylist &&
+              !r.options->force_generic_extractor);
+    }
+
+    {
+        // headers/impersonate (worker09): --user-agent/--referer/
+        // --add-headers parse + merge, --impersonate explicit error.
+        auto h1 = parse_cli_args({"--user-agent", "UA1", "--referer",
+                                  "https://r.example/",
+                                  "--add-headers", "X-Foo: bar:baz",
+                                  "--add-headers", "x-foo:second",
+                                  "https://a.example/"});
+        CHECK(h1.options && h1.options->user_agent == "UA1" &&
+              h1.options->referer == "https://r.example/" &&
+              h1.options->headers.size() == 1 &&
+              h1.options->headers.at("x-foo") == "second");
+        // --opt= is an explicit empty value, URL not consumed.
+        auto h2 = parse_cli_args({"--user-agent=", "https://a.example/"});
+        CHECK(h2.options && h2.options->user_agent == "" &&
+              h2.options->urls.size() == 1);
+        auto h3 = parse_cli_args({"--add-headers", "X:", "u"});
+        CHECK(h3.options && h3.options->headers.at("x") == "");
+        // Value kept verbatim after the first colon.
+        auto h4 = parse_cli_args({"--add-headers", "X_Y: v", "u"});
+        CHECK(h4.options && h4.options->headers.at("x_y") == " v");
+        // Malformed FIELD (upstream [\\w-]+) is an explicit error.
+        CHECK(!parse_cli_args({"--add-headers", "BadHeader", "u"}).options);
+        CHECK(!parse_cli_args({"--add-headers", ":v", "u"}).options);
+        CHECK(!parse_cli_args({"--add-headers", "X : v", "u"}).options);
+        CHECK(!parse_cli_args({"--add-headers", "X-A,X-B: v", "u"}).options);
+        // CRLF/control smuggling rejected at parse time.
+        CHECK(!parse_cli_args({"--add-headers", "X: v\r\nInjected: 1", "u"})
+                   .options);
+        CHECK(!parse_cli_args({"--user-agent", "a\r\nb", "u"}).options);
+        CHECK(!parse_cli_args({"--referer", "a\nb", "u"}).options);
+        // --user-agent/--referer beat same-name --add-headers,
+        // regardless of order (pinned-oracle net effect).
+        auto h5 = parse_cli_args({"--add-headers", "User-Agent:AH",
+                                  "--user-agent", "UA1",
+                                  "--referer", "https://r.example/",
+                                  "--add-headers", "Referer:AH", "u"});
+        auto hh5 = cli_http_headers(*h5.options);
+        CHECK(hh5.at("User-Agent") == "UA1" &&
+              hh5.at("Referer") == "https://r.example/" &&
+              !hh5.count("user-agent") && !hh5.count("referer"));
+        // Cookie header: excluded from sent headers, jar-scoped
+        // to the input host (subdomains yes, other hosts no).
+        auto h6 = parse_cli_args({"--add-headers", "Cookie: a=b; c=d",
+                                  "https://www.example.com/watch"});
+        CHECK(h6.options &&
+              !cli_http_headers(*h6.options).count("cookie"));
+        YoutubeDLCookieJar jar;
+        apply_cli_header_cookies(*h6.options, jar);
+        auto scoped = jar.get_cookie_header("https://www.example.com/");
+        auto sub = jar.get_cookie_header("https://sub.www.example.com/");
+        CHECK(scoped && scoped->find("a=b") != std::string::npos);
+        CHECK(sub && sub->find("a=b") != std::string::npos);
+        CHECK(!jar.get_cookie_header("https://other.example.net/"));
+        CHECK(!jar.get_cookie_header("http://www.example.com/"));
+        // Set-Cookie attributes in a Cookie header are rejected.
+        CHECK(!parse_cli_args(
+                   {"--add-headers", "Cookie: a=b; Domain=example.com",
+                    "u"})
+                   .options);
+        // --impersonate: explicit error, never silent (incl. empty).
+        auto im = parse_cli_args({"--impersonate", "chrome", "u"});
+        CHECK(!im.options &&
+              im.error.find("impersonate") != std::string::npos);
+        CHECK(!parse_cli_args({"--impersonate=", "u"}).options);
+    }
     }
     CHECK(!parse_cli_args({"--nope", "https://a.example/"}).options);
     CHECK(!parse_cli_args({"-Z", "https://a.example/"}).options);
@@ -511,6 +1461,7 @@ int main() {
         // file piles into the assembler.
         struct SlowHeadServer {
             std::atomic<bool> stop{false};
+            std::atomic<bool> release_head{false};
             std::mutex mu;
             std::map<std::int64_t, int> requests;
             int listen_fd = -1;
@@ -564,9 +1515,16 @@ int main() {
                         std::lock_guard<std::mutex> lock(srv->mu);
                         srv->requests[begin]++;
                     }
-                    if (begin == 0)
-                        std::this_thread::sleep_for(
-                            std::chrono::milliseconds(2500));
+                    if (begin == 0) {
+                        // Stall until the test has sampled the
+                        // requested offsets and releases the head
+                        // (30s cap only so a failed CHECK cannot
+                        // wedge this detached thread forever).
+                        for (int i = 0; i < 6000 &&
+                             !srv->release_head.load(); ++i)
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(5));
+                    }
                     if (end >= total) end = total - 1;
                     std::string body(
                         static_cast<size_t>(end - begin + 1), '\0');
@@ -619,15 +1577,42 @@ int main() {
                 },
                 nullptr, total);
         });
-        // Head chunk stalls 2.5s; sample requested offsets midway.
-        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        // Head chunk stalls until released. Sample once the
+        // requested-offset set has been quiescent for 250ms
+        // (workers had their chance to over-fetch; a fixed
+        // sleep either wastes seconds or, under load, samples
+        // before the workers even ran). At least the 4 workers'
+        // initial chunks must be visible first, and exceeding
+        // the bound breaks out at once so a regression fails
+        // fast instead of after the full stall.
         std::int64_t distinct_requested = 0;
         {
-            std::lock_guard<std::mutex> lock(srv->mu);
-            distinct_requested =
-                static_cast<std::int64_t>(srv->requests.size()) *
-                (512 << 10);
+            size_t last_size = 0;
+            auto stable_since = std::chrono::steady_clock::now();
+            auto deadline = stable_since + std::chrono::seconds(20);
+            while (std::chrono::steady_clock::now() < deadline) {
+                size_t size;
+                {
+                    std::lock_guard<std::mutex> lock(srv->mu);
+                    size = srv->requests.size();
+                }
+                distinct_requested =
+                    static_cast<std::int64_t>(size) * (512 << 10);
+                if (distinct_requested > (6 << 20)) break;
+                if (size != last_size) {
+                    last_size = size;
+                    stable_since = std::chrono::steady_clock::now();
+                } else if (size >= 4 &&
+                           std::chrono::steady_clock::now() -
+                                   stable_since >=
+                               std::chrono::milliseconds(250)) {
+                    break;
+                }
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(10));
+            }
         }
+        srv->release_head = true;
         // Limit 2 MiB + in-flight chunks (4 workers x 512 KiB)
         // + slack; far below the 16 MiB total.
         CHECK(distinct_requested <= (6 << 20));
@@ -851,6 +1836,28 @@ int main() {
         CHECK(out.str().find("Usage:") != std::string::npos);
     }
     {
+        // --list-impersonate-targets: upstream-compatible first
+        // line, plus why the list is empty in this build.
+        std::ostringstream out, err;
+        int rc = run_cli({"--list-impersonate-targets"},
+                         fixture_deps(), out, err);
+        CHECK_EQ(rc, 0);
+        CHECK(out.str().rfind("No impersonate targets available\n", 0) == 0);
+        CHECK(out.str().find("not supported in this build") !=
+              std::string::npos);
+        CHECK(out.str().find("curl_cffi/curl-impersonate is not linked") !=
+              std::string::npos);
+        // --impersonate: usage error (2), explicit reason, and
+        // no download attempt.
+        std::ostringstream out2, err2;
+        CHECK_EQ(run_cli({"--impersonate", "chrome",
+                          "https://example.com/video.mp4"},
+                         fixture_deps(), out2, err2),
+                 2);
+        CHECK(err2.str().find("--impersonate is not supported") !=
+              std::string::npos);
+    }
+    {
         std::ostringstream out, err;
         CHECK_EQ(run_cli({}, fixture_deps(), out, err), 2);
         CHECK_EQ(run_cli({"--bogus"}, fixture_deps(), out, err), 2);
@@ -870,6 +1877,151 @@ int main() {
         CHECK_EQ(run_cli({"https://example.com/missing-page"}, fixture_deps(),
                          out, err),
                  1);  // fetcher fails -> explicit error, no crash
+    }
+    // ---- input/search end to end ----
+    {
+        // gvsearch fixture: --default-search and the "all"
+        // suffix both reach GoogleSearch (previously the CLI
+        // rejected gvsearchall: and bare search terms).
+        CliDeps deps = fixture_deps();
+        auto inner = deps.fetch;
+        deps.fetch = [inner](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            if (req.url == "http://www.google.com/search")
+                return FetchResult{
+                    "<html><body><div class=\"dXiKIc\">"
+                    "<a href=\"https://www.youtube.com/watch?v=aaa111\">"
+                    "one</a></div></body></html>",
+                    req.url};
+            return inner(req);
+        };
+        std::ostringstream out, err;
+        CHECK_EQ(run_cli({"-j", "--default-search", "gvsearch",
+                          "test query"},
+                         deps, out, err),
+                 0);
+        CHECK(out.str().find("aaa111") != std::string::npos);
+        out.str(""); err.str("");
+        CHECK_EQ(run_cli({"-j", "gvsearchall:test query"}, deps, out, err),
+                 0);
+        CHECK(out.str().find("aaa111") != std::string::npos);
+        // Search keys whose name does not end in "search", and
+        // "all" suffixes, pass normalize (fetch then fails in
+        // the fixture, but not as an unsupported scheme).
+        for (const char* u :
+             {"ytsearchall:cats", "nicosearchdate:cats",
+              "prxstories5:cats", "rkfnsearchall:cats"}) {
+            out.str(""); err.str("");
+            run_cli({u}, fixture_deps(), out, err);
+            CHECK(err.str().find("unsupported URL scheme") ==
+                  std::string::npos);
+        }
+        // Invalid search suffixes stay explicit errors.
+        out.str(""); err.str("");
+        CHECK_EQ(run_cli({"ytsearch0:cats"}, fixture_deps(), out, err), 1);
+        CHECK(err.str().find("unsupported URL scheme") !=
+              std::string::npos);
+        // Bare host without slash: fixup_error upstream, not
+        // an https rewrite. Host/path is repaired by Generic.
+        out.str(""); err.str("");
+        CHECK_EQ(run_cli({"example.com"}, fixture_deps(), out, err), 1);
+        CHECK(err.str().find("is not a valid URL") != std::string::npos);
+        out.str(""); err.str("");
+        CHECK_EQ(run_cli({"-F", "example.com/video.mp4"}, fixture_deps(),
+                         out, err),
+                 0);
+        out.str(""); err.str("");
+        CHECK_EQ(run_cli({"-F", "//example.com/video.mp4"},
+                         fixture_deps(), out, err),
+                 0);
+        // --default-search error / auto_warning reach Generic.
+        out.str(""); err.str("");
+        CHECK_EQ(run_cli({"--default-search", "error",
+                          "example.com/video.mp4"},
+                         fixture_deps(), out, err),
+                 1);
+        out.str(""); err.str("");
+        CHECK_EQ(run_cli({"--default-search", "auto_warning", "url"},
+                         fixture_deps(), out, err),
+                 1);
+        // CommonMistakesIE (integrated extractor) claims the
+        // bare "url" input before Generic's default_search
+        // handling, with upstream's dedicated message.
+        CHECK(err.str().find("doesn't make any sense") !=
+              std::string::npos);
+        // --force-generic-extractor: top level forced (a search
+        // input is fetched as a URL and fails), but Generic's
+        // url_result hop is not forced, so default-search
+        // still reaches the search extractor.
+        out.str(""); err.str("");
+        CHECK_EQ(run_cli({"--force-generic-extractor", "ytsearch:cats"},
+                         fixture_deps(), out, err),
+                 1);
+        out.str(""); err.str("");
+        CHECK_EQ(run_cli({"-j", "--force-generic-extractor",
+                          "--default-search", "gvsearch", "test query"},
+                         deps, out, err),
+                 0);
+        CHECK(out.str().find("aaa111") != std::string::npos);
+    }
+    {
+        // --rm-cache-dir actually deletes, needs no URL, and a
+        // refusal aborts with an explicit error (upstream
+        // pre_process semantics).
+        namespace fs = std::filesystem;
+        fs::path cdir = tmp / "rm-cache";
+        fs::create_directories(cdir / "sec");
+        { std::ofstream fp(cdir / "sec" / "k.json"); fp << "{}"; }
+        std::ostringstream out, err;
+        CHECK_EQ(run_cli({"--cache-dir", cdir.string(), "--rm-cache-dir"},
+                         fixture_deps(), out, err),
+                 0);
+        CHECK(!fs::exists(cdir));
+        CHECK(out.str().find("Removing cache dir " + cdir.string() +
+                             " ...") != std::string::npos);
+        // Missing dir: still 0, two dots.
+        std::ostringstream out2, err2;
+        CHECK_EQ(run_cli({"--cache-dir", cdir.string(), "--rm-cache-dir"},
+                         fixture_deps(), out2, err2),
+                 0);
+        CHECK(out2.str().find("Removing cache dir " + cdir.string() +
+                              " ..\n") != std::string::npos);
+        // --no-cache-dir + --rm-cache-dir: message, no deletion.
+        fs::create_directories(cdir);
+        { std::ofstream fp(cdir / "keep"); fp << "x"; }
+        std::ostringstream out3, err3;
+        CHECK_EQ(run_cli({"--cache-dir", cdir.string(), "--no-cache-dir",
+                          "--rm-cache-dir"},
+                         fixture_deps(), out3, err3),
+                 0);
+        CHECK(fs::exists(cdir / "keep"));
+        CHECK(out3.str().find("Cache is disabled") != std::string::npos);
+        // A dir that does not look like a cache dir is refused
+        // and left untouched.
+        fs::path plain = tmp / "plain_xyz";
+        fs::create_directories(plain);
+        { std::ofstream fp(plain / "keep"); fp << "x"; }
+        std::ostringstream out4, err4;
+        CHECK_EQ(run_cli({"--cache-dir", plain.string(), "--rm-cache-dir"},
+                         fixture_deps(), out4, err4),
+                 1);
+        CHECK(fs::exists(plain / "keep"));
+        CHECK(err4.str().find("does not look like a cache dir") !=
+              std::string::npos);
+#if defined(__unix__) || defined(__APPLE__)
+        // A symlinked cache root is refused; target survives.
+        fs::path link = tmp / "link-cache";
+        std::error_code ec;
+        fs::create_directory_symlink(cdir, link, ec);
+        if (!ec) {
+            std::ostringstream out5, err5;
+            CHECK_EQ(run_cli({"--cache-dir", link.string(),
+                              "--rm-cache-dir"},
+                             fixture_deps(), out5, err5),
+                     1);
+            CHECK(fs::exists(cdir / "keep"));
+        }
+#endif
     }
     {
         std::ostringstream out, err;
@@ -896,6 +2048,185 @@ int main() {
         CHECK(out.str().find("https://example.com/video.mp4") !=
               std::string::npos);
     }
+
+    {
+        // Verbosity/display behaviour on the fixture download.
+        std::string tmpl = (tmp / "verb-%(id)s.%(ext)s").string();
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"-q", "-o", tmpl,
+                              "https://example.com/video.mp4"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(out.str().empty());
+            CHECK(err.str().find("[download]") == std::string::npos);
+        }
+        {
+            // --progress overrides quiet for the bar only.
+            std::ostringstream out, err;
+            int rc = run_cli({"-q", "--progress", "--force-overwrites",
+                              "-o", tmpl, "https://example.com/video.mp4"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(out.str().empty());
+            CHECK(err.str().find("[download]") != std::string::npos);
+            CHECK(err.str().find("Destination") == std::string::npos);
+        }
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"--no-progress", "--force-overwrites", "-o",
+                              tmpl, "https://example.com/video.mp4"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(err.str().find("Destination") != std::string::npos);
+            CHECK(err.str().find("11B") == std::string::npos);
+            CHECK(out.str().find("100%") != std::string::npos);
+        }
+        {
+            // quiet+verbose: screen log moves to stderr.
+            std::ostringstream out, err;
+            int rc = run_cli({"-q", "-v", "-s",
+                              "https://example.com/video.mp4"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(out.str().empty());
+            CHECK(err.str().find("[debug]") != std::string::npos);
+            CHECK(err.str().find("Selected format") != std::string::npos);
+        }
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"-v", "-s", "https://example.com/video.mp4"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(err.str().find("[debug] quiet=false") !=
+                  std::string::npos);
+            CHECK(out.str().find("Selected format") != std::string::npos);
+        }
+        {
+            // Progress template + delta throttling.
+            CliDeps deps = fixture_deps();
+            deps.download_file =
+                [](const std::string&,
+                   const std::map<std::string, std::string>&,
+                   const std::string& path,
+                   const std::function<void(std::int64_t, std::int64_t)>&
+                       progress) {
+                    std::ofstream fp(path, std::ios::binary);
+                    fp << "FAKEMP4DATA";
+                    fp.close();
+                    for (int i = 1; i <= 10; ++i)
+                        progress(i * (1 << 20), 10 * (1 << 20));
+                    return std::optional<std::int64_t>(11);
+                };
+            std::ostringstream out, err;
+            int rc = run_cli(
+                {"--progress-delta", "60", "--progress-template",
+                 "DL %(progress.downloaded_bytes)s "
+                 "%(progress._percent_str)s",
+                 "--force-overwrites", "-o", tmpl,
+                 "https://example.com/video.mp4"},
+                deps, out, err);
+            CHECK_EQ(rc, 0);
+            // First + finished only.
+            size_t first = err.str().find("DL ");
+            CHECK(first != std::string::npos);
+            CHECK(err.str().find("DL ", first + 1) != std::string::npos);
+            CHECK(err.str().find("DL ", err.str().find("DL ", first + 1) + 1) ==
+                  std::string::npos);
+            CHECK(err.str().find("100.0%") != std::string::npos);
+        }
+        {
+            // Color: always colors ERROR, no-colors never does.
+            std::ostringstream out, err;
+            CHECK_EQ(run_cli({"--color", "stderr:always",
+                              "https://example.com/missing-page"},
+                             fixture_deps(), out, err),
+                     1);
+            CHECK(err.str().find("\x1b[31mERROR:\x1b[0m") !=
+                  std::string::npos);
+            std::ostringstream out2, err2;
+            CHECK_EQ(run_cli({"--no-colors",
+                              "https://example.com/missing-page"},
+                             fixture_deps(), out2, err2),
+                     1);
+            CHECK(err2.str().find('\x1b') == std::string::npos);
+        }
+        {
+            // --no-warnings drops the outdated warning; with -v it
+            // is demoted to a [debug] line.
+            fs::path cache = tmp / "verb-version-check";
+            setenv("YTDLP_CPP_VERSION_CHECK_CACHE", cache.string().c_str(),
+                   1);
+            unsetenv("YTDLP_CPP_NO_UPDATE_CHECK");
+            CliDeps deps = fixture_deps();
+            deps.fetch_latest_release =
+                []() -> std::optional<std::string> {
+                return std::string(
+                    "{\"tag_name\":\"v9.9.9\",\"html_url\":"
+                    "\"https://example.com/releases/v9.9.9\"}");
+            };
+            std::ostringstream out, err;
+            CHECK_EQ(run_cli({"--no-warnings", "-F",
+                              "https://example.com/video.mp4"},
+                             deps, out, err),
+                     0);
+            CHECK(err.str().find("outdated") == std::string::npos);
+            std::ostringstream out2, err2;
+            CHECK_EQ(run_cli({"--no-warnings", "-v", "-F",
+                              "https://example.com/video.mp4"},
+                             deps, out2, err2),
+                     0);
+            CHECK(err2.str().find("[debug] WARNING:") !=
+                  std::string::npos);
+            unsetenv("YTDLP_CPP_VERSION_CHECK_CACHE");
+        }
+        {
+            // Control characters in extractor data never reach the
+            // summary/table (data output is exempt, not tested here).
+            Value info = Value::object(
+                {{"id", Value(std::string("a\x1b[31mred"))},
+                 {"title", Value(std::string("t\x07itle"))}});
+            std::string summary = format_info_summary(info, "Generic");
+            CHECK(summary.find('\x1b') == std::string::npos);
+            CHECK(summary.find('\x07') == std::string::npos);
+            CHECK(summary.find("a?[31mred") != std::string::npos);
+        }
+
+        {
+            // Pages/traffic wrap the extraction fetcher.
+            fs::path pages = tmp / "pages";
+            fs::create_directories(pages);
+            fs::path old_cwd = fs::current_path();
+            fs::current_path(pages);
+            std::ostringstream out, err;
+            int rc = run_cli({"--write-pages", "--print-traffic",
+                              "--dump-pages", "-F",
+                              "https://example.com/stream.m3u8"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(err.str().find("[traffic] GET "
+                                 "https://example.com/stream.m3u8") !=
+                  std::string::npos);
+            CHECK(out.str().find("Dumping request to") !=
+                  std::string::npos);
+            bool have_dump = false;
+            for (const auto& e : fs::directory_iterator(pages))
+                if (e.path().extension() == ".dump") have_dump = true;
+            CHECK(have_dump);
+            // Load: fetcher now always fails, page comes from disk.
+            CliDeps dead = fixture_deps();
+            dead.fetch = [](const FetchRequest&)
+                -> std::optional<FetchResult> { return std::nullopt; };
+            std::ostringstream out2, err2;
+            int rc2 = run_cli({"--load-pages", "-F",
+                               "https://example.com/stream.m3u8"},
+                              dead, out2, err2);
+            CHECK_EQ(rc2, 0);
+            CHECK(out2.str().find("Loading request from") !=
+                  std::string::npos);
+            fs::current_path(old_cwd);
+        }
+    }
     {
         std::string tmpl = (tmp / "%(id)s.%(ext)s").string();
         std::ostringstream out, err;
@@ -915,6 +2246,16 @@ int main() {
                          fixture_deps(), out2, err2),
                  0);
         CHECK(out2.str().find("already been downloaded") != std::string::npos);
+        // --no-continue restarts instead of skipping the
+        // existing file (upstream continuedl=false).
+        std::ostringstream out3, err3;
+        CHECK_EQ(run_cli({"--no-continue", "-o", tmpl,
+                          "https://example.com/video.mp4"},
+                         fixture_deps(), out3, err3),
+                 0);
+        CHECK(out3.str().find("already been downloaded") ==
+              std::string::npos);
+        CHECK(err3.str().find("[download]") != std::string::npos);
     }
     {
         // HLS VOD: segments concatenated to a .ts file.
@@ -930,6 +2271,63 @@ int main() {
                 CHECK_EQ(read_file(e.path().string()), "SEG1SEG2");
             }
         CHECK(found);
+    }
+
+    {
+        // -N on CLI HLS: segments fetched in parallel (measured
+        // in-flight), written strictly in playlist order.
+        fs::path dir = tmp / "hls-concurrent";
+        fs::create_directories(dir);
+        CliDeps deps = fixture_deps();
+        std::atomic<int> cur{0}, peak{0};
+        deps.get_bytes = [&cur, &peak](
+                             const std::string& url,
+                             const std::map<std::string, std::string>&)
+            -> std::optional<std::string> {
+            if (url == "https://example.com/stream.m3u8") {
+                std::string pl = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n";
+                for (int i = 1; i <= 6; ++i)
+                    pl += "#EXTINF:4.0,\nseg" + std::to_string(i) + ".ts\n";
+                return pl + "#EXT-X-ENDLIST\n";
+            }
+            int c = ++cur;
+            int prev = peak.load();
+            while (c > prev && !peak.compare_exchange_weak(prev, c)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            --cur;
+            for (int i = 1; i <= 6; ++i)
+                if (url == "https://example.com/seg" +
+                               std::to_string(i) + ".ts")
+                    return "SEG" + std::to_string(i);
+            return std::nullopt;
+        };
+        std::ostringstream out, err;
+        int rc = run_cli({"-N", "3", "-o",
+                          (dir / "hls.%(ext)s").string(),
+                          "https://example.com/stream.m3u8"},
+                         deps, out, err);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(read_file((dir / "hls.ts").string()),
+                 "SEG1SEG2SEG3SEG4SEG5SEG6");
+        CHECK(peak.load() >= 2);
+        CHECK(peak.load() <= 3);
+        // Under --max-filesize the HLS loop stays sequential so
+        // the per-transfer budget cap stays exact.
+        cur = 0; peak = 0;
+        fs::path dir2 = tmp / "hls-concurrent-maxfs";
+        fs::create_directories(dir2);
+        std::ostringstream out2, err2;
+        // get_bytes_capped absent in fixture: capped fetch falls
+        // back to get_bytes plus the size check.
+        rc = run_cli({"-N", "3", "--max-filesize", "24", "-o",
+                      (dir2 / "hls.%(ext)s").string(),
+                      "https://example.com/stream.m3u8"},
+                     deps, out2, err2);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(read_file((dir2 / "hls.ts").string()),
+                 "SEG1SEG2SEG3SEG4SEG5SEG6");
+        CHECK_EQ(peak.load(), 1);
     }
     {
         // --max-filesize enforcement: the fixture download is 11
@@ -951,6 +2349,194 @@ int main() {
                      fixture_deps(), out2, err2);
         CHECK_EQ(rc, 0);
         CHECK(!fs::is_empty(dir));
+    }
+    {
+        // --min-filesize: the fixture download is 11 bytes; a
+        // 12-byte minimum fails and leaves no output file, an
+        // 11-byte minimum succeeds (equal passes).
+        fs::path dir = tmp / "minfs";
+        fs::create_directories(dir);
+        std::string tmpl = (dir / "%(id)s.%(ext)s").string();
+        std::ostringstream out, err;
+        int rc = run_cli({"--min-filesize", "12", "-o", tmpl,
+                          "https://example.com/video.mp4"},
+                         fixture_deps(), out, err);
+        CHECK_EQ(rc, 1);
+        CHECK(err.str().find("smaller than min-filesize (11 bytes "
+                             "< 12 bytes)") != std::string::npos);
+        CHECK(fs::is_empty(dir));
+        std::ostringstream out2, err2;
+        rc = run_cli({"--min-filesize", "11", "-o", tmpl,
+                      "https://example.com/video.mp4"},
+                     fixture_deps(), out2, err2);
+        CHECK_EQ(rc, 0);
+        CHECK(!fs::is_empty(dir));
+    }
+    {
+        // --age-limit: an RTA-rated page (age_limit 18) is
+        // skipped for a 17-year-old viewer (rc 0, no file,
+        // upstream wording), passes at exactly 18, and the
+        // skip suppresses -g output.
+        CliDeps deps = fixture_deps();
+        deps.fetch = [](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            if (req.url == "https://example.com/rated.html")
+                return FetchResult{
+                    "<html><head><title>Rated</title>"
+                    "<meta name=\"rating\" "
+                    "content=\"RTA-5042-1996-1400-1577-RTA\">"
+                    "<meta property=\"og:video\" "
+                    "content=\"https://cdn.example.com/a.mp4\">"
+                    "</head><body></body></html>",
+                    req.url};
+            return std::nullopt;
+        };
+        fs::path dir = tmp / "agelimit";
+        fs::create_directories(dir);
+        std::string tmpl = (dir / "%(id)s.%(ext)s").string();
+        std::ostringstream out, err;
+        int rc = run_cli({"--age-limit", "17", "-o", tmpl,
+                          "https://example.com/rated.html"},
+                         deps, out, err);
+        CHECK_EQ(rc, 0);
+        CHECK(out.str().find("because it is age restricted") !=
+              std::string::npos);
+        CHECK(fs::is_empty(dir));
+        std::ostringstream outg, errg;
+        rc = run_cli({"--age-limit", "17", "-g",
+                      "https://example.com/rated.html"},
+                     deps, outg, errg);
+        CHECK_EQ(rc, 0);
+        CHECK(outg.str().find("cdn.example.com") ==
+              std::string::npos);
+        std::ostringstream out2, err2;
+        rc = run_cli({"--age-limit", "18", "-o", tmpl,
+                      "https://example.com/rated.html"},
+                     deps, out2, err2);
+        CHECK_EQ(rc, 0);
+        CHECK(!fs::is_empty(dir));
+    }
+    {
+        // --max-downloads: counted items stop the queue with
+        // rc 101 (upstream), 0 is unlimited, negative stops
+        // after the first, simulate counts, list-only does
+        // not, and --break-per-input resets per input URL.
+        std::string tmpl = (tmp / "maxdl-%(id)s.%(ext)s").string();
+        auto count_occurrences = [](const std::string& hay,
+                                    const std::string& needle) {
+            size_t n = 0, pos = 0;
+            while ((pos = hay.find(needle, pos)) !=
+                   std::string::npos) {
+                ++n;
+                pos += needle.size();
+            }
+            return n;
+        };
+        {
+            std::ostringstream out, err;
+            int rc = run_cli(
+                {"-s", "--max-downloads", "1", "-o", tmpl,
+                 "https://example.com/video.mp4",
+                 "https://example.com/video.mp4"},
+                fixture_deps(), out, err);
+            CHECK_EQ(rc, 101);
+            CHECK_EQ(count_occurrences(out.str(),
+                                       "Selected format:"),
+                     1u);
+            CHECK(out.str().find("Maximum number of downloads "
+                                 "reached") != std::string::npos);
+            CHECK(out.str().find("Aborting remaining downloads") !=
+                  std::string::npos);
+        }
+        {
+            std::ostringstream out, err;
+            int rc = run_cli(
+                {"-s", "--max-downloads", "0", "-o", tmpl,
+                 "https://example.com/video.mp4",
+                 "https://example.com/video.mp4"},
+                fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(count_occurrences(out.str(),
+                                       "Selected format:"),
+                     2u);
+        }
+        {
+            std::ostringstream out, err;
+            int rc = run_cli(
+                {"-s", "--max-downloads", "-1", "-o", tmpl,
+                 "https://example.com/video.mp4",
+                 "https://example.com/video.mp4"},
+                fixture_deps(), out, err);
+            CHECK_EQ(rc, 101);
+            CHECK_EQ(count_occurrences(out.str(),
+                                       "Selected format:"),
+                     1u);
+        }
+        {
+            // List-only (-F) items do not count.
+            std::ostringstream out, err;
+            int rc = run_cli(
+                {"-F", "--max-downloads", "1",
+                 "https://example.com/video.mp4",
+                 "https://example.com/video.mp4"},
+                fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+        }
+        {
+            std::ostringstream out, err;
+            int rc = run_cli(
+                {"-s", "--max-downloads", "1",
+                 "--break-per-input", "-o", tmpl,
+                 "https://example.com/video.mp4",
+                 "https://example.com/video.mp4"},
+                fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(count_occurrences(out.str(),
+                                       "Selected format:"),
+                     2u);
+            CHECK(out.str().find("Aborting remaining") ==
+                  std::string::npos);
+        }
+        {
+            // Playlist (RSS feed of two direct files): the
+            // limit stops the remaining entries of the input.
+            CliDeps deps = fixture_deps();
+            deps.fetch = [](const FetchRequest& req)
+                -> std::optional<FetchResult> {
+                if (req.url == "https://example.com/feed.xml")
+                    return FetchResult{
+                        "<rss><channel><title>Feed</title>"
+                        "<item><title>One</title><link>"
+                        "https://example.com/video.mp4</link></item>"
+                        "<item><title>Two</title><link>"
+                        "https://example.com/video.mp4</link></item>"
+                        "</channel></rss>",
+                        req.url};
+                if (req.url == "https://example.com/video.mp4")
+                    return FetchResult{"<html></html>", req.url};
+                return std::nullopt;
+            };
+            std::ostringstream out, err;
+            int rc = run_cli({"-s", "--max-downloads", "1", "-o",
+                              tmpl, "https://example.com/feed.xml"},
+                             deps, out, err);
+            CHECK_EQ(rc, 101);
+            CHECK_EQ(count_occurrences(out.str(),
+                                       "Selected format:"),
+                     1u);
+            // With --break-per-input the same feed as two
+            // inputs processes one entry from each.
+            std::ostringstream out2, err2;
+            rc = run_cli({"-s", "--max-downloads", "1",
+                          "--break-per-input", "-o", tmpl,
+                          "https://example.com/feed.xml",
+                          "https://example.com/feed.xml"},
+                         deps, out2, err2);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(count_occurrences(out2.str(),
+                                       "Selected format:"),
+                     2u);
+        }
     }
     {
         // Negative media budget: a pre-existing thumbnail
@@ -1017,6 +2603,66 @@ int main() {
                      fixture_deps(), out2, err2);
         CHECK_EQ(rc, 0);
         CHECK_EQ(read_file((dir / "hls.ts").string()), "SEG1SEG2");
+    }
+    {
+        // --downloader http:<path> runs that executable (not
+        // PATH curl, not the native path) and
+        // --downloader-args reach it as separate argv entries.
+#if defined(__unix__) || defined(__APPLE__)
+        fs::path dir = tmp / "ext-dl";
+        fs::create_directories(dir);
+        fs::path fake = dir / "my-curl";
+        {
+            std::ofstream fp(fake);
+            fp << "#!/bin/sh\n"
+               << "if [ \"$1\" = \"-V\" ]; then echo 'curl 8.0.0 "
+                  "test'; exit 0; fi\n"
+               << "printf '%s\\n' \"$@\" > \""
+               << (dir / "argv.txt").string() << "\"\n"
+               << "out=''\n"
+               << "while [ $# -gt 0 ]; do if [ \"$1\" = \"-o\" ]; "
+                  "then shift; out=\"$1\"; fi; shift; done\n"
+               << "printf 'EXTERNALDATA' > \"$out\"\n";
+        }
+        fs::permissions(fake, fs::perms::owner_all);
+        std::string tmpl = (dir / "vid.%(ext)s").string();
+        std::ostringstream out, err;
+        int rc = run_cli({"--downloader",
+                          "http:" + fake.string(),
+                          "--downloader-args",
+                          "curl:--max-time 5",
+                          "-o", tmpl,
+                          "https://example.com/video.mp4"},
+                         fixture_deps(), out, err);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(read_file((dir / "vid.mp4").string()),
+                 "EXTERNALDATA");
+        std::string argv = read_file((dir / "argv.txt").string());
+        CHECK(argv.find("--max-time\n5\n") != std::string::npos);
+        CHECK(argv.find("https://example.com/video.mp4") !=
+              std::string::npos);
+        // A protocol-specific downloader that cannot handle the
+        // protocol is an explicit error, not a native download.
+        std::ostringstream out2, err2;
+        rc = run_cli({"--downloader", "m3u8:aria2c", "-o",
+                      (dir / "hls.%(ext)s").string(),
+                      "https://example.com/stream.m3u8"},
+                     fixture_deps(), out2, err2);
+        CHECK_EQ(rc, 1);
+        CHECK(err2.str().find("does not support protocol") !=
+              std::string::npos);
+        CHECK(!fs::exists(dir / "hls.ts"));
+        // A default downloader that cannot handle HLS falls
+        // through to native (upstream idiom).
+        std::ostringstream out3, err3;
+        rc = run_cli({"--downloader", "aria2c", "-o",
+                      (dir / "hls2.%(ext)s").string(),
+                      "https://example.com/stream.m3u8"},
+                     fixture_deps(), out3, err3);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(read_file((dir / "hls2.ts").string()),
+                 "SEG1SEG2");
+#endif
     }
     {
         // --max-filesize on DASH fragments: each fragment
@@ -1619,6 +3265,83 @@ int main() {
         unsetenv("YTDLP_CPP_VERSION_CHECK_CACHE");
     }
 
+
+    // ---- --update (own release asset, fixture only) ----
+    {
+        auto parsed = parse_cli_args({"-U"});
+        CHECK(parsed.options && parsed.options->update_self);
+        auto parsed2 = parse_cli_args({"--update", "--no-update"});
+        CHECK(parsed2.options && !parsed2.options->update_self);
+
+        auto native_name = native_own_release_asset_name("v9.9.9");
+        CHECK(native_name.has_value());
+        std::string archive = "FAKE-RELEASE-ARCHIVE";
+        std::string hash = sha256_hex(
+            std::vector<std::uint8_t>(archive.begin(), archive.end()));
+        auto release_json = [&](const std::string& tag) {
+            auto asset = [](const std::string& name, const std::string& t) {
+                return "{\"name\":\"" + name +
+                       "\",\"browser_download_url\":\"https://github.com/"
+                       "kubobeem/ytdlp.cpp/releases/download/" +
+                       t + "/" + name + "\"}";
+            };
+            std::string name = *native_own_release_asset_name(tag);
+            return "{\"tag_name\":\"" + tag + "\",\"assets\":[" +
+                   asset(name, tag) + "," + asset("SHA256SUMS", tag) + "]}";
+        };
+        fs::path old_cwd = fs::current_path();
+        fs::current_path(tmp);
+        CliDeps deps = fixture_deps();
+        deps.fetch_latest_release = [&]() -> std::optional<std::string> {
+            return release_json("v9.9.9");
+        };
+        deps.get_bytes_capped =
+            [&](const std::string& url,
+                const std::map<std::string, std::string>&,
+                std::int64_t) -> std::optional<std::string> {
+            if (url.find("SHA256SUMS") != std::string::npos)
+                return hash + "  " + *native_name + "\n";
+            return archive;
+        };
+        std::ostringstream out, err;
+        CHECK_EQ(run_cli({"--update"}, deps, out, err), 0);
+        CHECK(out.str().find("Downloaded and verified") !=
+              std::string::npos);
+        CHECK(fs::exists(tmp / *native_name));
+        // Second run refuses to overwrite the saved archive.
+        std::ostringstream out2, err2;
+        CHECK_EQ(run_cli({"-U"}, deps, out2, err2), 1);
+        CHECK(err2.str().find("already exists") != std::string::npos);
+        fs::remove(tmp / *native_name);
+        // Tampered archive: hash mismatch, nothing saved.
+        deps.get_bytes_capped =
+            [&](const std::string& url,
+                const std::map<std::string, std::string>&,
+                std::int64_t) -> std::optional<std::string> {
+            if (url.find("SHA256SUMS") != std::string::npos)
+                return hash + "  " + *native_name + "\n";
+            return std::string("TAMPERED");
+        };
+        std::ostringstream out3, err3;
+        CHECK_EQ(run_cli({"--update"}, deps, out3, err3), 1);
+        CHECK(err3.str().find("SHA-256 mismatch") != std::string::npos);
+        CHECK(!fs::exists(tmp / *native_name));
+        // Already current: no download attempted.
+        deps.fetch_latest_release = [&]() -> std::optional<std::string> {
+            return release_json("v" + cli_version());
+        };
+        deps.get_bytes_capped =
+            [](const std::string&,
+               const std::map<std::string, std::string>&,
+               std::int64_t) -> std::optional<std::string> {
+            return std::nullopt;
+        };
+        std::ostringstream out4, err4;
+        CHECK_EQ(run_cli({"--update"}, deps, out4, err4), 0);
+        CHECK(out4.str().find("up to date") != std::string::npos);
+        fs::current_path(old_cwd);
+    }
+
     // ---- cookies ----
     {
         auto r = parse_cli_args({"--cookies", "c.txt",
@@ -1766,6 +3489,7 @@ int main() {
             std::atomic<bool> stop{false};
             std::atomic<std::int64_t> endless_sent{0};
             std::atomic<int> flaky_hits{0};
+            std::atomic<int> flaky_big_hits{0};
             std::mutex mu;
             std::vector<std::string> requests;  // raw request heads
             int listen_fd = -1;
@@ -1886,6 +3610,23 @@ int main() {
                                  "Content-Length: 1000\r\n"
                                  "Connection: close\r\n\r\n" +
                                  std::string(100, 'c'));
+                    } else if (req.find(" /loop ") != std::string::npos) {
+                        respond("302 Found", "Location: /loop\r\n",
+                                std::string(100, 'r'));
+                    } else if (req.find(" /redir-big900 ") !=
+                               std::string::npos) {
+                        respond("302 Found", "Location: /final900\r\n",
+                                std::string(900, 'r'));
+                    } else if (req.find(" /final900 ") !=
+                               std::string::npos) {
+                        respond("200 OK", "", std::string(900, 'f'));
+                    } else if (req.find(" /flaky-big900 ") !=
+                               std::string::npos) {
+                        if (srv->flaky_big_hits.fetch_add(1) == 0)
+                            respond("500 Internal Server Error", "",
+                                    std::string(900, 'e'));
+                        else
+                            respond("200 OK", "", std::string(900, 'f'));
                     } else if (req.find(" /big ") != std::string::npos) {
                         respond("200 OK", "", big);
                     } else if (req.find(" /gzipbig ") !=
@@ -1934,6 +3675,8 @@ int main() {
             {"Cookie", "explicit=1"},
             {"Authorization", "Bearer token"},
             {"Proxy-Authorization", "Basic abc"},
+            {"X-Api-Key", "key-123"},
+            {"Referer", base + "/watch?token=sekrit"},
         };
         {
             HttpSession session;
@@ -1947,6 +3690,7 @@ int main() {
             CHECK(last_request().find("explicit=1") != std::string::npos);
             CHECK(last_request().find("Bearer token") !=
                   std::string::npos);
+            CHECK(last_request().find("key-123") != std::string::npos);
             req.url = base + "/redir-cross";
             r = fetch(req);
             CHECK(r && r->content == "echo");
@@ -1956,6 +3700,10 @@ int main() {
             CHECK(last_request().find("Bearer token") ==
                   std::string::npos);
             CHECK(last_request().find("Basic abc") == std::string::npos);
+            CHECK(last_request().find("key-123") == std::string::npos);
+            // Referer survives only in origin form: no token.
+            CHECK(last_request().find("sekrit") == std::string::npos);
+            CHECK(last_request().find(base + "/") != std::string::npos);
             // Redirect to file: fails, no local file content.
             req.url = base + "/redir-file";
             CHECK(!fetch(req));
@@ -2110,6 +3858,100 @@ int main() {
             r = HttpSession(one_try).fetcher()(req);
             CHECK(r && r->failed);
             CHECK(r->downloaded_bytes >= 100);
+            // Media download_file under max_bytes: the cap
+            // binds redirect hop bodies too, not just the
+            // final file (900-byte hop + 4-byte final used to
+            // succeed against a 500-byte cap).
+            setenv("YTDLP_CPP_CHUNK_SIZE", "0", 1);  // plain GET
+            std::string out = (tmp / "redir-capped.bin").string();
+            bool exceeded = false;
+            auto bytes = session.download_file(
+                base + "/redir-body", {}, out, nullptr, -1, 500,
+                &exceeded);
+            CHECK(!bytes);
+            CHECK(exceeded);
+            CHECK(!fs::exists(out));
+            exceeded = false;
+            bytes = session.download_file(base + "/redir-body", {},
+                                          out, nullptr, -1, 1000,
+                                          &exceeded);
+            unsetenv("YTDLP_CPP_CHUNK_SIZE");
+            CHECK(bytes && *bytes == 4);
+            CHECK(!exceeded);
+        }
+        {
+            // Redirect loop: hop limit is a failure with the
+            // whole chain charged, never the last 302 body as
+            // success, and never retried (11 requests, not
+            // 11 x retries). A huge max_redirects is clamped
+            // to 30 (31 requests).
+            HttpSession session;
+            FetchRequest req;
+            req.max_bytes = 100000;
+            req.url = base + "/loop";  // 302 + 100-byte body
+            size_t before = request_count();
+            auto r = session.fetcher()(req);
+            CHECK(r && r->failed);
+            CHECK_EQ(r->downloaded_bytes, 1100LL);
+            CHECK_EQ(request_count() - before, 11u);
+            std::int64_t downloaded = -1;
+            before = request_count();
+            CHECK(!session.get_bytes(base + "/loop", {}, -1,
+                                     &downloaded));
+            CHECK_EQ(downloaded, 1100LL);
+            CHECK_EQ(request_count() - before, 11u);
+            HttpOptions huge;
+            huge.max_redirects = 100000;
+            before = request_count();
+            r = HttpSession(huge).fetcher()(req);
+            CHECK(r && r->failed);
+            CHECK_EQ(r->downloaded_bytes, 3100LL);
+            CHECK_EQ(request_count() - before, 31u);
+            // Uncapped success still reports the chain cost:
+            // 900 intermediate + 900 final, content is 900.
+            req.max_bytes = -1;
+            req.url = base + "/redir-big900";
+            r = session.fetcher()(req);
+            CHECK(r && !r->failed && r->content.size() == 900u);
+            CHECK_EQ(r->downloaded_bytes, 1800LL);
+        }
+        {
+            // download_file max_bytes charges intermediate
+            // redirect/retry bodies, not just the final file:
+            // 900 + 900 does not fit a 1000 budget either way.
+            setenv("YTDLP_CPP_CHUNK_SIZE", "0", 1);  // plain GET
+            HttpSession session;
+            bool exceeded = false;
+            std::string out = (tmp / "redir-big.bin").string();
+            size_t before = request_count();
+            auto bytes = session.download_file(
+                base + "/redir-big900", {}, out, nullptr, -1, 1000,
+                &exceeded);
+            CHECK(!bytes);
+            CHECK(exceeded);
+            CHECK(!fs::exists(out));
+            CHECK_EQ(request_count() - before, 2u);
+            exceeded = false;
+            out = (tmp / "flaky-big.bin").string();
+            before = request_count();
+            bytes = session.download_file(base + "/flaky-big900", {},
+                                          out, nullptr, -1, 1000,
+                                          &exceeded);
+            CHECK(!bytes);
+            CHECK(exceeded);
+            CHECK(!fs::exists(out));
+            CHECK_EQ(request_count() - before, 2u);
+            // Loop under a cap: 11 requests, failure, no file.
+            exceeded = false;
+            out = (tmp / "loop.bin").string();
+            before = request_count();
+            bytes = session.download_file(base + "/loop", {}, out,
+                                          nullptr, -1, 100000,
+                                          &exceeded);
+            CHECK(!bytes);
+            CHECK(!fs::exists(out));
+            CHECK_EQ(request_count() - before, 11u);
+            unsetenv("YTDLP_CPP_CHUNK_SIZE");
         }
         srv->stop = true;
         accept_thread.join();
@@ -2302,7 +4144,7 @@ int main() {
         // Hedging off: no duplicate, waits out the (short) stall.
         {
             reset_server();
-            srv->delay_ms = 1000;
+            srv->delay_ms = 400;
             setenv("YTDLP_CPP_HEDGE_MS", "0", 1);
             auto t0 = std::chrono::steady_clock::now();
             HttpSession session;
@@ -2315,7 +4157,7 @@ int main() {
             CHECK_EQ(read_file((tmp / "hedge-off.bin").string()),
                      srv->data);
             CHECK_EQ(count_slow(), 1);
-            CHECK(secs >= 0.9);
+            CHECK(secs >= 0.35);  // waited out the 400ms stall
         }
         unsetenv("YTDLP_CPP_CHUNK_SIZE");
         unsetenv("YTDLP_CPP_PARALLEL");
@@ -2336,6 +4178,57 @@ int main() {
         RequestThrottle off(0);
         CHECK_NEAR(off.delay_for_next(0), 0.0, 1e-9);
         CHECK_NEAR(off.delay_for_next(0), 0.0, 1e-9);
+        CHECK(off.wait());
+        // Concurrent callers reserve distinct staggered slots:
+        // 8 threads at interval 1 from t=100 get delays 0..7.
+        RequestThrottle shared(1.0);
+        std::vector<double> delays(8, -1);
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; ++i)
+            threads.emplace_back(
+                [&, i] { delays[i] = shared.delay_for_next(100.0); });
+        for (auto& t : threads) t.join();
+        std::sort(delays.begin(), delays.end());
+        for (int i = 0; i < 8; ++i)
+            CHECK_NEAR(delays[i], static_cast<double>(i), 1e-9);
+        // wait() is abort-aware: a pre-set flag returns at once
+        // instead of sitting out the interval.
+        RequestThrottle slow(60.0);
+        CHECK(slow.wait());
+        std::atomic<bool> abort_flag{true};
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(!slow.wait(&abort_flag));
+        double waited = std::chrono::duration<double>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        CHECK(waited < 5.0);
+    }
+    {
+        // --proxy / --no-js-runtimes wiring (secaudit mid).
+        auto p1 = parse_cli_args({"--proxy", "http://127.0.0.1:8080", "x"});
+        CHECK(p1.options && p1.options->proxy &&
+              *p1.options->proxy == "http://127.0.0.1:8080");
+        auto p2 = parse_cli_args({"--proxy=", "x"});
+        CHECK(p2.options && p2.options->proxy &&
+              p2.options->proxy->empty());
+        CHECK(p2.options && p2.options->urls.size() == 1);
+        auto p3 = parse_cli_args({"x"});
+        CHECK(p3.options && !p3.options->proxy);
+        CHECK(p3.options && p3.options->js_runtimes.size() == 1 &&
+              p3.options->js_runtimes[0] == "deno");
+        auto p4 = parse_cli_args({"--no-js-runtimes", "x"});
+        CHECK(p4.options && p4.options->js_runtimes.empty());
+        auto p5 = parse_cli_args(
+            {"--no-js-runtimes", "--js-runtimes", "node", "x"});
+        CHECK(p5.options && p5.options->js_runtimes.size() == 1 &&
+              p5.options->js_runtimes[0] == "node");
+        // Hop-by-hop header classification.
+        CHECK(is_hop_by_hop_header_name("Host"));
+        CHECK(is_hop_by_hop_header_name("content-length"));
+        CHECK(is_hop_by_hop_header_name("Transfer-Encoding"));
+        CHECK(is_hop_by_hop_header_name("Proxy-Authorization"));
+        CHECK(!is_hop_by_hop_header_name("Authorization"));
+        CHECK(!is_hop_by_hop_header_name("X-Api-Key"));
     }
     {
         CliDeps deps;
@@ -2343,6 +4236,409 @@ int main() {
         auto parsed = parse_cli_args({"--newline", "x"});
         CHECK(parsed.options &&
               parsed.options->progress_with_newline);
+    }
+
+    {
+        // ---- simulate / skip-download / write-* / load-info-json ----
+        auto r = parse_cli_args({"-s", "--no-simulate", "u"});
+        CHECK(r.options && !r.options->simulate &&
+              r.options->no_simulate);
+        r = parse_cli_args({"--no-simulate", "-s", "u"});
+        CHECK(r.options && r.options->simulate &&
+              !r.options->no_simulate);
+        r = parse_cli_args({"--no-download", "--write-info-json",
+                            "--no-write-info-json",
+                            "--clean-infojson", "--get-comments",
+                            "--write-link", "u"});
+        CHECK(r.options && r.options->skip_download &&
+              r.options->write_info_json &&
+              !*r.options->write_info_json &&
+              r.options->clean_infojson &&
+              *r.options->clean_infojson &&
+              r.options->write_comments && r.options->write_link);
+
+        fs::path dir = tmp / "metafiles";
+        fs::create_directories(dir);
+        std::string infofn = (dir / "in.info.json").string();
+        {
+            std::ofstream fp(infofn);
+            fp << R"({"id":"abc123","title":"Oracle Title",)"
+                  R"("extractor":"generic",)"
+                  R"("webpage_url":"https://example.com/watch?v=abc123",)"
+                  R"("description":"hello desc","ext":"mp4",)"
+                  R"("format_id":"18","url":"https://cdn.example.com/18.mp4",)"
+                  R"("formats":[{"format_id":"18","ext":"mp4",)"
+                  R"("url":"https://cdn.example.com/18.mp4",)"
+                  R"("vcodec":"avc1","acodec":"mp4a"}],)"
+                  R"("_type":"video","__private":"secret",)"
+                  R"("filepath":"/tmp/x.mp4",)"
+                  R"("comments":[{"id":"c1","text":"hi"}]})";
+        }
+        int downloads = 0;
+        auto counting_deps = [&]() {
+            CliDeps deps = fixture_deps();
+            auto inner = deps.download_file;
+            deps.download_file =
+                [&downloads, inner](
+                    const std::string& u,
+                    const std::map<std::string, std::string>& h,
+                    const std::string& path,
+                    const std::function<void(std::int64_t,
+                                             std::int64_t)>& pr) {
+                    ++downloads;
+                    return inner(u, h, path, pr);
+                };
+            return deps;
+        };
+        auto count_files = [&](const fs::path& d) {
+            size_t n = 0;
+            for (const auto& e : fs::directory_iterator(d)) {
+                (void)e;
+                ++n;
+            }
+            return n;
+        };
+        std::string tmpl =
+            (dir / "out" / "%(title)s [%(id)s].%(ext)s").string();
+        // simulate: no download, nothing written, even with
+        // --write-* and --skip-download.
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"--load-info-json", infofn, "--simulate",
+                              "--skip-download", "--write-info-json",
+                              "--write-description", "--write-link",
+                              "-o", tmpl},
+                             counting_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(downloads, 0);
+            CHECK(!fs::exists(dir / "out"));
+        }
+        // skip-download: metafiles written, media not downloaded.
+        {
+            std::ostringstream out, err;
+            int rc = run_cli(
+                {"--load-info-json", infofn, "--skip-download",
+                 "--write-info-json", "--write-description",
+                 "--write-url-link", "--write-webloc-link",
+                 "--write-desktop-link", "-o", tmpl},
+                counting_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK_EQ(downloads, 0);
+            fs::path base = dir / "out" / "Oracle Title [abc123]";
+            CHECK_EQ(read_file(base.string() + ".description"),
+                     "hello desc");
+            Value written =
+                parse_json(read_file(base.string() + ".info.json"));
+            CHECK(written.is_object());
+            CHECK(!written.contains("__private"));  // clean default
+            CHECK(!written.contains("filepath"));
+            CHECK(written.contains("_version"));
+            CHECK(read_file(base.string() + ".url")
+                      .find("URL=https://example.com/watch?v=abc123") !=
+                  std::string::npos);
+            CHECK(read_file(base.string() + ".webloc")
+                      .find("<string>https://example.com/watch?v=abc123"
+                            "</string>") != std::string::npos);
+            CHECK(read_file(base.string() + ".desktop")
+                      .find("Type=Link") != std::string::npos);
+            CHECK(!fs::exists(base.string() + ".mp4"));
+            CHECK_EQ(count_files(dir / "out"), size_t(5));
+        }
+        // --no-clean-info-json keeps private fields; existing
+        // link file is kept, description is overwritten.
+        {
+            fs::path base = dir / "out" / "Oracle Title [abc123]";
+            std::ostringstream out, err;
+            int rc = run_cli({"--load-info-json", infofn,
+                              "--skip-download", "--write-info-json",
+                              "--no-clean-info-json",
+                              "--write-url-link", "-o", tmpl},
+                             counting_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            Value written =
+                parse_json(read_file(base.string() + ".info.json"));
+            CHECK(written.contains("__private"));
+            CHECK(out.str().find("already present") !=
+                  std::string::npos);
+        }
+        // --write-comments implies --write-info-json.
+        {
+            fs::remove_all(dir / "out");
+            std::ostringstream out, err;
+            int rc = run_cli({"--load-info-json", infofn,
+                              "--skip-download", "--write-comments",
+                              "-o", tmpl},
+                             counting_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(fs::exists(dir / "out" /
+                             "Oracle Title [abc123].info.json"));
+            CHECK_EQ(downloads, 0);
+        }
+        // URLs are ignored with --load-info-json; missing/bad
+        // files are explicit errors.
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"--load-info-json", infofn, "--simulate",
+                              "https://example.com/video.mp4", "-o",
+                              tmpl},
+                             counting_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(err.str().find("URLs are ignored") !=
+                  std::string::npos);
+            std::ostringstream out2, err2;
+            CHECK_EQ(run_cli({"--load-info-json",
+                              (dir / "missing.json").string()},
+                             counting_deps(), out2, err2),
+                     1);
+            std::string badfn = (dir / "bad.json").string();
+            { std::ofstream fp(badfn); fp << "not json"; }
+            std::ostringstream out3, err3;
+            CHECK_EQ(run_cli({"--load-info-json", badfn},
+                             counting_deps(), out3, err3),
+                     1);
+            CHECK_EQ(downloads, 0);
+        }
+        // -F implies simulate; -F --no-simulate downloads.
+        {
+            fs::path d2 = dir / "nosim";
+            fs::create_directories(d2);
+            std::string t2 = (d2 / "%(id)s.%(ext)s").string();
+            std::ostringstream out, err;
+            CHECK_EQ(run_cli({"-F", "-o", t2,
+                              "https://example.com/video.mp4"},
+                             counting_deps(), out, err),
+                     0);
+            CHECK_EQ(downloads, 0);
+            CHECK(fs::is_empty(d2));
+            std::ostringstream out2, err2;
+            CHECK_EQ(run_cli({"-F", "--no-simulate", "-o", t2,
+                              "https://example.com/video.mp4"},
+                             counting_deps(), out2, err2),
+                     0);
+            CHECK_EQ(downloads, 1);
+            CHECK(!fs::is_empty(d2));
+        }
+        // Playlist metafiles, and --no-write-playlist-metafiles.
+        {
+            std::string plfn = (dir / "pl.json").string();
+            {
+                std::ofstream fp(plfn);
+                fp << R"({"_type":"playlist","id":"pl1",)"
+                      R"("title":"My Playlist","extractor":"generic",)"
+                      R"("extractor_key":"Generic",)"
+                      R"("webpage_url":"https://example.com/pl",)"
+                      R"("description":"pl desc","entries":[)"
+                      R"({"id":"abc123","title":"Oracle Title",)"
+                      R"("extractor":"generic","_type":"video",)"
+                      R"("webpage_url":"https://example.com/watch",)"
+                      R"("description":"hello desc","ext":"mp4",)"
+                      R"("formats":[{"format_id":"18","ext":"mp4",)"
+                      R"("url":"https://cdn.example.com/18.mp4",)"
+                      R"("vcodec":"avc1","acodec":"mp4a"}]}]})";
+            }
+            fs::remove_all(dir / "out");
+            std::ostringstream out, err;
+            int rc = run_cli({"--load-info-json", plfn,
+                              "--no-clean-info-json",
+                              "--skip-download", "--write-info-json",
+                              "--write-description", "-o", tmpl},
+                             counting_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(fs::exists(dir / "out" /
+                             "My Playlist [pl1].info.json"));
+            CHECK(fs::exists(dir / "out" /
+                             "My Playlist [pl1].description"));
+            CHECK(fs::exists(dir / "out" /
+                             "Oracle Title [abc123].info.json"));
+            fs::remove_all(dir / "out");
+            std::ostringstream out2, err2;
+            rc = run_cli({"--load-info-json", plfn,
+                          "--no-clean-info-json", "--skip-download",
+                          "--write-info-json", "--write-description",
+                          "--no-write-playlist-metafiles", "-o", tmpl},
+                         counting_deps(), out2, err2);
+            CHECK_EQ(rc, 0);
+            CHECK(!fs::exists(dir / "out" /
+                              "My Playlist [pl1].info.json"));
+            CHECK(fs::exists(dir / "out" /
+                             "Oracle Title [abc123].info.json"));
+        }
+    }
+    // ---- --exec / --exec-before-download ----
+    {
+        auto r = parse_cli_args(
+            {"--exec", "echo a:b", "--exec", "BEFORE_DL:echo b",
+             "--exec", "echo c", "--exec-before-download", "echo d",
+             "https://example.com/video.mp4"});
+        CHECK(r.options);
+        CHECK_EQ(r.options->exec_cmd["after_move"].size(), size_t(2));
+        CHECK_EQ(r.options->exec_cmd["after_move"][0],
+                 std::string("echo a:b"));  // colon in cmd, no WHEN
+        CHECK_EQ(r.options->exec_cmd["before_dl"][0],
+                 std::string("echo b"));  // WHEN is case-insensitive
+        CHECK_EQ(r.options->exec_before_dl_cmd.size(), size_t(1));
+        auto r2 = parse_cli_args(
+            {"--exec", "echo x", "--no-exec", "--exec", "echo y",
+             "--exec-before-download", "echo d",
+             "--no-exec-before-download", "u"});
+        CHECK(r2.options);
+        CHECK_EQ(r2.options->exec_cmd.size(), size_t(1));
+        CHECK_EQ(r2.options->exec_cmd["after_move"][0],
+                 std::string("echo y"));
+        CHECK(r2.options->exec_before_dl_cmd.empty());
+    }
+    {
+        // Stage order with a recording runner (no real shell).
+        fs::path dir = tmp / "exec-order";
+        fs::create_directories(dir);
+        std::vector<std::string> ran;
+        CliDeps deps = fixture_deps();
+        deps.exec_runner = [&](const std::string& c) {
+            ran.push_back(c);
+            return 0;
+        };
+        std::ostringstream out, err;
+        int rc = run_cli(
+            {"--exec", "pre_process:echo pre", "--exec",
+             "after_filter:echo filter", "--exec", "video:echo video",
+             "--exec-before-download", "echo before", "--exec",
+             "post_process:echo post", "--exec", "echo move",
+             "--exec", "after_video:echo after", "-o",
+             (dir / "%(id)s.%(ext)s").string(),
+             "https://example.com/video.mp4"},
+            deps, out, err);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(ran.size(), size_t(7));
+        if (ran.size() == 7) {
+            CHECK_EQ(ran[0], std::string("echo pre"));
+            CHECK_EQ(ran[1], std::string("echo filter"));
+            CHECK_EQ(ran[2], std::string("echo video"));
+            // before_dl: {} appended, _filename shell-quoted.
+            CHECK(ran[3].rfind("echo before ", 0) == 0);
+            CHECK(ran[4].rfind("echo post ", 0) == 0);
+            CHECK(ran[5].rfind("echo move ", 0) == 0);
+            CHECK(ran[6].rfind("echo after ", 0) == 0);
+            CHECK(ran[5].find(".mp4") != std::string::npos);
+        }
+        CHECK(out.str().find("[Exec] Executing command: echo move") !=
+              std::string::npos);
+    }
+    {
+        // Unsafe expansion is rejected before any extraction/run.
+        std::vector<std::string> ran;
+        CliDeps deps = fixture_deps();
+        deps.exec_runner = [&](const std::string& c) {
+            ran.push_back(c);
+            return 0;
+        };
+        std::ostringstream out, err;
+        int rc = run_cli({"--exec", "echo %(title)s",
+                          "https://example.com/video.mp4"},
+                         deps, out, err);
+        CHECK_EQ(rc, 1);
+        CHECK(ran.empty());
+        CHECK(err.str().find("Unsafe") != std::string::npos);
+        // Safe q/d/f conversions pass validation and expand.
+        std::ostringstream out2, err2;
+        rc = run_cli({"--skip-download", "--exec",
+                      "before_dl:echo %(id)q %(duration|0)d",
+                      "https://example.com/video.mp4"},
+                     deps, out2, err2);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(ran.size(), size_t(1));
+        if (!ran.empty())
+            CHECK(ran[0].rfind("echo ", 0) == 0);
+    }
+    {
+        // Conflict: --exec before_dl: wins, the other is ignored
+        // with upstream's warning. --no-exec runs nothing.
+        std::vector<std::string> ran;
+        CliDeps deps = fixture_deps();
+        deps.exec_runner = [&](const std::string& c) {
+            ran.push_back(c);
+            return 0;
+        };
+        std::ostringstream out, err;
+        int rc = run_cli({"--skip-download", "--exec",
+                          "before_dl:echo kept",
+                          "--exec-before-download", "echo dropped",
+                          "https://example.com/video.mp4"},
+                         deps, out, err);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(ran.size(), size_t(1));
+        if (!ran.empty()) CHECK(ran[0].rfind("echo kept", 0) == 0);
+        CHECK(err.str().find("--exec-before-download is ignored") !=
+              std::string::npos);
+        ran.clear();
+        std::ostringstream out2, err2;
+        rc = run_cli({"--skip-download", "--exec", "echo x",
+                      "--no-exec", "https://example.com/video.mp4"},
+                     deps, out2, err2);
+        CHECK_EQ(rc, 0);
+        CHECK(ran.empty());
+    }
+    {
+        // Failure: non-zero exit -> rc 1, after_video still runs.
+        std::vector<std::string> ran;
+        CliDeps deps = fixture_deps();
+        deps.exec_runner = [&](const std::string& c) {
+            ran.push_back(c);
+            return c.rfind("echo move", 0) == 0 ? 3 : 0;
+        };
+        fs::path dir = tmp / "exec-fail";
+        fs::create_directories(dir);
+        std::ostringstream out, err;
+        int rc = run_cli({"--exec", "echo move", "--exec",
+                          "after_video:echo after", "-o",
+                          (dir / "%(id)s.%(ext)s").string(),
+                          "https://example.com/video.mp4"},
+                         deps, out, err);
+        CHECK_EQ(rc, 1);
+        CHECK(err.str().find("Command returned error code 3") !=
+              std::string::npos);
+        CHECK_EQ(ran.size(), size_t(2));
+    }
+    {
+        // --simulate: pre_process/after_filter/video only.
+        // --skip-download: + before_dl/after_video, no
+        // post_process/after_move.
+        for (const char* mode : {"--simulate", "--skip-download"}) {
+            std::vector<std::string> ran;
+            CliDeps deps = fixture_deps();
+            deps.exec_runner = [&](const std::string& c) {
+                ran.push_back(c);
+                return 0;
+            };
+            std::ostringstream out, err;
+            int rc = run_cli(
+                {mode, "--exec", "pre_process:echo pre", "--exec",
+                 "video:echo video", "--exec", "before_dl:echo before",
+                 "--exec", "post_process:echo post", "--exec",
+                 "echo move", "--exec", "after_video:echo after",
+                 "https://example.com/video.mp4"},
+                deps, out, err);
+            CHECK_EQ(rc, 0);
+            bool sim = std::string(mode) == "--simulate";
+            CHECK_EQ(ran.size(), sim ? size_t(2) : size_t(4));
+            for (const auto& c : ran) {
+                CHECK(c.rfind("echo post", 0) != 0);
+                CHECK(c.rfind("echo move", 0) != 0);
+            }
+        }
+    }
+    {
+        // Real shell, harmless command only: default after_move
+        // appends the quoted filepath, `true '<path>'` exits 0.
+        fs::path dir = tmp / "exec-real";
+        fs::create_directories(dir);
+        std::ostringstream out, err;
+        int rc = run_cli({"--exec", "true", "-o",
+                          (dir / "%(id)s.%(ext)s").string(),
+                          "https://example.com/video.mp4"},
+                         fixture_deps(), out, err);
+        CHECK_EQ(rc, 0);
+        CHECK(out.str().find("[Exec] Executing command: true ") !=
+              std::string::npos);
     }
     return test_finish("cli");
 }

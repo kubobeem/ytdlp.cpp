@@ -358,6 +358,12 @@ int main() {
                  "BandcampUser");
         CHECK_EQ(first_match("https://www.bandcamp.com"), "");
         CHECK_EQ(first_match("https://www.bandcamp.com/music"), "");
+        // TuneInPodcast suitable() alone excludes episode URLs.
+        CHECK(!by_key("TuneInPodcast")->suitable(
+            "https://tunein.com/podcasts/Tech/Show-p1153019/"
+            "?topicId=236404354"));
+        CHECK(by_key("TuneInPodcast")->suitable(
+            "https://tunein.com/podcasts/Tech/Show-p1153019/"));
         CHECK(by_key("BandcampUser")->suitable("https://wwx.bandcamp.com"));
         CHECK(by_key("BandcampUser")->suitable("https://ww.bandcamp.com/music"));
         CHECK(by_key("Viu")->suitable("viu:1116705532"));

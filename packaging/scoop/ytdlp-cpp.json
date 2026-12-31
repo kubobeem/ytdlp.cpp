@@ -1,0 +1,22 @@
+{
+    "autoupdate": {
+        "hash": {
+            "regex": "$sha256\\s+ytdlp-cpp-v$version-windows-x86_64.zip",
+            "url": "https://github.com/kubobeem/ytdlp.cpp/releases/download/v$version/SHA256SUMS"
+        },
+        "url": "https://github.com/kubobeem/ytdlp.cpp/releases/download/v$version/ytdlp-cpp-v$version-windows-x86_64.zip"
+    },
+    "bin": "ytdlp-cpp.exe",
+    "checkver": {
+        "github": "https://github.com/kubobeem/ytdlp.cpp"
+    },
+    "description": "A C++17 port of yt-dlp: extractors, downloaders and utilities as a standalone CLI",
+    "hash": "1f3c2dc22890aec142026e594538a1eb3502eb1de390ed61fe059fdc9c04efe1",
+    "homepage": "https://github.com/kubobeem/ytdlp.cpp",
+    "license": "Unlicense",
+    "suggest": {
+        "ffmpeg": "ffmpeg"
+    },
+    "url": "https://github.com/kubobeem/ytdlp.cpp/releases/download/v0.1.4/ytdlp-cpp-v0.1.4-windows-x86_64.zip",
+    "version": "0.1.4"
+}

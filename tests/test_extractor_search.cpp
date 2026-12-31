@@ -115,5 +115,18 @@ int main() {
         CHECK_EQ(info.find("entries")->as_array().size(), size_t(2));
     }
 
+    {
+        // Unbounded upstream int(prefix): overflow clamps to
+        // _MAX_RESULTS with the requested number in full.
+        TestSearchIE ie;
+        Value info = ie.real_extract(
+            "testsearch99999999999999999999:q", ctx);
+        CHECK_EQ(info.find("entries")->as_array().size(), size_t(2));
+        CHECK_EQ(warnings.size(), size_t(1));
+        CHECK(warnings[0].find("(you requested 99999999999999999999)") !=
+              std::string::npos);
+        warnings.clear();
+    }
+
     return test_finish("extractor_search");
 }

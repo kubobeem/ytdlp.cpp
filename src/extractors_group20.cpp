@@ -600,8 +600,14 @@ IE_END
 // transform_source; the C++ smil parser has no transform hook, so the
 // fixture SMIL already uses http:// URLs and the rewrite is noted as
 // a deviation.
-IE_CLASS(DWIE, "DW",
-         R"RE(https?://(?:www\.)?dw\.com/(?:[^/]+/)+(?:av|e)-(?P<id>\d+))RE")
+class DWIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "DW"; }
+    bool working() const override { return false; }  // _WORKING = False
+    std::string valid_url() const override {
+        return R"RE(https?://(?:www\.)?dw\.com/(?:[^/]+/)+(?:av|e)-(?P<id>\d+))RE";
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string media_id = match_id(url).value_or("");
     auto webpage = ctx.webpage(url, media_id);
     if (!webpage) throw ExtractorError("Unable to download webpage", false, "", media_id);
@@ -638,8 +644,14 @@ IE_CLASS(DWIE, "DW",
     return out;
 IE_END
 
-IE_CLASS(DWArticleIE, "DWArticle",
-         R"RE(https?://(?:www\.)?dw\.com/(?:[^/]+/)+a-(?P<id>\d+))RE")
+class DWArticleIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "DWArticle"; }
+    bool working() const override { return false; }  // _WORKING = False
+    std::string valid_url() const override {
+        return R"RE(https?://(?:www\.)?dw\.com/(?:[^/]+/)+a-(?P<id>\d+))RE";
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string article_id = match_id(url).value_or("");
     auto webpage = ctx.webpage(url, article_id);
     if (!webpage) throw ExtractorError("Unable to download webpage", false, "", article_id);

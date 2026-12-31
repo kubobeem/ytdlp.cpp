@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "downloader_common.hpp"
@@ -84,6 +85,21 @@ public:
         received_bytes_ = 0;
         budget_peak_bytes_ = 0;
     }
+    // Byte-range fragment expectation (start, end-exclusive;
+    // nullopt end is open-ended), set by FragmentFD for one
+    // download.  A response that does not prove it carries
+    // exactly the requested slice (matching Content-Range)
+    // is retried/discarded instead of being appended as if
+    // it were the fragment: a Range-ignoring server used to
+    // make every byte-range fragment append the whole
+    // resource, and a wrong-offset Content-Range appended
+    // the wrong slice at the right length.  Nullopt (plain
+    // downloads, non-range fragments) keeps upstream
+    // restart-from-scratch semantics.
+    void set_expected_range(
+        std::optional<std::pair<long long, std::optional<long long>>> range) {
+        expected_range_ = std::move(range);
+    }
 
 protected:
     // Throws DownloadError when no opener is injected.
@@ -135,6 +151,8 @@ protected:
     long long received_bytes_ = 0;
     std::optional<long long> budget_allowance_;
     long long budget_resume_credit_ = 0;
+    std::optional<std::pair<long long, std::optional<long long>>>
+        expected_range_;
 };
 
 }  // namespace ytdlp

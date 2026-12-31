@@ -160,6 +160,70 @@ std::optional<std::string> extract_json_string_field(const std::string& json,
 // POSIX shell quoting of an argv list (Python shlex.join equivalent).
 std::string shell_quote_argv(const std::vector<std::string>& argv);
 
+// ---- ytdlp.cpp's own GitHub releases (kubobeem/ytdlp.cpp) ----
+// The Updater above is the upstream yt-dlp port (yt-dlp_* binary
+// assets). This project's own releases ship archives instead:
+//   ytdlp-cpp-<tag>-linux-x86_64.tar.gz
+//   ytdlp-cpp-<tag>-linux-arm64.tar.gz
+//   ytdlp-cpp-<tag>-windows-x86_64.zip
+//   SHA256SUMS
+// (see .github/workflows/release.yml). The helpers below select
+// exactly one of those assets and verify it against SHA256SUMS.
+// Verification is fail-closed: a missing/duplicate asset, a
+// missing/duplicate checksum entry, or a hash mismatch is an
+// error, never "skip verification" (stricter than upstream's
+// suffix match + warn-and-continue in query_update()).
+struct ReleaseAsset {
+    std::string name;
+    std::string url;  // browser_download_url
+    std::optional<long long> size;
+};
+
+struct OwnRelease {
+    std::string tag;      // as published, e.g. "v0.1.4"
+    std::string version;  // tag without a leading 'v'
+    std::string html_url;
+    std::vector<ReleaseAsset> assets;
+};
+
+// Archive name for (tag, os, arch); os/arch accept the usual
+// spellings (linux/win32/windows, x86_64/amd64, aarch64/arm64).
+// Nullopt for combinations with no published asset (e.g.
+// windows/arm64, darwin) or a malformed tag.
+std::optional<std::string> own_release_asset_name(const std::string& tag,
+                                                  const std::string& os,
+                                                  const std::string& arch);
+// Same for this machine (compile-time OS + uname machine).
+std::optional<std::string> native_own_release_asset_name(
+    const std::string& tag);
+
+// Parse a GitHub releases/latest JSON body. Nullopt when the tag
+// is missing/malformed, an asset name is duplicated or contains
+// a path separator/control character, or a download URL is not
+// https://github.com/... (the only host release assets use).
+std::optional<OwnRelease> parse_own_release(const std::string& json);
+
+// Exact-name asset lookup; nullopt when absent (duplicates were
+// already rejected by parse_own_release).
+std::optional<ReleaseAsset> select_release_asset(const OwnRelease& release,
+                                                 const std::string& name);
+// Asset for (os, arch) plus the SHA256SUMS asset, in that order;
+// nullopt when either is missing.
+std::optional<std::pair<ReleaseAsset, ReleaseAsset>> select_own_release_assets(
+    const OwnRelease& release, const std::string& os,
+    const std::string& arch);
+
+// SHA256SUMS entry for an exact filename. Lines must be
+// "<64 hex><space><space-or-*><filename>"; a duplicate entry
+// (even an identical one) or a malformed line naming the file
+// yields nullopt. Other files' lines are ignored.
+std::optional<std::string> sha256sums_entry(const std::string& sums_text,
+                                            const std::string& filename);
+// True only when the entry exists and equals sha256(bytes).
+bool verify_sha256sums_entry(const std::vector<uint8_t>& bytes,
+                             const std::string& sums_text,
+                             const std::string& filename);
+
 struct UpdateInfo {
     std::string tag;
     std::optional<std::string> version;

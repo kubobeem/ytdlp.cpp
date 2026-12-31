@@ -58,6 +58,9 @@ const std::vector<std::string>& media_common_video();
 const std::vector<std::string>& media_common_audio();
 const std::vector<std::string>& media_thumbnails();
 const std::vector<std::string>& media_subtitles();
+// FFmpegVideoConvertorPP.SUPPORTED_EXTS (== Remuxer's): sorted
+// common_video+gif, then sorted common_audio+aac+vorbis (18 exts).
+const std::vector<std::string>& video_convertor_supported_exts();
 
 // create_mapping_re / resolve_mapping (ffmpeg.py).
 // mapping_matches: does `mapping` fully match the format mapping
@@ -254,6 +257,11 @@ public:
                            ProcessRunner runner = default_process_runner());
     std::pair<std::vector<std::string>, Value> run_impl(Value info) override;
     static std::vector<std::string> options_for(const std::string& target_ext);
+    // Python dispatches _options() virtually: Convertor re-encodes,
+    // Remuxer stream-copies. run_impl must go through this, not the
+    // static options_for (which always yields the recode argv).
+    virtual std::vector<std::string> options(const std::string& target_ext) const;
+    const std::string& mapping() const { return mapping_; }
 
 protected:
     std::string mapping_;
@@ -265,6 +273,7 @@ public:
     FFmpegVideoRemuxerPP(PpYdl* ydl, const std::string& preferedformat = "mkv",
                          ProcessRunner runner = ProcessRunner());
     static std::vector<std::string> options_for(const std::string& target_ext);
+    std::vector<std::string> options(const std::string& target_ext) const override;
 };
 
 class FFmpegEmbedSubtitlePP : public FFmpegPostProcessor {
@@ -382,7 +391,7 @@ public:
 private:
     bool force_keyframes_;
     std::string prepare_filename(int number, const Value& chapter, const Value& info);
-    std::optional<std::pair<std::string, std::vector<std::string>>> ffmpeg_args_for_chapter(
+    std::pair<std::string, std::vector<std::string>> ffmpeg_args_for_chapter(
         int number, Value& chapter, const Value& info);
 };
 

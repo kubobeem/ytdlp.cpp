@@ -1,0 +1,5 @@
+ytdlp-cpp (0.1.4-1) unstable; urgency=medium
+
+  * Initial Debian packaging (template under packaging/debian).
+
+ -- kubobeem <TODO@example.invalid>  Thu, 31 Dec 2026 20:39:00 +0900

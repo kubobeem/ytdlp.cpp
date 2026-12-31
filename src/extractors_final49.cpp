@@ -187,10 +187,9 @@ std::pair<Value, Value> tunein_formats_and_subtitles(
     return {formats, subtitles};
 }
 
-// Deviation: Python suitable() excludes episode URLs from
-// TuneInPodcastIE; suitable() is not virtual in the base, so the
-// episode extractor is registered first and routing matches Python.
-// suitable() on the podcast extractor alone still matches episodes.
+// TuneInPodcastIE::suitable() excludes episode URLs (Python
+// suitable() override); registration order also puts the episode
+// extractor first.
 IE_CLASS(TuneInStationIE, "TuneInStation",
          R"RE(https?://tunein\.com/radio/[^/?#]+(?P<id>s\d+))RE")
     std::string station_id = match_id(url).value_or("");
@@ -269,8 +268,17 @@ IE_CLASS(TuneInPodcastEpisodeIE, "TuneInPodcastEpisode",
     return info;
 IE_END
 
-IE_CLASS(TuneInPodcastIE, "TuneInPodcast",
-         R"RE(https?://tunein\.com/podcasts(?:/[^/?#]+){1,2}(?P<id>p\d+))RE")
+class TuneInPodcastIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "TuneInPodcast"; }
+    std::string valid_url() const override {
+        return R"RE(https?://tunein\.com/podcasts(?:/[^/?#]+){1,2}(?P<id>p\d+))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        return !TuneInPodcastEpisodeIE().suitable(url) &&
+               InfoExtractor::suitable(url);
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string podcast_id = match_id(url).value_or("");
     // Python OnDemandPagedList(page_size=20), materialized eagerly:
     // pages are fetched until a page yields fewer than 20 entries.
@@ -494,7 +502,7 @@ IE_CLASS(ViuOTTIE, "ViuOTT",
         {"product_id", video_id},
     };
     std::string country_upper = country_code;
-    for (auto& c : country_upper) c = std::toupper(c);
+    for (auto& c : country_upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     static const std::map<std::string, int> kAreaId = {
         {"HK", 1}, {"SG", 2}, {"TH", 4}, {"PH", 5}};
     if (auto it = kAreaId.find(country_upper); it != kAreaId.end())
@@ -555,7 +563,7 @@ IE_CLASS(ViuOTTIE, "ViuOTT",
     static const std::map<std::string, int> kLanguageFlag = {
         {"zh-hk", 1}, {"zh-cn", 2}, {"en-us", 3}};
     std::string lang_lower = lang_code;
-    for (auto& c : lang_lower) c = std::tolower(c);
+    for (auto& c : lang_lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     std::map<std::string, std::string> playback_query = {
         {"ccs_product_id", py_str(jval_or_null(video_data, "ccs_product_id"))},
         {"language_flag_id",
@@ -1436,9 +1444,9 @@ IE_CLASS(BandcampIE, "Bandcamp",
     return info;
 IE_END
 
-// Deviation: suitable() exclusion of Weekly/track URLs is by
-// registration order (see TuneInPodcast note); the patterns do not
-// overlap in practice.
+// Python suitable() excludes Weekly/track URLs, but those patterns
+// (/radio?show=, /track/) are disjoint from /album/, so the
+// exclusion can never trigger; no override needed.
 IE_CLASS(BandcampAlbumIE, "BandcampAlbum",
          R"RE(https?://(?:(?P<subdomain>[^.]+)\.)?bandcamp\.com/album/(?P<id>[^/?#&]+))RE")
     auto [named, groups] = match_valid_url(url);

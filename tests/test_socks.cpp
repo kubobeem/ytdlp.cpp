@@ -9,9 +9,11 @@
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <csignal>
 #include <thread>
 #include <unistd.h>
@@ -26,15 +28,31 @@ struct Opts {
     int force_method = -1;  // socks5: reply this auth method, then stop
     int force_atype = -1;   // socks5: reply this address type
     int reserved = 0;       // socks5: reply reserved byte
+    // Set by ~Server so a sleeping handler wakes at once instead
+    // of holding the join for the full sleep_s (the timeout tests
+    // otherwise cost sleep_s each, not the client timeout).
+    std::shared_ptr<std::atomic<bool>> stop;
 };
 struct Server {
     int listen_fd = -1; int port = 0; std::thread th;
+    std::shared_ptr<std::atomic<bool>> stop =
+        std::make_shared<std::atomic<bool>>(false);
     Server() = default;
     Server(const Server&) = delete; Server& operator=(const Server&) = delete;
-    Server(Server&& o) noexcept : listen_fd(o.listen_fd), port(o.port), th(std::move(o.th)) { o.listen_fd = -1; }
-    Server& operator=(Server&& o) noexcept { if (this != &o) { listen_fd = o.listen_fd; port = o.port; th = std::move(o.th); o.listen_fd = -1; } return *this; }
-    ~Server() { if (listen_fd >= 0) { ::shutdown(listen_fd, SHUT_RDWR); ::close(listen_fd); } if (th.joinable()) th.join(); }
+    Server(Server&& o) noexcept : listen_fd(o.listen_fd), port(o.port), th(std::move(o.th)), stop(std::move(o.stop)) { o.listen_fd = -1; }
+    Server& operator=(Server&& o) noexcept { if (this != &o) { listen_fd = o.listen_fd; port = o.port; th = std::move(o.th); stop = std::move(o.stop); o.listen_fd = -1; } return *this; }
+    ~Server() { if (stop) stop->store(true); if (listen_fd >= 0) { ::shutdown(listen_fd, SHUT_RDWR); ::close(listen_fd); } if (th.joinable()) th.join(); }
 };
+// Interruptible handler sleep: returns early when ~Server sets stop.
+static void sleep_interruptible(const Opts& o) {
+    if (o.sleep_s <= 0) return;
+    auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::duration<double>(o.sleep_s);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (o.stop && o.stop->load()) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
 // buffered reader over a fd
 struct Reader {
     int fd; std::string buf;
@@ -76,7 +94,7 @@ static std::vector<uint8_t> pack8(std::initializer_list<int> xs) { std::vector<u
 
 static void handle5(int fd, Opts o) {
     Reader r{fd, ""};
-    if (o.sleep_s > 0) { std::this_thread::sleep_for(std::chrono::duration<double>(o.sleep_s)); }
+    sleep_interruptible(o);
     try {
         auto h = r.exact(2); int ver = h[0], nmethods = h[1];
         (void)ver;
@@ -124,7 +142,7 @@ static void handle5(int fd, Opts o) {
 }
 static void handle4(int fd, Opts o) {
     Reader r{fd, ""};
-    if (o.sleep_s > 0) { std::this_thread::sleep_for(std::chrono::duration<double>(o.sleep_s)); }
+    sleep_interruptible(o);
     try {
         auto h = r.exact(8); int ver = h[0], cmd = h[1];
         int port = (h[2] << 8) | h[3];
@@ -169,6 +187,7 @@ static Server start_server(bool v5, Opts o, const std::string& bind_ip = "127.0.
     listen(s.listen_fd, 4);
     sockaddr_storage a{}; socklen_t n = sizeof(a); getsockname(s.listen_fd, (sockaddr*)&a, &n);
     s.port = fam == AF_INET ? ntohs(((sockaddr_in*)&a)->sin_port) : ntohs(((sockaddr_in6*)&a)->sin6_port);
+    o.stop = s.stop;
     int lfd = s.listen_fd;
     s.th = std::thread([lfd, v5, o]() {
         int fd = accept(lfd, nullptr, nullptr);

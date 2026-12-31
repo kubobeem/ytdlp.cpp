@@ -50,9 +50,25 @@ for f in "$dir"/*.yaml; do
   echo "updated $f -> $version"
 done
 
-# Fail loudly if the installer manifest did not take the values
-# (e.g. the YAML shape changed and the seds above no-oped).
+# Fail loudly if any manifest did not take the values (e.g. the
+# YAML shape changed and a sed above no-oped). PackageVersion is
+# checked per file: one grep over "$dir"/*.yaml succeeds if ANY
+# file matches, so a single manifest left at the old version
+# would slip through and winget would reject the set for
+# mismatched PackageVersion across the three files.
+count=0
+for f in "$dir"/*.yaml; do
+  [ -f "$f" ] || continue
+  count=$((count + 1))
+  if ! grep -q "^PackageVersion: $version\$" "$f"; then
+    echo "PackageVersion not updated in $f" >&2
+    exit 1
+  fi
+done
+if [ "$count" -eq 0 ]; then
+  echo "no manifests found in $dir" >&2
+  exit 1
+fi
 grep -q "InstallerUrl: $url" "$dir"/*.yaml
 grep -q "InstallerSha256: $sha" "$dir"/*.yaml
-grep -q "^PackageVersion: $version\$" "$dir"/*.yaml
 echo "winget manifests now at $version ($sha)"

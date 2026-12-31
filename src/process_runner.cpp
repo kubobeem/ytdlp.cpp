@@ -34,6 +34,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -429,7 +430,12 @@ bool create_child(const std::vector<std::string>& cmd,
 
     SIZE_T attr_size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
-    std::vector<char> attr_buf(attr_size);
+    // PROC_THREAD_ATTRIBUTE_LIST contains pointers; vector<char>
+    // only guarantees alignof(char), so back it with max_align_t
+    // storage instead of relying on allocator over-alignment.
+    std::vector<std::max_align_t> attr_buf(
+        (attr_size + sizeof(std::max_align_t) - 1) /
+        sizeof(std::max_align_t));
     si.lpAttributeList =
         reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
     // The handle list must not contain duplicates.
@@ -913,13 +919,7 @@ std::string executable_dir() {
 // resolution only (microseconds), unlike a guard held for a
 // whole ffmpeg run; the child also gets a sane umask
 // child-side at spawn for the execve itself.
-struct ResolveUmaskGuard {
-#if defined(__CYGWIN__) || defined(__MSYS__)
-    std::unique_lock<std::mutex> lock{umask_guard_mutex()};
-    mode_t old = ::umask(0077);
-    ~ResolveUmaskGuard() { ::umask(old); }
-#endif
-};
+// (Guard: MsysUmaskGuard from process_runner.hpp.)
 
 bool executable_file(const std::string& candidate) {
     struct stat st {};
@@ -935,7 +935,7 @@ bool executable_file(const std::string& candidate) {
 // yt-dlp.exe), then PATH, trying an ".exe" suffix in each
 // directory; the cwd is only searched when PATH contains it.
 std::string resolve_executable(const std::string& prog, const std::string& path_env) {
-    [[maybe_unused]] ResolveUmaskGuard umask_guard;
+    [[maybe_unused]] MsysUmaskGuard umask_guard;
     if (prog.find('/') != std::string::npos) return prog;
 #if defined(__CYGWIN__)
     if (prog.find('\\') != std::string::npos) return prog;
@@ -1672,6 +1672,13 @@ void note_cgroup_failure_locked(CgroupGate& gate,
 // run proceeds with /proc tracking either way).
 std::string make_child_cgroup() {
     if (std::getenv("YTDLP_CPP_NO_CGROUP")) return "";
+#ifdef __ANDROID__
+    // Android never delegates a writable cgroup v2 subtree to an
+    // app uid, so every Termux run would print the "containment
+    // unavailable" warning once and fall back to /proc tracking.
+    // Skip straight to that fallback, silently.
+    return "";
+#endif
     std::string base = cgroup_base();
     CgroupGate& gate = cgroup_gate();
     std::lock_guard<std::mutex> lock(gate.mutex);
@@ -2012,7 +2019,15 @@ std::vector<std::string> build_merged_env(const ProcessOptions& opts,
         if (kv.first == "PATH") path_env = kv.second;
         env_strings.push_back(kv.first + "=" + kv.second);
     }
-    if (path_env.empty()) path_env = "/usr/bin:/bin";  // execvp default-ish
+    if (path_env.empty()) {
+        // execvp default-ish -- except on Termux, where /usr/bin and
+        // /bin do not exist and every tool (ffmpeg, curl) lives in
+        // $PREFIX/bin; with PATH unset they would never be found.
+        if (const char* prefix = std::getenv("PREFIX"); prefix && *prefix)
+            path_env = std::string(prefix) + "/bin:/system/bin";
+        else
+            path_env = "/usr/bin:/bin";
+    }
     return env_strings;
 }
 
@@ -2172,8 +2187,11 @@ ProcessResult run_process_posix(const std::vector<std::string>& cmd, const Proce
         // to keep writing) when this process exits.  Terminal
         // SIGINT is forwarded by interrupt_handler instead.
         // setsid is async-signal-safe; failure (already a group
-        // leader) just leaves the parent's kill(pid) fallback.
-        (void)::setsid();
+        // leader, e.g. our pid recycled a dead leader's pgid)
+        // must fail the spawn: continuing would leave us in the
+        // parent's process group, and the parent's kill(-pid)
+        // teardown would then signal that whole group.
+        if (::setsid() < 0) child_fail(exec_fd, errno + 3000);
 #if defined(__CYGWIN__) || defined(__MSYS__)
         // Restrictive umask (0777) makes execve of a script
         // fail ENOENT there; set a sane one in the child
@@ -3300,7 +3318,10 @@ std::optional<StreamingChild> spawn_streaming_child(
             if (interrupt_guard->took_over[i])
                 ::sigaction(kInterruptSignals[i], &dfl, nullptr);
         ::sigprocmask(SIG_UNBLOCK, &unblock, nullptr);
-        (void)::setsid();
+        // Fail closed on setsid failure: see run_process_posix
+        // (continuing would put kill(-pid) teardown on the
+        // parent's process group).
+        if (::setsid() < 0) child_fail(exec_fd, errno);
 #if defined(__CYGWIN__) || defined(__MSYS__)
         // Restrictive umask (0777) makes execve of a script
         // fail ENOENT there; set a sane one in the child

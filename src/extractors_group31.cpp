@@ -487,7 +487,9 @@ IE_CLASS(NiconicoIE, "Niconico",
     if (pay_video) {
         auto cont = jbool(*pay_video, "isContinuationBenefit");
         auto ppv = jbool(*pay_video, "isPpv");
-        if (cont || ppv) needs_auth = (cont && *cont) || (ppv && *ppv);
+        // Python traverse any: first present bool wins.
+        if (cont) needs_auth = cont;
+        else if (ppv) needs_auth = ppv;
         needs_subscription = jbool(*pay_video, "isAdmission");
         needs_premium = jbool(*pay_video, "isPremium");
     }
@@ -576,7 +578,8 @@ IE_CLASS(NiconicoIE, "Niconico",
     // channel/owner: first of ('channel', 'owner') that is a dict.
     {
         const Value* owner = jget(api_data, "channel");
-        if (!owner || !owner->is_object()) owner = jget(api_data, "owner");
+        if (!owner || !owner->is_object() || owner->as_object().empty())
+            owner = jget(api_data, "owner");
         if (owner && owner->is_object()) {
             auto name = jstr(*owner, "name");
             if (!name) name = jstr(*owner, "nickname");

@@ -2422,10 +2422,16 @@ void test_batch5_c() {
                           "https://example.com/videos/watch/"
                           "9c9de5e8-0a1e-484a-b099-e80766180a6d"),
              std::string(""));
-    // The pin URL also matches the collection pattern; order
-    // is what routes it to Pinterest.
-    CHECK(c_t_find(extractors, "PinterestCollection")
-              ->suitable("https://www.pinterest.com/pin/123/"));
+    // The pin URL also matches the collection pattern, but
+    // PinterestCollectionIE.suitable() yields to PinterestIE
+    // upstream, so it is not suitable; _match_id() does not
+    // consult suitable() and still captures the pin id.
+    CHECK(!c_t_find(extractors, "PinterestCollection")
+               ->suitable("https://www.pinterest.com/pin/123/"));
+    CHECK_EQ(c_t_find(extractors, "PinterestCollection")
+                 ->match_id("https://www.pinterest.com/pin/123/")
+                 .value_or(""),
+             std::string("123"));
 
     // ---- PeerTube video ----
     {

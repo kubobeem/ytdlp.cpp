@@ -52,6 +52,11 @@ struct FetchResult {
     // fetcher knows (-1 = unknown; content.size() is charged
     // instead). Set on capped requests, including failures.
     long long downloaded_bytes = -1;
+    // Response Content-Type, as sent ("" when the fetcher
+    // does not know / the response carried none).  Manifest
+    // fetches classify it (see manifest_budget.hpp); other
+    // callers may ignore it.
+    std::string content_type;
     // The fetch failed (HTTP error, body over the request's
     // max_bytes cap, ...). Only set when the request carried
     // a cap, so the downloaded byte count above survives;
@@ -87,8 +92,20 @@ std::optional<FetchResult> request_webpage(
 // overruns the byte pool) returns nullopt with one warning
 // even when fatal: that is truncation, like the format
 // budget, not a fetch failure. A fetch failure itself still
-// throws when fatal. A null budget is a plain
-// request_webpage.
+// throws when fatal. A null budget still enforces the
+// per-document cap and Content-Type gate (local pool);
+// only a plain validation fetch (Unknown, no cap) is a
+// plain request_webpage.
+//
+// `expected` is the manifest kind being fetched: a response
+// whose Content-Type unambiguously names a different kind
+// (or a non-manifest type such as text/html) is discarded
+// the same way, after charging its bytes, instead of being
+// fed to the parser.  Unknown/generic types are accepted.
+// `max_doc_bytes` caps this one document (transfer included)
+// inside the pooled budget; -1 means the pool alone binds
+// (is_valid_url's plain-entry validation, which is not a
+// manifest fetch).
 std::optional<FetchResult> request_webpage_budgeted(
     const WebpageFetcher& fetch, const std::string& url,
     const std::optional<std::string>& video_id,
@@ -96,7 +113,9 @@ std::optional<FetchResult> request_webpage_budgeted(
     const std::optional<std::string>& data,
     const std::map<std::string, std::string>& headers,
     const std::map<std::string, std::string>& query,
-    const ManifestBudgetPtr& budget, WarnFn2 warn = nullptr);
+    const ManifestBudgetPtr& budget, WarnFn2 warn = nullptr,
+    ManifestKind expected = ManifestKind::Unknown,
+    long long max_doc_bytes = ManifestBudget::kMaxManifestBytes);
 std::optional<std::string> download_webpage(
     const WebpageFetcher& fetch, const std::string& url,
     const std::optional<std::string>& video_id = std::nullopt,

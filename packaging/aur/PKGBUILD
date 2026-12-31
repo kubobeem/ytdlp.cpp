@@ -1,0 +1,32 @@
+# Maintainer: kubobeem <TODO@example.invalid>
+# AUR PKGBUILD template. Not published: no AUR package exists yet.
+# Before submitting, run `updpkgsums` to replace the placeholder
+# hash with the real source-tarball sha256, generate .SRCINFO with
+# `makepkg --printsrcinfo > .SRCINFO`, and build-test with
+# `makepkg -si`. See packaging/README.md.
+pkgname=ytdlp-cpp
+pkgver=0.1.4
+pkgrel=1
+pkgdesc='C++17 port of yt-dlp (standalone CLI)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/kubobeem/ytdlp.cpp'
+license=('Unlicense')
+depends=('gcc-libs' 'glibc' 'openssl')
+makedepends=('cmake')
+optdepends=('ffmpeg: merging formats and audio extraction'
+            'curl: libcurl dlopen target and fallback command')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('REPLACE_WITH_SHA256_OF_SOURCE_TARBALL')
+
+build() {
+  cmake -S "ytdlp.cpp-$pkgver" -B build \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+  cmake --build build --target ytdlp-cpp
+}
+
+package() {
+  DESTDIR="$pkgdir" cmake --install build
+  install -Dm644 "ytdlp.cpp-$pkgver/LICENSE" \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

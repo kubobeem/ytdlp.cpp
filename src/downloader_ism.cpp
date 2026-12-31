@@ -484,7 +484,8 @@ bool IsmFD::real_download(const std::string& filename, const Value& info_dict) {
 
         bool fatal = !skip_unavailable;
         RetryManager retry_manager(
-            (int)param_number("fragment_retries", 10),
+            sanitize_retry_count(param_number("fragment_retries", 10),
+                                 10000),
             [this, frag_index, fatal](const std::string& err, int attempt, int retries) {
                 report_retry(err, attempt, retries, frag_index, fatal);
             });

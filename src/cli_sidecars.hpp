@@ -28,6 +28,11 @@ struct SubtitleFile {
     std::string lang;
     std::string ext;   // lower-case, e.g. "vtt"
     std::string path;
+    // Extractor-provided track name (requested_subtitles[lang]
+    // ['name']); EmbedSubtitle copies it to handler_name/title.
+    // Empty when the extractor gave none, or after a subtitle
+    // conversion (yt-dlp's SubtitlesConvertor drops it).
+    std::string name;
 };
 
 struct SidecarFiles {

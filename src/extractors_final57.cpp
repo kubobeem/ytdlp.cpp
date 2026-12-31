@@ -1307,7 +1307,7 @@ IE_END
 // InfoExtractor::match_id (which reads the 'id' group) returns
 // nullopt for reel URLs, unlike Python's single id group.
 IE_CLASS(InstagramIE, "Instagram",
-         R"IG((?P<url>https?://(?:www\.)?instagram\.com(?:/(?:[^/?#]{1,4}|[^/?#]{6,}|[^/?#s][^/?#]{4}|s[^/?#h][^/?#]{3}|sh[^/?#a][^/?#]{2}|sha[^/?#r][^/?#]|shar[^/?#e]))?/(?:(?:p|tv)/(?P<id>[^/?#&]+)|reels?/(?:(?P<id2>[^/?#]{1,4}|[^/?#]{6,}|[^/?#a][^/?#]{4}|a[^/?#u][^/?#]{3}|au[^/?#d][^/?#]{2}|aud[^/?#i][^/?#]|audi[^/?#o])(?:[/?#&]|$)|(?P<id3>audio)(?:[?#&]|$)))))IG")
+         R"IG((?P<url>https?://(?:www\.)?instagram\.com(?:/(?:[^/?#]{1,4}|[^/?#]{6,}|[^/?#s][^/?#]{4}|s[^/?#h][^/?#]{3}|sh[^/?#a][^/?#]{2}|sha[^/?#r][^/?#]|shar[^/?#e]))?/(?:(?:p|tv)/(?P<id>[^/?#&]+)|reels?/(?:(?P<id2>[^/?#&]{1,4}|[^/?#&]{6,}|[^/?#&a][^/?#&]{4}|a[^/?#&u][^/?#&]{3}|au[^/?#&d][^/?#&]{2}|aud[^/?#&i][^/?#&]|audi[^/?#&o])(?:[/?#&]|$)|(?P<id3>audio)(?:[?#&]|$)))))IG")
     auto [named, groups] = match_valid_url(url);
     std::string video_id = named.count("id") ? named["id"]
                              : named.count("id2") ? named["id2"] : named["id3"];
@@ -2101,10 +2101,35 @@ IE_END
 
 // Python's _VALID_URL is a list of two patterns; combined here with
 // the second id group renamed (so match_id returns nullopt for
-// @user URLs, unlike Python). The (?!\?.*\bz=video) lookahead is
-// dropped: VK is registered first and claims z=video URLs.
-IE_CLASS(VKUserVideosIE, "VKUserVideos",
-         R"RE(https?://(?:(?:m|new)\.)?vk(?:video\.ru|\.com/video)(?:/playlist/(?P<id>-?\d+_-?\d+)|/(?P<id2>@[^/?#]+)(?:/all)?/?(?:[?#]|$)))RE")
+// @user URLs, unlike Python). The second pattern's
+// (?!\?.*\bz=video) lookahead is restored in suitable() below.
+class VKUserVideosIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "VKUserVideos"; }
+    std::string valid_url() const override {
+        return R"RE(https?://(?:(?:m|new)\.)?vk(?:video\.ru|\.com/video)(?:/playlist/(?P<id>-?\d+_-?\d+)|/(?P<id2>@[^/?#]+)(?:/all)?/?(?:[?#]|$)))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        if (!InfoExtractor::suitable(url)) return false;
+        // Only the @user branch carries the lookahead; playlist
+        // URLs are unaffected. \bz=video: 'z' at a word boundary.
+        if (url.find("/playlist/") != std::string::npos) return true;
+        size_t q = url.find('?');
+        size_t hash = url.find('#');
+        if (q == std::string::npos ||
+            (hash != std::string::npos && hash < q))
+            return true;
+        for (size_t i = q + 1; i + 7 <= url.size(); ++i) {
+            if (url.compare(i, 7, "z=video") != 0) continue;
+            char prev = url[i - 1];
+            bool word = (prev >= 'a' && prev <= 'z') ||
+                        (prev >= 'A' && prev <= 'Z') ||
+                        (prev >= '0' && prev <= '9') || prev == '_';
+            if (!word) return false;
+        }
+        return true;
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     auto [named, groups] = match_valid_url(url);
     std::string u_id = named.count("id") ? named["id"] : named["id2"];
     std::string webpage = vk_webpage(ctx, url, u_id).value_or("");
@@ -2169,7 +2194,8 @@ IE_CLASS(VKUserVideosIE, "VKUserVideos",
         count += new_count;
     }
     return playlist_result(entries, page_id + "_" + section, playlist_title);
-IE_END
+    }
+};
 
 // VKWallPostIE._decode / _unmask_url are dead code upstream (the
 // audio url is used directly); ported for completeness.

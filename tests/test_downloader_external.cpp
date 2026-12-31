@@ -207,6 +207,11 @@ int main() {
                  Value::object({{"User-Agent", Value("test-agent")}}));
         auto cmd = fd2.make_cmd("/tmp/out.mp4", info);
         CHECK_EQ(cmd[0], "curl");
+        // -q must be first (disables .curlrc); --globoff stops
+        // URL sequence expansion into extra transfers.
+        CHECK_EQ(cmd[1], "-q");
+        CHECK(has_arg(cmd, "--globoff"));
+        CHECK(has_pair(cmd, "--noproxy", "*"));  // no env proxy
         CHECK(has_arg(cmd, "--location"));
         CHECK(has_pair(cmd, "-o", "/tmp/out.mp4"));
         CHECK(has_arg(cmd, "--compressed"));
@@ -289,6 +294,7 @@ int main() {
         Value info = base_info("https://example.com/v.mp4");
         auto cmd = fd.make_cmd("/tmp/out.mp4", info);
         CHECK_EQ(cmd[0], "wget");
+        CHECK(has_arg(cmd, "--no-config"));
         CHECK(has_pair(cmd, "-O", "/tmp/out.mp4"));
         CHECK(has_arg(cmd, "-nv"));
         // Only cookies for this URL, in a temp file -- never the
@@ -296,8 +302,18 @@ int main() {
         CHECK(!has_pair(cmd, "--load-cookies", "/tmp/ytdlp_wget_cookies.txt"));
         CHECK(has_arg(cmd, "--max-redirect=0"));
         CHECK(has_pair(cmd, "--tries", "0"));
-        CHECK(has_pair(cmd, "--execute", "http_proxy=http://proxy:8080"));
-        CHECK(has_pair(cmd, "--execute", "https_proxy=http://proxy:8080"));
+        // Proxy rides in a 0600 --config wgetrc, not argv
+        // (--execute exposed it and allowed newline injection).
+        CHECK(!has_arg(cmd, "--execute"));
+        std::string wget_config;
+        for (const std::string& a : cmd)
+            if (a.rfind("--config=", 0) == 0) wget_config = a.substr(9);
+        CHECK(!wget_config.empty());
+        std::string wgetrc = read_file(wget_config);
+        CHECK(wgetrc.find("http_proxy = http://proxy:8080") !=
+              std::string::npos);
+        CHECK(wgetrc.find("https_proxy = http://proxy:8080") !=
+              std::string::npos);
         CHECK(has_arg(cmd, "--no-check-certificate"));
     }
     {
@@ -314,9 +330,60 @@ int main() {
         CHECK(!has_arg(cmd, "--load-cookies=/tmp/ytdlp_aria_cookies.txt"));
         CHECK(has_arg(cmd, "--max-redirect=0"));
         CHECK(has_arg(cmd, "--allow-overwrite=true"));
+        // Torrent/metalink following is off (content-type must
+        // not turn the download into a torrent file set + seed).
+        CHECK(has_arg(cmd, "--follow-torrent=false"));
+        CHECK(has_arg(cmd, "--follow-metalink=false"));
+        CHECK(has_arg(cmd, "--no-proxy=*"));
         CHECK(has_pair(cmd, "--dir", "/tmp/dl/"));
         CHECK(has_pair(cmd, "--out", "./out.mp4"));
         CHECK_EQ(cmd.back(), "https://example.com/v.mp4");
+    }
+    {
+        // Hop-by-hop/framing headers from http_headers are
+        // dropped for external tools; wget reads no wgetrc and
+        // no env proxy.
+        FakeRunner fake;
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("http_headers",
+                 Value::object({{"Host", Value("victim.example")},
+                                {"Content-Length", Value("999")},
+                                {"Transfer-Encoding", Value("chunked")},
+                                {"Connection", Value("close")},
+                                {"Ytdl-Request-Proxy",
+                                 Value("http://user:pass@proxy:8080")},
+                                {"X-Ok", Value("1")}}));
+        CurlFD curl(YdlHooks(), Value::object({}), nullptr,
+                    fake.as_runner());
+        curl.available_with_runner(fake.as_runner());
+        auto cmd = curl.make_cmd("/tmp/out.mp4", info);
+        // X-Ok is not on the known-safe allowlist, so it is
+        // credential-class: it must ride in the 0600 -K config
+        // file, never in argv (ps-visible), like Authorization.
+        CHECK(!has_pair(cmd, "--header", "X-Ok: 1"));
+        std::string curl_config;
+        for (size_t i = 0; i + 1 < cmd.size(); ++i)
+            if (cmd[i] == "--config") curl_config = cmd[i + 1];
+        CHECK(!curl_config.empty());
+        CHECK(read_file(curl_config).find("header = \"X-Ok: 1\"") !=
+              std::string::npos);
+        for (const std::string& a : cmd) {
+            CHECK(a.find("X-Ok") == std::string::npos);
+            CHECK(a.find("victim.example") == std::string::npos);
+            CHECK(a.find("Content-Length") == std::string::npos);
+            CHECK(a.find("Transfer-Encoding") == std::string::npos);
+            CHECK(a.find("Connection:") == std::string::npos);
+            // Internal proxy directive never reaches argv/wire.
+            CHECK(a.find("user:pass@proxy") == std::string::npos);
+        }
+        auto jar = jar_with_cookie();
+        WgetFD wget(YdlHooks(), Value::object({}), nullptr,
+                    fake.as_runner(), jar);
+        auto wcmd = wget.make_cmd("/tmp/out.mp4", info);
+        CHECK(has_arg(wcmd, "--no-config"));
+        CHECK(has_arg(wcmd, "--no-proxy"));
+        for (const std::string& a : wcmd)
+            CHECK(a.find("victim.example") == std::string::npos);
     }
     {
         // HttpieFD make_cmd: the Cookie header goes in a 0600
@@ -401,6 +468,150 @@ int main() {
         CHECK(has_arg(httpie.make_cmd("/tmp/out.mp4", info), "--max-redirects=0"));
     }
     {
+        // Sensitive headers + credential proxy never reach argv
+        // for curl/wget/aria2c: 0600 tool config files carry
+        // them; ambient config is disabled; a user
+        // configuration_args redirect opt-in is overridden
+        // after the conf args while credentials ride along.
+        FakeRunner fake;
+        Value info = base_info("https://example.com/v.mp4");
+        info.set("http_headers",
+                 Value::object({{"Authorization", Value("Bearer tok-1")},
+                                {"Cookie", Value("sid=xyz")},
+                                {"User-Agent", Value("ua-1")}}));
+        Value params = Value::object({
+            {"proxy", Value("http://user:pw-1@proxy:8080")},
+            {"external_downloader_args",
+             Value::object({
+                 {"curl", Value::array({Value("--location")})},
+                 {"wget", Value::array({Value("--max-redirect=20")})},
+                 {"aria2c", Value::array({Value("--max-redirect=20")})},
+             })},
+        });
+        auto no_secret_in_argv = [](const std::vector<std::string>& cmd) {
+            for (const std::string& a : cmd) {
+                CHECK(a.find("tok-1") == std::string::npos);
+                CHECK(a.find("sid=xyz") == std::string::npos);
+                CHECK(a.find("pw-1") == std::string::npos);
+            }
+        };
+        auto config_of = [](const std::vector<std::string>& cmd,
+                            const std::string& prefix) {
+            for (size_t i = 0; i < cmd.size(); ++i) {
+                if (cmd[i] == prefix && i + 1 < cmd.size())
+                    return cmd[i + 1];
+                if (cmd[i].rfind(prefix + "=", 0) == 0)
+                    return cmd[i].substr(prefix.size() + 1);
+            }
+            return std::string();
+        };
+        auto check_private = [](const std::string& path) {
+            CHECK(!path.empty());
+            CHECK(fs::exists(path));
+#if !defined(_WIN32) && !defined(__CYGWIN__)
+            auto perms = fs::status(path).permissions();
+            CHECK((perms & (fs::perms::group_all |
+                            fs::perms::others_all)) == fs::perms::none);
+#endif
+        };
+        {  // curl: -q first, --config file, guard after conf
+            CurlFD fd(YdlHooks(), params, nullptr, fake.as_runner(),
+                      jar_with_cookie());
+            fd.available_with_runner(fake.as_runner());
+            auto cmd = fd.make_cmd("/tmp/out.mp4", info);
+            no_secret_in_argv(cmd);
+            CHECK_EQ(cmd[1], "-q");
+            CHECK(has_pair(cmd, "--header", "User-Agent: ua-1"));
+            std::string cfg = config_of(cmd, "--config");
+            check_private(cfg);
+            std::string body = read_file(cfg);
+            CHECK(body.find("header = \"Authorization: Bearer tok-1\"") !=
+                  std::string::npos);
+            CHECK(body.find("header = \"Cookie: sid=xyz\"") !=
+                  std::string::npos);
+            CHECK(body.find("proxy = \"http://user:pw-1@proxy:8080\"") !=
+                  std::string::npos);
+            // --max-redirs 0 lands after the conf --location.
+            size_t loc = 0, guard = 0;
+            for (size_t i = 0; i < cmd.size(); ++i) {
+                if (cmd[i] == "--location") loc = i;
+                if (cmd[i] == "--max-redirs") guard = i;
+            }
+            CHECK(loc > 0 && guard > loc);
+            CHECK(has_pair(cmd, "--max-redirs", "0"));
+        }
+        {  // wget: --config wgetrc, guard after conf
+            WgetFD fd(YdlHooks(), params, nullptr, fake.as_runner(),
+                      jar_with_cookie());
+            auto cmd = fd.make_cmd("/tmp/out.mp4", info);
+            no_secret_in_argv(cmd);
+            CHECK(has_pair(cmd, "--header", "User-Agent: ua-1"));
+            std::string cfg = config_of(cmd, "--config");
+            check_private(cfg);
+            std::string body = read_file(cfg);
+            CHECK(body.find("header = Authorization: Bearer tok-1") !=
+                  std::string::npos);
+            CHECK(body.find("http_proxy = http://user:pw-1@proxy:8080") !=
+                  std::string::npos);
+            size_t conf20 = 0, guard = 0;
+            for (size_t i = 0; i < cmd.size(); ++i) {
+                if (cmd[i] == "--max-redirect=20") conf20 = i;
+                if (cmd[i] == "--max-redirect=0") guard = i;
+            }
+            CHECK(conf20 > 0 && guard > conf20);
+        }
+        {  // aria2c: --conf-path replaces --no-conf
+            Aria2cFD fd(YdlHooks(), params, nullptr, fake.as_runner(),
+                        jar_with_cookie());
+            auto cmd = fd.make_cmd("/tmp/out.mp4", info);
+            no_secret_in_argv(cmd);
+            CHECK(!has_arg(cmd, "--no-conf"));
+            CHECK(has_pair(cmd, "--header", "User-Agent: ua-1"));
+            std::string cfg = config_of(cmd, "--conf-path");
+            check_private(cfg);
+            std::string body = read_file(cfg);
+            CHECK(body.find("header=Authorization: Bearer tok-1") !=
+                  std::string::npos);
+            CHECK(body.find("all-proxy=http://user:pw-1@proxy:8080") !=
+                  std::string::npos);
+            size_t conf20 = 0, guard = 0;
+            for (size_t i = 0; i < cmd.size(); ++i) {
+                if (cmd[i] == "--max-redirect=20") conf20 = i;
+                if (cmd[i] == "--max-redirect=0") guard = i;
+            }
+            CHECK(conf20 > 0 && guard > conf20);
+        }
+        {  // No credentials: ambient config still disabled.
+            WgetFD wget(YdlHooks(), Value::object({}), nullptr,
+                        fake.as_runner());
+            auto cmd = wget.make_cmd(
+                "/tmp/out.mp4", base_info("https://example.com/v.mp4"));
+            CHECK(has_arg(cmd, "--no-config"));
+            CurlFD curl(YdlHooks(), Value::object({}), nullptr,
+                        fake.as_runner());
+            curl.available_with_runner(fake.as_runner());
+            auto ccmd = curl.make_cmd(
+                "/tmp/out.mp4", base_info("https://example.com/v.mp4"));
+            CHECK_EQ(ccmd[1], "-q");
+            CHECK(!has_arg(ccmd, "--config"));
+        }
+        {  // Config-line injection via proxy is refused, and a
+           // trailing-space credential is not silently trimmed.
+            Value bad = Value::object(
+                {{"proxy", Value("http://p:8080\noutput_document=/tmp/x")}});
+            WgetFD wget(YdlHooks(), bad, nullptr, fake.as_runner());
+            CHECK_THROWS(wget.make_cmd(
+                "/tmp/out.mp4", base_info("https://example.com/v.mp4")));
+            Value info2 = base_info("https://example.com/v.mp4");
+            info2.set("http_headers",
+                      Value::object({{"Authorization",
+                                      Value("Bearer tok-1 ")}}));
+            Aria2cFD aria(YdlHooks(), Value::object({}), nullptr,
+                          fake.as_runner());
+            CHECK_THROWS(aria.make_cmd("/tmp/out.mp4", info2));
+        }
+    }
+    {
         // Extractor-supplied ffmpeg_args are allowlisted: -i /
         // extra outputs / protocol widening never reach argv,
         // legitimate input/output options do.
@@ -441,6 +652,43 @@ int main() {
         }
         CHECK_EQ(inputs, 1);
         CHECK_EQ(whitelists, 1);
+        // Image-sequence pattern in the input URL is refused:
+        // the image2 demuxer would expand it over http.
+        Value pat = base_info("https://example.com/frame%03d.jpg");
+        pat.set("ext", Value("mp4"));
+        pat.set("protocol", Value("https"));
+        CHECK_THROWS(fd.ffmpeg_args("/tmp/out.mp4", pat, ffpp));
+    }
+    {
+        // Under max_filesize, extractor -reconnect* must not
+        // re-transfer inside one attempt invisibly to
+        // snapshot accounting: disabling pairs come last.
+        FakeRunner fake;
+        Value params = Value::object(
+            {{"max_filesize", Value(100000)}});
+        FFmpegFD fd(YdlHooks(), params, nullptr, fake.as_runner());
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        Value info = base_info("https://example.com/stream.m3u8");
+        info.set("ext", Value("mp4"));
+        info.set("protocol", Value("m3u8"));
+        info.set("downloader_options",
+                 Value::object({{"ffmpeg_args",
+                                 Value::array(
+                                     {Value("-reconnect"), Value("1"),
+                                      Value("-reconnect_on_http_error"),
+                                      Value("500")})}}));
+        auto args = fd.ffmpeg_args("/tmp/out.mp4", info, ffpp);
+        std::string last_reconnect, last_on_http;
+        for (size_t i = 0; i + 1 < args.size(); ++i) {
+            if (args[i] == "-reconnect") last_reconnect = args[i + 1];
+            if (args[i] == "-reconnect_on_http_error")
+                last_on_http = args[i + 1];
+        }
+        CHECK_EQ(last_reconnect, std::string("0"));
+        CHECK_EQ(last_on_http, std::string(""));
+        CHECK(has_pair(args, "-max_redirects", "0"));
+        CHECK(has_pair(args, "-reconnect_max_retries", "0"));
     }
     {
         // CRLF injection in header name/value is rejected everywhere.
@@ -497,6 +745,24 @@ int main() {
         CHECK(debug.find("secret-token") == std::string::npos);
         CHECK(debug.find("session=abc") == std::string::npos);
         CHECK(debug.find("***") != std::string::npos);
+        // Joined/equals forms from configuration_args redact too.
+        std::string debug2;
+        YdlHooks hooks2;
+        hooks2.write_debug = [&](const std::string& m, bool) {
+            debug2 += m + "\n";
+        };
+        Value params = Value::object(
+            {{"external_downloader_args",
+              Value::object(
+                  {{"axel",
+                    Value::array(
+                        {Value("--header=Authorization: Bearer tok-2"),
+                         Value("--proxy=http://u:pw-2@proxy:8080")})}})}});
+        AxelFD fd2(hooks2, params, nullptr, fake.as_runner());
+        CHECK(fd2.real_download(dir + "/w.mp4",
+                                base_info("https://example.com/v.mp4")));
+        CHECK(debug2.find("tok-2") == std::string::npos);
+        CHECK(debug2.find("pw-2") == std::string::npos);
     }
     {
         // supports().
@@ -599,6 +865,30 @@ int main() {
         CHECK(has_pair(args, "-map", "0:0"));
         CHECK(has_pair(args, "-map", "1:0"));
         CHECK(has_pair(args, "-f", "mp4"));
+        // requested_formats=null is not a merge: no -map pinning
+        // (a single multi-audio file keeps all its streams).
+        Value null_rf = base_info("https://example.com/v.mp4", "http");
+        null_rf.set("requested_formats", Value());
+        auto args_null = fd.ffmpeg_args("/tmp/out.mp4", null_rf, ffpp);
+        CHECK(!has_arg(args_null, "-map"));
+        // manifest_stream_number is extractor metadata: only a
+        // non-negative integer may reach the -map spec.
+        for (Value bad : {Value(-1), Value(1.5), Value("a"), Value(true)}) {
+            Value bad_info = info;
+            Value rf = bad_info.find("requested_formats")->as_array()[0];
+            rf.set("manifest_stream_number", bad);
+            Value rf2 = bad_info.find("requested_formats")->as_array()[1];
+            bad_info.set("requested_formats", Value::array({rf, rf2}));
+            CHECK_THROWS(fd.ffmpeg_args("/tmp/out.mp4", bad_info, ffpp));
+        }
+        Value ok_info = info;
+        Value rf_ok = ok_info.find("requested_formats")->as_array()[0];
+        rf_ok.set("manifest_stream_number", Value(2));
+        Value rf_ok2 = ok_info.find("requested_formats")->as_array()[1];
+        ok_info.set("requested_formats", Value::array({rf_ok, rf_ok2}));
+        auto args_ok = fd.ffmpeg_args("/tmp/out.mp4", ok_info, ffpp);
+        CHECK(has_pair(args_ok, "-map", "0:2"));
+        CHECK(has_pair(args_ok, "-map", "1:0"));
         CHECK_EQ(args.back(), "file:" + child_native_path("/tmp/out.mp4"));
     }
     {

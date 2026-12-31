@@ -97,29 +97,74 @@ std::optional<std::pair<std::string, std::string>>
 youtube_visitor_id_header(
     const Value& params, const Value& ytcfg,
     const std::optional<std::string>& explicit_visitor_data);
+// INNERTUBE_CLIENTS after build_innertube_clients() (15 clients,
+// insertion order preserved; PO-token policies as plain objects
+// with protocol keys https/dash/hls). Deep copy each call, like
+// _get_default_ytcfg's copy.deepcopy.
+Value youtube_innertube_clients();
+std::vector<std::string> youtube_innertube_client_names();
+// _get_requested_clients' allowed_clients: non-'_' clients sorted
+// by priority descending (stable: table order within a priority).
+std::vector<std::string> youtube_allowed_innertube_clients();
+bool youtube_is_innertube_client(const std::string& client);
+
 // _extract_session_index / _extract_client_name /
-// _extract_client_version / _select_api_hostname (ytcfg-only;
-// default-ytcfg fallback is the caller's, divergence noted).
+// _extract_client_version / _select_api_hostname. Client
+// name/version fall back to the default client's table entry
+// (_ytcfg_get_safe), so they only return nullopt when the
+// default client itself is unknown.
 std::optional<long long> youtube_extract_session_index(
     const std::vector<Value>& args);
 std::optional<std::string> youtube_extract_client_name(
-    const Value& ytcfg);
+    const Value& ytcfg, const std::string& default_client = "web");
 std::optional<std::string> youtube_extract_client_version(
-    const Value& ytcfg);
+    const Value& ytcfg, const std::string& default_client = "web");
 std::string youtube_select_api_hostname(
     const Value& params,
     const std::optional<std::string>& req_api_hostname,
     const std::string& default_host);
-// generate_api_headers without cookie-auth headers (those need
-// SID cookies; divergence). Empty values are filtered like
-// upstream filter_dict.
+// generate_api_headers, full port incl. cookie-auth headers.
+// sid_cookies maps cookie name -> value (SAPISID /
+// __Secure-1PAPISID / __Secure-3PAPISID); timestamp is unix
+// seconds for the SAPISIDHASH (caller-injected, upstream uses
+// round(time.time())). X-Goog-AuthUser is stringified (upstream
+// keeps the int; filter_dict keeps 0, so "0" is emitted).
+// Values containing CR/LF are dropped (header-injection guard;
+// upstream has no such filter -- deliberate deviation).
+struct YoutubeApiHeaderOptions {
+  Value params = Value::object({});
+  std::optional<Value> ytcfg;
+  std::optional<std::string> delegated_session_id;
+  std::optional<std::string> user_session_id;
+  std::optional<long long> session_index;
+  std::optional<std::string> visitor_data;
+  std::optional<std::string> api_hostname;
+  std::string default_client = "web";
+  std::map<std::string, std::string> sid_cookies;
+  long long timestamp = 0;
+};
+std::map<std::string, std::string> youtube_generate_api_headers(
+    const YoutubeApiHeaderOptions& options);
+// Legacy 4-arg form: default_host is treated as api_hostname
+// (extractor-arg innertube_host still wins, upstream order).
 std::map<std::string, std::string> youtube_generate_api_headers(
     const Value& params, const Value& ytcfg,
     const std::optional<std::string>& visitor_data,
     const std::string& default_host);
-// _extract_context: INNERTUBE_CONTEXT with hl/timeZone enforced.
+// _make_sid_authorization user-session overload (the
+// additional_parts overload is declared below).
+std::string youtube_make_sid_authorization(
+    const std::string& scheme, const std::string& sid,
+    const std::string& origin,
+    const std::optional<std::string>& user_session_id,
+    long long timestamp);
+// _extract_context: ytcfg INNERTUBE_CONTEXT if present, else the
+// default client's; hl/timeZone/utcOffsetMinutes enforced on an
+// existing client object only (a context without "client" is
+// returned untouched, matching upstream's detached default {}).
 Value youtube_extract_context(const Value& ytcfg,
-                              const std::string& preferred_lang);
+                              const std::string& preferred_lang,
+                              const std::string& default_client = "web");
 // _fix_embedded_ytcfg / _skipped_webpage_data /
 // _extract_signature_timestamp (ytcfg STS part only).
 Value youtube_fix_embedded_ytcfg(Value ytcfg);
@@ -132,8 +177,67 @@ std::optional<long long> youtube_extract_signature_timestamp(
 Value youtube_extract_ytcfg(const std::string& webpage);
 std::optional<Value> youtube_extract_yt_initial_data(
     const std::string& webpage);
+// PO token policy model (pure decision data only; no token
+// fetching and no credential handling). Mirrors upstream
+// _PoTokenContext / StreamingProtocol / BasePoTokenPolicy and
+// the per-client INNERTUBE_CLIENTS policy table, including the
+// build_innertube_clients defaults for clients/protocols with
+// no explicit policy (all flags false).
+enum class YoutubePoTokenContext { Player, Gvs, Subs };
+enum class YoutubeStreamingProtocol { Https, Dash, Hls };
+std::string youtube_po_token_context_name(YoutubePoTokenContext context);
+std::string youtube_streaming_protocol_name(
+    YoutubeStreamingProtocol protocol);
+struct YoutubePoTokenPolicy {
+  bool required = false;
+  bool recommended = false;
+  bool not_required_for_premium = false;
+  // GVS only upstream; always false for player/subs policies.
+  bool not_required_with_player_token = false;
+  bool operator==(const YoutubePoTokenPolicy& o) const {
+    return required == o.required && recommended == o.recommended &&
+           not_required_for_premium == o.not_required_for_premium &&
+           not_required_with_player_token == o.not_required_with_player_token;
+  }
+};
+struct YoutubeClientPoTokenPolicies {
+  std::map<YoutubeStreamingProtocol, YoutubePoTokenPolicy> gvs;
+  YoutubePoTokenPolicy player;
+  YoutubePoTokenPolicy subs;
+};
+// Policy table for one innertube client name. Unknown clients
+// get the upstream defaults (every flag false), matching
+// build_innertube_clients setdefault behaviour.
+YoutubeClientPoTokenPolicies youtube_client_po_token_policies(
+    const std::string& client);
+YoutubePoTokenPolicy youtube_gvs_po_token_policy(
+    const std::string& client, YoutubeStreamingProtocol protocol);
+// Effective "required" after premium/player-token exemptions
+// (upstream gvs_pot_required for GVS; subs use the premium
+// exemption plus the xpe/xpv experiment markers).
+bool youtube_gvs_pot_required(const YoutubePoTokenPolicy& policy,
+                              bool is_premium_subscriber,
+                              bool has_player_token);
+bool youtube_subs_pot_required(const YoutubePoTokenPolicy& policy,
+                               bool is_premium_subscriber,
+                               const std::vector<std::string>& exp_values);
+// The `required=` argument upstream passes to fetch_po_token:
+// effective requirement OR recommended (player/subs/GVS alike).
+bool youtube_pot_fetch_required_arg(bool effective_required,
+                                    const YoutubePoTokenPolicy& policy);
+// fetch_pot extractor-arg gate (never/auto/always; anything
+// else, including empty, behaves as auto). False means the
+// fetch is skipped entirely.
+bool youtube_fetch_pot_allowed(const std::string& fetch_pot_arg,
+                               bool required_arg);
+// Policy as a plain Value object (for embedding in a built
+// client ytcfg under GVS_/PLAYER_/SUBS_PO_TOKEN_POLICY).
+Value youtube_po_token_policy_value(const YoutubePoTokenPolicy& policy);
+
 // build_innertube_clients defaults/priority for one client
-// config (PO token policy objects are not modelled; divergence).
+// config, including PO token policy objects as Value data.
+// Priority is 10 * qualities(tv,web,mweb,android,ios reversed)
+// of the base client, so visionos/unknown bases get -10.
 Value youtube_build_innertube_client(const std::string& client,
                                      Value ytcfg);
 // _generate_audio_pivot_params / _preferred_lang.
@@ -154,11 +258,30 @@ YoutubeAlertReport youtube_report_alerts(
 YoutubeAlertReport youtube_extract_and_report_alerts(
     const Value& data, bool fatal = true);
 // _get_default_ytcfg / _get_innertube_host / _ytcfg_get_safe.
+// Unknown client: upstream raises KeyError; here null Value /
+// empty string. _ytcfg_get_safe falls back on any falsy value
+// (upstream `or`), not just missing.
 Value youtube_get_default_ytcfg(const std::string& client = "web");
 std::string youtube_get_innertube_host(const std::string& client = "web");
 Value youtube_ytcfg_get_safe(const Value& ytcfg,
                              const std::vector<std::string>& path,
                              const std::string& default_client = "web");
+// _download_ytcfg pure parts: where/what to fetch (nullopt =
+// upstream returns {} without fetching: unknown/non-webpage
+// client, or REQUIRE_AUTH while unauthenticated), and the
+// post-download fixups (embedded thirdParty, tv appInstallData
+// removal while unauthenticated). Network stays the caller's.
+struct YoutubeYtcfgDownloadPlan {
+  std::string url;
+  std::map<std::string, std::string> headers;
+  std::string note;
+};
+std::optional<YoutubeYtcfgDownloadPlan> youtube_ytcfg_download_plan(
+    const std::string& client, const std::string& video_id,
+    bool authenticated);
+Value youtube_finalize_downloaded_ytcfg(const std::string& client,
+                                        Value ytcfg,
+                                        bool authenticated);
 // _check_login_required / skip_webpage predicates.
 bool youtube_login_required(bool login_required_flag,
                             bool authenticated);
@@ -168,8 +291,59 @@ bool youtube_should_set_consent(bool has_auth_cookies,
                                 const std::string& socs_value);
 std::string youtube_pref_cookie_value(const std::string& existing,
                                       const std::string& lang);
-// _has_auth_cookies predicate (names only, no values).
+// _has_auth_cookies predicate (names only, no values; the map
+// overload also requires a non-empty SID value, like upstream).
 bool youtube_has_auth_cookies(
     const std::vector<std::string>& cookie_names);
+bool youtube_has_auth_cookie_values(
+    const std::map<std::string, std::string>& cookies);
 std::string youtube_login_hint(const std::string& cookie_hint);
+// _download_ytcfg client -> page URL (nullopt = unknown client,
+// upstream returns {} without downloading).
+std::optional<std::string> youtube_download_ytcfg_url(
+    const std::string& client, const std::string& video_id);
+// _initialize_cookie_auth decision: passed_auth_cookies + debug line.
+struct YoutubeCookieAuthInit {
+  bool passed_auth_cookies = false;
+  std::optional<std::string> debug;
+};
+YoutubeCookieAuthInit youtube_initialize_cookie_auth(bool has_auth_cookies);
+// _get_sid_cookies over a name->value map (values caller-supplied;
+// SAPISID falls back to __Secure-3PAPISID like upstream).
+struct YoutubeSidCookies {
+  std::optional<std::string> sapisid;
+  std::optional<std::string> sapisid_1p;
+  std::optional<std::string> sapisid_3p;
+};
+YoutubeSidCookies youtube_get_sid_cookies(
+    const std::map<std::string, std::string>& cookies);
+// _make_sid_authorization with injected timestamp (seconds).
+// additional_parts keeps insertion order (upstream dict order).
+std::string youtube_make_sid_authorization(
+    const std::string& scheme, const std::string& sid,
+    const std::string& origin,
+    const std::vector<std::pair<std::string, std::string>>&
+        additional_parts,
+    long long timestamp);
+// _get_sid_authorization_header over injected cookies/timestamp;
+// nullopt when no SID cookie is present.
+std::optional<std::string> youtube_get_sid_authorization_header(
+    const std::map<std::string, std::string>& cookies,
+    const std::string& origin,
+    const std::optional<std::string>& user_session_id,
+    long long timestamp);
+// _generate_cookie_auth_headers assembly (auth header value and
+// session fields injected; header values with CR/LF are dropped --
+// security boundary, upstream relies on the HTTP layer).
+std::map<std::string, std::string> youtube_generate_cookie_auth_headers(
+    const std::optional<std::string>& delegated_session_id,
+    const std::optional<long long>& session_index,
+    const std::optional<std::string>& authorization,
+    const std::string& origin, bool logged_in);
+// _download_webpage_with_retries retry decision: network errors
+// retry except HTTP statuses in retry_on_status (default 403/429,
+// which break out immediately upstream).
+bool youtube_download_should_retry(bool is_network_error, bool is_http_error,
+                                   int http_status,
+                                   const std::vector<int>& retry_on_status);
 }  // namespace ytdlp

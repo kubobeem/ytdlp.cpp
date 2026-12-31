@@ -171,11 +171,29 @@ int main() {
     CHECK_NEAR(opt_d(parse_dfxp_time_expr("00:00:01")), 1.0, 1e-9);
     CHECK_NEAR(opt_d(parse_dfxp_time_expr("00:00:01.100")), 1.1, 1e-9);
     CHECK_NEAR(opt_d(parse_dfxp_time_expr("00:00:01:100")), 1.1, 1e-9);
+    // Hand-scanned parser keeps the anchored-regex shape:
+    CHECK_NEAR(opt_d(parse_dfxp_time_expr("5s")), 5.0, 1e-9);
+    CHECK_NEAR(opt_d(parse_dfxp_time_expr("00:99:99")), 6039.0, 1e-9);
+    for (const char* bad : {"1:2:03", "01:02:3", "1.5.2", "s", "12ss",
+                            "-5", "01:02:03.", "01:02:03:", " 1", "1 ",
+                            ".5", "5.", "01:02", "01:02:03.5.5"})
+        CHECK(parse_dfxp_time_expr(bad) == std::nullopt);
 
     // --- timecodes ---
     CHECK_EQ(srt_subtitles_timecode(3723.05), "01:02:03,050");
     CHECK_EQ(srt_subtitles_timecode(0), "00:00:00,000");
     CHECK_EQ(ass_subtitles_timecode(3723.05), "1:02:03.05");
+    // Python float-divmod truncation, not rounding: fractional
+    // milliseconds >= 0.5 must not carry into the next unit.
+    CHECK_EQ(srt_subtitles_timecode(0.0009), "00:00:00,000");
+    CHECK_EQ(srt_subtitles_timecode(1.2349), "00:00:01,234");
+    CHECK_EQ(srt_subtitles_timecode(1.9999), "00:00:01,999");
+    CHECK_EQ(srt_subtitles_timecode(59.9999), "00:00:59,999");
+    CHECK_EQ(srt_subtitles_timecode(3599.9999), "00:59:59,999");
+    CHECK_EQ(srt_subtitles_timecode(-0.5), "-1:59:59,500");
+    CHECK_EQ(ass_subtitles_timecode(1.2395), "0:00:01.23");
+    CHECK_EQ(ass_subtitles_timecode(1.9999), "0:00:01.99");
+    CHECK_EQ(ass_subtitles_timecode(-0.5), "-1:59:59.50");
     CHECK_EQ(format_seconds(3661), "1:01:01");
     CHECK_EQ(format_seconds(61), "1:01");
     CHECK_EQ(format_seconds(5), "5");
@@ -269,6 +287,60 @@ int main() {
                  "2\n00:00:01,000 --> 00:00:02,000\n第二行\n\n");
     }
     CHECK_THROWS(dfxp2srt("<tt></tt>"));
+    {
+        // Encoding / newline boundaries (ElementTree semantics).
+        const std::string body =
+            "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div>"
+            "<p begin=\"0\" end=\"1\">hi</p></div></body></tt>";
+        // UTF-8 BOM is stripped, not a parse error.
+        CHECK_EQ(dfxp2srt("\xEF\xBB\xBF" + body),
+                 "1\n00:00:00,000 --> 00:00:01,000\nhi\n\n");
+        // UTF-16LE/BE without BOM (appendix F pattern).
+        std::string le, be;
+        for (char c : body) { le += c; le += '\0'; be += '\0'; be += c; }
+        CHECK_EQ(dfxp2srt(le),
+                 "1\n00:00:00,000 --> 00:00:01,000\nhi\n\n");
+        CHECK_EQ(dfxp2srt(be),
+                 "1\n00:00:00,000 --> 00:00:01,000\nhi\n\n");
+        // Declared ISO-8859-1 / windows-1252 transcode to UTF-8.
+        CHECK_EQ(dfxp2srt("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>"
+                          "<tt><body><div><p begin=\"0\" end=\"1\">caf\xE9</p>"
+                          "</div></body></tt>"),
+                 "1\n00:00:00,000 --> 00:00:01,000\ncaf\xC3\xA9\n\n");
+        CHECK_EQ(dfxp2srt("<?xml version=\"1.0\" encoding=\"windows-1252\"?>"
+                          "<tt><body><div><p begin=\"0\" end=\"1\">\x93hi\x94</p>"
+                          "</div></body></tt>"),
+                 "1\n00:00:00,000 --> 00:00:01,000\n\xE2\x80\x9Chi\xE2\x80\x9D\n\n");
+        // Invalid UTF-8 and multi-byte declarations are rejected.
+        CHECK_THROWS(dfxp2srt(
+            "<tt><body><div><p begin=\"0\" end=\"1\">caf\xE9</p>"
+            "</div></body></tt>"));
+        CHECK_THROWS(dfxp2srt(
+            "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?>"
+            "<tt><body><div><p begin=\"0\" end=\"1\">hi</p>"
+            "</div></body></tt>"));
+        // Literal CRLF/CR normalise to LF; &#13; survives.
+        CHECK_EQ(dfxp2srt("<tt><body><div><p begin=\"0\" end=\"1\">"
+                          "a\r\nb\rc&#13;d</p></div></body></tt>"),
+                 "1\n00:00:00,000 --> 00:00:01,000\na\nb\nc\rd\n\n");
+        // Skipped cues consume their index (numbering gap), and
+        // Unicode whitespace is stripped like Python str.strip().
+        CHECK_EQ(dfxp2srt("<tt><body><div>"
+                          "<p begin=\"0\" end=\"1\">one</p>"
+                          "<p begin=\"-1\" end=\"2\">skip</p>"
+                          "<p begin=\"2\" end=\"3\">\xC2\xA0\xE3\x80\x80two\xC2\xA0</p>"
+                          "</div></body></tt>"),
+                 "1\n00:00:00,000 --> 00:00:01,000\none\n\n"
+                 "3\n00:00:02,000 --> 00:00:03,000\ntwo\n\n");
+        // Duplicate attribute: last value wins (the attribute
+        // store is a vector now, not a map).
+        std::string dfxp =
+            "<tt xmlns=\"http://www.w3.org/ns/ttml\"><body><div>"
+            "<p begin=\"9\" begin=\"1\" end=\"2\">dup &amp; ent</p>"
+            "</div></body></tt>";
+        CHECK_EQ(dfxp2srt(dfxp),
+                 "1\n00:00:01,000 --> 00:00:02,000\ndup & ent\n\n");
+    }
     {
         // Reverse-ordered style parent chain: the old
         // fixpoint needed one pass per link (10000 styles
@@ -364,6 +436,34 @@ int main() {
              "20261216");
     CHECK_EQ(relative_date_yyyymmdd("today-3days", 1798588800),
              "20261227");
+    // Bare forms and calendar month/year arithmetic (upstream
+    // date_from_str strict + datetime_add_months).
+    CHECK_EQ(relative_date_yyyymmdd("today", 1798588800), "20261230");
+    CHECK_EQ(relative_date_yyyymmdd("now", 1798588800), "20261230");
+    CHECK_EQ(relative_date_yyyymmdd("yesterday", 1798588800),
+             "20261229");
+    CHECK_EQ(relative_date_yyyymmdd("today-1month", 1798588800),
+             "20261130");
+    CHECK_EQ(relative_date_yyyymmdd("today-1year", 1798588800),
+             "20251230");
+    CHECK_EQ(relative_date_yyyymmdd("today+1day", 1798588800), "");
+    CHECK_EQ(relative_date_yyyymmdd("2021-01-01", 1798588800), "");
+    // DateRange: upstream str form and validation.
+    CHECK_EQ(DateRange("20210101", "20211231").str(),
+             "2021-01-01 to 2021-12-31");
+    CHECK_EQ(DateRange().str(), "0001-01-01 to 9999-12-31");
+    CHECK(DateRange("20210101", "20211231").contains("20210615"));
+    CHECK(!DateRange("20210101", "20211231").contains("20200101"));
+    CHECK_THROWS(DateRange("20211231", "20210101"));
+    CHECK_THROWS(DateRange("20211301", ""));
+    CHECK_THROWS(DateRange("2021-01-01", ""));
+    CHECK_THROWS(DateRange("20210229", ""));
+    // Relative sides resolve like upstream DateRange('today-1week',
+    // 'today'); start == end for a bare relative day.
+    CHECK(DateRange("today", "today").start() ==
+          DateRange("today", "today").end());
+    CHECK(DateRange("today-1week", "today").start() <
+          DateRange("today-1week", "today").end());
   }
   return test_finish("utils_parse");
 }

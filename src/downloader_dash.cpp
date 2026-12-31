@@ -1,7 +1,9 @@
 // Port of yt_dlp/downloader/dash.py (DashSegmentsFD).
 #include "downloader_dash.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include "downloader_registry.hpp"
 #include "utils_url.hpp"
@@ -65,6 +67,20 @@ std::vector<Fragment> DashSegmentsFD::get_fragments(
     std::vector<Fragment> out;
     long long frag_index = 0;
     long long i = 0;
+    // Every fragment URL is materialised (fragment_base_url
+    // joined onto each path) and retained before downloading
+    // starts.  The manifest budget charges the template's
+    // expanded length per fragment but the shared base URL
+    // only once, so a 32 KiB BaseURL with ~128k short-template
+    // fragments -- a ~33 KB manifest -- retained ~4.2 GiB of
+    // URLs here.  Cap the materialised total (and count) at
+    // the manifest budget's fragment pool, estimated before
+    // each join so the allocation never happens.  This also
+    // bounds --load-info-json input, which never saw the
+    // manifest budget at all.
+    constexpr long long kMaxFragmentUrlBytes = 64LL << 20;
+    constexpr long long kMaxFragments = 1000000;
+    long long url_bytes = 0;
     for (const auto& fragment : fragments_v->as_array()) {
         if (param_bool("test", false) && i > 0) break;
         ++frag_index;
@@ -72,6 +88,16 @@ std::vector<Fragment> DashSegmentsFD::get_fragments(
             ++i;
             continue;
         }
+        if (static_cast<long long>(out.size()) >= kMaxFragments)
+            throw DownloadError("DashSegmentsFD: too many fragments");
+        long long est = fragment.get_string("url").empty()
+                            ? static_cast<long long>(fragment_base_url.size() +
+                                                     fragment.get_string("path").size())
+                            : static_cast<long long>(fragment.get_string("url").size());
+        if (est > kMaxFragmentUrlBytes - url_bytes)
+            throw DownloadError(
+                "DashSegmentsFD: fragment URLs expand too large");
+        url_bytes += est;
         std::string fragment_url = fragment.get_string("url");
         if (fragment_url.empty()) {
             if (fragment_base_url.empty()) {
@@ -84,7 +110,9 @@ std::vector<Fragment> DashSegmentsFD::get_fragments(
         Fragment f;
         f.frag_index = frag_index;
         if (const Value* fc = fragment.find("fragment_count")) {
-            if (fc->is_number()) f.fragment_count = (long long)fc->as_number();
+            if (fc->is_number() && std::isfinite(fc->as_number()))
+                f.fragment_count = (long long)std::clamp(
+                    fc->as_number(), -9.0e18, 9.0e18);
         }
         f.index = i;
         f.url = fragment_url;

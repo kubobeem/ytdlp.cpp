@@ -97,6 +97,27 @@ std::string header_arg_str(const std::string& name, const std::string& v,
 std::optional<std::string> header_arg_external(
     const std::string& name, const Value& value,
     const std::string& sep = ": ") {
+    // Hop-by-hop/framing headers must not reach the tool either:
+    // a foreign Host/Content-Length/Transfer-Encoding in
+    // extractor-supplied http_headers would misroute or desync
+    // the tool's own request framing.
+    if (is_hop_by_hop_header_name(name)) return std::nullopt;
+    // Internal proxy/control directives, never wire headers:
+    // sending them would leak the proxy URL (credentials
+    // included) to the origin server. clean_proxies() pops
+    // Ytdl-Request-Proxy in the library layer, but nothing on
+    // this path calls it (sec09; http_redirect drops the same
+    // set in-process).
+    {
+        std::string lname = name;
+        for (char& c : lname)
+            c = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(c)));
+        if (lname == "ytdl-request-proxy" ||
+            lname == "ytdl-socks-proxy" ||
+            lname == "youtubedl-no-compression")
+            return std::nullopt;
+    }
     if (is_referer_header_name(name)) {
         auto origin = referer_origin_only(header_value_str(value));
         if (!origin) return std::nullopt;
@@ -516,6 +537,73 @@ bool has_sensitive_headers(const Value& info_dict) {
         if (sensitive_header_name(kv.first)) return true;
     return false;
 }
+
+// http_headers split by credential class.  Plain (allowlisted)
+// headers stay in argv; sensitive ones (Authorization, Cookie,
+// X-Api-Key, anything unknown) go to a 0600 tool config file
+// for curl/wget/aria2c, mirroring httpie's session file, so
+// their values are not visible in ps / /proc/<pid>/cmdline.
+struct PartitionedHeaders {
+    std::vector<std::string> plain;      // "Name: value"
+    std::vector<std::string> sensitive;  // "Name: value"
+};
+PartitionedHeaders partition_headers(const Value& params,
+                                     const Value& info_dict) {
+    PartitionedHeaders out;
+    const Value* headers = info_dict.find("http_headers");
+    if (!headers || !headers->is_object()) return out;
+    for (const auto& kv : headers->as_object()) {
+        if (strip_accept_encoding(params, kv.first)) continue;
+        auto a = header_arg_external(kv.first, kv.second);
+        if (!a) continue;
+        if (sensitive_header_name(kv.first))
+            out.sensitive.push_back(*a);
+        else
+            out.plain.push_back(*a);
+    }
+    return out;
+}
+
+// A proxy value carrying userinfo (user[:pass]@) is a
+// credential and must not ride in argv either.
+bool proxy_has_credentials(const std::string& proxy) {
+    size_t scheme = proxy.find("://");
+    size_t begin = scheme == std::string::npos ? 0 : scheme + 3;
+    size_t end = proxy.find_first_of("/?#", begin);
+    size_t at = proxy.rfind('@', end == std::string::npos
+                                      ? proxy.size()
+                                      : end);
+    return at != std::string::npos && at > begin;
+}
+
+// One value destined for a line-based tool config file
+// (wgetrc / aria2 conf: "key = value" / "key=value", value is
+// the rest of the line).  CR/LF/NUL would inject a second
+// config command (output_document, header, ...); leading or
+// trailing whitespace would be trimmed by the parser and
+// silently alter the credential.  Refuse instead of mangling
+// or falling back to argv.  The value is never echoed.
+void check_config_line_value(const std::string& v) {
+    bool bad = v.empty() || v.front() == ' ' || v.front() == '\t' ||
+               v.back() == ' ' || v.back() == '\t';
+    for (unsigned char c : v)
+        if (c == '\r' || c == '\n' || c == '\0') bad = true;
+    if (bad)
+        throw DownloadError(
+            "credential value cannot be represented in an external "
+            "downloader config file; use curl or the native "
+            "downloader");
+}
+// curl -K quoting: double-quoted parameter, backslash escapes.
+// Header values already had CR/LF/NUL rejected upstream.
+std::string curl_config_quote(const std::string& v) {
+    std::string out = "\"";
+    for (char c : v) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    return out + "\"";
+}
 // scheme://user:pass@host -> scheme://user:***@host (also key=URL form).
 std::string redact_url_password(std::string a) {
     size_t scheme = a.find("://");
@@ -540,6 +628,27 @@ std::string redact_arg(const std::string& prev, const std::string& a) {
     if (prev == "--proxy" || prev == "--all-proxy" || prev == "-U" || prev == "--user" ||
         prev == "--proxy-user" || prev == "--execute")
         return redact_url_password(a);
+    // Joined / equals forms (user configuration_args can add
+    // these even though make_cmd no longer generates them):
+    // --header=Authorization: x, -HAuthorization: x,
+    // --proxy=http://user:pass@host, --execute=http_proxy=...
+    for (const char* opt : {"--header=", "-H"}) {
+        std::string o = opt;
+        if (a.rfind(o, 0) == 0 && a.size() > o.size()) {
+            std::string rest = a.substr(o.size());
+            size_t colon = rest.find(':');
+            if (colon != std::string::npos &&
+                sensitive_header_name(rest.substr(0, colon)))
+                return o + rest.substr(0, colon + 1) + " ***";
+            return a;
+        }
+    }
+    for (const char* opt : {"--proxy=", "--all-proxy=", "--user=",
+                            "--proxy-user=", "--execute="}) {
+        std::string o = opt;
+        if (a.rfind(o, 0) == 0)
+            return o + redact_url_password(a.substr(o.size()));
+    }
     // httpie item form: Cookie:value / Authorization:value
     size_t colon = a.find(':');
     if (colon != std::string::npos && colon > 0 &&
@@ -889,7 +998,7 @@ ExternalFD::ExternalFD(YdlHooks hooks, Value params, UrlOpener urlopen, ProcessR
 ExternalFD::~ExternalFD() {
     // RAII: never leave a session-cookie temp file behind, even when
     // make_cmd was called without real_download or an exception flew.
-    for (const std::string& f : {cookies_tempfile_, session_tempfile_}) {
+    for (const std::string& f : {cookies_tempfile_, session_tempfile_, config_tempfile_}) {
         if (!f.empty()) {
             std::error_code ec;
             fs::remove(f, ec);
@@ -915,7 +1024,7 @@ bool ExternalFD::available_for(const std::string& exe, const std::string& opt,
 }
 
 bool ExternalFD::available() const {
-    std::string path = check_executable(exe_name(), {available_opt()});
+    std::string path = check_executable(exe(), {available_opt()});
     if (path.empty()) return false;
     exe_path_ = path;
     return true;
@@ -970,6 +1079,19 @@ void ExternalFD::arm_size_watchdog(const std::string& tmpfilename,
             budget_state_->peak = budget_state_->last_observed;
         }
         return;
+    }
+    if (budget_applied_) {
+        // resolve_redirects shrank params["max_filesize"] by
+        // the probe bytes it charged; shrink the cumulative
+        // watchdog allowance to match (never widen it), or
+        // retries could transfer the probe amount again
+        // (up to 64 probes x 64 KiB = 4 MiB past the limit).
+        long long cap =
+            std::max(0LL, *limit - budget_resume_credit_);
+        std::lock_guard<std::mutex> lock(budget_state_->mutex);
+        if (budget_state_->allowance_set)
+            budget_state_->allowance =
+                std::min(budget_state_->allowance, cap);
     }
     if (tmpfilename == "-") {
         stdout_size_cap_ = true;  // cap captured stdout instead
@@ -1347,8 +1469,11 @@ bool ExternalFD::resolve_redirects(Value& info_dict) {
             fmt.set("url", Value(cached->second));
             return true;
         }
-        if (++probes > 64 ||
-            std::chrono::steady_clock::now() > probe_deadline)
+        ++probes;
+        // No distinct-URL count cap: the 30s total deadline
+        // (propagated into every hop) plus the byte allowance
+        // bound the work; >64 fragments used to fail outright.
+        if (std::chrono::steady_clock::now() > probe_deadline)
             return false;
         FetchRequest req;
         req.url = url;
@@ -1364,6 +1489,7 @@ bool ExternalFD::resolve_redirects(Value& info_dict) {
         opts.retries = 0;
         opts.timeout_sec = 10;
         opts.connect_timeout_sec = 5;
+        opts.deadline = probe_deadline;
         opts.cookie_jar = cookiejar_;
         // SessionJar so hop Set-Cookie is stored and jar
         // cookies are sent per hop (opts.cookie_jar alone
@@ -1507,7 +1633,7 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
             }
         }
     }
-    for (std::string* f : {&cookies_tempfile_, &session_tempfile_}) {
+    for (std::string* f : {&cookies_tempfile_, &session_tempfile_, &config_tempfile_}) {
         if (!f->empty()) try_remove(*f);
         f->clear();
     }
@@ -1523,13 +1649,13 @@ bool ExternalFD::real_download(const std::string& filename, const Value& info_di
     try {
         retval = call_downloader(tmpfilename, info_dict);
     } catch (...) {
-        for (std::string* f : {&cookies_tempfile_, &session_tempfile_}) {
+        for (std::string* f : {&cookies_tempfile_, &session_tempfile_, &config_tempfile_}) {
             if (!f->empty()) try_remove(*f);
             f->clear();
         }
         throw;
     }
-    for (std::string* f : {&cookies_tempfile_, &session_tempfile_}) {
+    for (std::string* f : {&cookies_tempfile_, &session_tempfile_, &config_tempfile_}) {
         if (!f->empty()) try_remove(*f);
         f->clear();
     }
@@ -1726,7 +1852,8 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
     }
 
     bool skip_unavailable = param_bool("skip_unavailable_fragments", true);
-    int fragment_retries = (int)param_number("fragment_retries", 10);
+    int fragment_retries = sanitize_retry_count(
+        param_number("fragment_retries", 10), 10000);
     RetryManager retry_manager(fragment_retries,
                                [&](const std::string& err, int attempt, int retries) {
                                    report_retry(err, attempt, retries, std::nullopt,
@@ -1859,7 +1986,8 @@ int ExternalFD::call_downloader(const std::string& tmpfilename, const Value& inf
         std::vector<uint8_t> data = src_opened.file->read_all();
         src_opened.file->close();
         Fragment frag = fragment_from_value(frag_list[frag_index], (long long)frag_index);
-        std::optional<std::vector<uint8_t>> out = decrypt_fragment(frag, data);
+        std::optional<std::vector<uint8_t>> out =
+            decrypt_fragment(frag, std::move(data));
         if (out) {
             // max_filesize applies to the assembled file, not to
             // each fragment on its own.
@@ -2028,6 +2156,21 @@ std::string ExternalFD::write_httpie_session(
     return session_tempfile_;
 }
 
+std::string ExternalFD::write_tool_config(const std::string& content) {
+    if (config_tempfile_.empty())
+        config_tempfile_ = make_temp_private_file(".config");
+    std::ofstream out(config_tempfile_, std::ios::binary | std::ios::trunc);
+    if (!out) throw DownloadError("cannot write temporary downloader config file");
+    out << content;
+    out.close();
+    if (!out) throw DownloadError("cannot write temporary downloader config file");
+    std::error_code ec;
+    fs::permissions(config_tempfile_,
+                    fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace, ec);
+    return config_tempfile_;
+}
+
 void ExternalFD::warn_argv_credentials(const std::string& tool) const {
     if (argv_credential_warned_) return;
     argv_credential_warned_ = true;
@@ -2057,12 +2200,13 @@ bool CurlFD::available() const {
 }
 
 std::string CurlFD::available_with_runner(const ProcessRunner& runner) const {
-    std::string path = "curl";
+    std::string path = exe();
     ProcessOptions probe_opts;
     probe_opts.max_output_bytes = 64 * 1024;
     probe_opts.max_stderr_bytes = 64 * 1024;
     probe_opts.timeout = std::chrono::seconds(30);  // curl -V probe
-    ProcessResult r = runner({path, "-V"}, probe_opts);
+    // -q first: a .curlrc must not add transfers/output to the probe.
+    ProcessResult r = runner({path, "-q", "-V"}, probe_opts);
     if (r.returncode == -1) return "";
     // `curl 7.81.0 (x86_64-...) ...` -- version is the 2nd word.
     std::string out = r.stdout_text + r.stderr_text;
@@ -2081,9 +2225,14 @@ std::string CurlFD::available_with_runner(const ProcessRunner& runner) const {
 std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
                                           const Value& info_dict) {
     require_http_url(info_dict.get_string("url"));
-    std::vector<std::string> cmd = {exe(), "--proto", "=http,https",
-                                    "--proto-redir", "=http,https", "-o",
-                                    tmpfilename};
+    // -q (must be the first argument) disables .curlrc, which
+    // could otherwise add transfers or override -o; --globoff
+    // stops a remote URL like /[1-9999] or /{a,b} from expanding
+    // into many transfers resending headers/cookies and
+    // overwriting the output (budget accounting sees one file).
+    std::vector<std::string> cmd = {exe(), "-q", "--globoff", "--proto",
+                                    "=http,https", "--proto-redir",
+                                    "=http,https", "-o", tmpfilename};
     // With max_filesize set, do not request compressed transfer:
     // curl's --max-filesize bounds the compressed bytes, so a
     // gzip body could expand far past the limit on disk (the
@@ -2102,7 +2251,7 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
     // under a limit must hand over the resolved URL.
     if (!has_sensitive_headers(info_dict) &&
         !max_filesize_from_params(params_))
-        cmd.insert(cmd.begin() + 1, "--location");
+        cmd.insert(cmd.begin() + 2, "--location");  // after -q
 
     if (curl_version_ >= kMinVersionForStdinCookies) {
         cmd += {"--cookie", "-"};
@@ -2118,13 +2267,25 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
         cmd += {"--cookie", cookies_file};
     }
 
-    const Value* headers = info_dict.find("http_headers");
-    if (headers && headers->is_object()) {
-        for (const auto& kv : headers->as_object()) {
-            if (strip_accept_encoding(params_, kv.first)) continue;
-            if (auto a = header_arg_external(kv.first, kv.second))
-                cmd += {"--header", *a};
+    // Sensitive headers and a credential-bearing proxy go in
+    // a 0600 -K config file, never in argv.  Plain headers
+    // stay as --header.
+    PartitionedHeaders hdrs = partition_headers(params_, info_dict);
+    for (const std::string& a : hdrs.plain) cmd += {"--header", a};
+    std::vector<std::string> proxy = option("--proxy", "proxy");
+    bool proxy_in_config =
+        proxy.size() == 2 && proxy_has_credentials(proxy[1]);
+    if (!hdrs.sensitive.empty() || proxy_in_config) {
+        std::string content;
+        for (const std::string& a : hdrs.sensitive)
+            content += "header = " + curl_config_quote(a) + "\n";
+        if (proxy_in_config) {
+            check_header_value(proxy[1]);
+            content += "proxy = " + curl_config_quote(proxy[1]) + "\n";
         }
+        std::vector<std::string> cfg = {"--config",
+                                        write_tool_config(content)};
+        cmd.insert(cmd.begin() + 2, cfg.begin(), cfg.end());
     }
 
     auto cont = bool_option("--continue-at", "continuedl", "-", "0");
@@ -2138,18 +2299,28 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
     std::vector<std::string> retry = option("--retry", "retries");
     if (retry.size() == 2) {
         if (retry[1] == "inf" || retry[1] == "infinite") retry[1] = "2147483647";
+        // Numeric params: nan/-inf/negative/fractional/huge must
+        // not reach curl as "nan"/"-5"/"2.9"/"1e+100".
+        else if (const Value* rv = params_.find("retries");
+                 rv && rv->is_number())
+            retry[1] = std::to_string(sanitize_retry_count(
+                rv->as_number(), std::numeric_limits<int>::max()));
         cmd.insert(cmd.end(), retry.begin(), retry.end());
     }
     if (auto max_filesize = max_filesize_from_params(params_))
         cmd += {"--max-filesize", std::to_string(*max_filesize)};
     auto iface = option("--interface", "source_address");
     cmd.insert(cmd.end(), iface.begin(), iface.end());
-    auto proxy = option("--proxy", "proxy");
-    cmd.insert(cmd.end(), proxy.begin(), proxy.end());
+    if (!proxy_in_config)
+        cmd.insert(cmd.end(), proxy.begin(), proxy.end());
     auto insecure = valueless_option("--insecure", "nocheckcertificate");
     cmd.insert(cmd.end(), insecure.begin(), insecure.end());
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
+    // Explicit-only proxy: no params proxy => --noproxy '*'
+    // so curl does not silently use http_proxy from the env.
+    if (params_.get_string("proxy").empty())
+        cmd += {"--noproxy", "*"};
     if (max_filesize_from_params(params_)) {
         // Internal retries rewrite the output inside one
         // attempt, where snapshot accounting can charge at
@@ -2158,6 +2329,12 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
         // retries instead. After configuration_args so a
         // configured --retry cannot re-enable it.
         cmd += {"--retry", "0"};
+    }
+    if (max_filesize_from_params(params_) ||
+        !hdrs.sensitive.empty()) {
+        // After configuration_args: a configured --location
+        // must not re-enable redirect following while
+        // sensitive headers would be resent cross-origin.
         cmd += {"--max-redirs", "0"};
     }
     cmd += {"--", info_dict.get_string("url")};
@@ -2212,7 +2389,7 @@ std::vector<std::string> AxelFD::make_cmd(const std::string& tmpfilename,
     if (argv_credentials) warn_argv_credentials("axel");
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
-    if (max_filesize_from_params(params_))
+    if (max_filesize_from_params(params_) || argv_credentials)
         cmd += {"--max-redirect=0"};  // see CurlFD
     cmd += {"--", info_dict.get_string("url")};
     return cmd;
@@ -2225,8 +2402,10 @@ std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
     require_http_url(info_dict.get_string("url"));
     // No gzip decompression when a size limit is set (same
     // expansion-past-the-limit issue as curl --compressed).
+    // --no-config: a .wgetrc must not add input files, output
+    // targets or proxy/certificate settings (aria2c --no-conf).
     std::vector<std::string> cmd = {
-        exe(), "-O", tmpfilename, "-nv",
+        exe(), "--no-config", "-O", tmpfilename, "-nv",
         max_filesize_from_params(params_) ? "--compression=none"
                                           : "--compression=auto"};
     // wget resends --header on redirect and will follow http->ftp.
@@ -2237,36 +2416,63 @@ std::vector<std::string> WgetFD::make_cmd(const std::string& tmpfilename,
         max_filesize_from_params(params_))
         cmd += {"--max-redirect=0"};
     cmd += {"--load-cookies", write_cookies(info_dict.get_string("url"))};
-    const Value* headers = info_dict.find("http_headers");
-    if (headers && headers->is_object()) {
-        for (const auto& kv : headers->as_object()) {
-            if (strip_accept_encoding(params_, kv.first)) continue;
-            if (auto a = header_arg_external(kv.first, kv.second))
-                cmd += {"--header", *a};
+    // Sensitive headers and the proxy go in a 0600 wgetrc
+    // (--config), never in argv: the old --execute
+    // "http_proxy=<proxy>" form both exposed proxy
+    // credentials in ps and let a proxy value containing a
+    // newline inject further wgetrc commands.  Without a
+    // config of our own, --no-config disables the ambient
+    // ~/.wgetrc (same injection surface as ~/.curlrc).
+    PartitionedHeaders hdrs = partition_headers(params_, info_dict);
+    for (const std::string& a : hdrs.plain) cmd += {"--header", a};
+    std::string proxy = params_.get_string("proxy");
+    if (!hdrs.sensitive.empty() || !proxy.empty()) {
+        std::string content;
+        for (const std::string& a : hdrs.sensitive) {
+            check_config_line_value(a);
+            content += "header = " + a + "\n";
         }
+        if (!proxy.empty()) {
+            check_config_line_value(proxy);
+            content += "http_proxy = " + proxy + "\n";
+            content += "https_proxy = " + proxy + "\n";
+        }
+        cmd.insert(cmd.begin() + 1,
+                   "--config=" + write_tool_config(content));
+    } else {
+        cmd.insert(cmd.begin() + 1, "--no-config");
     }
     auto limit = option("--limit-rate", "ratelimit");
     cmd.insert(cmd.end(), limit.begin(), limit.end());
     std::vector<std::string> retry = option("--tries", "retries");
     if (retry.size() == 2) {
         if (retry[1] == "inf" || retry[1] == "infinite") retry[1] = "0";
+        else if (const Value* rv = params_.find("retries");
+                 rv && rv->is_number())
+            // wget --tries=0 means infinite, so a sanitized 0
+            // (nan/negative/0 retries) must become 1 try.
+            // (+inf, numeric or string, stringifies to "inf"
+            // and keeps the infinite mapping above.)
+            retry[1] = std::to_string(std::max(
+                1, sanitize_retry_count(
+                       rv->as_number(),
+                       std::numeric_limits<int>::max())));
         cmd.insert(cmd.end(), retry.begin(), retry.end());
     }
     auto bind = option("--bind-address", "source_address");
     cmd.insert(cmd.end(), bind.begin(), bind.end());
-    std::string proxy = params_.get_string("proxy");
-    if (!proxy.empty()) {
-        cmd += {"--execute", "http_proxy=" + proxy};
-        cmd += {"--execute", "https_proxy=" + proxy};
-    }
     auto insecure = valueless_option("--no-check-certificate", "nocheckcertificate");
     cmd.insert(cmd.end(), insecure.begin(), insecure.end());
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
-    if (max_filesize_from_params(params_)) {
+    if (params_.get_string("proxy").empty())
+        cmd += {"--no-proxy"};  // env proxy must not apply
+    if (max_filesize_from_params(params_))
         cmd += {"--tries=1"};  // see CurlFD: outer loop retries
-        cmd += {"--max-redirect=0"};
-    }
+    if (max_filesize_from_params(params_) ||
+        !hdrs.sensitive.empty() ||
+        cookie_header(info_dict.get_string("url")))
+        cmd += {"--max-redirect=0"};  // after conf: see CurlFD
     cmd += {"--", info_dict.get_string("url")};
     return cmd;
 }
@@ -2294,20 +2500,33 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
         cookie_header(info_dict.get_string("url")) ||
         max_filesize_from_params(params_))
         cmd += {"--max-redirect=0"};
-    const Value* headers = info_dict.find("http_headers");
-    if (headers && headers->is_object()) {
-        for (const auto& kv : headers->as_object()) {
-            if (strip_accept_encoding(params_, kv.first)) continue;
-            if (auto a = header_arg_external(kv.first, kv.second))
-                cmd += {"--header", *a};
+    // Sensitive headers and a credential-bearing proxy go in
+    // a 0600 --conf-path file (replacing --no-conf, so the
+    // ambient aria2.conf stays disabled), never in argv.
+    PartitionedHeaders hdrs = partition_headers(params_, info_dict);
+    for (const std::string& a : hdrs.plain) cmd += {"--header", a};
+    std::vector<std::string> proxy = option("--all-proxy", "proxy");
+    bool proxy_in_config =
+        proxy.size() == 2 && proxy_has_credentials(proxy[1]);
+    if (!hdrs.sensitive.empty() || proxy_in_config) {
+        std::string content;
+        for (const std::string& a : hdrs.sensitive) {
+            check_config_line_value(a);
+            content += "header=" + a + "\n";
         }
+        if (proxy_in_config) {
+            check_config_line_value(proxy[1]);
+            content += "all-proxy=" + proxy[1] + "\n";
+        }
+        // cmd[1] is --no-conf; our config replaces it.
+        cmd[1] = "--conf-path=" + write_tool_config(content);
     }
     auto limit = option("--max-overall-download-limit", "ratelimit");
     cmd.insert(cmd.end(), limit.begin(), limit.end());
     auto iface = option("--interface", "source_address");
     cmd.insert(cmd.end(), iface.begin(), iface.end());
-    auto proxy = option("--all-proxy", "proxy");
-    cmd.insert(cmd.end(), proxy.begin(), proxy.end());
+    if (!proxy_in_config)
+        cmd.insert(cmd.end(), proxy.begin(), proxy.end());
     auto cert = bool_option("--check-certificate", "nocheckcertificate", "false", "true", "=");
     cmd.insert(cmd.end(), cert.begin(), cert.end());
     auto rtime = bool_option("--remote-time", "updatetime", "true", "false", "=");
@@ -2318,10 +2537,20 @@ std::vector<std::string> Aria2cFD::make_cmd(const std::string& tmpfilename,
     cmd.insert(cmd.end(), cont.begin(), cont.end());
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
-    if (max_filesize_from_params(params_)) {
+    if (max_filesize_from_params(params_))
         cmd += {"--max-tries=1"};  // see CurlFD
-        cmd += {"--max-redirect=0"};
-    }
+    if (max_filesize_from_params(params_) ||
+        !hdrs.sensitive.empty() ||
+        cookie_header(info_dict.get_string("url")))
+        cmd += {"--max-redirect=0"};  // after conf: see CurlFD
+    // Never follow torrent/metalink content (aria2 defaults to
+    // following both, triggered by content-type alone): the
+    // payload would write a torrent-named file set into the
+    // download dir and seed, outside tmpfilename accounting.
+    // After configuration_args so user conf cannot re-enable.
+    cmd += {"--follow-torrent=false", "--follow-metalink=false"};
+    if (params_.get_string("proxy").empty())
+        cmd += {"--no-proxy=*"};  // env proxy must not apply
     cmd += {"--allow-overwrite=true"};
     cmd += {"--always-resume=false"};
     cmd += {"--auto-file-renaming=false"};
@@ -2445,6 +2674,23 @@ bool safe_filtergraph(const std::string& v) {
         if (pos >= v.size()) return false;
     }
     return true;
+}
+
+// An image-sequence pattern ("%03d"; "%%" is a literal percent)
+// in a remote input URL: ffmpeg's image2 demuxer expands it to
+// the sibling sequence over http (probing frame000, frame001,
+// ...), fetching URLs that were never the chosen format and
+// resending -headers/-cookies to each. Local inputs already
+// refuse patterns (real_run_ffmpeg); refuse them here too.
+bool has_image2_pattern_url(const std::string& url) {
+    for (size_t k = 0; k < url.size(); ++k) {
+        if (url[k] != '%') continue;
+        if (k + 1 < url.size() && url[k + 1] == '%') { ++k; continue; }
+        size_t j = k + 1;
+        while (j < url.size() && std::isdigit((unsigned char)url[j])) ++j;
+        if (j < url.size() && url[j] == 'd') return true;
+    }
+    return false;
 }
 
 std::vector<std::string> sanitize_ffmpeg_args(
@@ -2696,6 +2942,9 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         if (!is_http && !is_rtmp && !is_file && !is_pipe)
             throw DownloadError(
                 "Unsupported URL scheme for ffmpeg downloader");
+        if ((is_http || is_file) && has_image2_pattern_url(url))
+            throw DownloadError(
+                "Refusing image-sequence pattern in ffmpeg input URL");
         bool https_only_input = false;
         if (is_http) {
             std::vector<Cookie> cookies = cookies_for_url(url);
@@ -2848,6 +3097,22 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             // to snapshot accounting (limit 100k transferred
             // 458078, committed 8078).
             args += {"-max_redirects", "0"};
+            // Internal reconnects likewise: extractor
+            // ffmpeg_args may allowlist -reconnect* (and user
+            // configuration_args may add them), and a
+            // reconnect re-transfers manifest/segment bytes
+            // inside one attempt while snapshot accounting
+            // sees only the final output -- a successful
+            // attempt after N reconnects settles once.
+            // Placed after fmt_args/configuration_args so
+            // neither can re-enable them; the outer retry
+            // loop (charged per attempt) owns retries.
+            args += {"-reconnect", "0",
+                     "-reconnect_streamed", "0",
+                     "-reconnect_at_eof", "0",
+                     "-reconnect_on_network_error", "0",
+                     "-reconnect_on_http_error", "",
+                     "-reconnect_max_retries", "0"};
         }
         args += {"-i", url};
     }
@@ -2857,11 +3122,30 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
     }
 
     std::string protocol = info_dict.get_string("protocol");
+    // Python: info_dict.get('requested_formats') -- null/empty is
+    // falsy and must not pin the output to "-map 0:0" (which
+    // would drop every other stream of a single multi-audio file).
+    const Value* rf_map = info_dict.find("requested_formats");
+    bool has_requested = rf_map && rf_map->is_array() && !rf_map->as_array().empty();
     if (!selected_formats.empty() &&
-        (info_dict.find("requested_formats") || protocol == "http_dash_segments")) {
+        (has_requested || protocol == "http_dash_segments")) {
         for (size_t i = 0; i < selected_formats.size(); ++i) {
-            long long stream_number =
-                (long long)selected_formats[i].get_number("manifest_stream_number", 0);
+            // manifest_stream_number is extractor metadata riding
+            // into a -map spec: Python interpolates it verbatim
+            // (a string like "a" or a negative number changes
+            // which streams survive). Only a non-negative
+            // integer is a stream index; anything else is refused
+            // rather than silently remapped/truncated.
+            const Value* msn = selected_formats[i].find("manifest_stream_number");
+            long long stream_number = 0;
+            if (msn && !msn->is_null()) {
+                double d = msn->is_number() ? msn->as_number() : -1;
+                if (!(d >= 0) || d > 1000000 || d != (double)(long long)d) {
+                    throw DownloadError(
+                        "Invalid manifest_stream_number in format metadata");
+                }
+                stream_number = (long long)d;
+            }
             args += {"-map", std::to_string(i) + ":" + std::to_string(stream_number)};
         }
     }

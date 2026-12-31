@@ -1197,16 +1197,28 @@ Value sna_extract_video_info(ExtractContext& ctx, const Value& video_data) {
                       std::nullopt, true, extra);
 }
 
-IE_CLASS(SkyNewsArabiaIE, "SkyNewsArabia",
-         R"(https?://(?:www\.)?skynewsarabia\.com/web/video/(?P<id>[0-9]+))")
+class SkyNewsArabiaIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "SkyNewsArabia"; }
+    bool working() const override { return false; }  // _WORKING = False
+    std::string valid_url() const override {
+        return R"(https?://(?:www\.)?skynewsarabia\.com/web/video/(?P<id>[0-9]+))";
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string video_id = match_id(url).value_or("");
     auto video_data = ctx.json("http://api.skynewsarabia.com/web/rest/v2/video/" + video_id + ".json", video_id);
     if (!video_data || !video_data->is_object()) throw ExtractorError("Unable to download SkyNewsArabia JSON");
     return sna_extract_video_info(ctx, *video_data);
 IE_END
 
-IE_CLASS(SkyNewsArabiaArticleIE, "SkyNewsArabiaArticle",
-         R"(https?://(?:www\.)?skynewsarabia\.com/web/article/(?P<id>[0-9]+))")
+class SkyNewsArabiaArticleIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "SkyNewsArabiaArticle"; }
+    bool working() const override { return false; }  // _WORKING = False
+    std::string valid_url() const override {
+        return R"(https?://(?:www\.)?skynewsarabia\.com/web/article/(?P<id>[0-9]+))";
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string article_id = match_id(url).value_or("");
     auto article_data = ctx.json("http://api.skynewsarabia.com/web/rest/v2/article/" + article_id + ".json", article_id);
     if (!article_data || !article_data->is_object()) throw ExtractorError("Unable to download SkyNewsArabia article JSON");

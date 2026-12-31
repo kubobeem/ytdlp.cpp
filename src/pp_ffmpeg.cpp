@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cerrno>
 #include <filesystem>
@@ -21,6 +23,7 @@
 #endif
 #include <random>
 #include <tuple>
+#include <unordered_set>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -37,9 +40,10 @@ namespace fs = std::filesystem;
 namespace {
 
 std::string trim(const std::string& s) {
-    size_t a = s.find_first_not_of(" \t\r\n");
+    // Python str.strip() ASCII whitespace set (incl. \v \f).
+    size_t a = s.find_first_not_of(" \t\r\n\v\f");
     if (a == std::string::npos) return "";
-    size_t b = s.find_last_not_of(" \t\r\n");
+    size_t b = s.find_last_not_of(" \t\r\n\v\f");
     return s.substr(a, b - a + 1);
 }
 
@@ -71,6 +75,117 @@ std::string fmt_double(double v, const char* fmt) {
     char buf[64];
     std::snprintf(buf, sizeof buf, fmt, v);
     return buf;
+}
+
+// Python str(float) / repr(float): shortest round-trip digits,
+// integral values keep '.0', scientific notation only when the
+// decimal exponent is < -4 or >= 16 (repr(1000000.0) ==
+// '1000000.0', repr(1e16) == '1e+16', repr(1e-05) == '1e-05').
+// "%g" disagrees on all three counts ('5', '1e+06', '0.1' for
+// 0.10000000000000009), which matters where the string lands in
+// an ffmpeg argv element that upstream builds with an f-string.
+std::string py_float_repr(double v) {
+    if (std::isnan(v)) return "nan";
+    if (std::isinf(v)) return v > 0 ? "inf" : "-inf";
+    if (v == 0) return std::signbit(v) ? "-0.0" : "0.0";
+    // Shortest round-trip digits in scientific form: [-]d[.ddd]e±XX.
+    char buf[64];
+    auto res = std::to_chars(buf, buf + sizeof(buf), v,
+                             std::chars_format::scientific);
+    std::string sci(buf, res.ptr);
+    size_t epos = sci.find('e');
+    int exp10 = std::stoi(sci.substr(epos + 1));
+    std::string mant = sci.substr(0, epos);
+    bool neg = !mant.empty() && mant[0] == '-';
+    if (neg) mant.erase(0, 1);
+    std::string digits;
+    for (char c : mant)
+        if (c != '.') digits += c;
+    std::string out = neg ? "-" : "";
+    if (exp10 < -4 || exp10 >= 16) {
+        out += digits[0];
+        if (digits.size() > 1) out += "." + digits.substr(1);
+        out += 'e';
+        out += exp10 < 0 ? '-' : '+';
+        std::string e = std::to_string(exp10 < 0 ? -exp10 : exp10);
+        if (e.size() < 2) e = "0" + e;
+        out += e;
+        return out;
+    }
+    if (exp10 >= 0) {
+        size_t int_len = (size_t)exp10 + 1;
+        if (digits.size() <= int_len) {
+            out += digits + std::string(int_len - digits.size(), '0') + ".0";
+        } else {
+            out += digits.substr(0, int_len) + "." + digits.substr(int_len);
+        }
+    } else {
+        out += "0." + std::string((size_t)(-exp10 - 1), '0') + digits;
+    }
+    return out;
+}
+
+// Identity key for a destination/input path, computed once per
+// path (the duplicate check is O(n), not O(n^2) stat calls):
+// absolutized and lexically normalized ("v.mp4" vs "./v.mp4" vs
+// "sub/../v.mp4"), with the longest existing ancestor canonicalized
+// so a symlinked parent directory cannot alias another chapter's
+// destination or the input ("linkdir/c.mp4" vs "realdir/c.mp4"
+// where neither file exists yet). A final-component symlink to an
+// existing file canonicalizes to its target. A hardlink alias is
+// deliberately not detected: outputs are claimed-temp + rename, so
+// renaming over a hardlink name replaces that directory entry and
+// leaves the other name's inode (e.g. the input) untouched.
+std::string path_identity_key(const std::string& p) {
+    std::error_code ec;
+    fs::path abs = fs::absolute(fs::path(p), ec);
+    if (ec) abs = fs::path(p);
+    // Resolve symlink ancestors by hand as well as via canonical:
+    // a dangling symlink parent ("link -> /elsewhere", target not
+    // created yet) does not exist(), so canonical on the existing
+    // ancestor would key the destination under the link name while
+    // ensure_dir_exists + the write land under the target.
+    for (int hops = 0; hops < 40; ++hops) {
+        abs = abs.lexically_normal();
+        fs::path cur = abs;
+        std::vector<fs::path> tail;
+        while (!cur.empty()) {
+            ec.clear();
+            auto st = fs::symlink_status(cur, ec);
+            if (!ec && st.type() != fs::file_type::not_found) break;
+            if (!cur.has_filename()) break;
+            tail.push_back(cur.filename());
+            fs::path parent = cur.parent_path();
+            if (parent == cur) break;
+            cur = parent;
+        }
+        ec.clear();
+        if (!cur.empty() && fs::is_symlink(cur, ec) && !ec) {
+            fs::path target = fs::read_symlink(cur, ec);
+            if (ec) break;
+            fs::path next = target.is_absolute()
+                                ? target
+                                : cur.parent_path() / target;
+            for (auto it = tail.rbegin(); it != tail.rend(); ++it)
+                next /= *it;
+            abs = next;
+            continue;
+        }
+        ec.clear();
+        fs::path resolved = cur.empty() ? abs : fs::canonical(cur, ec);
+        if (ec) resolved = cur;
+        for (auto it = tail.rbegin(); it != tail.rend(); ++it)
+            resolved /= *it;
+        abs = resolved;
+        break;
+    }
+    std::string key = abs.lexically_normal().string();
+#if defined(_WIN32) || defined(__APPLE__)
+    // Default Windows/macOS filesystems are case-insensitive:
+    // "A.mp4" and "a.mp4" are one output file there.
+    key = lower_str(key);
+#endif
+    return key;
 }
 
 // str(value) for JSON values (Python str()).
@@ -615,6 +730,55 @@ std::string read_text_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw PostProcessingError("Unable to read file: " + path);
     return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+
+// Upstream reads the converted subtitle back with
+// open(new_file, encoding='utf-8'): strict UTF-8 decoding and
+// universal-newline translation (CRLF/CR -> LF) for the in-memory
+// 'data' copy, while the file itself keeps ffmpeg's line endings
+// (the ASS muxer writes CRLF). Binary read-through kept CRLF in
+// 'data' and let invalid UTF-8 reach the info dict.
+std::string read_subtitle_text_file(const std::string& path) {
+    std::string raw = read_text_file(path);
+    size_t i = 0;
+    while (i < raw.size()) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c < 0x80) { ++i; continue; }
+        uint32_t cp;
+        size_t len;
+        if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
+        else throw PostProcessingError(
+            "Converted subtitle is not valid UTF-8: " + path);
+        if (i + len > raw.size())
+            throw PostProcessingError(
+                "Converted subtitle is not valid UTF-8: " + path);
+        for (size_t k = 1; k < len; ++k) {
+            unsigned char cc = (unsigned char)raw[i + k];
+            if ((cc & 0xC0) != 0x80)
+                throw PostProcessingError(
+                    "Converted subtitle is not valid UTF-8: " + path);
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+            (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+            (cp >= 0xD800 && cp <= 0xDFFF))
+            throw PostProcessingError(
+                "Converted subtitle is not valid UTF-8: " + path);
+        i += len;
+    }
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t k = 0; k < raw.size(); ++k) {
+        if (raw[k] == '\r') {
+            out += '\n';
+            if (k + 1 < raw.size() && raw[k + 1] == '\n') ++k;
+        } else {
+            out += raw[k];
+        }
+    }
+    return out;
 }
 
 bool file_exists(const std::string& path) {
@@ -1220,6 +1384,21 @@ const std::vector<std::string>& media_subtitles() {
     return v;
 }
 
+const std::vector<std::string>& video_convertor_supported_exts() {
+    static const std::vector<std::string> v = [] {
+        std::vector<std::string> video = media_common_video();
+        video.push_back("gif");
+        std::sort(video.begin(), video.end());
+        std::vector<std::string> audio = media_common_audio();
+        audio.push_back("aac");
+        audio.push_back("vorbis");
+        std::sort(audio.begin(), audio.end());
+        video.insert(video.end(), audio.begin(), audio.end());
+        return video;
+    }();
+    return v;
+}
+
 bool mapping_matches(const std::string& mapping, const std::vector<std::string>& supported) {
     std::string alts;
     for (size_t i = 0; i < supported.size(); ++i) {
@@ -1239,12 +1418,27 @@ bool mapping_matches(const std::string& mapping, const std::vector<std::string>&
 
 std::pair<std::optional<std::string>, std::optional<std::string>> resolve_mapping(
     const std::string& source, const std::string& mapping) {
+    // Python str.strip() also strips \v, \f and \x1c-\x1f.
+    auto py_strip = [](const std::string& s) {
+        auto ws = [](char c) {
+            return c == ' ' || (c >= '\t' && c <= '\r') ||
+                   (c >= '\x1c' && c <= '\x1f');
+        };
+        size_t a = 0, b = s.size();
+        while (a < b && ws(s[a])) ++a;
+        while (b > a && ws(s[b - 1])) --b;
+        return s.substr(a, b - a);
+    };
     std::string lower_mapping = lower_str(mapping);
     for (const std::string& pair : split_char(lower_mapping, '/')) {
-        auto kv = split_char(pair, '>');
+        // Python: pair.split('>', 1) -- only the first '>' splits,
+        // so 'mp3>wav>flac' has target 'wav>flac', not 'flac'.
+        size_t gt = pair.find('>');
+        bool has_gt = gt != std::string::npos;
+        std::string key = has_gt ? pair.substr(0, gt) : pair;
         std::string target;
-        if (kv.size() == 1 || trim(kv[0]) == source) {
-            target = trim(kv.back());
+        if (!has_gt || py_strip(key) == source) {
+            target = py_strip(has_gt ? pair.substr(gt + 1) : pair);
             if (target == source) {
                 return {target, "already is in target format " + source};
             }
@@ -2417,14 +2611,22 @@ FFmpegExtractAudioPP::FFmpegExtractAudioPP(PpYdl* ydl, const std::string& prefer
                                            std::optional<double> preferredquality,
                                            bool nopostoverwrites, ProcessRunner runner)
     : FFmpegPostProcessor(ydl, "ExtractAudio", std::move(runner)),
-      mapping_(preferredcodec),
+      // Python: self.mapping = preferredcodec or 'best'.
+      mapping_(preferredcodec.empty() ? "best" : preferredcodec),
       preferredquality_(preferredquality),
       nopostoverwrites_(nopostoverwrites) {}
 
 std::vector<std::string> FFmpegExtractAudioPP::quality_args(const std::string& codec) {
     if (!preferredquality_) return {};
     double q = *preferredquality_;
-    if (q > 10) return {"-b:a", fmt_double(q, "%gk")};
+    // Upstream CLI validation rejects inf/nan (int_or_none guard in
+    // __init__.py); a direct PP caller passing one would otherwise
+    // reach int(nan) (UB here, ValueError there) or put 'infk' /
+    // 'nan' in the ffmpeg argv. Refuse instead of guessing.
+    if (!std::isfinite(q))
+        throw PostProcessingError("invalid audio quality: not a finite number");
+    // Python f'{q}k' with q a float: 192 -> '192.0k'.
+    if (q > 10) return {"-b:a", py_float_repr(q) + "k"};
     struct Limits {
         double lo, hi;
     };
@@ -2437,8 +2639,15 @@ std::vector<std::string> FFmpegExtractAudioPP::quality_args(const std::string& c
     auto it = kLimits.find(codec);
     if (it == kLimits.end()) return {};
     double v = it->second.hi + (it->second.lo - it->second.hi) * (q / 10);
-    if (codec == "libfdk_aac") return {"-vbr", std::to_string((int)v)};
-    return {"-q:a", fmt_double(v, "%g")};
+    if (codec == "libfdk_aac") {
+        // Python int(v) truncates toward zero; an out-of-int-range
+        // v (absurd negative quality) is UB in a C++ cast.
+        if (v < -2147483648.0 || v > 2147483647.0)
+            throw PostProcessingError("invalid audio quality: out of range");
+        return {"-vbr", std::to_string((int)v)};
+    }
+    // Python f'{v}': 5.0 -> '5.0', 0.10000000000000009 stays long.
+    return {"-q:a", py_float_repr(v)};
 }
 
 void FFmpegExtractAudioPP::run_ffmpeg_audio(const std::string& path, const std::string& out_path,
@@ -2482,7 +2691,11 @@ std::pair<std::vector<std::string>, Value> FFmpegExtractAudioPP::run_impl(Value 
     if (!filecodec) {
         throw PostProcessingError("WARNING: unable to obtain file audio codec with ffprobe");
     }
-    std::string extension, acodec;
+    std::string extension;
+    // Python acodec may be None (alac/wav ACODECS entries): the
+    // -acodec flag is then omitted entirely. An engaged empty
+    // string would put '-acodec' '' in the ffmpeg argv.
+    std::optional<std::string> acodec;
     std::vector<std::string> more_opts;
     if (*filecodec == "aac" && (*target_format == "m4a" || *target_format == "best")) {
         extension = "m4a";
@@ -2500,18 +2713,31 @@ std::pair<std::vector<std::string>, Value> FFmpegExtractAudioPP::run_impl(Value 
             more_opts = {};
         }
     } else {
-        const ACodecInfo& ac = acodecs().at(*target_format);
+        auto it = acodecs().find(*target_format);
+        if (it == acodecs().end()) {
+            // Python raises KeyError here (the CLI FORMAT_RE check
+            // normally keeps such mappings out); surface it as a
+            // post-processing error, not std::out_of_range, and
+            // never let the raw target reach an ffmpeg argv.
+            throw PostProcessingError("unsupported audio format '" +
+                                      strip_nul(*target_format) + "'");
+        }
+        const ACodecInfo& ac = it->second;
         extension = ac.ext;
-        acodec = ac.encoder.value_or("");
+        acodec = ac.encoder;
         more_opts = ac.opts;
-        if (acodec == "aac" && features().fdk) {
+        if (acodec && *acodec == "aac" && features().fdk) {
             acodec = "libfdk_aac";
             more_opts = {};
         }
     }
     more_opts = std::vector<std::string>(more_opts);
-    if (acodec != "copy") {
-        more_opts = quality_args(acodec);
+    if (!acodec || *acodec != "copy") {
+        // Python replaces (not extends) more_opts with the quality
+        // args, discarding the ACODECS opts when re-encoding:
+        // aac loses '-f adts', m4a loses the adtstoasc bsf, and
+        // alac/wav lose their '-acodec alac' / '-f wav'.
+        more_opts = quality_args(acodec.value_or(""));
     }
     std::string temp_path = replace_extension(path, extension, source_ext);
     std::string new_path = temp_path;
@@ -2586,6 +2812,11 @@ std::vector<std::string> FFmpegVideoConvertorPP::options_for(const std::string& 
     return out;
 }
 
+std::vector<std::string> FFmpegVideoConvertorPP::options(
+    const std::string& target_ext) const {
+    return options_for(target_ext);
+}
+
 std::pair<std::vector<std::string>, Value> FFmpegVideoConvertorPP::run_impl(Value info) {
     if (!restrict_to(ydl_, info, true, true, false, true)) return {{}, info};
     std::string filename = info.get_string("filepath");
@@ -2595,11 +2826,23 @@ std::pair<std::vector<std::string>, Value> FFmpegVideoConvertorPP::run_impl(Valu
         to_screen("Not " + action_ + " media file \"" + filename + "\"; " + *skip_msg);
         return {{}, info};
     }
+    // Python gates the mapping with FORMAT_RE at option-parse time
+    // (validate_regex in __init__.py); there is no such gate on this
+    // side yet, so enforce SUPPORTED_EXTS here. The target flows
+    // into the output filename/extension handed to ffmpeg: an
+    // unchecked target ("..", "-y", "mkv;rm", "") must never reach
+    // argv or the filesystem.
+    const auto& supported = video_convertor_supported_exts();
+    if (std::find(supported.begin(), supported.end(), *target_ext) == supported.end()) {
+        to_screen("Not " + action_ + " media file \"" + filename +
+                  "\"; unsupported target format " + *target_ext);
+        return {{}, info};
+    }
     std::string outpath = replace_extension(filename, *target_ext, source_ext);
     std::string action = action_ == "converting" ? "Converting" : "Remuxing";
     to_screen(action + " video from " + source_ext + " to " + *target_ext +
               "; Destination: " + outpath);
-    run_ffmpeg(filename, outpath, options_for(*target_ext));
+    run_ffmpeg(filename, outpath, options(*target_ext));
     info.set("filepath", Value(outpath));
     info.set("format", Value(*target_ext));
     info.set("ext", Value(*target_ext));
@@ -2610,6 +2853,15 @@ FFmpegVideoRemuxerPP::FFmpegVideoRemuxerPP(PpYdl* ydl, const std::string& prefer
                                            ProcessRunner runner)
     : FFmpegVideoConvertorPP(ydl, preferedformat, std::move(runner)) {
     action_ = "remuxing";
+    // Python pp_key() derives "VideoRemuxer" from the class name;
+    // without this, --ppa VideoRemuxer:... and the [VideoRemuxer]
+    // prefix / progress-hook name never match.
+    pp_name_ = "VideoRemuxer";
+}
+
+std::vector<std::string> FFmpegVideoRemuxerPP::options(
+    const std::string& target_ext) const {
+    return options_for(target_ext);
 }
 
 std::vector<std::string> FFmpegVideoRemuxerPP::options_for(const std::string& target_ext) {
@@ -2816,7 +3068,10 @@ std::vector<std::string> FFmpegMetadataPP::metadata_opts(const Value& info) {
         std::string vcodec = fmt->get_string("vcodec");
         std::string acodec = fmt->get_string("acodec");
         int stream_count = (vcodec != "none" && acodec != "none") ? 2 : 1;
-        std::string lang = fmt->get_string("language");
+        // NUL cannot ride in an argv element (exec truncates at
+        // it); Python's Popen raises, meta_* values above are
+        // stripped the same way.
+        std::string lang = strip_nul(fmt->get_string("language"));
         if (lang.size() == 3) {
             lang = lower_str(lang);
         } else {
@@ -2824,7 +3079,14 @@ std::vector<std::string> FFmpegMetadataPP::metadata_opts(const Value& info) {
             lang = l.empty() ? lang : l;
         }
         for (int i = stream_idx; i < stream_idx + stream_count; ++i) {
-            if (!lang.empty()) metadata[std::to_string(i)]["language"] = lang;
+            // Python: metadata[str(i)].setdefault('language', lang)
+            // -- an explicit meta<i>_language wins over the
+            // format's language, per stream (multi-audio: each
+            // requested format advances stream_idx by its own
+            // stream_count, so meta1_/meta2_ address the 2nd/3rd
+            // audio stream).
+            if (!lang.empty())
+                metadata[std::to_string(i)].emplace("language", lang);
             for (const auto& kv : metadata[std::to_string(i)]) {
                 out.push_back("-metadata:s:" + std::to_string(i));
                 out.push_back(kv.first + "=" + kv.second);
@@ -2964,14 +3226,45 @@ FFmpegMergerPP::FFmpegMergerPP(PpYdl* ydl, ProcessRunner runner)
 std::pair<std::vector<std::string>, Value> FFmpegMergerPP::run_impl(Value info) {
     if (!restrict_to(ydl_, info, true, true, false, true)) return {{}, info};
     std::string filename = info.get_string("filepath");
-    std::string temp_filename = claimed_temp_path(filename);
-    std::vector<std::string> args = {"-c", "copy"};
-    int audio_streams = 0;
     const Value* rfmts = info.find("requested_formats");
     std::vector<const Value*> fmts;
     if (rfmts && rfmts->is_array()) {
         for (const auto& f : rfmts->as_array()) fmts.push_back(&f);
     }
+    const Value* files = info.find("__files_to_merge");
+    std::vector<std::string> merge_files;
+    if (files && files->is_array()) {
+        for (const auto& f : files->as_array())
+            merge_files.push_back(f.is_string() ? f.as_string() : std::string());
+    }
+    // The -map indices below address inputs by requested_formats
+    // position, so the two lists must line up exactly. Python
+    // KeyErrors on a missing requested_formats and ffmpeg errors
+    // on a map past the last input, but an EXTRA input file is
+    // silently unmapped there and then returned for deletion --
+    // data loss. Refuse any mismatch (including empty: no -map
+    // at all would let ffmpeg's default stream selection keep a
+    // single audio stream and drop the rest) before probing or
+    // running anything. "-" / "pipe:" entries are refused too:
+    // real_run_ffmpeg exempts them from the regular-file check
+    // for legitimate streaming callers, but a merge input is a
+    // downloaded file, never stdin (e.g. via a crafted
+    // --load-info-json).
+    if (fmts.empty() || merge_files.size() != fmts.size()) {
+        throw FFmpegPostProcessorError(
+            "Cannot merge: " + std::to_string(fmts.size()) +
+            " requested format(s) but " +
+            std::to_string(merge_files.size()) + " file(s) to merge");
+    }
+    for (const std::string& f : merge_files) {
+        if (f.empty() || f == "-" || f.rfind("pipe:", 0) == 0) {
+            throw FFmpegPostProcessorError(
+                "Cannot merge: invalid merge input file: " + f);
+        }
+    }
+    std::string temp_filename = claimed_temp_path(filename);
+    std::vector<std::string> args = {"-c", "copy"};
+    int audio_streams = 0;
     for (size_t i = 0; i < fmts.size(); ++i) {
         const Value& fmt = *fmts[i];
         if (fmt.get_string("acodec") != "none") {
@@ -2991,11 +3284,6 @@ std::pair<std::vector<std::string>, Value> FFmpegMergerPP::run_impl(Value info) 
         }
     }
     to_screen("Merging formats into \"" + filename + "\"");
-    const Value* files = info.find("__files_to_merge");
-    std::vector<std::string> merge_files;
-    if (files && files->is_array()) {
-        for (const auto& f : files->as_array()) merge_files.push_back(f.as_string());
-    }
     TempFileGuard temp_guard(temp_filename);
     run_ffmpeg_multiple_files(merge_files, temp_filename, args);
     require_written_temp(temp_filename);
@@ -3021,14 +3309,15 @@ std::pair<std::vector<std::string>, Value> FFmpegFixupStretchedPP::run_impl(Valu
     if (sr && sr->is_number() && sr->as_number() != 1) {
         std::vector<std::string> opts = stream_copy_opts();
         opts.push_back("-aspect");
-        opts.push_back(fmt_double(sr->as_number(), "%g"));
+        opts.push_back(fmt_double(sr->as_number(), "%f"));  // upstream f"{ratio:f}"
         fixup("Fixing aspect ratio", info.get_string("filepath"), opts);
     }
     return {{}, info};
 }
 
 std::pair<std::vector<std::string>, Value> FFmpegFixupM4aPP::run_impl(Value info) {
-    if (!restrict_to(ydl_, info, true, false, false, true)) return {{}, info};
+    // Upstream: _restrict_to(images=False, video=False) -- audio only.
+    if (!restrict_to(ydl_, info, false, true, false, true)) return {{}, info};
     if (info.get_string("container") == "m4a_dash") {
         std::vector<std::string> opts = stream_copy_opts();
         opts.push_back("-f");
@@ -3050,10 +3339,15 @@ bool FFmpegFixupM3u8PP::needs_fixup(const Value& info) {
         return true;
     }
     const Value* fmt = meta.find("format");
-    if (!fmt) return false;
-    const Value* fname = fmt->find("format_name");
-    if (!fname || !fname->is_string()) return false;
-    return lower_str(fname->as_string()) == "mpegts";
+    if (!fmt || !fmt->is_object()) return false;
+    // traverse_obj(..., casesense=False): the key match is
+    // case-insensitive, the value comparison is exact.
+    for (const auto& [key, fname] : fmt->as_object()) {
+        if (lower_str(key) == "format_name") {
+            return fname.is_string() && fname.as_string() == "mpegts";
+        }
+    }
+    return false;
 }
 
 std::pair<std::vector<std::string>, Value> FFmpegFixupM3u8PP::run_impl(Value info) {
@@ -3160,7 +3454,7 @@ std::pair<std::vector<std::string>, Value> FFmpegSubtitlesConvertorPP::run_impl(
             sub_filenames.push_back(srt_file);
         }
         run_ffmpeg(old_file, new_file, {"-f", new_format});
-        std::string data = read_text_file(new_file);
+        std::string data = read_subtitle_text_file(new_file);
         sub = Value::object({
             {"ext", Value(new_ext)},
             {"data", Value(data)},
@@ -3189,21 +3483,41 @@ std::string FFmpegSplitChaptersPP::prepare_filename(int number, const Value& cha
                                                     const Value& info) {
     Value copy = info.deep_copy();
     copy.set("section_number", Value((double)number));
-    if (const Value* t = chapter.find("title")) copy.set("section_title", *t);
-    if (const Value* s = chapter.find("start_time")) copy.set("section_start", *s);
-    if (const Value* e = chapter.find("end_time")) copy.set("section_end", *e);
+    // Upstream assigns chapter.get(...) unconditionally: a chapter
+    // without a title yields section_title=None (rendered "NA"), it
+    // does not inherit a stale section_* already on the info dict
+    // (e.g. left by --download-sections).
+    auto field = [&chapter](const char* key) {
+        const Value* v = chapter.find(key);
+        return v ? *v : Value();
+    };
+    copy.set("section_title", field("title"));
+    copy.set("section_start", field("start_time"));
+    copy.set("section_end", field("end_time"));
     return ydl_ ? ydl_->prepare_filename(copy, "chapter") : "";
 }
 
-std::optional<std::pair<std::string, std::vector<std::string>>>
+std::pair<std::string, std::vector<std::string>>
 FFmpegSplitChaptersPP::ffmpeg_args_for_chapter(int number, Value& chapter, const Value& info) {
     std::string destination = prepare_filename(number, chapter, info);
-    if (ydl_ && !ydl_->ensure_dir_exists(destination)) return std::nullopt;
-    chapter.set("filepath", Value(destination));
-    to_screen("Chapter " + fmt_double(number, "%03d") + "; Destination: " + destination);
+    // An empty destination (template evaluated to nothing) or "-"
+    // (stdout: N chapters cannot share one stream, and the binary
+    // would land on the terminal/pipe) is never a split output.
+    // Upstream passes both to ffmpeg. Directory creation and the
+    // chapter filepath assignment happen in run_impl only after
+    // every destination has been validated, so a rejected plan
+    // creates no directories and writes nothing.
+    if (destination.empty() || destination == "-" ||
+        destination.find('\0') != std::string::npos)
+        throw PostProcessingError("Invalid chapter output filename for chapter " +
+                                  std::to_string(number) + ": \"" + destination + "\"");
+    // -ss/-t values are generated from validated finite numbers
+    // only (see run_impl), so a chapter dict can never smuggle an
+    // extra ffmpeg option (e.g. start_time="-i") into argv.
+    double start = chapter.get_number("start_time");
+    double end = chapter.get_number("end_time");
     return std::make_pair(destination, std::vector<std::string>{
-        "-ss", fmt_double(chapter.get_number("start_time"), "%g"),
-        "-t", fmt_double(chapter.get_number("end_time") - chapter.get_number("start_time"), "%g")});
+        "-ss", py_float_repr(start), "-t", py_float_repr(end - start)});
 }
 
 std::pair<std::vector<std::string>, Value> FFmpegSplitChaptersPP::run_impl(Value info) {
@@ -3215,7 +3529,72 @@ std::pair<std::vector<std::string>, Value> FFmpegSplitChaptersPP::run_impl(Value
         return {{}, info};
     }
     std::vector<Value> chaps = chapters->as_array();
+    // Validate every interval before any output is written.
+    // Upstream raises KeyError/TypeError mid-loop (after earlier
+    // chapters are already split) for a missing/non-numeric bound,
+    // and passes negative/zero/NaN durations straight to ffmpeg;
+    // get_number() defaulting a missing bound to 0 was worse
+    // (a missing end_time became a negative -t).
+    for (size_t i = 0; i < chaps.size(); ++i) {
+        const Value& c = chaps[i];
+        const Value* start = c.is_object() ? c.find("start_time") : nullptr;
+        const Value* end = c.is_object() ? c.find("end_time") : nullptr;
+        bool ok = start && end && start->is_number() && end->is_number() &&
+                  std::isfinite(start->as_number()) &&
+                  std::isfinite(end->as_number()) &&
+                  start->as_number() >= 0 && end->as_number() > start->as_number();
+        if (!ok)
+            throw PostProcessingError(
+                "Invalid chapter interval for chapter " + std::to_string(i + 1) +
+                ": start_time=" + (start ? value_to_str(*start) : std::string("<missing>")) +
+                ", end_time=" + (end ? value_to_str(*end) : std::string("<missing>")));
+    }
     std::string in_file = info.get_string("filepath");
+    // Resolve all destinations up front: two chapters mapping to
+    // the same file (template without section_number/title), or a
+    // destination aliasing the input itself ("./v.mp4", a symlink
+    // to it or through a symlinked parent), would otherwise
+    // silently overwrite an
+    // earlier chapter -- or the source every later chapter is cut
+    // from. Upstream overwrites in both cases. A user template may
+    // still point anywhere else (../ included); sanitizing the
+    // section_title itself is prepare_filename's job.
+    std::vector<std::pair<std::string, std::vector<std::string>>> plan;
+    std::unordered_set<std::string> seen_dests;
+    std::string in_key = in_file.empty() ? "" : path_identity_key(in_file);
+    for (size_t i = 0; i < chaps.size(); ++i) {
+        auto args = ffmpeg_args_for_chapter((int)i + 1, chaps[i], info);
+        std::string key = path_identity_key(args.first);
+        if (!in_key.empty() && key == in_key)
+            throw PostProcessingError("Chapter " + std::to_string(i + 1) +
+                                      " output would overwrite the input file: " +
+                                      args.first);
+        if (!seen_dests.insert(key).second)
+            throw PostProcessingError("Chapters would overwrite the same "
+                                      "output file: " +
+                                      args.first);
+        // An existing directory/FIFO/device at the destination is
+        // never a split output; fail before any chapter is cut
+        // instead of after earlier ones. An existing regular file
+        // is overwritten (upstream -y behaviour) via temp+rename,
+        // and a symlink name is replaced, not followed.
+        std::error_code ec;
+        auto st = fs::symlink_status(args.first, ec);
+        if (!ec && st.type() != fs::file_type::not_found &&
+            !fs::is_regular_file(st) && !fs::is_symlink(st))
+            throw PostProcessingError("Chapter " + std::to_string(i + 1) +
+                                      " output is not a regular file: " +
+                                      args.first);
+        plan.push_back(std::move(args));
+    }
+    for (size_t i = 0; i < plan.size(); ++i) {
+        // Upstream crashes unpacking the None returned here;
+        // failing loudly beats silently dropping the chapter.
+        if (ydl_ && !ydl_->ensure_dir_exists(plan[i].first))
+            throw PostProcessingError("Unable to create directory for chapter " +
+                                      std::to_string(i + 1) + ": " + plan[i].first);
+        chaps[i].set("filepath", Value(plan[i].first));
+    }
     TempFileGuard keyframe_guard;
     if (force_keyframes_ && chaps.size() > 1) {
         std::vector<double> starts;
@@ -3224,10 +3603,10 @@ std::pair<std::vector<std::string>, Value> FFmpegSplitChaptersPP::run_impl(Value
         if (in_file != info.get_string("filepath")) keyframe_guard.add(in_file);
     }
     to_screen("Splitting video by chapters; " + std::to_string(chaps.size()) + " chapters found");
-    for (size_t i = 0; i < chaps.size(); ++i) {
-        auto args = ffmpeg_args_for_chapter((int)i + 1, chaps[i], info);
-        if (!args) continue;
-        real_run_ffmpeg({{in_file, args->second}}, {{args->first, stream_copy_opts()}});
+    for (size_t i = 0; i < plan.size(); ++i) {
+        to_screen("Chapter " + fmt_double((double)i + 1, "%03d") +
+                  "; Destination: " + plan[i].first);
+        real_run_ffmpeg({{in_file, plan[i].second}}, {{plan[i].first, stream_copy_opts()}});
     }
     if (in_file != info.get_string("filepath")) {
         delete_downloaded_files({in_file});
@@ -3263,6 +3642,21 @@ void FFmpegThumbnailsConvertorPP::fixup_webp(Value& info, int idx) {
             to_screen("Correcting thumbnail \"" + thumbnail_filename + "\" extension to webp");
             std::string webp_filename = replace_extension(thumbnail_filename, "webp");
             if (unsafe_existing_file(webp_filename)) return;
+            // Already-exists avoidance: a user's own cover.webp
+            // must not be overwritten by the rename (upstream
+            // os.replace clobbers it). Rename to a claimed random
+            // .webp sibling instead; the caller tracks the new
+            // filepath, so embedding/conversion still work.
+            {
+                std::error_code ec;
+                if (fs::exists(webp_filename, ec)) {
+                    ClaimedTempFile claimed = claim_temp_file(webp_filename, "webp");
+                    if (claimed.path.empty()) return;
+                    std::error_code rec;
+                    fs::remove(claimed.path, rec);
+                    webp_filename = claimed.path;
+                }
+            }
             replace_file(thumbnail_filename, webp_filename);
             thumb.set("filepath", Value(webp_filename));
             Value* ftm = info.find("__files_to_move");

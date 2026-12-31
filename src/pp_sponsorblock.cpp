@@ -69,6 +69,8 @@ SponsorBlockPP::SponsorBlockPP(PpYdl* ydl, std::vector<std::string> cats, std::s
     if (api_url_.rfind("http://", 0) != 0 && api_url_.rfind("https://", 0) != 0) {
         api_url_ = "https://" + api_url_;
     }
+    while (api_url_.size() > 8 && api_url_.back() == '/')
+        api_url_.pop_back();
 }
 
 std::string SponsorBlockPP::segments_url(const std::string& video_id,
@@ -89,12 +91,25 @@ std::vector<SponsorBlockPP::Segment> SponsorBlockPP::get_sponsor_segments(
     const std::string& video_id, const std::string& service) {
     std::optional<Value> data = download_json(segments_url(video_id, service));
     std::vector<Segment> out;
-    if (!data || !data->is_array()) return out;
+    if (!data) return out;  // expected HTTP error (404): no segments
+    // Fail-closed on a malformed / oversized reply: silently
+    // treating it as "no segments" would skip a requested
+    // removal. Caps bound the hash-prefix bucket scan and the
+    // chapter list a hostile API can make us build.
+    constexpr size_t kMaxBucketEntries = 8192;
+    constexpr size_t kMaxSegments = 10000;
+    if (!data->is_array() || data->as_array().size() > kMaxBucketEntries)
+        throw PostProcessingError(
+            "SponsorBlock API returned an invalid or oversized reply");
     for (const auto& d : data->as_array()) {
         if (!d.is_object()) continue;
         if (d.get_string("videoID") != video_id) continue;
         const Value* segs = d.find("segments");
-        if (!segs || !segs->is_array()) continue;
+        if (!segs || !segs->is_array() ||
+            segs->as_array().size() > kMaxSegments)
+            throw PostProcessingError(
+                "SponsorBlock API returned an invalid or oversized "
+                "segment list");
         for (const auto& s : segs->as_array()) {
             if (!s.is_object()) continue;
             const Value* segment = s.find("segment");
@@ -110,9 +125,25 @@ std::vector<SponsorBlockPP::Segment> SponsorBlockPP::get_sponsor_segments(
             Segment seg;
             seg.start = segment->as_array()[0].as_number();
             seg.end = segment->as_array()[1].as_number();
+            // Bounded times: a segment past ~11 days cannot be a
+            // real chapter and would poison duration arithmetic.
+            if (seg.start < -86400 || seg.end > 1000000) continue;
             seg.category = s.get_string("category");
+            // Only requested, known categories (the API is asked
+            // for exactly these; anything else is not trusted).
+            bool requested = false;
+            for (const auto& c : categories_)
+                if (c == seg.category) requested = true;
+            if (!requested || !in_table(categories(), seg.category))
+                continue;
             seg.description = s.get_string("description");
+            if (seg.description.size() > 4096)
+                seg.description.resize(4096);
             seg.action_type = s.get_string("actionType");
+            if (seg.action_type != "skip" &&
+                seg.action_type != "poi" &&
+                seg.action_type != "chapter")
+                continue;
             const Value* vd = s.find("videoDuration");
             if (vd && vd->is_number() && std::isfinite(vd->as_number()) &&
                 vd->as_number() > 0) {
@@ -134,6 +165,10 @@ std::vector<Value> SponsorBlockPP::sponsor_chapters_from_segments(
     std::vector<Segment> matched;
     size_t duration_rejected = 0;
     for (Segment s : segments) {
+        // Unknown category: Python dies with KeyError in
+        // to_chapter (CATEGORIES[cat]), losing every segment.
+        // Drop just this one; it cannot be titled or marked.
+        if (!in_table(categories(), s.category)) continue;
         // duration_filter (mutates the segment's start/end in place).
         if (!std::isfinite(s.start) || !std::isfinite(s.end)) continue;
         if (s.start == 0 && s.end == 0) continue;  // entire video

@@ -1588,17 +1588,16 @@ void register_tencent_extractors(
 // url_result ie_keys match that ('ESPN', 'AbcNewsVideo' -- the latter
 // is already registered in extractors_group10.cpp).
 //
-// Registration order is LOAD-BEARING (see register_espn_extractors):
 // ESPNArticleIE overrides suitable() upstream to exclude ESPNIE and
-// WatchESPNIE URLs, but suitable() is non-virtual here and its
-// pattern (espn.com/(?:[^/]+/)*(?P<id>[^/]+)) swallows both
+// WatchESPNIE URLs; that override is ported below (InfoExtractor::
+// suitable is virtual), so dispatch no longer depends on
+// registration order. ESPN and WatchESPN are still registered
+// BEFORE ESPNArticle, deviating from upstream file order (ESPN,
+// ESPNArticle, FiveThirtyEight, ESPNCricInfo, WatchESPN), as a
+// belt-and-braces measure: ESPNArticle's pattern
+// (espn.com/(?:[^/]+/)*(?P<id>[^/]+)) otherwise swallows both
 // espn.com/video/clip?id=... (id='clip?id=...') and
-// espn.com/watch/player/_/id/<uuid> (id='<uuid>'). ESPN and
-// WatchESPN must therefore be registered BEFORE ESPNArticle; this
-// deviates from upstream file order (ESPN, ESPNArticle,
-// FiveThirtyEight, ESPNCricInfo, WatchESPN), which would misdispatch
-// every WatchESPN URL to ESPNArticle. The oracle proves both
-// directions. FiveThirtyEight (fivethirtyeight.com) and ESPNCricInfo
+// espn.com/watch/player/_/id/<uuid> (id='<uuid>'). FiveThirtyEight (fivethirtyeight.com) and ESPNCricInfo
 // (espncricinfo.com; 'espn' not followed by '.com') are host-disjoint
 // from the other three and from each other. No ESPN-family extractor
 // exists elsewhere in the tree (checked extractors_group*.cpp), so
@@ -1651,9 +1650,10 @@ void register_tencent_extractors(
 //     ESPNArticle's \1 backreference in the video-play-button regex
 //     works in PyRegex (probed), so that pattern is verbatim. No
 //     pattern uses lookaround.
-//   - Null-valued keys Python would emit are dropped (description,
-//     thumbnail, timestamp, duration, title where .get() is used,
-//     format_id when the source id is None); 'formats', 'subtitles'
+//   - Null-valued keys Python would emit are emitted as null
+//     (description, thumbnail, timestamp, duration, title where
+//     .get() is used, format_id when the source id is None), via
+//     espn40_set_str/espn40_set_ll; 'formats', 'subtitles'
 //     and 'http_headers' are always present where upstream sets
 //     them (http_headers is {} for the FREE/MVPD branches, as
 //     upstream). Python KeyError/TypeError paths (missing
@@ -1722,13 +1722,15 @@ std::optional<std::string> espn40_path_str(
     if (f && f->is_string()) return f->as_string();
     return std::nullopt;
 }
+// Python dict literals emit None-valued keys; mirror that instead
+// of dropping the key (null when the value is absent).
 void espn40_set_str(Value& out, const std::string& key,
                     const std::optional<std::string>& v) {
-    if (v) out.set(key, Value(*v));
+    out.set(key, v ? Value(*v) : Value());
 }
 void espn40_set_ll(Value& out, const std::string& key,
                    const std::optional<long long>& v) {
-    if (v) out.set(key, Value(*v));
+    out.set(key, v ? Value(*v) : Value());
 }
 // Python dict[key] / list[0] KeyError paths -> ExtractorError.
 const Value& espn40_require(const Value& v, const std::string& key,
@@ -1941,26 +1943,30 @@ public:
         espn40_set_str(out, "description", description);
         espn40_set_str(out, "thumbnail",
                        espn40_str(clip, "thumbnail"));
-        if (const Value* d = espn40_get(clip, "originalPublishDate");
-            d && d->is_string())
-            espn40_set_ll(out, "timestamp",
-                          unified_timestamp(d->as_string()));
-        if (const Value* d = espn40_get(clip, "duration"))
-            espn40_set_ll(out, "duration", int_or_none(*d));
+        // Python unified_timestamp(clip.get('originalPublishDate'))
+        // / int_or_none(clip.get('duration')): null when absent.
+        auto publish_date = espn40_str(clip, "originalPublishDate");
+        espn40_set_ll(out, "timestamp",
+                      publish_date ? unified_timestamp(*publish_date)
+                                   : std::nullopt);
+        const Value* duration_value = espn40_get(clip, "duration");
+        espn40_set_ll(out, "duration",
+                      duration_value ? int_or_none(*duration_value)
+                                     : std::nullopt);
         return out;
     }
 };
 
 // ---- ESPNArticleIE ----
-// Deviation: upstream suitable() override (exclude ESPN/WatchESPN)
-// cannot be expressed (non-virtual); registration order carries it
-// instead -- this class MUST come after ESPNIE and WatchESPNIE.
+// Upstream suitable() override (exclude ESPN/WatchESPN) is ported;
+// the definition sits after WatchESPNIE, which it references.
 class ESPNArticleIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "ESPNArticle"; }
     std::string valid_url() const override {
         return R"RE(https?://(?:espn\.go|(?:www\.)?espn)\.com/(?:[^/]+/)*(?P<id>[^/]+))RE";
     }
+    bool suitable(const std::string& url) const override;
     Value real_extract(const std::string& url,
                        ExtractContext& ctx) override {
         std::string video_id = match_id(url).value_or("");
@@ -2000,9 +2006,8 @@ public:
 };
 
 // ---- ESPNCricInfoIE ----
-// Deviation: HLS manifest fetch keeps upstream's fatal=True default;
-// duration is passed through raw (number) as upstream, dropped only
-// when null/absent/non-number.
+// Deviation: HLS manifest fetch keeps upstream's fatal=True default.
+// duration is passed through raw as upstream (null when absent).
 class ESPNCricInfoIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "ESPNCricInfo"; }
@@ -2054,12 +2059,14 @@ public:
         // 'recordedAt'))) -- dict_get skips falsey values.
         Value date = dict_get(
             data, {Value("publishedAt"), Value("recordedAt")});
-        if (date.is_string())
-            espn40_set_str(out, "upload_date",
-                           unified_strdate(date.as_string()));
-        if (const Value* d = espn40_get(data, "duration");
-            d && d->is_number())
-            out.set("duration", *d);
+        espn40_set_str(out, "upload_date",
+                       date.is_string()
+                           ? unified_strdate(date.as_string())
+                           : std::nullopt);
+        // Python 'duration': data_json.get('duration') (raw value,
+        // null when absent).
+        const Value* duration_value = espn40_get(data, "duration");
+        out.set("duration", duration_value ? *duration_value : Value());
         return out;
     }
 };
@@ -2258,24 +2265,29 @@ public:
             cdn_data,
             TravPath{TravKey::str_key("tracking"),
                      TravKey::str_key("duration")});
-        if (!duration.is_null()) out.set("duration", duration);
+        out.set("duration", duration);  // null when absent, as upstream
         return out;
     }
 };
 
+// Python: False if (ESPNIE.suitable(url) or
+// WatchESPNIE.suitable(url)) else super().suitable(url).
+bool ESPNArticleIE::suitable(const std::string& url) const {
+    if (ESPNIE().suitable(url) || WatchESPNIE().suitable(url))
+        return false;
+    return InfoExtractor::suitable(url);
+}
+
 }  // namespace
 
 // Registration order (proposed; coordinator merges with group40):
-// LOAD-BEARING. ESPN and WatchESPN MUST precede ESPNArticle, whose
-// upstream suitable() exclusion of ESPN/WatchESPN URLs cannot be
-// expressed here (suitable() non-virtual, first match wins) and
-// whose pattern otherwise swallows both. This deliberately deviates
-// from upstream file order, where WatchESPN comes last and would
-// never dispatch. FiveThirtyEight / ESPNCricInfo are host-disjoint
-// (fivethirtyeight.com / espncricinfo.com) and may sit anywhere;
-// upstream relative order is kept for them. Do NOT sort
-// alphabetically by ie_key: ESPN, ESPNArticle, ESPNCricInfo,
-// FiveThirtyEight, WatchESPN breaks WatchESPN dispatch.
+// ESPN and WatchESPN precede ESPNArticle. With the suitable()
+// override above this is no longer load-bearing, but the order is
+// kept: it deviates from upstream file order, where WatchESPN
+// comes last, and first-match dispatch stays correct even if the
+// override is ever dropped. FiveThirtyEight / ESPNCricInfo are
+// host-disjoint (fivethirtyeight.com / espncricinfo.com) and may
+// sit anywhere; upstream relative order is kept for them.
 void register_espn_extractors(
     std::vector<std::shared_ptr<InfoExtractor>>& out) {
     out.push_back(std::make_shared<ESPNIE>());

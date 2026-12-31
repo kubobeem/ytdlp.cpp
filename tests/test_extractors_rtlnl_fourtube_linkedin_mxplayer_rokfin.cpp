@@ -1931,9 +1931,11 @@ void run_linkedin_tests() {
         CHECK_EQ(li_t_dispatch_key("https://example.com/learning/a/b"),
                  std::string(""));
 
-        // The course pattern alone matches a video URL (hence the
-        // load-bearing order + upstream suitable() exclusion).
-        CHECK(ies[2]->suitable(
+        // The course pattern alone matches a video URL, but
+        // LinkedInLearningCourseIE.suitable() excludes URLs
+        // LinkedInLearningIE matches upstream; _match_id() does
+        // not consult suitable() and still captures the course.
+        CHECK(!ies[2]->suitable(
             "https://www.linkedin.com/learning/course-slug/video-slug"));
         CHECK_EQ(ies[2]->match_id(
                      "https://www.linkedin.com/learning/course-slug/"

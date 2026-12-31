@@ -9,6 +9,7 @@
 // scripts so the leaked state matches: the fresh 'res:720' / 'res~720'
 // cases come first, the 'res:~720' leak and its consequences after.
 // Do not reorder the calls in main() without re-running the oracle.
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -423,6 +424,57 @@ void test_ydl_sort_formats() {
     CHECK(!info2.find("formats"));
 }
 
+// Comparator equivalence cases the single-pass three-way comparison
+// must preserve from the previous two-call form, plus sort stability
+// for fully-equal keys. No FormatSorter construction for the
+// comparator part, so the shared-settings leak order above is
+// untouched; the stability part only asserts properties that hold
+// under any leaked state.
+void test_pref_compare_equivalence_and_stability() {
+    auto pref = [](int tag, Value mid, double last) {
+        return std::vector<FormatFieldPref>{{tag, std::move(mid), last}};
+    };
+    // NaN mid: equivalent both ways, `last` not consulted.
+    double nan = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!format_prefs_less(pref(0, Value(nan), 1), pref(0, Value(2.0), -1)));
+    CHECK(!format_prefs_less(pref(0, Value(2.0), -1), pref(0, Value(nan), 1)));
+    // Bool/array mids (arbitrary sort fields): unequal pairs of
+    // non-number, non-string mids are equivalent, `last` ignored.
+    CHECK(!format_prefs_less(pref(1, Value(true), 1), pref(1, Value(false), -1)));
+    CHECK(!format_prefs_less(pref(1, Value(false), -1), pref(1, Value(true), 1)));
+    CHECK(!format_prefs_less(pref(1, arr({Value(1)}), 1), pref(1, Value("x"), -1)));
+    CHECK(!format_prefs_less(pref(1, Value("x"), -1), pref(1, arr({Value(1)}), 1)));
+    // Number below string, null below everything, tag first, then last.
+    CHECK(format_prefs_less(pref(0, Value(99.0), 0), pref(0, Value("a"), 0)));
+    CHECK(!format_prefs_less(pref(0, Value("a"), 0), pref(0, Value(99.0), 0)));
+    CHECK(format_prefs_less(pref(0, Value(), 0), pref(0, Value(-99.0), 0)));
+    CHECK(format_prefs_less(pref(-1, Value(99.0), 0), pref(0, Value(-99.0), 0)));
+    CHECK(format_prefs_less(pref(0, Value(1.0), -1), pref(0, Value(1.0), 1)));
+    CHECK(!format_prefs_less(pref(0, Value(1.0), 1), pref(0, Value(1.0), -1)));
+
+    // Identical sort keys (same format_id too; "tag" is not a sort
+    // field) keep input order, and re-sorting is a fixed point.
+    Value formats = arr({});
+    for (int i = 0; i < 50; ++i) {
+        formats.as_array().push_back(obj({{"format_id", Value("same")},
+                                          {"ext", Value("mp4")},
+                                          {"vcodec", Value("avc1")},
+                                          {"acodec", Value("mp4a")},
+                                          {"height", Value(720)},
+                                          {"tag", Value(i)}}));
+    }
+    FormatSorter sorter(params_with({}), {});
+    sorter.sort_formats(formats);
+    for (int i = 0; i < 50; ++i) {
+        CHECK_EQ(formats.as_array()[i].get_number("tag"), static_cast<double>(i));
+    }
+    Value again = formats.deep_copy();
+    sorter.sort_formats(again);
+    for (int i = 0; i < 50; ++i) {
+        CHECK_EQ(again.as_array()[i].get_number("tag"), static_cast<double>(i));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -440,5 +492,6 @@ int main() {
     test_hasvid_preference_force();
     test_verbose();
     test_ydl_sort_formats();
+    test_pref_compare_equivalence_and_stability();
     return test_finish("format_sorter");
 }

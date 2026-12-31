@@ -416,6 +416,40 @@ int main() {
         CHECK_EQ(ev("%(title)s%(title)s", info()), "Hello WorldHello World");
         CHECK_EQ(ev("100%%%(title)s", info()), "100%Hello World");
         CHECK_EQ(ev("%(title)s%%(id)s", info()), "Hello World%(id)s");
+        // %u is Python's obsolete alias of %d (accepts float()ed values).
+        CHECK_EQ(ev("%(duration)u", info()), "3723");
+        // Python % semantics where C snprintf differs.
+        CHECK_EQ(ev("%(view_count)08.5d", info()), "01234567");
+        CHECK_EQ(ev("%(duration)05.3d", info()), "03723");
+        CHECK_EQ(ev("%(missing|0).0d", info()), "0");
+        CHECK_EQ(ev("%(title).0c", info()), "H");
+        CHECK_EQ(ev("%(duration)200d", info()).size(), (size_t)200);
+        CHECK_EQ(ev("%(view_count)d",
+                    Value::object({{"view_count", Value(1e19)}})),
+                 "10000000000000000000");
+        CHECK_EQ(ev("%(view_count)08u", info()), "01234567");
+        // %l on a dict iterates its keys.
+        CHECK_EQ(ev("%(nested)l", Value::object({{"nested", Value::object(
+                     {{"a", Value(1)}, {"n", Value(5)}})}})),
+                 "a, n");
+        // Trailing maths operator just float()s; empty operand before
+        // another operator throws even when the base value is missing.
+        CHECK_EQ(ev("%(duration+)d", info()), "3723");
+        CHECK_THROWS(ev("%(missing+-5)d", info()));
+        // Invalid calendar dates are NA, not rolled over.
+        CHECK_EQ(ev("%(upload_date>%Y)s",
+                    Value::object({{"upload_date", Value("20241340")}})), "NA");
+        CHECK_EQ(ev("%(upload_date>%Y-%m-%d)s",
+                    Value::object({{"upload_date", Value("20230229")}})), "NA");
+        CHECK_EQ(ev("%(upload_date>%Y-%m-%d)s",
+                    Value::object({{"upload_date", Value("20240229")}})), "2024-02-29");
+        // repr escapes non-printable Unicode (U+3000); #U decomposes.
+        CHECK_EQ(ev("%(title)r", Value::object({{"title", Value("a\xe3\x80\x80" "b")}})),
+                 "'a\\u3000b'");
+        CHECK_EQ(ev("%(title)#U", Value::object({{"title", Value("caf\xc3\xa9")}})),
+                 "cafe\xcc\x81");
+        CHECK_EQ(ev("%(title)U", Value::object({{"title", Value("cafe\xcc\x81")}})),
+                 "caf\xc3\xa9");
         CHECK_EQ(ev("%(duration)08.3f", info()), "3723.000");
         CHECK_EQ(ev("%(duration)e", info()), "3.723000e+03");
         CHECK_EQ(ev("%(duration)g", info()), "3723");
@@ -625,6 +659,14 @@ int main() {
             {{"outtmpl", Value::object({{"default", Value("%(title)s [%(id)s].%(ext)s")}})},
              {"paths", Value::object({{"home", Value("/tmp/home")}})}}));
         CHECK_EQ(ydl2.prepare_filename(info), "/tmp/home/Hello World [abc123].mp4");
+        // Absolute template ignores --paths home (os.path.join).
+        Captured cabs;
+        auto ydlabs = cabs.make(params_with(
+            {{"paths", Value::object({{"home", Value("/tmp/home")}})}}));
+        CHECK_EQ(ydlabs.prepare_filename(info, "", std::optional<std::string>("/abs/%(id)s.%(ext)s")),
+                 "/abs/abc123.mp4");
+        // Explicit empty outtmpl throws (upstream AssertionError).
+        CHECK_THROWS(ydlabs.prepare_filename(info, "", std::optional<std::string>("")));
         // '-' passes through (stdout).
         Captured c3;
         auto ydl3 = c3.make(params_with(
@@ -667,6 +709,9 @@ int main() {
              {"paths", Value::object({{"home", Value("/tmp/home")}})}}));
         (void)ydl9.prepare_filename(info, "", std::nullopt, true);
         CHECK(c9.err.find("--paths is ignored since an absolute path") != std::string::npos);
+        // ... and the absolute filename really is used as-is,
+        // not nested under the home path.
+        CHECK_EQ(ydl9.prepare_filename(info), "/abs/abc123.mp4");
     }
 
     // ---- trim_file_name boundaries / cookiefile key判定 ----

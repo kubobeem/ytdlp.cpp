@@ -1,10 +1,16 @@
 // Tests for FragmentFD (downloader/fragment.py) with a fake transport.
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cmath>
+#include <limits>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -267,6 +273,48 @@ int main() {
         bool ok = fd.download_and_append_fragments(ctx, frags, Value::object({}));
         CHECK(ok);
         CHECK_EQ(read_file(fn), "F1-data;F2-data;F3-data;F4-data;");
+    }
+    // 7b. Concurrent workers really transfer in parallel: the
+    // opener blocks until two calls are in flight at once (with
+    // a timeout so a serialized regression fails instead of
+    // hanging).  Holding io_mutex across the transfer used to
+    // cap this at 1 regardless of concurrent_fragment_downloads.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(4);
+        std::mutex mu;
+        std::condition_variable cv;
+        int inflight = 0;
+        int max_inflight = 0;
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"concurrent_fragment_downloads", Value(2)}}),
+                      [&](const Request& r) {
+                          {
+                              std::unique_lock<std::mutex> lock(mu);
+                              max_inflight = std::max(max_inflight, ++inflight);
+                              cv.notify_all();
+                              cv.wait_for(lock, std::chrono::seconds(5),
+                                          [&] { return inflight >= 2; });
+                          }
+                          auto resp = (*ft)(r);
+                          {
+                              std::lock_guard<std::mutex> lock(mu);
+                              --inflight;
+                          }
+                          cv.notify_all();
+                          return resp;
+                      });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 4;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags;
+        for (int i = 1; i <= 4; ++i) frags.push_back(frag(i, "http://example.com/frag" + std::to_string(i)));
+        bool ok = fd.download_and_append_fragments(ctx, frags, Value::object({}));
+        CHECK(ok);
+        CHECK_EQ(read_file(fn), "F1-data;F2-data;F3-data;F4-data;");
+        CHECK(max_inflight >= 2);
     }
     // 8. Multiple ctxs in parallel.
     {
@@ -1228,6 +1276,269 @@ int main() {
         CHECK_EQ(budget->take_charged_resume(fn + ".part", 700),
                  700);
         if (ctx.dest_stream) ctx.dest_stream->close();
+    }
+
+    // 36. Byte-range fragment, server ignores Range (200,
+    // whole 16-byte resource, no Content-Range): the whole
+    // resource must not be appended as the 4-byte fragment.
+    // Internal retries re-request the same slice (2 calls
+    // at retries=1), both unread bodies stay charged, and
+    // the fragment fails.  The from-zero exact-length
+    // shape is the one safe Range-ignored response.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        int calls = 0;
+        std::vector<std::string> ranges;
+        auto transport = [&](const Request& req) {
+            ++calls;
+            ranges.push_back(req.headers().get("Range").value_or(""));
+            return std::make_shared<Response>(
+                bytes_of("0123456789ABCDEF"), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length", "16"}},
+                200, std::string("OK"));
+        };
+        auto budget = std::make_shared<SharedDownloadBudget>();
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"retries", Value(1)}}),
+                      transport);
+        fd.set_download_budget(budget);
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        Fragment f = frag(1, "http://example.com/big");
+        f.byte_range = std::make_pair(4LL, 8LL);
+        CHECK(!fd.download_and_append_fragments(
+            ctx, {f}, Value::object({})));
+        CHECK_EQ(calls, 2);
+        CHECK_EQ(ranges.size(), 2u);
+        CHECK_EQ(ranges[0], "bytes=4-7");
+        CHECK_EQ(ranges[1], "bytes=4-7");
+        CHECK(!fs::exists(fn));
+        CHECK_EQ(budget->committed.load(), 32);
+        // From-zero, exact length: accepted with no retry.
+        std::string fn2 = dir + "/out2.bin";
+        FragmentFD fd2(YdlHooks{},
+                       Value::object({{"retries", Value(0)}}),
+                       transport);
+        FragCtx ctx2;
+        ctx2.filename = fn2;
+        ctx2.total_frags = 1;
+        fd2.prepare_and_start_frag_download(ctx2,
+                                            Value::object({}));
+        Fragment f2 = frag(1, "http://example.com/big");
+        f2.byte_range = std::make_pair(0LL, 16LL);
+        CHECK(fd2.download_and_append_fragments(
+            ctx2, {f2}, Value::object({})));
+        CHECK_EQ(read_file(fn2), "0123456789ABCDEF");
+        CHECK_EQ(calls, 3);
+    }
+    // 37. Wrong-offset Content-Range at the right length
+    // ("0123" for bytes=4-7) and a short body under a
+    // correct Content-Range both fail the fragment instead
+    // of appending wrong/truncated bytes.
+    for (int shape = 0; shape < 2; ++shape) {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        int calls = 0;
+        auto transport = [&](const Request& req) {
+            ++calls;
+            if (shape == 0) {
+                return std::make_shared<Response>(
+                    bytes_of("0123"), req.url(),
+                    std::vector<std::pair<std::string, std::string>>{
+                        {"Content-length", "4"},
+                        {"Content-Range", "bytes 0-3/16"}},
+                    206, std::string("OK"));
+            }
+            return std::make_shared<Response>(
+                bytes_of("45"), req.url(),
+                std::vector<std::pair<std::string, std::string>>{
+                    {"Content-length", "2"},
+                    {"Content-Range", "bytes 4-7/16"}},
+                206, std::string("OK"));
+        };
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"retries", Value(0)}}),
+                      transport);
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 1;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        Fragment f = frag(1, "http://example.com/big");
+        f.byte_range = std::make_pair(4LL, 8LL);
+        CHECK(!fd.download_and_append_fragments(
+            ctx, {f}, Value::object({})));
+        CHECK_EQ(calls, 1);
+        CHECK(!fs::exists(fn));
+        CHECK(!fs::exists(fn + ".part-Frag1"));
+    }
+    // 38. Byte-range resume states: partial .part resumes
+    // at start+len, exactly-complete .part is promoted
+    // with zero transfers (and charged once), overlong
+    // .part and wrong-size completed fragment files are
+    // discarded and re-downloaded as the exact slice.
+    {
+        auto run_case = [&](const std::string& part,
+                            const std::string& whole,
+                            int want_calls) {
+            std::string dir = tmpdir();
+            std::string fn = dir + "/out.bin";
+            if (!part.empty())
+                write_file(fn + ".part-Frag1.part", part);
+            if (!whole.empty())
+                write_file(fn + ".part-Frag1", whole);
+            auto ft = std::make_shared<FakeTransport>();
+            ft->bodies["http://example.com/big"] =
+                "0123456789ABCDEF";
+            auto budget = std::make_shared<SharedDownloadBudget>();
+            FragmentFD fd(
+                YdlHooks{},
+                Value::object({{"max_filesize", Value(4)},
+                               {"retries", Value(0)}}),
+                [ft](const Request& r) { return (*ft)(r); });
+            fd.set_download_budget(budget);
+            FragCtx ctx;
+            ctx.filename = fn;
+            ctx.total_frags = 1;
+            fd.prepare_and_start_frag_download(ctx,
+                                                Value::object({}));
+            Fragment f = frag(1, "http://example.com/big");
+            f.byte_range = std::make_pair(4LL, 8LL);
+            CHECK(fd.download_and_append_fragments(
+                ctx, {f}, Value::object({})));
+            CHECK_EQ(read_file(fn), "4567");
+            CHECK_EQ(ft->calls.load(), want_calls);
+            CHECK_EQ(budget->committed.load(), 4);
+            return ft->ranges_seen;
+        };
+        auto ranges = run_case("45", "", 1);
+        CHECK_EQ(ranges.size(), 1u);
+        CHECK_EQ(ranges[0], "bytes=6-7");
+        run_case("4567", "", 0);    // exact .part
+        run_case("456789", "", 1);  // overlong .part
+        run_case("", "456789", 1);  // wrong-size complete
+        run_case("", "4567", 0);    // exact complete
+    }
+
+    // 39. -N really overlaps transfers (per-fragment HttpFD, no
+    // io_mutex around the download) and appends in order.
+    // In-flight count is measured in the fixture transport.
+    auto run_concurrent = [](Value concurrent, int nfrags, int* max_inflight) {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(nfrags);
+        std::atomic<int> cur{0}, peak{0};
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"concurrent_fragment_downloads",
+                                      concurrent}}),
+                      [&, ft](const Request& r) {
+                          int c = ++cur;
+                          int prev = peak.load();
+                          while (c > prev &&
+                                 !peak.compare_exchange_weak(prev, c)) {
+                          }
+                          std::this_thread::sleep_for(
+                              std::chrono::milliseconds(30));
+                          auto resp = (*ft)(r);
+                          --cur;
+                          return resp;
+                      });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = nfrags;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags;
+        for (int i = 1; i <= nfrags; ++i)
+            frags.push_back(
+                frag(i, "http://example.com/frag" + std::to_string(i)));
+        bool ok = fd.download_and_append_fragments(ctx, frags,
+                                                   Value::object({}));
+        *max_inflight = peak.load();
+        return ok ? read_file(fn) : std::string("<failed>");
+    };
+    {
+        int peak = 0;
+        std::string body = run_concurrent(Value(4), 8, &peak);
+        CHECK_EQ(body, "F1-data;F2-data;F3-data;F4-data;F5-data;"
+                       "F6-data;F7-data;F8-data;");
+        CHECK(peak >= 2);   // actually parallel
+        CHECK(peak <= 4);   // never past N
+    }
+    // 40. Sequential semantics: N=1 and every degenerate library
+    // param (0/negative/NaN/inf/non-number) run one at a time and
+    // still succeed; the CLI parser rejects those spellings.
+    for (Value v : {Value(1), Value(0), Value(-3),
+                    Value(std::numeric_limits<double>::quiet_NaN()),
+                    Value(std::numeric_limits<double>::infinity()),
+                    Value("4")}) {
+        int peak = 0;
+        CHECK_EQ(run_concurrent(v, 3, &peak), "F1-data;F2-data;F3-data;");
+        CHECK_EQ(peak, 1);
+    }
+    // 41. Huge N is capped by the fragment count (and by 32).
+    {
+        int peak = 0;
+        CHECK_EQ(run_concurrent(Value(1000000), 3, &peak),
+                 "F1-data;F2-data;F3-data;");
+        CHECK(peak >= 2 && peak <= 3);
+    }
+    // 42. Interrupt before start fails closed (concurrent and
+    // sequential): DownloadCancelled, zero transfers, no output.
+    for (int concurrent : {1, 4}) {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(3);
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"concurrent_fragment_downloads",
+                                      Value(concurrent)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 3;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags;
+        for (int i = 1; i <= 3; ++i)
+            frags.push_back(
+                frag(i, "http://example.com/frag" + std::to_string(i)));
+        FragDownloadOptions opts;
+        opts.interrupt_trigger =
+            std::make_shared<std::atomic<bool>>(false);
+        CHECK_THROWS(fd.download_and_append_fragments(
+            ctx, frags, Value::object({}), opts));
+        CHECK_EQ(ft->calls.load(), 0);
+        CHECK(!fs::exists(fn));
+    }
+    // 43. Concurrent error surfaces at its fragment position:
+    // the successful prefix is already appended, temp fragments
+    // of the rest are cleaned up.
+    {
+        std::string dir = tmpdir();
+        std::string fn = dir + "/out.bin";
+        auto ft = transport_with_frags(4);
+        FragmentFD fd(YdlHooks{},
+                      Value::object({{"concurrent_fragment_downloads",
+                                      Value(4)}}),
+                      [ft](const Request& r) { return (*ft)(r); });
+        FragCtx ctx;
+        ctx.filename = fn;
+        ctx.total_frags = 4;
+        fd.prepare_and_start_frag_download(ctx, Value::object({}));
+        std::vector<Fragment> frags;
+        for (int i = 1; i <= 4; ++i)
+            frags.push_back(
+                frag(i, "http://example.com/frag" + std::to_string(i)));
+        FragDownloadOptions opts;
+        opts.pack_func = [](const std::vector<uint8_t>& c, long long idx) {
+            if (idx == 3) throw std::runtime_error("pack boom");
+            return c;
+        };
+        CHECK_THROWS(fd.download_and_append_fragments(
+            ctx, frags, Value::object({}), opts));
+        CHECK_EQ(read_file(fn + ".part"), "F1-data;F2-data;");
+        CHECK_EQ(count_frag_files(dir), 0);
     }
 
     return test_finish("downloader_fragment");

@@ -332,7 +332,7 @@ std::optional<long long> lookup_unit_table(const std::map<std::string, double>& 
                         : is_word(unit.back()) != right_word;
                 if (boundary && (!strict || after == s.size())) {
                     double v = *num * kv->second;
-                    if (!std::isfinite(v) || v > 9.223372036854776e18 ||
+                    if (!std::isfinite(v) || v >= 9.223372036854776e18 ||
                         v < -9.223372036854776e18)
                         return std::nullopt;
                     return (long long)std::llround(v);
@@ -544,32 +544,86 @@ std::string format_bytes(double bytes) {
 }
 
 std::optional<double> parse_dfxp_time_expr(const std::string& time_expr) {
-    if (time_expr.empty()) return std::nullopt;
-    std::smatch m;
-    static const std::regex sec_re(R"(^(\d+(?:\.\d+)?)s?$)");
-    static const std::regex hms_re(R"(^(\d+):(\d\d):(\d\d(?:(?:\.|:)\d+)?)$)");
-    if (std::regex_match(time_expr, m, sec_re)) return parse_double(m[1].str());
-    if (std::regex_match(time_expr, m, hms_re)) {
-        std::string sec = m[3].str();
-        std::replace(sec.begin(), sec.end(), ':', '.');
-        auto h = parse_double(m[1].str());
-        auto mi = parse_double(m[2].str());
-        auto se = parse_double(sec);
-        if (!h || !mi || !se) return std::nullopt;
-        double total = 3600 * *h + 60 * *mi + *se;
-        if (!std::isfinite(total) || total > 1e12) return std::nullopt;
-        return total;
+    // Hand-scanned equivalent of the two anchored regexes this
+    // used to run per begin/end/dur attribute (2-3 regex matches
+    // with heap-allocating match results per cue):
+    //   ^(\d+(?:\.\d+)?)s?$   and   ^(\d+):(\d\d):(\d\d(?:[.:]\d+)?)$
+    // Same accept/reject shape, same parse_double overflow rules,
+    // same 1e12 cap on the hms form only.
+    std::string_view s(time_expr);
+    if (s.empty()) return std::nullopt;
+    auto digits = [&](size_t b, size_t e) {
+        if (b >= e) return false;
+        for (size_t i = b; i < e; ++i)
+            if (s[i] < '0' || s[i] > '9') return false;
+        return true;
+    };
+    size_t colon = s.find(':');
+    if (colon == std::string_view::npos) {
+        size_t end = s.size();
+        if (s[end - 1] == 's') --end;
+        size_t dot = s.find('.');
+        if (dot == std::string_view::npos) {
+            if (!digits(0, end)) return std::nullopt;
+        } else if (!digits(0, dot) || !digits(dot + 1, end)) {
+            return std::nullopt;
+        }
+        return parse_double(s.substr(0, end));
     }
-    return std::nullopt;
+    // hms: \d+ ':' \d\d ':' \d\d ([.:] \d+)?
+    if (!digits(0, colon)) return std::nullopt;
+    size_t rest = colon + 1;
+    if (s.size() < rest + 5 || s[rest + 2] != ':' ||
+        !digits(rest, rest + 2) || !digits(rest + 3, rest + 5))
+        return std::nullopt;
+    std::string sec(s.substr(rest + 3, 2));
+    if (s.size() > rest + 5) {
+        if ((s[rest + 5] != '.' && s[rest + 5] != ':') ||
+            !digits(rest + 6, s.size()))
+            return std::nullopt;
+        sec += '.';
+        sec += s.substr(rest + 6);
+    }
+    auto h = parse_double(s.substr(0, colon));
+    auto mi = parse_double(s.substr(rest, 2));
+    auto se = parse_double(sec);
+    if (!h || !mi || !se) return std::nullopt;
+    double total = 3600 * *h + 60 * *mi + *se;
+    if (!std::isfinite(total) || total > 1e12) return std::nullopt;
+    return total;
+}
+// Python: '%02d:%02d:%02d,%03d' % timetuple_from_msec(seconds * 1000)
+// where timetuple_from_msec is float divmod. The sub-millisecond
+// remainder is therefore truncated by the %03d formatting, never
+// rounded: 1.9999 -> 00:00:01,999 (not 00:00:02,000), and negative
+// values floor-divide: -0.5 -> -1:59:59,500. llround() diverged on
+// every timestamp whose fractional millisecond was >= 0.5.
+static DurationTuple subtitle_timetuple(double seconds) {
+    double ms_total = seconds * 1000.0;
+    if (!std::isfinite(ms_total) || ms_total < -9.0e15 ||
+        ms_total > 9.0e15)
+        throw std::invalid_argument("Invalid subtitle timestamp");
+    long long ms = (long long)std::floor(ms_total);
+    auto divmod_floor = [](long long a, long long b, long long& q,
+                           long long& r) {
+        q = a / b;
+        r = a % b;
+        if (r < 0) { r += b; --q; }
+    };
+    long long secs, mins, hrs;
+    divmod_floor(ms, 1000, secs, ms);
+    divmod_floor(secs, 60, mins, secs);
+    divmod_floor(mins, 60, hrs, mins);
+    return DurationTuple{hrs, mins, secs, ms};
 }
 std::string srt_subtitles_timecode(double seconds) {
-    DurationTuple t = timetuple_from_msec((long long)std::llround(seconds * 1000));
+    DurationTuple t = subtitle_timetuple(seconds);
     char buf[32];
     std::snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld,%03lld", t.hours, t.minutes, t.seconds, t.milliseconds);
     return buf;
 }
 std::string ass_subtitles_timecode(double seconds) {
-    DurationTuple t = timetuple_from_msec((long long)std::llround(seconds * 1000));
+    DurationTuple t = subtitle_timetuple(seconds);
     char buf[32];
     std::snprintf(buf, sizeof buf, "%01lld:%02lld:%02lld.%02lld", t.hours, t.minutes, t.seconds, t.milliseconds / 10);
     return buf;
@@ -668,17 +722,30 @@ Value jwt_decode_hs256(const std::string& jwt) {
 namespace {
 struct XmlNode {
     std::string tag;
-    std::map<std::string, std::string> attrib;
+    // Vector, not std::map: elements carry a handful of
+    // attributes, and a map node allocation per attribute was
+    // a large share of dfxp2srt's allocation count. Duplicate
+    // names replace in place (map semantics: last value wins).
+    std::vector<std::pair<std::string, std::string>> attrib;
     struct Item { bool is_text; std::string text; std::shared_ptr<XmlNode> node; };
     std::vector<Item> items;
-    const std::string* get(const std::string& k) const {
-        auto it = attrib.find(k);
-        return it == attrib.end() ? nullptr : &it->second;
+    const std::string* get(std::string_view k) const {
+        for (const auto& kv : attrib)
+            if (kv.first == k) return &kv.second;
+        return nullptr;
     }
 };
 
+// Decode entities, reusing the input allocation when there is
+// nothing to decode (the common case for values and text).
+std::string xml_decode_entities_moved(std::string&& s);
+
 std::string xml_decode_entities(const std::string& s) {
+    // Most attribute values / text runs carry no entity at all:
+    // one memcpy instead of a char-at-a-time rebuild.
+    if (s.find('&') == std::string::npos) return s;
     std::string out;
+    out.reserve(s.size());
     // Remember the first ';' found: it stays the first ';' for
     // every later '&' before it, and a failed search means no
     // ';' exists in the rest at all. Without this, a run of '&'
@@ -686,8 +753,20 @@ std::string xml_decode_entities(const std::string& s) {
     size_t known_semi = std::string::npos;
     bool no_semi = false;
     for (size_t i = 0; i < s.size();) {
-        if (s[i] != '&') { out += s[i++]; continue; }
-        if (no_semi) { out += s[i++]; continue; }
+        if (s[i] != '&') {
+            size_t amp = s.find('&', i);
+            if (amp == std::string::npos) {
+                out.append(s, i, std::string::npos);
+                break;
+            }
+            out.append(s, i, amp - i);
+            i = amp;
+            continue;
+        }
+        if (no_semi) {
+            out.append(s, i, std::string::npos);
+            break;
+        }
         if (known_semi == std::string::npos || known_semi < i) {
             known_semi = s.find(';', i);
             if (known_semi == std::string::npos) {
@@ -724,8 +803,62 @@ std::string xml_decode_entities(const std::string& s) {
     return out;
 }
 
+// XML 1.0 section 2.11: literal CRLF and CR in content are
+// normalised to LF before the application sees them (ElementTree
+// does this); character references (&#13;) are not literal and
+// survive, so normalisation must run before entity decoding.
+std::string xml_normalize_text(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\r') {
+            out += '\n';
+            if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+        } else {
+            out += s[i];
+        }
+    }
+    return out;
+}
+// XML 1.0 section 3.3.3: literal tab/newline/CR in an attribute
+// value become a single space each (CRLF counts once); &#9; etc.
+// are preserved by decoding after this step.
+std::string xml_normalize_attr(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\r') {
+            out += ' ';
+            if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+        } else if (s[i] == '\n' || s[i] == '\t') {
+            out += ' ';
+        } else {
+            out += s[i];
+        }
+    }
+    return out;
+}
+std::string xml_decode_entities_moved(std::string&& s) {
+    if (s.find('&') == std::string::npos) return std::move(s);
+    return xml_decode_entities(s);
+}
+// Moved variants: the common case (no CR / tab / newline)
+// reuses the input allocation instead of copying it.
+std::string xml_normalize_text_moved(std::string&& s) {
+    if (s.find('\r') == std::string::npos) return std::move(s);
+    return xml_normalize_text(s);
+}
+std::string xml_normalize_attr_moved(std::string&& s) {
+    if (s.find_first_of("\r\n\t") == std::string::npos)
+        return std::move(s);
+    return xml_normalize_attr(s);
+}
+
 struct XmlParser {
-    std::string s;
+    // Borrowed view of the caller's document (or of the
+    // transformed copy dfxp2srt owns); the parser used to copy
+    // the whole input into itself.
+    std::string_view s;
     size_t pos = 0;
     // Tree budget (see xml_mini): charged per element,
     // attribute and text item.
@@ -736,13 +869,16 @@ struct XmlParser {
             throw std::invalid_argument(
                 "Invalid dfxp/TTML subtitle: tree budget");
     }
-    // namespace scope stack: prefix -> uri ("" = default)
-    std::vector<std::map<std::string, std::string>> ns_stack;
+    // Namespace declarations in scope, innermost last
+    // ("" = default). Scanning only actual declarations:
+    // a per-level scope stack made every lookup walk all
+    // ancestor levels (quadratic on deep trees with many
+    // children at the bottom; see xml_mini).
+    std::vector<std::pair<std::string, std::string>> ns_decls;
     std::string lookup_ns(const std::string& prefix) const {
-        for (auto it = ns_stack.rbegin(); it != ns_stack.rend(); ++it) {
-            auto f = it->find(prefix);
-            if (f != it->end()) return f->second;
-        }
+        for (auto it = ns_decls.rbegin(); it != ns_decls.rend();
+             ++it)
+            if (it->first == prefix) return it->second;
         return "";
     }
     std::string expand(const std::string& qname, bool is_attr) const {
@@ -774,7 +910,7 @@ struct XmlParser {
     std::string parse_name() {
         size_t start = pos;
         while (pos < s.size() && (std::isalnum((unsigned char)s[pos]) || s[pos] == '_' || s[pos] == '-' || s[pos] == '.' || s[pos] == ':')) ++pos;
-        return s.substr(start, pos - start);
+        return std::string(s.substr(start, pos - start));
     }
     int depth = 0;
     XmlNode parse_element() {
@@ -822,16 +958,20 @@ struct XmlParser {
                 if (pos < s.size() && (s[pos] == '"' || s[pos] == '\'')) {
                     char q = s[pos++];
                     size_t e = s.find(q, pos);
-                    aval = e == std::string::npos ? s.substr(pos) : s.substr(pos, e - pos);
+                    aval = e == std::string::npos ? std::string(s.substr(pos))
+                                                  : std::string(s.substr(pos, e - pos));
                     pos = e == std::string::npos ? s.size() : e + 1;
                 }
             }
             charge(128 + static_cast<std::int64_t>(aname.size() +
                                                    aval.size()));
-            raw_attrib.emplace_back(aname, xml_decode_entities(aval));
+            raw_attrib.emplace_back(
+                std::move(aname),
+                xml_decode_entities_moved(
+                    xml_normalize_attr_moved(std::move(aval))));
         }
         // namespace scope for this element
-        std::map<std::string, std::string> decls;
+        size_t ns_mark = ns_decls.size();
         for (auto& kv : raw_attrib) {
             // The decl copy duplicates the URI string; charge
             // it, or 10000 declarations are retained for the
@@ -839,15 +979,15 @@ struct XmlParser {
             if (kv.first == "xmlns") {
                 if (kv.second.size() > 4096) charge(1 << 30);
                 charge(128 + static_cast<std::int64_t>(kv.second.size()));
-                decls[""] = kv.second;
+                ns_decls.emplace_back("", kv.second);
             } else if (kv.first.rfind("xmlns:", 0) == 0) {
                 if (kv.second.size() > 4096) charge(1 << 30);
                 charge(128 + static_cast<std::int64_t>(kv.first.size() +
                                                        kv.second.size()));
-                decls[kv.first.substr(6)] = kv.second;
+                ns_decls.emplace_back(kv.first.substr(6),
+                                      kv.second);
             }
         }
-        ns_stack.push_back(decls);
         XmlNode node;
         node.tag = expand(qname, false);
         charge(static_cast<std::int64_t>(node.tag.size()));
@@ -859,7 +999,17 @@ struct XmlParser {
             // amplifies far past the raw-attribute charge.
             std::string key = expand(kv.first, true);
             charge(128 + static_cast<std::int64_t>(key.size()));
-            node.attrib[std::move(key)] = kv.second;
+            bool replaced = false;
+            for (auto& existing : node.attrib) {
+                if (existing.first == key) {
+                    existing.second = std::move(kv.second);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                node.attrib.emplace_back(std::move(key),
+                                         std::move(kv.second));
         }
         if (!self_close) {
             while (true) {
@@ -871,10 +1021,11 @@ struct XmlParser {
                 }
                 if (s.compare(pos, 9, "<![CDATA[") == 0) {
                     size_t e = s.find("]]>", pos + 9);
-                    std::string t = e == std::string::npos ? s.substr(pos + 9) : s.substr(pos + 9, e - pos - 9);
+                    std::string t = e == std::string::npos ? std::string(s.substr(pos + 9))
+                                                           : std::string(s.substr(pos + 9, e - pos - 9));
                     charge(128 + static_cast<std::int64_t>(t.size()));
                     pos = e == std::string::npos ? s.size() : e + 3;
-                    node.items.push_back(XmlNode::Item{true, t, nullptr});
+                    node.items.push_back(XmlNode::Item{true, xml_normalize_text_moved(std::move(t)), nullptr});
                     continue;
                 }
                 if (s.compare(pos, 4, "<!--") == 0) { size_t e = s.find("-->", pos + 4); pos = e == std::string::npos ? s.size() : e + 3; continue; }
@@ -886,16 +1037,20 @@ struct XmlParser {
                     continue;
                 }
                 size_t lt = s.find('<', pos);
-                std::string t = s.substr(pos, lt == std::string::npos ? std::string::npos : lt - pos);
+                std::string t(s.substr(pos, lt == std::string::npos ? std::string::npos : lt - pos));
                 // Per-item fixed cost: millions of tiny text
                 // items otherwise cost the budget ~nothing
                 // each while allocating an Item + string.
                 charge(128 + static_cast<std::int64_t>(t.size()));
                 pos = lt == std::string::npos ? s.size() : lt;
-                node.items.push_back(XmlNode::Item{true, xml_decode_entities(t), nullptr});
+                node.items.push_back(XmlNode::Item{
+                    true,
+                    xml_decode_entities_moved(
+                        xml_normalize_text_moved(std::move(t))),
+                    nullptr});
             }
         }
-        ns_stack.pop_back();
+        ns_decls.resize(ns_mark);
         return node;
     }
     XmlNode parse_document() {
@@ -943,23 +1098,39 @@ struct TtmlParser {
     std::vector<TtmlStyleMap>& applied() { return *applied_shared; }
     const std::map<std::string, TtmlStyleMap>* styles;
     const TtmlStyleMap* default_style;
-    void start(const std::string& tag, const std::map<std::string, std::string>& attrib) {
-        static const std::string TTML = "{http://www.w3.org/ns/ttml}";
-        if (tag == TTML + "br" || tag == "br") { out += '\n'; return; }
+    void start(const std::string& tag,
+               const std::vector<std::pair<std::string, std::string>>& attrib) {
+        // Prebuilt keys: building "{...}br" and the six
+        // "{...#styling}<prop>" lookup keys per element was
+        // seven heap allocations per styled element.
+        if (tag == "{http://www.w3.org/ns/ttml}br" || tag == "br") {
+            out += '\n';
+            return;
+        }
+        auto get_attr = [&](std::string_view k) -> const std::string* {
+            for (const auto& kv : attrib)
+                if (kv.first == k) return &kv.second;
+            return nullptr;
+        };
         std::vector<std::string> unclosed;
         TtmlStyleMap style;
-        auto it = attrib.find("style");
-        std::string style_id = it == attrib.end() ? "" : it->second;
+        const std::string* style_id = get_attr("style");
         if (default_style) style = *default_style;
-        if (!style_id.empty()) {
-            auto sit = styles->find(style_id);
+        if (style_id && !style_id->empty()) {
+            auto sit = styles->find(*style_id);
             if (sit != styles->end()) for (auto& kv : sit->second) style[kv.first] = kv.second;
         }
-        static const char* PROPS[] = {"color", "fontFamily", "fontSize", "fontStyle", "fontWeight", "textDecoration"};
-        for (auto prop : PROPS) {
-            auto pit = attrib.find("{http://www.w3.org/ns/ttml#styling}" + std::string(prop));
-            if (pit != attrib.end() && !pit->second.empty())
-                if (auto v = ttml_style_value(pit->second))
+        static const std::pair<const char*, const char*> PROPS[] = {
+            {"color", "{http://www.w3.org/ns/ttml#styling}color"},
+            {"fontFamily", "{http://www.w3.org/ns/ttml#styling}fontFamily"},
+            {"fontSize", "{http://www.w3.org/ns/ttml#styling}fontSize"},
+            {"fontStyle", "{http://www.w3.org/ns/ttml#styling}fontStyle"},
+            {"fontWeight", "{http://www.w3.org/ns/ttml#styling}fontWeight"},
+            {"textDecoration", "{http://www.w3.org/ns/ttml#styling}textDecoration"}};
+        for (auto [prop, key] : PROPS) {
+            const std::string* pv = get_attr(key);
+            if (pv && !pv->empty())
+                if (auto v = ttml_style_value(*pv))
                     style[prop] = v;
         }
         if (!style.empty()) {
@@ -969,32 +1140,35 @@ struct TtmlParser {
                     auto ait = applied().back().find(kv.first);
                     if (ait != applied().back().end() && *ait->second == *kv.second) continue;
                 }
-                if (kv.first == "color") font += " color=\"" + *kv.second + "\"";
-                else if (kv.first == "fontSize") font += " size=\"" + *kv.second + "\"";
-                else if (kv.first == "fontFamily") font += " face=\"" + *kv.second + "\"";
+                if (kv.first == "color") { font += " color=\""; font += *kv.second; font += '"'; }
+                else if (kv.first == "fontSize") { font += " size=\""; font += *kv.second; font += '"'; }
+                else if (kv.first == "fontFamily") { font += " face=\""; font += *kv.second; font += '"'; }
                 else if (kv.first == "fontWeight" && *kv.second == "bold") { out += "<b>"; unclosed.push_back("b"); }
                 else if (kv.first == "fontStyle" && *kv.second == "italic") { out += "<i>"; unclosed.push_back("i"); }
                 else if (kv.first == "textDecoration" && *kv.second == "underline") { out += "<u>"; unclosed.push_back("u"); }
             }
-            if (!font.empty()) { out += "<font" + font + ">"; unclosed.push_back("font"); }
+            if (!font.empty()) { out += "<font"; out += font; out += '>'; unclosed.push_back("font"); }
             TtmlStyleMap applied_style;
             if (!applied().empty()) applied_style = applied().back();
             for (auto& kv : style) applied_style[kv.first] = kv.second;
             if (applied().size() < 4096)
-                applied().push_back(applied_style);
+                applied().push_back(std::move(applied_style));
             applied_pushed.push_back(true);
         } else {
             applied_pushed.push_back(false);
         }
-        unclosed_stack.push_back(unclosed);
+        unclosed_stack.push_back(std::move(unclosed));
     }
     void end(const std::string& tag) {
-        static const std::string TTML = "{http://www.w3.org/ns/ttml}";
-        if (tag == TTML + "br" || tag == "br") return;
+        if (tag == "{http://www.w3.org/ns/ttml}br" || tag == "br") return;
         if (unclosed_stack.empty()) return;
-        auto unclosed = unclosed_stack.back();
+        auto unclosed = std::move(unclosed_stack.back());
         unclosed_stack.pop_back();
-        for (auto it = unclosed.rbegin(); it != unclosed.rend(); ++it) out += "</" + *it + ">";
+        for (auto it = unclosed.rbegin(); it != unclosed.rend(); ++it) {
+            out += "</";
+            out += *it;
+            out += '>';
+        }
         // Python leaks applied pushes whose style emitted
         // no tags into later cues; keep that semantics.
         // The leak is bounded by shared values (no per-span
@@ -1040,36 +1214,261 @@ static std::string utf16_to_utf8(const std::string& data, bool big_endian) {
     };
     for (size_t i = 0; i + 1 < data.size(); i += 2) {
         uint32_t cp = unit(i);
-        if (cp >= 0xD800 && cp <= 0xDBFF && i + 3 < data.size()) {
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            // A lone surrogate is not well-formed; ElementTree
+            // rejects it instead of emitting CESU-8 bytes.
+            if (i + 3 >= data.size())
+                throw std::invalid_argument("Invalid dfxp/TTML subtitle");
             uint32_t lo = unit(i + 2);
-            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                i += 2;
-            }
+            if (lo < 0xDC00 || lo > 0xDFFF)
+                throw std::invalid_argument("Invalid dfxp/TTML subtitle");
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            i += 2;
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            throw std::invalid_argument("Invalid dfxp/TTML subtitle");
         }
         if (cp < 0x80) out += (char)cp;
         else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 63)); }
         else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
         else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 63)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
     }
+    if (data.size() % 2 != 0)
+        throw std::invalid_argument("Invalid dfxp/TTML subtitle");
     return out;
 }
 
+static void append_utf8(std::string& out, uint32_t cp) {
+    if (cp < 0x80) out += (char)cp;
+    else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 63)); }
+    else if (cp < 0x10000) { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
+    else { out += (char)(0xF0 | (cp >> 18)); out += (char)(0x80 | ((cp >> 12) & 63)); out += (char)(0x80 | ((cp >> 6) & 63)); out += (char)(0x80 | (cp & 63)); }
+}
+
+// ElementTree honours single-byte encoding declarations (it
+// transcodes ISO-8859-1 / windows-1252 input to Unicode, and the
+// SRT is then written as UTF-8). Passing the raw bytes through
+// produced invalid UTF-8 SRT instead.
+static std::string single_byte_to_utf8(const std::string& data,
+                                       bool cp1252) {
+    static const uint32_t kCp1252[32] = {
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178};
+    std::string out;
+    out.reserve(data.size());
+    for (unsigned char c : data) {
+        uint32_t cp = c;
+        if (cp1252 && c >= 0x80 && c < 0xA0) cp = kCp1252[c - 0x80];
+        append_utf8(out, cp);
+    }
+    return out;
+}
+
+static bool valid_utf8(std::string_view s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { ++i; continue; }
+        uint32_t cp;
+        size_t len;
+        if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
+        else return false;
+        if (i + len > s.size()) return false;
+        for (size_t k = 1; k < len; ++k) {
+            unsigned char cc = (unsigned char)s[i + k];
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+            (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+            (cp >= 0xD800 && cp <= 0xDFFF))
+            return false;
+        i += len;
+    }
+    return true;
+}
+
+// Lowercased encoding from a leading <?xml ...?> declaration,
+// or "" when there is none.
+static std::string declared_encoding(std::string_view data) {
+    if (data.substr(0, 5) != "<?xml") return "";
+    size_t end = data.find("?>");
+    if (end == std::string::npos) return "";
+    std::string decl = lower_str(std::string(data.substr(0, end)));
+    size_t pos = decl.find("encoding");
+    if (pos == std::string::npos) return "";
+    pos = decl.find('=', pos);
+    if (pos == std::string::npos) return "";
+    ++pos;
+    while (pos < decl.size() && (decl[pos] == ' ' || decl[pos] == '\t'))
+        ++pos;
+    if (pos >= decl.size() || (decl[pos] != '"' && decl[pos] != '\''))
+        return "";
+    char quote = decl[pos++];
+    size_t close = decl.find(quote, pos);
+    if (close == std::string::npos) return "";
+    return decl.substr(pos, close - pos);
+}
+
+// Python str.strip(): Unicode whitespace, not just ASCII. Cue
+// text padded with NBSP / ideographic space is stripped by
+// TTMLPElementParser.close() upstream.
+static bool decode_utf8_at(const std::string& s, size_t pos,
+                           uint32_t& cp, size_t& len) {
+    unsigned char c = (unsigned char)s[pos];
+    if (c < 0x80) { cp = c; len = 1; return true; }
+    if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; len = 2; }
+    else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; len = 3; }
+    else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; len = 4; }
+    else return false;
+    if (pos + len > s.size()) return false;
+    for (size_t k = 1; k < len; ++k) {
+        unsigned char cc = (unsigned char)s[pos + k];
+        if ((cc & 0xC0) != 0x80) return false;
+        cp = (cp << 6) | (cc & 0x3F);
+    }
+    return true;
+}
+static bool py_space(uint32_t cp) {
+    return cp == ' ' || (cp >= 0x09 && cp <= 0x0D) ||
+           (cp >= 0x1C && cp <= 0x1F) || cp == 0x85 || cp == 0xA0 ||
+           cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+           cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
+           cp == 0x205F || cp == 0x3000;
+}
+static std::string py_strip(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b) {
+        uint32_t cp; size_t len;
+        if (!decode_utf8_at(s, a, cp, len) || !py_space(cp)) break;
+        a += len;
+    }
+    while (b > a) {
+        size_t start = b - 1;
+        while (start > a &&
+               ((unsigned char)s[start] & 0xC0) == 0x80)
+            --start;
+        uint32_t cp; size_t len;
+        if (!decode_utf8_at(s, start, cp, len) ||
+            start + len != b || !py_space(cp))
+            break;
+        b = start;
+    }
+    return s.substr(a, b - a);
+}
+
+static std::string py_strip_moved(std::string&& s) {
+    // Same Unicode-whitespace bounds as py_strip, applied
+    // in place so the moved allocation is reused.
+    size_t a = 0, b = s.size();
+    while (a < b) {
+        uint32_t cp; size_t len;
+        if (!decode_utf8_at(s, a, cp, len) || !py_space(cp)) break;
+        a += len;
+    }
+    while (b > a) {
+        size_t start = b - 1;
+        while (start > a &&
+               ((unsigned char)s[start] & 0xC0) == 0x80)
+            --start;
+        uint32_t cp; size_t len;
+        if (!decode_utf8_at(s, start, cp, len) ||
+            start + len != b || !py_space(cp))
+            break;
+        b = start;
+    }
+    if (a == 0 && b == s.size()) return std::move(s);
+    s.erase(b);
+    s.erase(0, a);
+    return std::move(s);
+}
+
 std::string dfxp2srt(const std::string& dfxp_data) {
-    std::string data = dfxp_data;
-    // Python relies on ElementTree's BOM sniffing for real UTF-16 input.
-    if (data.size() >= 2 && (uint8_t)data[0] == 0xFF && (uint8_t)data[1] == 0xFE)
-        data = utf16_to_utf8(data.substr(2), false);
-    else if (data.size() >= 2 && (uint8_t)data[0] == 0xFE && (uint8_t)data[1] == 0xFF)
-        data = utf16_to_utf8(data.substr(2), true);
-    data = replace_all(data, "encoding='UTF-16'", "encoding='UTF-8'");
+    // Borrow the input; only materialise a transformed copy
+    // when a transform actually applies. This used to copy
+    // the whole document six times (initial copy, five
+    // replace_all passes) plus once more into the parser,
+    // even for plain UTF-8 TTML needing no transform.
+    std::string owned;
+    std::string_view data(dfxp_data);
+    // Python relies on ElementTree's encoding sniffing: UTF-8
+    // BOM, UTF-16 with or without BOM (the '<\0' / '\0<' pattern
+    // of XML 1.0 appendix F), and encoding declarations.
+    if (data.size() >= 3 && (uint8_t)data[0] == 0xEF &&
+        (uint8_t)data[1] == 0xBB && (uint8_t)data[2] == 0xBF)
+        data = data.substr(3);
+    else if (data.size() >= 2 && (uint8_t)data[0] == 0xFF && (uint8_t)data[1] == 0xFE) {
+        owned = utf16_to_utf8(std::string(data.substr(2)), false);
+        data = owned;
+    } else if (data.size() >= 2 && (uint8_t)data[0] == 0xFE && (uint8_t)data[1] == 0xFF) {
+        owned = utf16_to_utf8(std::string(data.substr(2)), true);
+        data = owned;
+    } else if (data.size() >= 2 && data[0] == '<' && data[1] == '\0') {
+        owned = utf16_to_utf8(std::string(data), false);
+        data = owned;
+    } else if (data.size() >= 2 && data[0] == '\0' && data[1] == '<') {
+        owned = utf16_to_utf8(std::string(data), true);
+        data = owned;
+    }
+    {
+        std::string enc = declared_encoding(data);
+        bool non_ascii = false;
+        for (unsigned char c : data)
+            if (c >= 0x80) { non_ascii = true; break; }
+        if (enc == "iso-8859-1" || enc == "iso8859-1" ||
+            enc == "iso_8859-1" || enc == "latin1" ||
+            enc == "iso-8859" || enc == "l1") {
+            owned = single_byte_to_utf8(std::string(data), false);
+            data = owned;
+        } else if (enc == "windows-1252" || enc == "cp1252" ||
+                   enc == "cp-1252") {
+            owned = single_byte_to_utf8(std::string(data), true);
+            data = owned;
+        } else if (enc.empty() || enc == "utf-8" || enc == "utf8" ||
+                   enc == "us-ascii" || enc == "ascii" ||
+                   enc == "utf-16") {
+            // 'utf-16' here is the mislabelled-UTF-8 case (real
+            // UTF-16 was transcoded above, declaration intact).
+            // ElementTree rejects invalid UTF-8; do not pass the
+            // bytes through into the SRT.
+            if (!valid_utf8(data))
+                throw std::invalid_argument(
+                    "Invalid dfxp/TTML subtitle: not valid UTF-8");
+        } else if (enc == "shift_jis" || enc == "shift-jis" ||
+                   enc == "sjis" || enc == "euc-jp" ||
+                   enc == "iso-2022-jp" || enc == "gb2312" ||
+                   enc == "gbk" || enc == "gb18030" ||
+                   enc == "big5" || enc == "euc-kr" ||
+                   enc == "utf-32" || enc == "utf-32le" ||
+                   enc == "utf-32be") {
+            // ElementTree: "multi-byte encodings are not supported".
+            throw std::invalid_argument(
+                "Invalid dfxp/TTML subtitle: unsupported encoding");
+        } else if (non_ascii) {
+            // Other single-byte declarations (windows-1250,
+            // KOI8-R, ...) are honoured by ElementTree; without a
+            // transcoder here, fail loudly instead of emitting
+            // mojibake. Pure-ASCII input is encoding-invariant.
+            throw std::invalid_argument(
+                "Invalid dfxp/TTML subtitle: unsupported encoding");
+        }
+    }
+    auto replace_if_present = [&](const char* from, const char* to) {
+        if (data.find(from) == std::string_view::npos) return;
+        owned = replace_all(std::string(data), from, to);
+        data = owned;
+    };
+    replace_if_present("encoding='UTF-16'", "encoding='UTF-8'");
     static const std::pair<const char*, const char*> LEGACY[] = {
         {"http://www.w3.org/2004/11/ttaf1", "http://www.w3.org/ns/ttml"},
         {"http://www.w3.org/2006/04/ttaf1", "http://www.w3.org/ns/ttml"},
         {"http://www.w3.org/2006/10/ttaf1", "http://www.w3.org/ns/ttml"},
         {"http://www.w3.org/ns/ttml#style", "http://www.w3.org/ns/ttml#styling"},
     };
-    for (auto& kv : LEGACY) data = replace_all(data, kv.first, kv.second);
+    for (auto& kv : LEGACY) replace_if_present(kv.first, kv.second);
 
     XmlParser parser;
     parser.s = data;
@@ -1106,34 +1505,51 @@ std::string dfxp2srt(const std::string& dfxp_data) {
             if (!sid) sid = style->get(x("xml:id"));
             if (sid && !sid->empty()) by_id[*sid] = style;
         }
-        std::set<std::string> resolving;
-        std::function<const TtmlStyleMap*(const std::string&)>
-            resolve = [&](const std::string& sid)
-            -> const TtmlStyleMap* {
-            auto done = styles.find(sid);
-            if (done != styles.end()) return &done->second;
-            auto ele_it = by_id.find(sid);
-            if (ele_it == by_id.end()) return nullptr;
-            if (!resolving.insert(sid).second) return nullptr;
-            const XmlNode* style = ele_it->second;
-            TtmlStyleMap merged;
-            const std::string* parent = style->get("style");
-            if (parent && !parent->empty() && *parent != sid) {
-                if (const auto* inherited = resolve(*parent))
-                    merged = *inherited;
+        // Iterative, not recursive: the parent chain length is
+        // attacker-controlled (tens of thousands of styles fit
+        // the tree budget), so a recursive resolve overflowed
+        // the C++ stack on a long chain. Walk to the root of
+        // the chain collecting ids, then unwind merging each
+        // style over its parent's. A cycle or a missing parent
+        // ends the walk with no inherited style, matching the
+        // old recursive guard.
+        for (auto& kv : by_id) {
+            if (styles.count(kv.first)) continue;
+            std::vector<std::string> chain;
+            std::set<std::string> in_chain;
+            std::string cur = kv.first;
+            while (true) {
+                if (styles.count(cur)) break;
+                auto ele_it = by_id.find(cur);
+                if (ele_it == by_id.end()) break;
+                if (!in_chain.insert(cur).second) break;
+                chain.push_back(cur);
+                const std::string* parent =
+                    ele_it->second->get("style");
+                if (!parent || parent->empty() || *parent == cur)
+                    break;
+                cur = *parent;
             }
-            for (auto prop : PROPS) {
-                const std::string* pv =
-                    style->get(x(std::string("tts:") + prop));
-                if (pv && !pv->empty())
-                    if (auto v = ttml_style_value(*pv))
-                        merged[prop] = v;
+            for (auto it = chain.rbegin(); it != chain.rend();
+                 ++it) {
+                const XmlNode* style = by_id[*it];
+                TtmlStyleMap merged;
+                const std::string* parent = style->get("style");
+                if (parent && !parent->empty() && *parent != *it) {
+                    auto inherited = styles.find(*parent);
+                    if (inherited != styles.end())
+                        merged = inherited->second;
+                }
+                for (auto prop : PROPS) {
+                    const std::string* pv =
+                        style->get(x(std::string("tts:") + prop));
+                    if (pv && !pv->empty())
+                        if (auto v = ttml_style_value(*pv))
+                            merged[prop] = v;
+                }
+                styles.emplace(*it, std::move(merged));
             }
-            resolving.erase(sid);
-            return &styles.emplace(sid, std::move(merged))
-                        .first->second;
-        };
-        for (auto& kv : by_id) resolve(kv.first);
+        }
     }
 
     TtmlStyleMap default_style;
@@ -1149,13 +1565,25 @@ std::string dfxp2srt(const std::string& dfxp_data) {
     }
 
     std::string out;
+    // SRT output is the same order of size as the input;
+    // reserving avoids repeated regrowth copies. Capped at
+    // the output budget so a huge input cannot force a huge
+    // reservation before any cue is emitted.
+    out.reserve(std::min(data.size(), static_cast<size_t>(32u << 20)));
     std::vector<TtmlStyleMap> applied_shared;
-    int index = 1;
+    // Upstream zips paras with itertools.count(1): a skipped cue
+    // (missing/invalid begin, no end/dur) still consumes its
+    // number, so emitted SRT numbering can have gaps.
+    int index = 0;
     for (auto* para : paras) {
-        auto begin = parse_dfxp_time_expr(para->get("begin") ? *para->get("begin") : "");
+        ++index;
+        const std::string* begin_s = para->get("begin");
+        auto begin = parse_dfxp_time_expr(begin_s ? *begin_s : "");
         if (!begin) continue;
-        auto end_t = parse_dfxp_time_expr(para->get("end") ? *para->get("end") : "");
-        auto dur = parse_dfxp_time_expr(para->get("dur") ? *para->get("dur") : "");
+        const std::string* end_s = para->get("end");
+        auto end_t = parse_dfxp_time_expr(end_s ? *end_s : "");
+        const std::string* dur_s = para->get("dur");
+        auto dur = parse_dfxp_time_expr(dur_s ? *dur_s : "");
         if (!end_t || *end_t == 0) {
             if (!dur || *dur == 0) continue;
             end_t = *begin + *dur;
@@ -1165,17 +1593,26 @@ std::string dfxp2srt(const std::string& dfxp_data) {
         tp.default_style = &default_style;
         tp.applied_shared = &applied_shared;
         tp.walk(*para);
-        std::string text = tp.out;
-        // Python close(): strip()
-        size_t a = text.find_first_not_of(" \t\r\n"), b = text.find_last_not_of(" \t\r\n");
-        text = a == std::string::npos ? "" : text.substr(a, b - a + 1);
+        // Python close(): Unicode strip (py_strip), on the
+        // moved text; no strip needed is the common case.
+        std::string text = std::move(tp.out);
+        text = py_strip_moved(std::move(text));
         if (text.size() > (32u << 20) ||
             out.size() > (32u << 20) - text.size())
             throw std::invalid_argument(
                 "Invalid dfxp/TTML subtitle: output budget");
-        out += std::to_string(index) + "\n" + srt_subtitles_timecode(*begin) + " --> " +
-               srt_subtitles_timecode(*end_t) + "\n" + text + "\n\n";
-        ++index;
+        out += std::to_string(index);
+        out += '\n';
+        out += srt_subtitles_timecode(*begin);
+        out += " --> ";
+        out += srt_subtitles_timecode(*end_t);
+        out += '\n';
+        out += text;
+        out += "\n\n";
+        // No second increment here: index already advanced
+        // at the top of the loop (zip with count(1)), so
+        // emitted cues are 1, 2, 3, ... with a gap only
+        // where a cue was skipped above.
     }
     return out;
 }

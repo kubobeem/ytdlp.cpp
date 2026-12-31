@@ -8,6 +8,7 @@
 #include <map>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 
 namespace ytdlp {
 namespace {
@@ -500,13 +501,67 @@ std::optional<std::string> strftime_or_none(long long timestamp, const std::stri
     (void)def;
 }
 
+namespace {
+// Strict YYYYMMDD calendar date (upstream date_from_str(strict=True)
+// after relative expressions have been resolved by the caller).
+bool valid_yyyymmdd(const std::string& s) {
+    if (s.size() != 8) return false;
+    for (char c : s)
+        if (c < '0' || c > '9') return false;
+    int y = std::stoi(s.substr(0, 4));
+    int mo = std::stoi(s.substr(4, 2));
+    int d = std::stoi(s.substr(6, 2));
+    return y >= 1 && mo >= 1 && mo <= 12 && d >= 1 &&
+           d <= days_in_month(y, mo);
+}
+std::string iso_yyyymmdd(const std::string& s) {
+    return s.substr(0, 4) + "-" + s.substr(4, 2) + "-" + s.substr(6, 2);
+}
+// Upstream date_from_str(strict=True): YYYYMMDD or a relative
+// (now|today|yesterday)(-Nunit)? expression, resolved against the
+// local today. Returns "" when invalid.
+std::string resolve_strict_date(const std::string& s) {
+    if (valid_yyyymmdd(s)) return s;
+    std::time_t now = std::time(nullptr);
+    std::tm lt{};
+#if defined(_WIN32)
+    localtime_s(&lt, &now);
+#else
+    localtime_r(&now, &lt);
+#endif
+    DateTime today;
+    today.year = lt.tm_year + 1900;
+    today.month = lt.tm_mon + 1;
+    today.day = lt.tm_mday;
+    today.hour = today.minute = today.second = 0;
+    return relative_date_yyyymmdd(s, today.to_unix());
+}
+}  // namespace
+
 DateRange::DateRange(const std::string& start, const std::string& end) {
-    if (!start.empty()) start_ = start;
-    if (!end.empty()) end_ = end;
+    // Upstream raises ValueError for invalid dates and for
+    // start > end; do the same instead of silently matching
+    // nothing (or everything) on a typo'd --dateafter.
+    if (!start.empty()) {
+        start_ = resolve_strict_date(start);
+        if (start_.empty())
+            throw std::invalid_argument("Invalid date format \"" + start + "\"");
+    }
+    if (!end.empty()) {
+        end_ = resolve_strict_date(end);
+        if (end_.empty())
+            throw std::invalid_argument("Invalid date format \"" + end + "\"");
+    }
+    if (start_ > end_)
+        throw std::invalid_argument("Date range: \"" + str() +
+                                    "\" , the start date must be before the end date");
 }
 DateRange DateRange::day(const std::string& day) { return DateRange(day, day); }
 bool DateRange::contains(const std::string& date) const { return date >= start_ && date <= end_; }
-std::string DateRange::str() const { return start_ + "-" + end_; }
+// Upstream __str__: 'YYYY-MM-DD to YYYY-MM-DD'.
+std::string DateRange::str() const {
+    return iso_yyyymmdd(start_) + " to " + iso_yyyymmdd(end_);
+}
 
 int month_by_name(const std::string& name, const std::string& lang) {
     (void)lang;
@@ -522,35 +577,38 @@ std::optional<int> month_by_abbreviation(const std::string& abbrev) {
 
 std::string relative_date_yyyymmdd(const std::string& expr,
                                    long long today_epoch) {
-  std::string lower = expr;
-  for (auto& c : lower) c = std::tolower(c);
-  long long days = 0;
-  auto parse = [&](const std::string& unit, long long factor) {
-    size_t dash = lower.find_first_of("-+");
-    size_t pos = dash == std::string::npos
-                     ? std::string::npos
-                     : lower.find(unit, dash);
-    if (pos == std::string::npos) return false;
-    size_t start = lower.rfind('-', pos);
-    if (start == std::string::npos) start = lower.rfind('+', pos);
-    if (start == std::string::npos) return false;
+  // Upstream strict form: (now|today|yesterday)(-N(day|week|month|year)s?)?
+  // Month/year offsets are calendar arithmetic (datetime_add_months),
+  // not fixed 30/365-day spans; '+' offsets are not accepted.
+  std::string lower = lower_str(expr);
+  static const std::regex rel(
+      R"(^(now|today|yesterday)(?:-(\d+)(day|week|month|year)s?)?$)");
+  std::smatch m;
+  if (!std::regex_match(lower, m, rel)) return {};
+  DateTime dt = DateTime::from_unix(today_epoch);
+  dt.hour = dt.minute = dt.second = dt.microsecond = 0;
+  if (m[1].str() == "yesterday")
+      dt = DateTime::from_unix(dt.to_unix() - 86400);
+  if (m[2].matched) {
+    long long n = 0;
     try {
-      long long n = std::stoll(lower.substr(start + 1, pos - start - 1));
-      days = (lower[start] == '-' ? -n : n) * factor;
-      return true;
+      n = std::stoll(m[2].str());
     } catch (...) {
-      return false;
+      return {};
     }
-  };
-  if (!parse("week", 7) && !parse("day", 1) && !parse("month", 30) &&
-      !parse("year", 365))
-    return {};
-  long long epoch = today_epoch + days * 86400;
-  std::time_t t = static_cast<std::time_t>(epoch);
-  std::tm tm{};
-  gmtime_r(&t, &tm);
+    if (n > 100000) return {};  // keep the result a real calendar date
+    const std::string unit = m[3].str();
+    if (unit == "month")
+      dt = datetime_add_months(dt, -static_cast<int>(n));
+    else if (unit == "year")
+      dt = datetime_add_months(dt, -static_cast<int>(n * 12));
+    else
+      dt = DateTime::from_unix(dt.to_unix() -
+                               n * (unit == "week" ? 7 : 1) * 86400);
+  }
+  if (dt.year < 1 || dt.year > 9999) return {};
   char buf[16];
-  std::strftime(buf, sizeof(buf), "%Y%m%d", &tm);
+  std::snprintf(buf, sizeof(buf), "%04d%02d%02d", dt.year, dt.month, dt.day);
   return buf;
 }
 }  // namespace ytdlp

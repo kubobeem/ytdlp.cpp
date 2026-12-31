@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "extractor_manifests.hpp"
+#include "seeded_hash.hpp"
 #include "pp_metadataparser.hpp"  // PyRegex
 
 namespace ytdlp {
@@ -287,7 +288,9 @@ std::optional<std::string> required_literal(const std::string& pat) {
 
 std::optional<std::string> cached_literal(const std::string& pat) {
     static std::mutex mu;
-    static std::unordered_map<std::string, std::optional<std::string>> cache;
+    static std::unordered_map<std::string,
+                              std::optional<std::string>,
+                              SeededStringHash> cache;
     std::lock_guard<std::mutex> lock(mu);
     auto it = cache.find(pat);
     if (it != cache.end()) return it->second;
@@ -325,11 +328,18 @@ bool InfoExtractor::suitable(const std::string& url) const {
 }
 
 std::optional<std::string> InfoExtractor::match_id(const std::string& url) const {
-    // Unlike Python (which raises), a non-matching URL yields nullopt here.
-    if (!suitable(url)) return std::nullopt;
-    auto [named, groups] = match_valid_url(url);
-    auto it = named.find("id");
-    if (it != named.end()) return it->second;
+    // Python _match_id() is _match_valid_url(url).group('id'): it does
+    // NOT consult suitable(), so an extractor whose suitable()
+    // override yields to another (PinterestCollection,
+    // LinkedInLearningCourse, ...) still reports the id its pattern
+    // captures. Unlike Python (which raises), a non-matching URL
+    // yields nullopt here.
+    try {
+        auto [named, groups] = match_valid_url(url);
+        auto it = named.find("id");
+        if (it != named.end()) return it->second;
+    } catch (const std::exception&) {
+    }
     return std::nullopt;
 }
 

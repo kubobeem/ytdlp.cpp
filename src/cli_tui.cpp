@@ -237,8 +237,8 @@ std::vector<std::string> forwarded_args(const CliOptions& opts) {
     if (!opts.cookies_from_browser.empty())
         args.insert(args.end(),
                     {"--cookies-from-browser", opts.cookies_from_browser});
-    if (!opts.user_agent.empty())
-        args.insert(args.end(), {"--user-agent", opts.user_agent});
+    if (opts.user_agent && !opts.user_agent->empty())
+        args.insert(args.end(), {"--user-agent", *opts.user_agent});
     if (opts.output_template != "%(title)s [%(id)s].%(ext)s")
         args.insert(args.end(), {"-o", opts.output_template});
     if (opts.force_overwrites) args.push_back("--force-overwrites");

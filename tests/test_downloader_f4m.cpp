@@ -489,5 +489,81 @@ int main() {
         CHECK_EQ(opener.requested.size(), 1u);
     }
 
+    // ---- manifest parity details (oracle: downloader/f4m.py) ----
+    {
+        // Equal bitrates: Python sorted() is stable, so the
+        // last media wins.  bitrate=' 1_000 ' parses via int().
+        std::string dir = tmpdir("tie");
+        std::string man =
+            "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">"
+            "<baseURL>https://x/base/</baseURL>"
+            "<media bitrate=\" 1_000 \" url=\"first/\"/>"
+            "<media bitrate=\"1000\" url=\"second/\"/>"
+            "<bootstrapInfo>" + abst_b64 + "</bootstrapInfo></manifest>";
+        FakeOpener opener;
+        opener.bodies["https://x/v.f4m"] = to_bytes(man);
+        opener.bodies["https://x/base/second/Seg1-Frag1"] = make_mdat("SECOND1");
+        opener.bodies["https://x/base/second/Seg1-Frag2"] = make_mdat("SECOND2");
+        F4mFD fd(YdlHooks(), Value::object({}), opener.as_opener());
+        std::string out = dir + "/out.flv";
+        CHECK(fd.real_download(out, base_info("https://x/v.f4m")));
+        CHECK(read_file(out).find("SECOND2") != std::string::npos);
+    }
+    {
+        // A present but non-integer bitrate raises, like
+        // Python int('800.5') ValueError (not a -1 default).
+        std::string dir = tmpdir("badbr");
+        std::string man =
+            "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">"
+            "<media bitrate=\"800.5\" url=\"video/\"/>"
+            "<bootstrapInfo>" + abst_b64 + "</bootstrapInfo></manifest>";
+        FakeOpener opener;
+        opener.bodies["https://x/v.f4m"] = to_bytes(man);
+        F4mFD fd(YdlHooks(), Value::object({}), opener.as_opener());
+        CHECK_THROWS(fd.real_download(dir + "/out.flv", base_info("https://x/v.f4m")));
+    }
+    {
+        // bootstrapInfo url="" uses the inline bootstrap;
+        // pv-2.0 in the 2.0 namespace is ignored (1.0 only),
+        // and invalid UTF-8 bytes are dropped (decode ignore).
+        std::string dir = tmpdir("bootempty");
+        std::string man =
+            "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\" "
+            "xmlns:f2=\"http://ns.adobe.com/f4m/2.0\">"
+            "<baseURL>https://x/base/</baseURL>"
+            "<f2:pv-2.0>pvvalue;</f2:pv-2.0>"
+            "<media bitrate=\"1000\" url=\"video/\"/>"
+            "<bootstrapInfo url=\"\">" + abst_b64 + "</bootstrapInfo>"
+            "</manifest>";
+        std::vector<uint8_t> raw = to_bytes(man);
+        raw.insert(raw.begin(), {0xFF, 0xFE});
+        FakeOpener opener;
+        opener.bodies["https://x/v.f4m"] = raw;
+        opener.bodies["https://x/base/video/Seg1-Frag1"] = make_mdat("PAYLOAD1");
+        opener.bodies["https://x/base/video/Seg1-Frag2"] = make_mdat("PAYLOAD2");
+        F4mFD fd(YdlHooks(), Value::object({}), opener.as_opener());
+        std::string out = dir + "/out.flv";
+        CHECK(fd.real_download(out, base_info("https://x/v.f4m")));
+        CHECK(read_file(out).find("PAYLOAD2") != std::string::npos);
+        CHECK_EQ(opener.requested.size(), 3u);
+    }
+    {
+        // pv-2.0 query value is strip(';') from both ends with
+        // no whitespace trim: ';;pv=1;;' -> 'pv=1'.
+        std::string dir = tmpdir("pvstrip");
+        std::string man =
+            "<manifest xmlns=\"http://ns.adobe.com/f4m/1.0\">"
+            "<baseURL>https://x/base/</baseURL>"
+            "<pv-2.0>;;pv=1;;</pv-2.0>"
+            "<media bitrate=\"1000\" url=\"video/\"/>"
+            "<bootstrapInfo>" + abst_b64 + "</bootstrapInfo></manifest>";
+        FakeOpener opener;
+        opener.bodies["https://x/v.f4m"] = to_bytes(man);
+        opener.bodies["https://x/base/video/Seg1-Frag1?pv=1"] = make_mdat("PAYLOAD1");
+        opener.bodies["https://x/base/video/Seg1-Frag2?pv=1"] = make_mdat("PAYLOAD2");
+        F4mFD fd(YdlHooks(), Value::object({}), opener.as_opener());
+        CHECK(fd.real_download(dir + "/out.flv", base_info("https://x/v.f4m")));
+    }
+
     return test_finish("downloader_f4m");
 }

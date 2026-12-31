@@ -1381,7 +1381,7 @@ IE_END
 // only the happy path is ported. No video password support (the
 // injected fetcher has no password parameter); accessPwd is never sent.
 IE_CLASS(CiscoWebexIE, "CiscoWebex",
-         R"RE((?P<url>https?://(?P<subdomain>[^/#?]*)\.webex\.com/(?:(?P<siteurl_1>[^/#?]*)/(?:ldr|lsr)\.php\?(?:[^#]*&)*RCID=(?P<rcid>[0-9a-f]{32})|(?:recordingservice|webappng)/sites/(?P<siteurl_2>[^/#?]*)/recording/(?:playback/|play/)?(?P<id>[0-9a-f]{32}))))RE")
+         R"RE((?P<url>https?://(?P<subdomain>[^/#?]*)\.webex\.com/(?:(?P<siteurl_1>[^/#?]*)/(?:ldr|lsr).php\?(?:[^#]*&)*RCID=(?P<rcid>[0-9a-f]{32})|(?:recordingservice|webappng)/sites/(?P<siteurl_2>[^/#?]*)/recording/(?:playback/|play/)?(?P<id>[0-9a-f]{32}))))RE")
     std::string cur_url = url;
     auto m = match_valid_url(cur_url);
     std::string rcid = m.first.count("rcid") ? m.first.at("rcid") : "";

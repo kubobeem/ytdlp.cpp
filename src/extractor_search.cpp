@@ -2,6 +2,7 @@
 #include "safe_parse.hpp"
 
 #include <cmath>
+#include <limits>
 
 #include "extractor_common.hpp"
 #include "utils_errors.hpp"
@@ -33,9 +34,23 @@ Value SearchInfoExtractor::real_extract(const std::string& url, ExtractContext& 
         return get_n_results(query, n, ctx);
     }
     auto n_parsed = parse_ll(prefix);
-    if (!n_parsed)
-        throw ExtractorError("invalid download number for query \"" + query +
-                             "\"");
+    if (!n_parsed) {
+        // valid_url guarantees [1-9][0-9]*, so a failed parse
+        // is overflow: upstream int(prefix) is unbounded and
+        // simply exceeds any finite _MAX_RESULTS (warn +
+        // clamp, requested number printed in full). With an
+        // infinite max, cap at LLONG_MAX entries.
+        double mx0 = max_results();
+        if (!std::isinf(mx0) && ctx.warn)
+            ctx.warn(search_key() + " returns max " +
+                     std::to_string(static_cast<long long>(mx0)) +
+                     " results (you requested " + prefix + ")");
+        return get_n_results(
+            query,
+            std::isinf(mx0) ? (std::numeric_limits<long long>::max)()
+                            : static_cast<long long>(mx0),
+            ctx);
+    }
     long long n = *n_parsed;
     if (n <= 0) {
         throw ExtractorError("invalid download number " + std::to_string(n) +

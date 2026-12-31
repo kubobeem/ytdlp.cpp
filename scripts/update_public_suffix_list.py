@@ -42,6 +42,7 @@ import hashlib
 import pathlib
 import re
 import sys
+import unicodedata
 import urllib.request
 
 URL = "https://publicsuffix.org/list/public_suffix_list.dat"
@@ -67,6 +68,43 @@ ALABEL_RE = re.compile(
     r"^(!|\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
     r"(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$")
 VERSION_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_UTC$")
+
+
+def _is_rule_line(line):
+    """RULE_RE, plus IDN labels carrying combining marks.
+
+    Python's \\w excludes Mn/Mc marks, so a legitimate rule
+    whose label needs one (the Balinese rule under .id in
+    the current upstream list) failed RULE_RE and made the
+    whole update unusable. Accept a label structurally
+    instead: it starts with a letter/digit, continues with
+    letters, marks, digits or interior hyphens, and must
+    IDNA-encode (to_alabel re-validates the A-label form).
+    Punctuation, quotes, whitespace and a leading mark
+    stay rejected.
+    """
+    if RULE_RE.match(line):
+        return True
+    body = line[1:] if line.startswith("!") else line
+    if body.startswith("*."):
+        body = body[2:]
+    if not body or body.startswith((".", "-")):
+        return False
+    for label in body.split("."):
+        if not label or label.startswith("-") or label.endswith("-"):
+            return False
+        if unicodedata.category(label[0])[0] not in "LN":
+            return False
+        for ch in label:
+            if ch == "-":
+                continue
+            if unicodedata.category(ch)[0] not in "LMN":
+                return False
+        try:
+            label.encode("idna")
+        except UnicodeError:
+            return False
+    return True
 
 # Rules whose absence would mean the input is not the real list
 # (or has been cut down): common suffixes across regions plus
@@ -178,7 +216,7 @@ def parse_rules(text):
                 raise ValueError("section end out of order: %s" % line)
             section = None
         elif section is not None and line and not line.startswith("//"):
-            if len(line) > 253 or not RULE_RE.match(line):
+            if len(line) > 253 or not _is_rule_line(line):
                 raise ValueError("invalid PSL rule line: %r" % line[:80])
             labels = line.lstrip("!").removeprefix("*.").split(".")
             # RULE_RE already excludes these; check explicitly so

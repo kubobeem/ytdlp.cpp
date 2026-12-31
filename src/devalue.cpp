@@ -10,6 +10,7 @@
 #include <variant>
 
 #include "cookies.hpp"  // base64_decode_bytes
+#include "seeded_hash.hpp"
 
 namespace ytdlp {
 namespace {
@@ -248,7 +249,8 @@ void push_object_frames(Value& result,
     // Keyed by view into `entries` (which outlives this call):
     // copying every key into the hash map was another full set
     // of key allocations on top of the entries and the result.
-    std::unordered_map<std::string_view, size_t> slot_of;
+    std::unordered_map<std::string_view, size_t,
+                       SeededStringHash> slot_of;
     slot_of.reserve(entries.size() * 2);
     result.as_object().reserve(entries.size());
     for (auto it = entries.rbegin(); it != entries.rend(); ++it) {

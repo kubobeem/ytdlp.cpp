@@ -124,5 +124,17 @@ int main() {
         fprintf(stderr, "EXC: %s\n", e.what());
         return 1;
     }
+    // HuyaLive (?!(?:video/play/)) lookahead via suitable();
+    // huya.com/video alone still matches upstream.
+    {
+        auto key = [](const char* u) {
+            InfoExtractor* ie = find_extractor(u);
+            return ie ? ie->ie_key() : std::string();
+        };
+        CHECK(key("https://www.huya.com/video/play/abc.html") !=
+              "huya:live");
+        CHECK_EQ(key("https://www.huya.com/video"), "huya:live");
+        CHECK_EQ(key("https://www.huya.com/room1"), "huya:live");
+    }
     return test_finish("extractors_group61");
 }

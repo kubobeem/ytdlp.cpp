@@ -1203,7 +1203,9 @@ public:
         Value attrs = extract_attributes(play_av.second);
         auto playlist_text = g111_gs(attrs, "playlist");
         if (!playlist_text) throw ExtractorError("'playlist'");
-        Value playlist = parse_json(*playlist_text);
+        // Untrusted playlist attribute: capped parse (same
+        // budget as parse_json_ie), not plain parse_json.
+        Value playlist = parse_json_capped(*playlist_text);
         std::vector<std::pair<std::string, Value>> entries;
         auto find_entry = [&](const std::string& key) -> Value* {
             for (auto& kv : entries) if (kv.first == key) return &kv.second;

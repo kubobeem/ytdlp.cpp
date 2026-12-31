@@ -4,8 +4,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
 #include <set>
 
+#include "manifest_budget.hpp"
 #include "pp_metadataparser.hpp"
 #include "utils_errors.hpp"
 #include "utils_html.hpp"
@@ -416,7 +420,9 @@ Value url_result(const std::string& url, const std::optional<std::string>& ie_ke
                  const std::optional<std::string>& video_id,
                  const std::optional<std::string>& video_title, bool url_transparent,
                  const Value& extra) {
-    Value out = extra.deep_copy();
+    // Python builds a fresh dict sharing extra's values; a deep copy
+    // would duplicate any nested entries/formats tree for nothing.
+    Value out = extra.shallow_copy();
     std::string final_url = url;
     if (ie_key) {
         out.set("ie_key", Value(*ie_key));
@@ -436,12 +442,15 @@ Value playlist_result(const Value& entries, const std::optional<std::string>& pl
                       const std::optional<std::string>& playlist_title,
                       const std::optional<std::string>& playlist_description,
                       bool multi_video, const Value& extra) {
-    Value out = extra.deep_copy();
+    Value out = extra.shallow_copy();
     if (playlist_id) out.set("id", Value(*playlist_id));
     if (playlist_title) out.set("title", Value(*playlist_title));
     if (playlist_description) out.set("description", Value(*playlist_description));
     out.set("_type", Value(multi_video ? "multi_video" : "playlist"));
-    out.set("entries", entries.deep_copy());
+    // Share the entries array (Python: {'entries': entries, ...}).
+    // Deep-copying it doubled peak RSS on large playlists
+    // (20k entries: +165 MiB measured) while the caller kept its own.
+    out.set("entries", entries);
     return out;
 }
 
@@ -457,7 +466,7 @@ Value playlist_from_matches(const std::vector<std::string>& matches,
         // Python: url_result(m, ie, **video_kwargs); url_transparent is a
         // keyword-only arg of url_result, not a plain extra field.
         bool transparent = false;
-        Value kwargs = video_kwargs.deep_copy();
+        Value kwargs = video_kwargs.shallow_copy();  // only a top-level erase follows
         if (kwargs.is_object()) {
             if (const Value* t = kwargs.find("url_transparent")) {
                 if (t->is_bool()) transparent = t->as_bool();
@@ -1266,18 +1275,40 @@ std::optional<std::string> availability(const std::optional<bool>& is_private,
 
 // ---- Chapters ----
 
-std::optional<Value> extract_chapters_helper(
-    const std::vector<std::pair<std::optional<double>, std::string>>& chapter_list,
-    const std::optional<double>& duration, bool strict, WarnFn warn) {
-    if (!duration) return std::nullopt;
-    std::vector<std::pair<std::optional<double>, std::string>> list = chapter_list;
-    if (!strict) {
-        std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) {
-            return a.first.value_or(0) < b.first.value_or(0);
-        });
+namespace {
+// Python repr of a chapter start (float: integral values keep ".0",
+// except the int 0 sentinel) / of duration (int from lengthSeconds).
+std::string py_num(double v, bool as_float) {
+    if (v == std::trunc(v) && std::fabs(v) < 9e15) {
+        std::string s = std::to_string(static_cast<long long>(v));
+        if (as_float && v != 0) s += ".0";
+        return s;
     }
-    struct Chapter { double start; std::string title; };
-    std::vector<Chapter> chapters = {{0, ""}};
+    char buf[64];
+    auto r = std::to_chars(buf, buf + sizeof buf, v);
+    if (r.ec == std::errc()) return std::string(buf, r.ptr);
+    std::snprintf(buf, sizeof buf, "%.17g", v);
+    return buf;
+}
+}  // namespace
+
+std::optional<Value> extract_chapters_helper(
+    const std::vector<std::pair<std::optional<double>,
+                                std::optional<std::string>>>& chapter_list,
+    const std::optional<double>& duration, bool strict, WarnFn warn) {
+    if (!duration || *duration == 0) return std::nullopt;
+    auto list = chapter_list;
+    if (!strict) {
+        std::stable_sort(list.begin(), list.end(),
+                         [](const auto& a, const auto& b) {
+                             return a.first.value_or(0) < b.first.value_or(0);
+                         });
+    }
+    struct Chapter {
+        double start;
+        std::optional<std::string> title;
+    };
+    std::vector<Chapter> chapters = {{0, std::nullopt}};
     for (size_t idx = 0; idx < list.size(); ++idx) {
         const auto& [start, title] = list[idx];
         if (!start) {
@@ -1290,17 +1321,21 @@ std::optional<Value> extract_chapters_helper(
                 if (c.start == *start && c.title == title) { dup = true; break; }
             }
             if (!dup && warn) {
-                std::string issue = *start > *duration
-                    ? std::to_string(*start) + " > " + std::to_string(*duration)
-                    : std::to_string(*start) + " < " + std::to_string(chapters.back().start);
-                warn("Invalid start time (" + issue + ") for chapter \"" + title + "\"");
+                std::string issue =
+                    *start > *duration
+                        ? py_num(*start, true) + " > " + py_num(*duration, false)
+                        : py_num(*start, true) + " < " +
+                              py_num(chapters.back().start, true);
+                warn("Invalid start time (" + issue + ") for chapter \"" +
+                     title.value_or("None") + "\"");
             }
         }
     }
     Value::Array out;
     for (size_t i = 1; i < chapters.size(); ++i) {
-        out.push_back(Value::object({{"start_time", Value(chapters[i].start)},
-                                     {"title", Value(chapters[i].title)}}));
+        out.push_back(Value::object(
+            {{"start_time", Value(chapters[i].start)},
+             {"title", chapters[i].title ? Value(*chapters[i].title) : Value()}}));
     }
     return Value(std::move(out));
 }
@@ -1308,41 +1343,112 @@ std::optional<Value> extract_chapters_helper(
 std::optional<Value> extract_chapters_from_description(const std::string& description,
                                                        const std::optional<double>& duration,
                                                        WarnFn warn) {
-    if (!duration) return std::nullopt;
+    if (!duration || *duration == 0) return std::nullopt;
     const std::string dur_re = R"((?:\d+:)?\d{1,2}:\d{2})";
-    // (?m) is emulated by matching line by line (see header).
+    // Python: re.findall(r'(?m)^\s*(%s)\b\W*\s(%s)\s*$' % ...).
+    // PyRegex has no (?m), so try each line start against the
+    // remaining text: ^ anchors at the suffix start, \s/\W may
+    // cross newlines (bare timestamp line -> next line is the
+    // title), '.' may not, and the trailing (?:\n|$) stands in for
+    // (?m)$. Matches are non-overlapping, leftmost first, exactly
+    // like findall: after a match, scanning resumes at its end.
     auto find_all = [&](const std::string& pat, bool duration_first) {
-        std::vector<std::pair<std::optional<double>, std::string>> found;
+        std::vector<std::pair<std::optional<double>, std::optional<std::string>>>
+            found;
         PyRegex re(pat);
-        size_t pos = 0;
+        size_t pos = 0;  // current line start
         while (pos <= description.size()) {
-            size_t eol = description.find('\n', pos);
-            std::string line = description.substr(pos, eol == std::string::npos
-                                                           ? std::string::npos
-                                                           : eol - pos);
             RegexMatch m;
-            // regex_match anchors the whole line, like ^...$ with (?m).
-            if (re.match(line, m) && m.size() > 2) {
+            if (re.search_match(description.substr(pos), m) &&
+                m.position() == 0 && m.size() > 2) {
                 std::string d = duration_first ? m[1].str() : m[2].str();
                 std::string t = duration_first ? m[2].str() : m[1].str();
-                auto secs = parse_duration(d);
-                found.push_back({secs, t});
+                found.push_back({parse_duration(d), t});
+                size_t end = pos + static_cast<size_t>(m.length());
+                if (end <= pos) break;  // cannot happen: pattern eats >= 1
+                // Resume at the first line start at or after match end
+                // (the pattern consumes the terminating newline, so
+                // end is normally itself a line start or EOF).
+                if (end >= description.size()) break;
+                if (end > 0 && description[end - 1] == '\n') {
+                    pos = end;
+                } else {
+                    size_t nl = description.find('\n', end);
+                    if (nl == std::string::npos) break;
+                    pos = nl + 1;
+                }
+            } else {
+                size_t nl = description.find('\n', pos);
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
             }
-            if (eol == std::string::npos) break;
-            pos = eol + 1;
         }
         return found;
     };
-    std::string pat1 = "^\\s*(" + dur_re + ")\\b\\W*\\s(.+?)\\s*$";
-    std::string pat2 = "^\\s*(.+?)\\b\\W*\\s(" + dur_re + ")\\s*$";
-    auto r1 = extract_chapters_helper(find_all(pat1, true), duration, false, warn);
+    // PyRegex classes are ASCII byte classes: a literal \W would
+    // eat UTF-8 title bytes (Japanese titles vanished into the
+    // separator). Restrict the separator to ASCII non-word bytes
+    // plus U+3000 (Python \s); a title starting with an emoji
+    // keeps it, where Python's \W* would swallow it (residual).
+    const std::string sep = "[^\\w\\x80-\\xFF]*(?:\\s|\\xE3\\x80\\x80)";
+    std::string pat1 = "^\\s*(" + dur_re + ")" + sep + "(.+?)\\s*(?:\\n|$)";
+    std::string pat2 = "^\\s*(.+?)" + sep + "(" + dur_re + ")\\s*(?:\\n|$)";
+    // strict=False upstream reports via write_debug, not
+    // report_warning, so warn is intentionally not forwarded.
+    (void)warn;
+    auto r1 = extract_chapters_helper(find_all(pat1, true), duration, false);
     if (r1 && r1->is_array() && !r1->as_array().empty()) return r1;
-    auto r2 = extract_chapters_helper(find_all(pat2, false), duration, false, warn);
+    auto r2 = extract_chapters_helper(find_all(pat2, false), duration, false);
     if (r2 && r2->is_array() && !r2->as_array().empty()) return r2;
     return r1 ? r1 : r2;
 }
 
 // ---- JSON ----
+
+// parse_json_ie used to call the plain, unbounded parse_json:
+// a webpage-capped 64 MiB "[0,0,0,...]" built ~32M Values
+// (gigabytes) before any manifest budget saw it.  Parse with
+// the construction budget instead: per document the devalue
+// limits (1M nodes / 64 MiB of decoded strings), drawn from
+// the ambient extraction budget's shared JSON pool when one
+// is installed, so successive documents -- and the
+// ignore_extra retries below, including failed attempts --
+// cannot each spend a fresh allowance.  Outside an
+// extraction the per-document cap still bounds a single
+// parse.  Exceeding the budget throws std::invalid_argument
+// like a malformed document, so fatal/warn handling in
+// parse_json_ie is unchanged.  Exported as parse_json_capped
+// for the direct untrusted-input parses that do not go
+// through parse_json_ie (archive.org playlist attribute,
+// RTP atob array): same caps, same shared pool.
+Value parse_json_capped(const std::string& text) {
+    ManifestBudgetPtr budget = ambient_manifest_budget();
+    long long max_nodes = ManifestBudget::kMaxJsonNodesPerDocument;
+    long long max_bytes =
+        ManifestBudget::kMaxJsonStringBytesPerDocument;
+    if (budget) {
+        max_nodes = std::min(max_nodes, budget->json_nodes_left);
+        max_bytes =
+            std::min(max_bytes, budget->json_string_bytes_left);
+    }
+    size_t nodes_used = 0;
+    size_t bytes_used = 0;
+    try {
+        Value v = parse_json_budgeted(
+            text, static_cast<size_t>(std::max<long long>(max_nodes, 0)),
+            static_cast<size_t>(std::max<long long>(max_bytes, 0)),
+            &nodes_used, &bytes_used);
+        if (budget)
+            budget->charge_json(static_cast<long long>(nodes_used),
+                                static_cast<long long>(bytes_used));
+        return v;
+    } catch (...) {
+        if (budget)
+            budget->charge_json(static_cast<long long>(nodes_used),
+                                static_cast<long long>(bytes_used));
+        throw;
+    }
+}
 
 std::optional<Value> parse_json_ie(const std::string& json_string,
                                    const std::optional<std::string>& video_id,
@@ -1359,7 +1465,7 @@ std::optional<Value> parse_json_ie(const std::string& json_string,
         return std::nullopt;
     };
     try {
-        return parse_json(src);
+        return parse_json_capped(src);
     } catch (const std::exception& e) {
         if (!ignore_extra) return fail(e.what());
         // ignore_extra (Python: raw_decode, first JSON value only):
@@ -1383,7 +1489,7 @@ std::optional<Value> parse_json_ie(const std::string& json_string,
                 else if (c == open) ++depth;
                 else if (c == close && --depth == 0) {
                     try {
-                        return parse_json(src.substr(0, i + 1));
+                        return parse_json_capped(src.substr(0, i + 1));
                     } catch (const std::exception&) {
                         break;
                     }
@@ -1394,7 +1500,7 @@ std::optional<Value> parse_json_ie(const std::string& json_string,
         size_t last = src.rfind('}');
         if (last != std::string::npos && last + 1 < src.size()) {
             try {
-                return parse_json(src.substr(0, last + 1));
+                return parse_json_capped(src.substr(0, last + 1));
             } catch (const std::exception&) {
                 // fall through to the failure path
             }

@@ -476,6 +476,36 @@ void test_hostile_inputs() {
         swallow([&] { (void)dfxp2srt(deep); });
         CHECK(true);
     }
+    // TTML style parent chain / cycle: resolution is iterative.
+    // A recursive resolve segfaulted on a 20000-style cycle
+    // (~0.7 MB) and a long chain recursed once per style.
+    for (bool cycle : {false, true}) {
+        std::string doc =
+            "<tt xmlns=\"http://www.w3.org/ns/ttml\"><head><styling>";
+        for (int i = 0; i < 20000; ++i) {
+            doc += "<style id=\"s" + std::to_string(i) + "\"";
+            if (cycle)
+                doc += " style=\"s" +
+                       std::to_string((i + 1) % 20000) + "\"";
+            else if (i)
+                doc += " style=\"s" + std::to_string(i - 1) + "\"";
+            doc += "/>";
+        }
+        doc += "</styling></head><body><div>"
+               "<p begin=\"0s\" end=\"1s\">x</p>"
+               "</div></body></tt>";
+        CHECK(!dfxp2srt(doc).empty());
+    }
+    // XML namespace lookup must not walk every ancestor level:
+    // 511 nested elements with many children at the bottom was
+    // quadratic in empty scope-map probes (~10 s for 103 KiB).
+    {
+        std::string doc = repeat("<a>", 511) +
+                          repeat("<b x=\"1\"/>", 20000) +
+                          repeat("</a>", 511);
+        auto parsed = parse_xml(doc);
+        CHECK(parsed.has_value());
+    }
     // js_to_json nested new Map recursion is capped.
     {
         std::string code;

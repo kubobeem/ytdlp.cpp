@@ -1231,12 +1231,45 @@ Value vimeo_real_extract(ExtractContext& ctx, const std::string& raw_url,
 // registering those extractors before VimeoIE; list URLs without a
 // numeric id do not match here anyway.
 const char* kVimeoValidUrl =
-    R"RE(https?://(?:(?:www|player)\.)?vimeo\.com/(?:(?P<u>user)|(?:[^/?#]+/)*?(?P<q>(?:play_redirect_hls|moogaloop\.swf)\?clip_id=)?(?:videos?/)?)(?P<id>[0-9]+)(?:/(?P<unlisted_hash>[\da-f]{10})|/[^/?#]+/?)?(?:[?&#].*)?$)RE";
+    R"RE(https?://(?:(?:www|player)\.)?vimeo\.com/(?:(?P<u>user)|(?:album|showcase)/[0-9]+/(?:videos?/)?|(?:[^/?#]+/)*?(?P<q>(?:play_redirect_hls|moogaloop\.swf)\?clip_id=)?(?:videos?/)?)(?P<id>[0-9]+)(?:/(?P<unlisted_hash>[\da-f]{10})|/[^/?#]+/?)?(?:[?&#].*)?$)RE";
 
 class VimeoIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "Vimeo"; }
     std::string valid_url() const override { return kVimeoValidUrl; }
+    // Python's conditionals: (u) requires a slug that is not
+    // videos/likes; otherwise only an unlisted_hash suffix is
+    // allowed (a plain /slug or bare user<id> does not match).
+    bool suitable(const std::string& url) const override {
+        if (!InfoExtractor::suitable(url)) return false;
+        std::map<std::string, std::string> named;
+        try { named = match_valid_url(url).first; } catch (...) { return false; }
+        bool is_user = named.count("u") && !named["u"].empty();
+        bool is_query = named.count("q") && !named["q"].empty();
+        // Path suffix after the numeric id.
+        std::string id = named["id"];
+        size_t pos = url.find(id);
+        std::string rest = pos == std::string::npos ? "" : url.substr(pos + id.size());
+        size_t cut = rest.find_first_of("?#&");
+        if (cut != std::string::npos) rest = rest.substr(0, cut);
+        if (is_user) {
+            // /(?!videos|likes)[^/?#]+/? required
+            if (rest.size() < 2 || rest[0] != '/') return false;
+            std::string slug = rest.substr(1);
+            if (!slug.empty() && slug.back() == '/') slug.pop_back();
+            return !slug.empty() && slug.find('/') == std::string::npos &&
+                   slug != "videos" && slug != "likes";
+        }
+        if (is_query) return true;
+        if (rest.empty() || rest == "/") return true;
+        // Only /<unlisted_hash> (10 hex) may follow.
+        std::string suf = rest[0] == '/' ? rest.substr(1) : rest;
+        if (!suf.empty() && suf.back() == '/') suf.pop_back();
+        if (suf.size() != 10) return false;
+        for (char c : suf)
+            if (!std::isxdigit(static_cast<unsigned char>(c))) return false;
+        return true;
+    }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         auto [named, groups] = match_valid_url(unsmuggle_headers(ctx, url).url);
         return vimeo_real_extract(ctx, url, named);
@@ -1366,17 +1399,67 @@ IE_CLASS(VimeoChannelIE, "VimeoChannel",
                                 spec);
 IE_END
 
-IE_CLASS(VimeoUserIE, "VimeoUser",
-         R"RE(https://vimeo\.com/(?P<id>[^/0-9][^/]*?)(?:/videos)?/?(?:$|[?#]))RE")
+class VimeoUserIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "VimeoUser"; }
+    std::string valid_url() const override {
+        return R"RE(https://vimeo\.com/(?P<id>[^/?#]+?)(?:/videos)?/?(?:$|[?#]))RE";
+    }
+    // Python: (?!(?:[0-9]+|watchlater)(?:$|[?#/]))
+    bool suitable(const std::string& url) const override {
+        if (!InfoExtractor::suitable(url)) return false;
+        std::string id;
+        try { id = match_valid_url(url).first["id"]; } catch (...) { return false; }
+        if (id == "watchlater") return false;
+        return id.find_first_not_of("0123456789") != std::string::npos;
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string user_id = match_id(url).value_or("");
+    // Python excludes only an all-digit id and 'watchlater' via
+    // negative lookahead, which PyRegex cannot express. Digit-led
+    // usernames (e.g. '9lives') are valid; the excluded ids are
+    // rejected here instead (dispatch normally reaches Vimeo /
+    // VimeoWatchLater first, as they register before VimeoUser).
+    if (user_id == "watchlater" ||
+        (!user_id.empty() &&
+         std::all_of(user_id.begin(), user_id.end(),
+                     [](unsigned char c) { return std::isdigit(c); })))
+        throw UnsupportedError(url);
     VimeoListSpec spec;
     spec.title_re = R"RE(<a[^>]+?class="user">([^<>]+?)</a>)RE";
     return vimeo_extract_videos(ctx, user_id, "https://vimeo.com/" + user_id, spec);
 IE_END
 
-IE_CLASS(VimeoGroupsIE, "VimeoGroups",
-         R"RE(https://vimeo\.com/groups/(?P<id>[^/]+?)(?:/videos)?/?(?:$|[?#]))RE")
+class VimeoGroupsIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "VimeoGroups"; }
+    std::string valid_url() const override {
+        return R"RE(https://vimeo\.com/groups/(?P<id>[^/?#]+)(?:/.*)?$)RE";
+    }
+    // Python: (?:/(?!videos?/\d+)|$) after the group id.
+    bool suitable(const std::string& url) const override {
+        if (!InfoExtractor::suitable(url)) return false;
+        std::string id;
+        try { id = match_valid_url(url).first["id"]; } catch (...) { return false; }
+        std::string marker = "/groups/" + id;
+        size_t pos = url.find(marker);
+        if (pos == std::string::npos) return false;
+        std::string rest = url.substr(pos + marker.size());
+        for (const char* pre : {"/videos/", "/video/"}) {
+            std::string p = pre;
+            if (rest.rfind(p, 0) == 0 && rest.size() > p.size() &&
+                std::isdigit(static_cast<unsigned char>(rest[p.size()])))
+                return false;
+        }
+        return true;
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string group_id = match_id(url).value_or("");
+    // Python's suffix is (?:/(?!videos?/\d+)|$): any suffix except
+    // /video(s)/<digits>, which belongs to VimeoIE. PyRegex has no
+    // lookahead, so suitable() above spells that exclusion out;
+    // /groups/<id>/videos/<digits> therefore falls through to
+    // VimeoIE instead of matching here.
     VimeoListSpec spec;
     spec.title_re = kVimeoChannelTitleRe;
     return vimeo_extract_videos(ctx, group_id, "https://vimeo.com/groups/" + group_id, spec);
@@ -1920,14 +2003,35 @@ Value kick_m3u8_formats(ExtractContext& ctx, const std::string& m3u8_url,
     return formats;
 }
 
-IE_CLASS(KickIE, "Kick",
-         R"RE(https?://(?:www\.)?kick\.com/(?P<id>[\w-]+))RE")
-    // Python overrides suitable() to defer to the VOD/clip/videos/
-    // clips extractors; the C++ base suitable() is not virtual, so
-    // register_group29_extractors registers those first instead.
-    // The negative-lookahead exclusion of reserved paths (video,
-    // categories, search, auth) cannot be expressed in PyRegex, so
-    // those words are treated as channel slugs here.
+// Python _VALID_URL excludes reserved first segments
+// (video|categories|search|auth followed by [/?#] or end) via
+// lookahead; PyRegex has none, so it lives in suitable().
+// Python also overrides suitable() to defer to the VOD/clip/
+// videos/clips extractors; registration order covers dispatch,
+// but suitable() alone still claims those URLs (known limit).
+class KickIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "Kick"; }
+    std::string valid_url() const override {
+        return R"RE(https?://(?:www\.)?kick\.com/(?P<id>[\w-]+))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        size_t host = url.find("://");
+        size_t path = host == std::string::npos
+                          ? std::string::npos
+                          : url.find('/', host + 3);
+        if (path != std::string::npos) {
+            size_t begin = path + 1;
+            size_t end = url.find_first_of("/?#", begin);
+            std::string seg = url.substr(
+                begin, end == std::string::npos ? end : end - begin);
+            if (seg == "video" || seg == "categories" ||
+                seg == "search" || seg == "auth")
+                return false;
+        }
+        return InfoExtractor::suitable(url);
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string channel_slug = lower_ascii(match_id(url).value_or(""));
     Value channel_data = kick_call_api(ctx, "v2/channels/" + channel_slug, channel_slug);
     const Value* livestream = jget(channel_data, "livestream");

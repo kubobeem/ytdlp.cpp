@@ -103,6 +103,30 @@ int main() {
         auto info = extract_url("https://wykop.pl/wpis/70084873/pc-slug#249", ctx);
         CHECK_EQ(strf(info, "title"), "tpap - pc text");
     }
+    {
+        // Upstream playlists guard + terminator lookaheads.
+        std::vector<std::shared_ptr<InfoExtractor>> ies;
+        register_group72_extractors(ies);
+        auto suitable = [&](const char* key, const std::string& url) {
+            for (const auto& ie : ies)
+                if (ie->ie_key() == key) return ie->suitable(url);
+            return false;
+        };
+        CHECK(suitable("Omnyfm", "https://omny.fm/shows/u/ep1"));
+        CHECK(suitable("Omnyfm", "https://omny.fm/shows/u/playlists-foo"));
+        CHECK(!suitable("Omnyfm", "https://omny.fm/shows/u/playlists"));
+        CHECK(!suitable("Omnyfm",
+                        "https://omny.fm/shows/u/playlists/pl1"));
+        CHECK(!suitable("Omnyfm", "https://omny.fm/shows/u/ep1/extra"));
+        CHECK(suitable("OmnyfmPlaylist",
+                       "https://omny.fm/shows/u/playlists/pl1"));
+        CHECK(suitable("OmnyfmPlaylist",
+                       "https://omny.fm/shows/u/playlists"));
+        CHECK(!suitable("OmnyfmPlaylist",
+                        "https://omny.fm/shows/u/playlists/pl1/extra"));
+        CHECK(!suitable("OmnyfmPlaylist",
+                        "https://omny.fm/shows/u/playlistsXYZ"));
+    }
     } catch (const std::exception& e) {
         fprintf(stderr, "EXC: %s\n", e.what());
         return 1;

@@ -598,7 +598,7 @@ class ABCOTVSIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "ABCOTVS"; }
     std::string valid_url() const override {
-        return R"(https?://(?P<site>abc7news|abc7|abc13|abc11|abc15|abc30)\.com/(?:[^/]+/)+(?P<display_id>[^/]+)/(?P<id>\d+))";
+        return R"(https?://(?P<site>abc(?:7(?:news|ny|chicago)?|11|13|30)|6abc)\.com(?:(?:/[^/]+)*/(?P<display_id>[^/]+))?/(?P<id>\d+))";
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         auto m = match_valid_url(url);
@@ -607,9 +607,9 @@ public:
         std::string video_id = m.second.size() > 3 ? m.second[3] : "";
         if (display_id.empty()) display_id = video_id;
         static const std::map<std::string, std::string> kStations = {
-            {"abc7news", "kgo"}, {"abc7", "kgo"}, {"abc13", "ktrk"}, {"abc11", "wtvd"},
-            {"abc15", "knxv"}, {"abc30", "kfsn"}, {"kabc", "kabc"}, {"ktrk", "ktrk"},
-            {"wtvd", "wtvd"}, {"wls", "wls"}, {"wpvi", "wpvi"}, {"kfsn", "kfsn"},
+            {"6abc", "wpvi"}, {"abc11", "wtvd"}, {"abc13", "ktrk"},
+            {"abc30", "kfsn"}, {"abc7", "kabc"}, {"abc7chicago", "wls"},
+            {"abc7news", "kgo"}, {"abc7ny", "wabc"},
         };
         auto st = kStations.find(site);
         if (st == kStations.end()) throw ExtractorError("Unknown ABCOTVS station: " + site);
@@ -824,7 +824,10 @@ class AeonCoIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "AeonCo"; }
     std::string valid_url() const override {
-        return R"(https?://aeon\.co/(?:videos|essays|films|ideas|videos?)/(?P<id>[\w-]+))";
+        // Upstream aeonco.py _VALID_URL verbatim (www. allowed;
+        // only /videos/, id is [^/?]+). The previous pattern
+        // claimed essays/films/ideas and rejected www.aeon.co.
+        return R"(https?://(?:www\.)?aeon\.co/videos/(?P<id>[^/?]+))";
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         std::string video_id = match_id(url).value_or("");
@@ -1196,11 +1199,11 @@ class AluraIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "Alura"; }
     std::string valid_url() const override {
-        return R"(https?://(?:cursos\.)?alura\.com\.br/course/(?P<course>[^/]+)/task/(?P<id>\d+))";
+        return R"(https?://(?:cursos\.)?alura\.com\.br/course/(?P<course_name>[^/]+)/task/(?P<id>\d+))";
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         auto m = match_valid_url(url);
-        std::string course = m.first.at("course");
+        std::string course = m.first.at("course_name");
         std::string video_id = m.first.at("id");
         std::string video_url = "https://cursos.alura.com.br/course/" + course + "/task/" +
                                 video_id + "/video";
@@ -2277,7 +2280,10 @@ class AsobiStageIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "AsobiStage"; }
     std::string valid_url() const override {
-        return R"(https?://asobistage\.asobistore\.jp/event/(?P<id>(?P<event>\w+)/(?P<type>archive|player)/(?P<slug>\w+)))";
+        // Upstream asobistage.py _VALID_URL verbatim, including
+        // the trailing (?:[?#]|$) so /event/<e>/archive/<s>/extra
+        // is not claimed.
+        return R"(https?://asobistage\.asobistore\.jp/event/(?P<id>(?P<event>\w+)/(?P<type>archive|player)/(?P<slug>\w+))(?:[?#]|$))";
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         auto m = match_valid_url(url);
@@ -2621,12 +2627,19 @@ class AudiomackIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "Audiomack"; }
     std::string valid_url() const override {
-        return R"(https?://(?:www\.)?audiomack\.com/song/(?P<id>[\w-]+/[\w-]+))";
+        // Python: (?:song/|(?=.+/song/))(?P<id>[\w/-]+); the lookahead
+        // alternative is spelled out as id2 (PyRegex has no lookahead).
+        return R"(https?://(?:www\.)?audiomack\.com/(?:song/(?P<id>[\w/-]+)|(?P<id2>[\w/-]+/song/[\w/-]*)))";
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
-        std::string album_url_tag = match_id(url).value_or("");
-        size_t pos = album_url_tag.find("/song/");
-        if (pos != std::string::npos) album_url_tag.replace(pos, 6, "/");
+        auto named = match_valid_url(url).first;
+        std::string album_url_tag =
+            named.count("id") ? named["id"] : named["id2"];
+        // Python str.replace replaces every occurrence.
+        for (size_t pos = album_url_tag.find("/song/");
+             pos != std::string::npos;
+             pos = album_url_tag.find("/song/", pos + 1))
+            album_url_tag.replace(pos, 6, "/");
         std::string api_url = "http://www.audiomack.com/api/music/url/song/" + album_url_tag +
                               "?extended=1&_=" + std::to_string(std::time(nullptr));
         auto api_response = ctx.json(api_url, album_url_tag);
@@ -2650,12 +2663,17 @@ class AudiomackAlbumIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "AudiomackAlbum"; }
     std::string valid_url() const override {
-        return R"(https?://(?:www\.)?audiomack\.com/album/(?P<id>[\w-]+/[\w-]+))";
+        // Python: (?:album/|(?=.+/album/))(?P<id>[\w/-]+), as above.
+        return R"(https?://(?:www\.)?audiomack\.com/(?:album/(?P<id>[\w/-]+)|(?P<id2>[\w/-]+/album/[\w/-]*)))";
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
-        std::string album_url_tag = match_id(url).value_or("");
-        size_t pos = album_url_tag.find("/album/");
-        if (pos != std::string::npos) album_url_tag.replace(pos, 7, "/");
+        auto named = match_valid_url(url).first;
+        std::string album_url_tag =
+            named.count("id") ? named["id"] : named["id2"];
+        for (size_t pos = album_url_tag.find("/album/");
+             pos != std::string::npos;
+             pos = album_url_tag.find("/album/", pos + 1))
+            album_url_tag.replace(pos, 7, "/");
         Value result = Value::object({});
         result.set("_type", Value("playlist"));
         result.set("entries", Value::array({}));
@@ -2899,7 +2917,7 @@ class BeatportIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "Beatport"; }
     std::string valid_url() const override {
-        return R"(https?://(?:www\.)?beatport\.com/track/(?P<display_id>[^/]+)/(?P<id>\d+))";
+        return R"(https?://(?:www\.|pro\.)?beatport\.com/track/(?P<display_id>[^/]+)/(?P<id>\d+))";
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         auto m = match_valid_url(url);

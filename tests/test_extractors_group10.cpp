@@ -161,6 +161,8 @@ static const std::map<std::string, std::string> kPages = {
 </body></html>)PAGE"},
     {"http://uvp.apa.at/player/293f6d17-692a-44e3-9fd5-7b178f3a1029",
      ""},  // APA_PAGE or APA_JW_PAGE, chosen by ctx_for(apa_jw)
+    {"https://pro.beatport.com/track/synesthesia-original-mix/5379371",
+     R"PAGE(<html><body><script>window.Playables = {"tracks": [{"id": 5379371, "slug": "synesthesia-original-mix", "name": "Synesthesia", "mix": "Original Mix", "artists": [{"name": "Froxic"}], "preview": {"mp4": {"url": "https://cdn.example.com/beatport.mp4"}, "mp3": {"url": ""}}, "images": {"small": {"url": "https://cdn.example.com/beatport-small.jpg", "height": 100, "width": 100}, "dynamic": {"url": "https://cdn.example.com/dyn.jpg"}}}]};</script></body></html>)PAGE"},
     {"https://beatport.com/track/synesthesia-original-mix/5379371",
      R"PAGE(<html><body><script>window.Playables = {"tracks": [{"id": 5379371, "slug": "synesthesia-original-mix", "name": "Synesthesia", "mix": "Original Mix", "artists": [{"name": "Froxic"}], "preview": {"mp4": {"url": "https://cdn.example.com/beatport.mp4"}, "mp3": {"url": ""}}, "images": {"small": {"url": "https://cdn.example.com/beatport-small.jpg", "height": 100, "width": 100}, "dynamic": {"url": "https://cdn.example.com/dyn.jpg"}}}]};</script></body></html>)PAGE"},
     {"https://beeg.com/-0983946056129650",
@@ -858,6 +860,13 @@ int main() {
         CHECK_EQ(info.get_string("uploader"), "Roosh Williams");
         CHECK_EQ(info.get_string("url"), "https://cdn.example.com/audiomack.mp3");
     }
+    // audiomack artist/song/title form (Python lookahead alternative).
+    {
+        auto info = extract_url("http://www.audiomack.com/roosh-williams/song/extraordinary",
+                                ctx);
+        CHECK_EQ(info.get_string("id"), "310086");
+        CHECK_EQ(info.get_string("title"), "Extraordinary");
+    }
     // audiomack_album.
     {
         auto info = extract_url("http://www.audiomack.com/album/flytunezcom/tha-tour-part-2-mixtape",
@@ -871,6 +880,24 @@ int main() {
         CHECK_EQ(entry(info, 0).get_string("uploader"), "Artist1");
         CHECK_EQ(entry(info, 1).get_string("id"), "812252");
         CHECK_EQ(entry(info, 1).get_string("title"), "Song Two");
+    }
+    // audiomack artist/song/title and artist/album/title forms
+    // (Python lookahead alternative), plus single-segment id.
+    {
+        auto info = extract_url(
+            "http://www.audiomack.com/roosh-williams/song/extraordinary",
+            ctx);
+        CHECK_EQ(info.get_string("id"), "310086");
+        auto album = extract_url(
+            "http://www.audiomack.com/flytunezcom/album/"
+            "tha-tour-part-2-mixtape",
+            ctx);
+        CHECK_EQ(album.get_string("_type"), "playlist");
+        CHECK_EQ(album.get_string("id"), "812251");
+        CHECK_EQ(entry_count(album), 2u);
+        auto single = extract_url("http://www.audiomack.com/song/onlyone",
+                                  ctx);
+        CHECK_EQ(single.get_string("id"), "310086");
     }
     // bannedvideo.
     {
@@ -923,6 +950,13 @@ int main() {
                  "https://cdn.example.com/beatport-small.jpg");
         CHECK_EQ(info_num(thumbs->as_array()[0], "height"), 100);
         CHECK_EQ(info_num(thumbs->as_array()[0], "width"), 100);
+    }
+    // beatport pro. host (Python: (?:www\.|pro\.)?).
+    {
+        auto info = extract_url(
+            "https://pro.beatport.com/track/synesthesia-original-mix/5379371", ctx);
+        CHECK_EQ(info.get_string("id"), "5379371");
+        CHECK_EQ(info.get_string("title"), "Froxic - Synesthesia (Original Mix)");
     }
     // beeg.
     {

@@ -9,6 +9,7 @@
 #include "downloader_f4m.hpp"
 #include "downloader_hls.hpp"
 #include "downloader_ism.hpp"
+#include "downloader_mhtml.hpp"
 #include "downloader_http.hpp"
 #include "utils_url.hpp"
 
@@ -68,6 +69,7 @@ bool external_can_download(const std::string& name, const Value& info,
                            const Value& params = Value::object({})) {
     if (name == "curl") {
         CurlFD fd(YdlHooks(), Value::object({}), nullptr, runner);
+        if (!exe.empty()) fd.set_exe_path(exe);
         return !fd.available_with_runner(runner).empty() && fd.supports(info);
     }
     if (name == "ffmpeg") {
@@ -236,20 +238,34 @@ std::unique_ptr<FileDownloader> make_downloader(const std::string& name, YdlHook
                                                 const Value& params, UrlOpener urlopen,
                                                 ProcessRunner runner,
                                                 std::shared_ptr<YoutubeDLCookieJar> jar) {
+    return make_downloader(name, std::move(hooks), params, std::move(urlopen),
+                           std::move(runner), std::move(jar), "");
+}
+
+std::unique_ptr<FileDownloader> make_downloader(const std::string& name, YdlHooks hooks,
+                                                const Value& params, UrlOpener urlopen,
+                                                ProcessRunner runner,
+                                                std::shared_ptr<YoutubeDLCookieJar> jar,
+                                                const std::string& exe_path) {
     if (name == "http") {
         return std::make_unique<HttpFD>(std::move(hooks), params, std::move(urlopen));
     }
-    if (name == "curl") return std::make_unique<CurlFD>(hooks, params, std::move(urlopen), runner, jar);
-    if (name == "axel") return std::make_unique<AxelFD>(hooks, params, std::move(urlopen), runner, jar);
-    if (name == "wget") return std::make_unique<WgetFD>(hooks, params, std::move(urlopen), runner, jar);
-    if (name == "aria2c") return std::make_unique<Aria2cFD>(hooks, params, std::move(urlopen), runner, jar);
-    if (name == "httpie") return std::make_unique<HttpieFD>(hooks, params, std::move(urlopen), runner, jar);
-    if (name == "ffmpeg") return std::make_unique<FFmpegFD>(hooks, params, std::move(urlopen), runner, jar);
+    auto external = [&exe_path](std::unique_ptr<ExternalFD> fd) {
+        if (!exe_path.empty()) fd->set_exe_path(exe_path);
+        return std::unique_ptr<FileDownloader>(std::move(fd));
+    };
+    if (name == "curl") return external(std::make_unique<CurlFD>(hooks, params, std::move(urlopen), runner, jar));
+    if (name == "axel") return external(std::make_unique<AxelFD>(hooks, params, std::move(urlopen), runner, jar));
+    if (name == "wget") return external(std::make_unique<WgetFD>(hooks, params, std::move(urlopen), runner, jar));
+    if (name == "aria2c") return external(std::make_unique<Aria2cFD>(hooks, params, std::move(urlopen), runner, jar));
+    if (name == "httpie") return external(std::make_unique<HttpieFD>(hooks, params, std::move(urlopen), runner, jar));
+    if (name == "ffmpeg") return external(std::make_unique<FFmpegFD>(hooks, params, std::move(urlopen), runner, jar));
     if (name == "hls") return std::make_unique<HlsFD>(hooks, params, std::move(urlopen), runner, jar);
     if (name == "dash") return std::make_unique<DashSegmentsFD>(hooks, params, std::move(urlopen), runner, jar);
     if (name == "f4m") return std::make_unique<F4mFD>(hooks, params, std::move(urlopen));
     if (name == "ism") return std::make_unique<IsmFD>(hooks, params, std::move(urlopen));
-    // rtmp / mhtml / niconico_live / fc2_live / websocket_frag /
+    if (name == "mhtml") return std::make_unique<MhtmlFD>(hooks, params, std::move(urlopen));
+    // rtmp / niconico_live / fc2_live / websocket_frag /
     // youtube_live_chat / bunnycdn / soopvod: not ported.
     return nullptr;
 }

@@ -1057,7 +1057,11 @@ std::string rtp_unobfuscate(const std::string& data) {
     for (auto& m : findall_regex(
              R"RE(atob\s*\(\s*decodeURIComponent\s*\(\s*(\[[0-9A-Za-z%,'"]*\])\s*\.\s*join\(\s*(?:""|'')\s*\)\s*\)\s*\))RE",
              data)) {
-        Value arr_opt = parse_json(m[1]);
+        // Untrusted atob array literal: capped parse (same
+        // budget as parse_json_ie), not plain parse_json.
+        // Budget excess throws invalid_argument, as a
+        // malformed array did before.
+        Value arr_opt = parse_json_capped(m[1]);
         if (!arr_opt.is_array()) continue;
         std::string joined;
         for (auto& part : arr_opt.as_array())

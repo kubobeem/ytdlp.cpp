@@ -24,10 +24,22 @@
 // FetchRequest.query; the value is never stored in source or logs.
 //
 // Deviations from upstream _real_extract:
-// - No webpage/next/engagement-panel download: like_count,
-//   comment_count, chapters, heatmap, channel_follower_count and the
-//   @handle uploader_id are absent. Metadata comes from the player
-//   response (videoDetails + microformat) only.
+// - The watch page is only downloaded when comments or subtitles
+//   are requested (params get_comments / writesubtitles /
+//   writeautomaticsub / allsubtitles); then visitorData/dataSyncId
+//   extraction, the live_chat subtitle entry and comment paging
+//   (sort menu, threads, inline + continuation replies) are wired
+//   through the pure helpers, with hard caps (200 next requests,
+//   10000 comments, depth 10 by default) where upstream is
+//   unbounded. Otherwise like_count, comment_count, heatmap,
+//   channel_follower_count and the @handle uploader_id are absent,
+//   and chapters come only from the description fallback
+//   (upstream's json/engagement-panel sources need initial_data).
+//   Metadata otherwise comes from the player response
+//   (videoDetails + microformat) only. The youtube_live_chat
+//   downloader loop itself is not ported (make_downloader returns
+//   nullptr, an explicit error downstream); dataSyncId is
+//   extracted and parsed but not sent (no auth session here).
 // - Sig/n solving is wired for two extra clients merged into the
 //   ios/android_vr result: tv_samsung (every format is
 //   signatureCipher with an `n` param) and web_safari (HLS
@@ -35,12 +47,16 @@
 //   need the player JS (signatureTimestamp + decipher code), so
 //   enrichment fetches the embed page and player JS, solves via
 //   the built-in JS interpreter when the player carries classic
-//   decipher functions and via sandboxed deno otherwise, and is
-//   skipped entirely when deno is unavailable (unless
+//   decipher functions and via a sandboxed external JS runtime
+//   otherwise (--js-runtimes selection, deno > node > quickjs;
+//   bun is not used, it has no sandbox), and is skipped entirely
+//   when no enabled runtime is available (unless
 //   YTDLP_CPP_YT_SIG=jsinterp forces the interpreter path) or
-//   YTDLP_CPP_NO_YT_SIG is set. The generated deno harness is
-//   cached for 12h under ~/.cache/ytdlp-cpp (disable with
-//   YTDLP_CPP_YT_SIG_NOCACHE). Measured 2026-12-26 on
+//   YTDLP_CPP_NO_YT_SIG is set. The generated harness is
+//   cached for 12h under <cache root>/ytdlp-cpp (default
+//   ~/.cache/yt-dlp/ytdlp-cpp; --cache-dir relocates it,
+//   --no-cache-dir or YTDLP_CPP_YT_SIG_NOCACHE disables it,
+//   --rm-cache-dir deletes it). Measured 2026-12-26 on
 //   dQw4w9WgXcQ: 30 formats -> 37 (itag 18 cipher-solved, HLS
 //   91-96 n-solved), downloads verified. PO tokens are not
 //   fetched: none of these clients required one as measured; if
@@ -49,14 +65,25 @@
 // - ios HLS manifest formats are only fetched when no https
 //   format was usable (live streams); upstream also merges them
 //   for VOD, which would add ~17 more formats here.
-// - Subtitles: one vtt entry per caption track (upstream emits
-//   several fmt variants); translated tracks are not requested.
+// - Subtitles: youtube_extract_subtitles (youtube_video.cpp) is
+//   wired in, so manual/automatic captions carry upstream's 7 fmt
+//   variants, vssId language codes, -orig entries and (when the
+//   writeautomaticsub/listsubtitles params reach the extractor)
+//   translated automatic captions. Subs PO tokens are not fetched:
+//   a track whose baseUrl carries exp=xpe/xpv is skipped, as
+//   upstream does when no subs PO token is provided.
 // - _VALID_URL covers youtube.com / youtube-nocookie.com /
-//   youtubekids.com (any subdomain) and youtu.be; upstream's long
-//   Invidious/Piped mirror host list is not reproduced.
+//   youtubekids.com (optional single \w+ subdomain, youtube label
+//   case-insensitive), youtu.be, and naked 11-char ids, with
+//   upstream's list= deferral and videoseries/live_stream
+//   lookahead; upstream's long Invidious/Piped mirror host list
+//   is not reproduced. Deliberate hardening deviations: a 12+
+//   char id is not truncated to 11, and whitespace/control
+//   characters anywhere reject the URL.
 // - Age-gated / login-required / private / unavailable videos raise
 //   ExtractorError with the playability reason; no bypass is tried.
 #include "extractors_youtube.hpp"
+#include "cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -73,14 +100,24 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>  // mkstemp/write/close for the quickjs temp file
+#endif
 
 #include "jsinterp.hpp"
 #include "jsruntime.hpp"
 #include "process_runner.hpp"
 #include "safe_parse.hpp"
 #include "utils_errors.hpp"
+#include "utils_parse.hpp"
+#include "utils_url.hpp"
 #include "youtube_base.hpp"
 #include "youtube_video.hpp"
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace ytdlp {
 namespace {
@@ -108,22 +145,6 @@ std::optional<double> dig_num(const Value& v,
         return parse_double(p->as_string());
     return std::nullopt;
 }
-// ASCII case-insensitive substring search, no allocations (the old
-// version lowercased copies of both strings on every call).
-bool contains_ci(std::string_view hay, std::string_view needle) {
-    if (needle.empty()) return true;
-    if (needle.size() > hay.size()) return false;
-    auto fold = [](char c) {
-        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-    };
-    for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
-        size_t j = 0;
-        while (j < needle.size() && fold(hay[i + j]) == fold(needle[j])) ++j;
-        if (j == needle.size()) return true;
-    }
-    return false;
-}
-
 // ISO-8601 "2009-10-25T06:57:33-07:00" / "2009-10-25" -> epoch seconds.
 std::optional<long long> iso_to_epoch(const std::string& s) {
     int y, mo, d;
@@ -155,38 +176,19 @@ std::optional<long long> iso_to_epoch(const std::string& s) {
 }
 
 // Human-readable playability failure, or nullopt when playable.
+// Message classification follows upstream's no-formats block
+// (youtube_classify_no_formats) on this response's status; the
+// caller has no authenticated session or geo country list here.
 std::optional<std::string> playability_error(const Value& pr,
                                              const std::string& video_id) {
     auto status = dig_str(pr, {"playabilityStatus", "status"});
     if (!status || *status == "OK") return std::nullopt;
-    auto reason = dig_str(pr, {"playabilityStatus", "reason"});
-    // errorScreen subreason/reason carry the detailed text upstream
-    // surfaces (e.g. "Sign in to confirm you're not a bot").
-    std::optional<std::string> detail;
-    if (const Value* renderer =
-            dig(pr, {"playabilityStatus", "errorScreen",
-                     "playerErrorMessageRenderer"})) {
-        detail = youtube_get_text(*renderer, {{"subreason"}, {"reason"}});
+    const Value* ps = dig(pr, {"playabilityStatus"});
+    if (ps) {
+        if (auto err = youtube_classify_no_formats({*ps}, false))
+            return video_id + ": " + err->message;
     }
-    std::string msg;
-    if (youtube_is_agegated(pr)) {
-        msg = "Sign in to confirm your age. This video may be "
-              "inappropriate for some users.";
-    } else if (*status == "LOGIN_REQUIRED") {
-        msg = detail.value_or(reason.value_or(
-            "Sign in to confirm you're not a bot. This helps protect "
-            "our community."));
-    } else if (reason && contains_ci(*reason, "private video")) {
-        msg = "Private video. Sign in if you've been granted access "
-              "to this video";
-    } else if (detail && !detail->empty()) {
-        msg = *detail;
-    } else if (reason) {
-        msg = *reason;
-    } else {
-        msg = "This video is unavailable";
-    }
-    return video_id + ": " + msg;
+    return video_id + ": This video is unavailable";
 }
 
 struct Client {
@@ -284,7 +286,37 @@ struct InfoOptions {
     YoutubeFormatCallbacks callbacks;
     std::optional<std::string> player_url;
     bool storyboard = true;
+    // Upstream get_translated_subs: writeautomaticsub or
+    // listsubtitles, unless extractor-args skip=translated_subs.
+    bool get_translated_subs = false;
 };
+
+// get_translated_subs from downloader params (upstream:
+// 'translated_subs' not in skip and (writeautomaticsub or
+// listsubtitles)). extractor_args may be {youtube: {skip: [...]}},
+// with skip as a list or a comma-separated string.
+bool get_translated_subs_param(const Value& params) {
+    auto truthy = [&params](const char* key) {
+        const Value* v = params.find(key);
+        return v && v->truthy();
+    };
+    if (!truthy("writeautomaticsub") && !truthy("listsubtitles"))
+        return false;
+    const Value* args = params.find("extractor_args");
+    const Value* yt = args ? args->find("youtube") : nullptr;
+    const Value* skip = yt ? yt->find("skip") : nullptr;
+    if (!skip) return true;
+    if (skip->is_array()) {
+        for (const Value& v : skip->as_array())
+            if (v.is_string() && v.as_string() == "translated_subs")
+                return false;
+    } else if (skip->is_string()) {
+        std::string s = "," + skip->as_string() + ",";
+        if (s.find(",translated_subs,") != std::string::npos)
+            return false;
+    }
+    return true;
+}
 
 Value info_from_player_response(const Value& pr,
                                 const std::string& video_id,
@@ -306,7 +338,17 @@ Value info_from_player_response(const Value& pr,
     const Value* mf = dig(pr, {"microformat", "playerMicroformatRenderer"});
     const Value& micro = mf ? *mf : empty;
 
-    auto duration = dig_num(details, {"lengthSeconds"});
+    // Upstream: int_or_none(videoDetails.lengthSeconds) or
+    // int_or_none(microformat.lengthSeconds) or parse_duration(meta)
+    // (no webpage meta here). 0 is falsy and falls through.
+    std::optional<double> duration;
+    for (const Value* src : {&details, &micro}) {
+        if (const Value* ls = src->find("lengthSeconds"))
+            if (auto n = int_or_none(*ls); n && *n != 0) {
+                duration = static_cast<double>(*n);
+                break;
+            }
+    }
 
     // ---- formats (https via the shared processor; cipher/n
     // formats are solved through options.callbacks when wired,
@@ -345,36 +387,39 @@ Value info_from_player_response(const Value& pr,
     }
     youtube_apply_all_drm(formats);
 
-    // ---- subtitles / automatic captions (one vtt per track) ----
+    // ---- subtitles / automatic captions (upstream
+    // _extract_formats_and_subtitles tail, via the pure helper:
+    // 7 fmt variants per language, vssId codes, translation
+    // expansion, -orig entries, audio-language fill) ----
     Value subtitles = Value::object({});
     Value automatic = Value::object({});
-    if (const Value* tracks =
-            dig(pr, {"captions", "playerCaptionsTracklistRenderer",
-                     "captionTracks"});
-        tracks && tracks->is_array()) {
-        for (const Value& track : tracks->as_array()) {
-            auto lang = dig_str(track, {"languageCode"});
-            auto base = dig_str(track, {"baseUrl"});
-            if (!lang || !base) continue;
-            std::string url = *base +
-                              (base->find('?') == std::string::npos ? "?"
-                                                                     : "&") +
-                              "fmt=vtt";
-            Value entry = Value::object({{"url", Value(url)},
-                                         {"ext", Value("vtt")}});
-            if (auto name = youtube_get_text(track, {{"name"}}))
-                entry.set("name", Value(*name));
-            Value& dest =
-                dig_str(track, {"kind"}) == std::optional<std::string>("asr")
-                    ? automatic
-                    : subtitles;
-            Value* list = dest.find(*lang);
-            if (!list) {
-                dest.set(*lang, Value::array({}));
-                list = dest.find(*lang);
-            }
-            list->as_array().push_back(std::move(entry));
+    {
+        // The helper reads client identity from streamingData;
+        // annotate shallow copies so the caller's response and
+        // its nested objects are not mutated.
+        Value pr_copy = pr.shallow_copy();
+        if (const Value* sd = pr.find("streamingData");
+            sd && sd->is_object()) {
+            Value sd_copy = sd->shallow_copy();
+            sd_copy.set("__yt_dlp_client", Value(client_name));
+            std::string innertube =
+                client_name == "ios"          ? "IOS"
+                : client_name == "android_vr" ? "ANDROID_VR"
+                : client_name == "tv_samsung" ? "TVHTML5"
+                : client_name == "web_safari" ? "WEB"
+                                              : client_name;
+            sd_copy.set(
+                "__yt_dlp_innertube_context",
+                Value::object({{"client", Value::object(
+                    {{"clientName", Value(innertube)}})}}));
+            pr_copy.set("streamingData", sd_copy);
         }
+        YoutubeSubsOptions subs_opts;
+        subs_opts.get_translated_subs = options.get_translated_subs;
+        auto subs = youtube_extract_subtitles(
+            {pr_copy}, Value::object({}), formats, subs_opts);
+        subtitles = subs.subtitles;
+        automatic = subs.automatic_captions;
     }
 
     // ---- metadata ----
@@ -382,9 +427,29 @@ Value info_from_player_response(const Value& pr,
     info.set("id", Value(video_id));
     info.set("display_id", Value(video_id));
     if (auto t = dig_str(details, {"title"})) info.set("title", Value(*t));
-    if (auto d = dig_str(details, {"shortDescription"}))
-        info.set("description", Value(*d));
+    // Upstream video_description: shortDescription when present
+    // (empty string stays empty), else the microformat description
+    // text; initial_data's attributedDescription is not fetched.
+    std::optional<std::string> description;
+    if (const Value* sd = details.find("shortDescription");
+        sd && sd->is_string())
+        description = sd->as_string();
+    else
+        description = youtube_get_text(micro, {{"description"}});
+    if (description) info.set("description", Value(*description));
     if (duration) info.set("duration", Value(*duration));
+    // Chapters: upstream tries initial_data json, then engagement
+    // panel, then description. Only the description source is
+    // available without a webpage/next fetch; emit it when it
+    // yields chapters (upstream emits null when initial_data was
+    // present but chapterless, and omits the key otherwise).
+    if (description && duration) {
+        if (auto chapters =
+                extract_chapters_from_description(*description, duration);
+            chapters && chapters->is_array() &&
+            !chapters->as_array().empty())
+            info.set("chapters", *chapters);
+    }
     if (auto v = dig_num(details, {"viewCount"}))
         info.set("view_count", Value(*v));
     if (auto author = dig_str(details, {"author"})) {
@@ -434,22 +499,32 @@ Value info_from_player_response(const Value& pr,
         if (auto ts = iso_to_epoch(*publish))
             info.set("timestamp", Value(static_cast<double>(*ts)));
     }
-    if (const Value* safe = micro.find("isFamilySafe");
-        safe && safe->is_bool())
-        info.set("age_limit", Value(safe->as_bool() ? 0 : 18));
+    // age_limit/availability follow the upstream expressions; this
+    // path has no webpage meta or initial_data badges, so meta/og
+    // age signals and premium/subscription badges are unknown.
+    auto bool_field = [](const Value& obj, const char* key)
+        -> std::optional<bool> {
+        const Value* v = obj.find(key);
+        if (v && v->is_bool()) return v->as_bool();
+        return std::nullopt;
+    };
+    int age_limit = youtube_age_limit(bool_field(micro, "isFamilySafe"),
+                                      std::nullopt, std::nullopt);
+    info.set("age_limit", Value(age_limit));
     if (meta.live_status)
         info.set("live_status", Value(*meta.live_status));
-    if (const Value* priv = details.find("isPrivate");
-        priv && priv->is_bool() && priv->as_bool())
-        info.set("availability", Value("private"));
+    auto avail = youtube_video_availability(
+        {}, bool_field(details, "isPrivate"),
+        bool_field(micro, "isUnlisted"), false, age_limit);
+    info.set("availability", avail ? Value(*avail) : Value());
 
     Value::Array fmt_arr;
     fmt_arr.reserve(formats.size());
     for (auto& f : formats) fmt_arr.push_back(std::move(f));
     info.set("formats", Value(std::move(fmt_arr)));
-    if (!subtitles.as_object().empty()) info.set("subtitles", subtitles);
-    if (!automatic.as_object().empty())
-        info.set("automatic_captions", automatic);
+    // Upstream always sets both dicts, even when empty.
+    info.set("subtitles", subtitles);
+    info.set("automatic_captions", automatic);
     info.set("webpage_url",
              Value("https://www.youtube.com/watch?v=" + video_id));
     info.set("extractor", Value("Youtube"));
@@ -759,18 +834,34 @@ std::optional<std::string> player_parse_string(const std::string& code,
     return std::nullopt;
 }
 
-std::optional<long long> player_sts(const std::string& js) {
-    const std::string marker = "signatureTimestamp";
-    size_t pos = 0;
-    while ((pos = js.find(marker, pos)) != std::string::npos) {
-        size_t i = pos + marker.size();
-        while (i < js.size() && (js[i] == ':' || js[i] == '=' ||
-                                 std::isspace(static_cast<unsigned char>(js[i]))))
+// Upstream regex (?:signatureTimestamp|sts)\s*:\s*([0-9]{5,8}):
+// leftmost match, at most 8 digits captured (a longer digit run
+// is truncated to its first 8, exactly like the regex). The old
+// scan also accepted '=' and unbounded digits, where stoll could
+// throw out_of_range on hostile player text.
+std::optional<long long> player_sts_impl(const std::string& js) {
+    static const char* kMarkers[] = {"signatureTimestamp", "sts"};
+    for (size_t pos = 0; pos < js.size(); ++pos) {
+        if (js[pos] != 's') continue;
+        for (const char* marker_c : kMarkers) {
+            std::string marker(marker_c);
+            if (js.compare(pos, marker.size(), marker) != 0) continue;
+            size_t i = pos + marker.size();
+            while (i < js.size() &&
+                   std::isspace(static_cast<unsigned char>(js[i])))
+                ++i;
+            if (i >= js.size() || js[i] != ':') continue;
             ++i;
-        size_t j = i;
-        while (j < js.size() && std::isdigit(static_cast<unsigned char>(js[j]))) ++j;
-        if (j > i && j - i >= 5) return std::stoll(js.substr(i, j - i));
-        pos += marker.size();
+            while (i < js.size() &&
+                   std::isspace(static_cast<unsigned char>(js[i])))
+                ++i;
+            size_t j = i;
+            while (j < js.size() &&
+                   std::isdigit(static_cast<unsigned char>(js[j])))
+                ++j;
+            if (j - i >= 5)
+                return std::stoll(js.substr(i, std::min<size_t>(j - i, 8)));
+        }
     }
     return std::nullopt;
 }
@@ -872,10 +963,14 @@ struct PlayerClassic {
 std::optional<PlayerClassic> player_extract_classic(const std::string& js) {
     PlayerClassic out;
     std::string helper;
-    if (auto sig = player_find_function_containing(js, ".split(\"\")", 4096)) {
+    auto sig = player_find_function_containing(js, ".split(\"\")", 4096);
+    if (!sig)
+        sig = player_find_function_containing(js, ".split('')", 4096);
+    if (sig) {
         // Only accept the classic shape: body starts with the
-        // split and ends with a join.
-        if (sig->text.find(".join(\"\")") != std::string::npos) {
+        // split and ends with a join (either quote style).
+        if (sig->text.find(".join(\"\")") != std::string::npos ||
+            sig->text.find(".join('')") != std::string::npos) {
             out.sig_name = sig->name;
             out.code += sig->text + ";\n";
             // Helper object: first OBJ.method( call in the body.
@@ -1373,6 +1468,122 @@ std::optional<std::string> player_build_deno_script(const std::string& js) {
 
 }  // namespace
 
+bool youtube_valid_n_result(const std::string& challenge,
+                            const std::string& result) {
+    if (result.empty()) return false;
+    if (result.find("enhanced_except") != std::string::npos) return false;
+    // Upstream: a result ending with the input challenge came
+    // back through the JS exception path.
+    if (!challenge.empty() && result.size() >= challenge.size() &&
+        result.compare(result.size() - challenge.size(),
+                       challenge.size(), challenge) == 0)
+        return false;
+    return true;
+}
+
+bool youtube_valid_sig_result(const std::string& /*challenge*/,
+                              const std::string& result) {
+    return !result.empty();
+}
+
+std::optional<long long> youtube_player_sts(const std::string& js) {
+    return player_sts_impl(js);
+}
+
+std::vector<YoutubeJsRuntimeSpec> youtube_parse_js_runtime_specs(
+    const std::vector<std::string>& specs) {
+    std::vector<YoutubeJsRuntimeSpec> out;
+    for (const std::string& spec : specs) {
+        size_t colon = spec.find(':');
+        std::string name = player_trim(spec.substr(0, colon));
+        for (char& c : name)
+            c = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(c)));
+        if (name.empty()) continue;
+        std::optional<std::string> path;
+        if (colon != std::string::npos && colon + 1 < spec.size())
+            path = spec.substr(colon + 1);
+        bool replaced = false;
+        for (auto& existing : out) {
+            if (existing.name == name) {
+                existing.path = path;  // later spec wins (dict)
+                replaced = true;
+            }
+        }
+        if (!replaced) out.push_back({name, path});
+    }
+    return out;
+}
+
+std::optional<YoutubeJsRuntimeChoice> youtube_select_js_runtime(
+    const std::vector<std::string>& specs) {
+    auto parsed = youtube_parse_js_runtime_specs(specs);
+    auto find_spec = [&](const char* name)
+        -> std::optional<YoutubeJsRuntimeSpec> {
+        for (const auto& s : parsed)
+            if (s.name == name) return s;
+        return std::nullopt;
+    };
+    // Upstream preference order: deno (1000) > node (900) >
+    // quickjs (850) > bun (800, not selected here: no sandbox).
+    if (auto spec = find_spec("deno")) {
+        std::optional<std::string> configured = spec->path;
+        if (!configured) {
+            if (const char* env = std::getenv("YTDLP_CPP_DENO");
+                env && *env)
+                configured = env;
+        }
+        DenoJsRuntime runtime(configured);
+        if (auto info = runtime.info(); info && info->supported)
+            return YoutubeJsRuntimeChoice{"deno", info->path,
+                                          info->version_tuple};
+    }
+    if (auto spec = find_spec("node")) {
+        NodeJsRuntime runtime(spec->path);
+        if (auto info = runtime.info(); info && info->supported)
+            return YoutubeJsRuntimeChoice{"node", info->path,
+                                          info->version_tuple};
+    }
+    if (auto spec = find_spec("quickjs")) {
+        QuickJsRuntime runtime(spec->path);
+        if (auto info = runtime.info(); info && info->supported)
+            return YoutubeJsRuntimeChoice{"quickjs", info->path,
+                                          info->version_tuple};
+    }
+    return std::nullopt;
+}
+
+namespace {
+
+// Command line for running the harness program on a runtime.
+// Player code is untrusted: deno gets no permissions and no
+// remote/config/lock discovery, node gets its permission model,
+// quickjs loads no std/os modules unless imported (the harness
+// imports nothing). `temp_path` is only used for quickjs, which
+// cannot read a script from stdin (upstream writes a temp file
+// the same way); the caller owns creating/removing it.
+std::vector<std::string> js_runtime_command(
+    const YoutubeJsRuntimeChoice& choice, const std::string& temp_path) {
+    if (choice.name == "deno") {
+        return {choice.path, "run", "--ext=js", "--no-code-cache",
+                "--no-prompt", "--no-remote", "--no-lock",
+                "--node-modules-dir=none", "--no-config", "--no-npm",
+                "--cached-only", "--no-check", "-"};
+    }
+    if (choice.name == "node") {
+        // Permission flag: experimental before 23.5, stable after
+        // (upstream jsc/_builtin/node.py).
+        if (version_tuple_compare(choice.version_tuple, {23, 5, 0}) < 0)
+            return {choice.path, "--experimental-permission",
+                    "--no-warnings=ExperimentalWarning", "-"};
+        return {choice.path, "--permission", "-"};
+    }
+    // quickjs
+    return {choice.path, "--script", temp_path};
+}
+
+}  // namespace
+
 bool youtube_deno_available(std::string* path_out) {
     std::optional<std::string> configured;
     if (const char* env = std::getenv("YTDLP_CPP_DENO"); env && *env)
@@ -1387,7 +1598,7 @@ bool youtube_deno_available(std::string* path_out) {
 std::optional<YoutubePlayerSolver> YoutubePlayerSolver::from_player_js(
     std::string player_js) {
     YoutubePlayerSolver solver;
-    solver.sts_ = player_sts(player_js);
+    solver.sts_ = youtube_player_sts(player_js);
     if (auto classic = player_extract_classic(player_js)) {
         solver.classic_code_ = classic->code;
         solver.classic_sig_name_ = classic->sig_name;
@@ -1435,15 +1646,19 @@ YoutubeSolveResult YoutubePlayerSolver::solve(
             for (const auto& challenge : sig_challenges) {
                 JSValue value = interp.call_function(
                     classic_sig_name_, {JSValue::string(challenge)});
-                if (!value.is_string() || value.str_.empty()) { ok = false; break; }
+                if (!value.is_string() ||
+                    !youtube_valid_sig_result(challenge, value.str_)) {
+                    ok = false;
+                    break;
+                }
                 result.sig[challenge] = value.str_;
             }
             if (ok) {
                 for (const auto& challenge : n_challenges) {
                     JSValue value = interp.call_function(
                         classic_n_name_, {JSValue::string(challenge)});
-                    if (!value.is_string() || value.str_.empty() ||
-                        value.str_.find("enhanced_except") != std::string::npos) {
+                    if (!value.is_string() ||
+                        !youtube_valid_n_result(challenge, value.str_)) {
                         ok = false;
                         break;
                     }
@@ -1459,9 +1674,10 @@ YoutubeSolveResult YoutubePlayerSolver::solve(
             // Fall through to deno.
         }
     }
-    // 2. Deno fallback (sandboxed: no permissions granted).
-    std::string deno_path;
-    if (!youtube_deno_available(&deno_path)) return out;
+    // 2. External JS runtime fallback (--js-runtimes selection;
+    // sandboxed per js_runtime_command).
+    auto choice = youtube_select_js_runtime(js_runtime_specs_);
+    if (!choice) return out;
     const std::string& script = deno_script();
     if (script.empty()) return out;
     Value request = Value::object({});
@@ -1486,23 +1702,70 @@ YoutubeSolveResult YoutubePlayerSolver::solve(
     opts.max_output_bytes = 1u << 20;
     opts.max_stderr_bytes = 1u << 20;
     opts.timeout = std::chrono::seconds(60);
-    ProcessResult result = run_process(
-        {deno_path, "run", "--no-prompt", "--no-check", "-"}, opts);
+    std::string temp_path;
+    if (choice->name == "quickjs") {
+#if defined(_WIN32)
+        return out;  // no mkstemp temp-file path on native Windows
+#else
+        // QuickJS cannot read a script from stdin: hand it a
+        // private temp file (0600 via mkstemp), removed below.
+        std::error_code ec;
+        auto dir = std::filesystem::temp_directory_path(ec);
+        if (ec) return out;
+        std::string pattern = (dir / "ytdlp-cpp-jsc-XXXXXX").string();
+        std::vector<char> buf(pattern.begin(), pattern.end());
+        buf.push_back('\0');
+        int fd = ::mkstemp(buf.data());
+        if (fd < 0) return out;
+        temp_path = buf.data();
+        bool wrote = true;
+        size_t done = 0;
+        while (done < program.size()) {
+            ssize_t w = ::write(fd, program.data() + done,
+                                program.size() - done);
+            if (w <= 0) { wrote = false; break; }
+            done += static_cast<size_t>(w);
+        }
+        ::close(fd);
+        if (!wrote) {
+            std::filesystem::remove(temp_path, ec);
+            return out;
+        }
+        opts.stdin_data = std::nullopt;
+#endif
+    }
+    ProcessResult result =
+        run_process(js_runtime_command(*choice, temp_path), opts);
+    if (!temp_path.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(temp_path, ec);
+    }
     if (result.returncode != 0 || result.output_limit_exceeded)
         return out;
     try {
         Value parsed = parse_json(result.stdout_text);
+        // Only requested challenges, each validated the upstream
+        // way; an invalid entry is dropped (its format is then
+        // skipped downstream) instead of reaching a URL.
         auto collect = [&](const char* key,
+                           const std::vector<std::string>& challenges,
+                           bool is_n,
                            std::map<std::string, std::string>& dest) {
             const Value* obj = parsed.find(key);
             if (!obj || !obj->is_object()) return;
-            for (const auto& kv : obj->as_object())
-                if (kv.second.is_string() && !kv.second.as_string().empty())
-                    dest[kv.first] = kv.second.as_string();
+            for (const auto& challenge : challenges) {
+                const Value* v = obj->find(challenge);
+                if (!v || !v->is_string()) continue;
+                const std::string& solved = v->as_string();
+                bool valid = is_n
+                                 ? youtube_valid_n_result(challenge, solved)
+                                 : youtube_valid_sig_result(challenge, solved);
+                if (valid) dest[challenge] = solved;
+            }
         };
-        collect("sig", out.sig);
-        collect("n", out.n);
-        if (!out.sig.empty() || !out.n.empty()) out.engine = "deno";
+        collect("sig", sig_challenges, false, out.sig);
+        collect("n", n_challenges, true, out.n);
+        if (!out.sig.empty() || !out.n.empty()) out.engine = choice->name;
     } catch (...) {
         return YoutubeSolveResult{};
     }
@@ -1512,36 +1775,73 @@ YoutubeSolveResult YoutubePlayerSolver::solve(
 namespace {
 
 // ---- sig/n enrichment (tv_samsung cipher + web_safari HLS) ----
-bool sig_enrichment_enabled() {
+// --js-runtimes specs from params; absent means the upstream
+// default {"deno"}, an explicitly empty list (--no-js-runtimes)
+// disables the external engine.
+std::vector<std::string> js_runtime_specs_from_params(const Value& params) {
+    const Value* v = params.find("js_runtimes");
+    if (!v || !v->is_array()) return {"deno"};
+    std::vector<std::string> specs;
+    for (const Value& item : v->as_array())
+        if (item.is_string()) specs.push_back(item.as_string());
+    return specs;
+}
+
+bool sig_enrichment_enabled(const Value& params) {
     if (const char* off = std::getenv("YTDLP_CPP_NO_YT_SIG"); off && *off)
         return false;
     if (const char* mode = std::getenv("YTDLP_CPP_YT_SIG");
         mode && std::string(mode) == "jsinterp")
         return true;
-    static const bool deno = youtube_deno_available();
-    return deno;
+    return youtube_select_js_runtime(
+               js_runtime_specs_from_params(params))
+        .has_value();
 }
 
-std::filesystem::path player_cache_path() {
-    std::filesystem::path base;
-    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg)
-        base = xdg;
-    else if (const char* home = std::getenv("HOME"); home && *home)
-        base = std::filesystem::path(home) / ".cache";
-    else
-        return {};
-    return base / "ytdlp-cpp" / "youtube-player.json";
+// Cache root from params["cachedir"] (upstream semantics: a
+// string DIR, false for --no-cache-dir, absent for the default
+// ${XDG_CACHE_HOME}/yt-dlp). The player harness lives under
+// <root>/ytdlp-cpp so --rm-cache-dir actually deletes it.
+std::filesystem::path player_cache_path(const ExtractContext& ctx) {
+    std::optional<std::string> dir;
+    if (const Value* v = ctx.params.find("cachedir")) {
+        if (v->is_bool() && !v->as_bool()) return {};  // disabled
+        if (v->is_string() && !v->as_string().empty())
+            dir = v->as_string();
+        else if (!v->is_bool())
+            return {};  // malformed param: no cache, never guess
+    }
+    Cache cache(CacheConfig{dir, true});
+    return std::filesystem::path(cache.root_dir()) / "ytdlp-cpp" /
+           "youtube-player.json";
 }
 
-std::optional<YoutubePlayerSolver> load_cached_solver() {
+std::optional<YoutubePlayerSolver> load_cached_solver(
+    const ExtractContext& ctx) {
     if (const char* off = std::getenv("YTDLP_CPP_YT_SIG_NOCACHE"); off && *off)
         return std::nullopt;
-    auto path = player_cache_path();
+    auto path = player_cache_path(ctx);
     if (path.empty()) return std::nullopt;
+    std::string text;
+#if defined(__unix__) || defined(__APPLE__)
+    // O_NOFOLLOW: a planted symlink at the cache file must not
+    // feed another file's contents to the solver.
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return std::nullopt;
+    char buf[65536];
+    ssize_t n;
+    while ((n = ::read(fd, buf, sizeof buf)) > 0) {
+        text.append(buf, static_cast<size_t>(n));
+        if (text.size() > (20u << 20)) break;
+    }
+    ::close(fd);
+    if (n < 0) return std::nullopt;
+#else
     std::ifstream in(path);
     if (!in) return std::nullopt;
-    std::string text((std::istreambuf_iterator<char>(in)),
-                     std::istreambuf_iterator<char>());
+    text.assign(std::istreambuf_iterator<char>(in),
+                std::istreambuf_iterator<char>());
+#endif
     if (text.empty() || text.size() > (20u << 20)) return std::nullopt;
     try {
         Value cache = parse_json(text);
@@ -1559,13 +1859,14 @@ std::optional<YoutubePlayerSolver> load_cached_solver() {
     }
 }
 
-void store_cached_solver(YoutubePlayerSolver& solver) {
+void store_cached_solver(const ExtractContext& ctx,
+                         YoutubePlayerSolver& solver) {
     if (const char* off = std::getenv("YTDLP_CPP_YT_SIG_NOCACHE"); off && *off)
         return;
     if (!solver.sts()) return;
     const std::string& script = solver.deno_script();
     if (script.empty()) return;
-    auto path = player_cache_path();
+    auto path = player_cache_path(ctx);
     if (path.empty()) return;
     try {
         std::filesystem::create_directories(path.parent_path());
@@ -1577,8 +1878,33 @@ void store_cached_solver(YoutubePlayerSolver& solver) {
                             std::chrono::system_clock::now()
                                 .time_since_epoch())
                             .count()));
+        std::string body = cache.dump();
+#if defined(__unix__) || defined(__APPLE__)
+        // O_NOFOLLOW + single-link regular file check before
+        // truncating: ofstream would follow a planted symlink
+        // and overwrite its target.
+        int fd = ::open(path.c_str(),
+                        O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0666);
+        if (fd < 0) return;
+        struct stat st {};
+        bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                  st.st_nlink == 1 && ::ftruncate(fd, 0) == 0;
+        size_t off = 0;
+        while (ok && off < body.size()) {
+            ssize_t n = ::write(fd, body.data() + off, body.size() - off);
+            if (n <= 0) ok = false;
+            else off += static_cast<size_t>(n);
+        }
+        ::close(fd);
+        (void)ok;
+#else
+        std::error_code ec;
+        if (std::filesystem::is_symlink(
+                std::filesystem::symlink_status(path, ec)))
+            return;
         std::ofstream out(path, std::ios::trunc);
-        if (out) out << cache.dump();
+        if (out) out << body;
+#endif
     } catch (...) {
         // Cache is best-effort.
     }
@@ -1625,11 +1951,44 @@ std::optional<std::string> fetch_player_js(ExtractContext& ctx,
     return std::nullopt;
 }
 
+// visitorData / dataSyncId session state, wired through the pure
+// helpers: extractor-args override first, then extraction from
+// ytcfg / player / next responses in upstream search order. The
+// visitor id is sent as X-Goog-Visitor-Id (CRLF-rejected) and in
+// context.client.visitorData; dataSyncId is parsed into
+// delegated/user session ids but not sent (no auth here).
+struct YoutubeSession {
+    std::optional<std::string> visitor_data;
+    std::optional<std::string> data_sync_id;
+    void absorb(const Value& params, const std::vector<Value>& args) {
+        if (auto v = youtube_resolve_visitor_data(params, args))
+            visitor_data = v;
+        if (auto v = youtube_resolve_data_sync_id(params, args))
+            data_sync_id = v;
+    }
+    static bool header_safe(const std::optional<std::string>& v) {
+        return v && !v->empty() &&
+               v->find_first_of("\r\n") == std::string::npos;
+    }
+    void apply_headers(std::map<std::string, std::string>& headers) const {
+        if (header_safe(visitor_data))
+            headers["X-Goog-Visitor-Id"] = *visitor_data;
+    }
+    Value context_client(const Client& client) const {
+        Value c = client.context_client.deep_copy();
+        if (header_safe(visitor_data))
+            c.set("visitorData", Value(*visitor_data));
+        return c;
+    }
+};
+
 std::optional<Value> player_request(ExtractContext& ctx,
                                     const std::string& video_id,
-                                    const Client& client, long long sts) {
+                                    const Client& client, long long sts,
+                                    YoutubeSession& session) {
     Value body = Value::object({});
-    body.set("context", Value::object({{"client", client.context_client}}));
+    body.set("context",
+             Value::object({{"client", session.context_client(client)}}));
     body.set("videoId", Value(video_id));
     body.set("playbackContext",
              Value::object({{"contentPlaybackContext",
@@ -1644,11 +2003,14 @@ std::optional<Value> player_request(ExtractContext& ctx,
     req.data = body.dump();
     req.headers = {{"Content-Type", "application/json"},
                    {"User-Agent", client.user_agent}};
+    session.apply_headers(req.headers);
     req.query = {{"prettyPrint", "false"}};
     try {
         auto res = ctx.fetch(req);
         if (!res) return std::nullopt;
-        return parse_json(res->content);
+        Value pr = parse_json(res->content);
+        session.absorb(ctx.params, {pr});
+        return pr;
     } catch (...) {
         return std::nullopt;
     }
@@ -1706,16 +2068,17 @@ void append_formats(Value& info, std::vector<Value>&& extra) {
 // returns it (or nullopt when there was no base).
 std::optional<Value> enrich_with_sig_clients(
     ExtractContext& ctx, const std::string& video_id,
-    std::optional<Value> base, YoutubeFormatProcessor* processor) {
+    std::optional<Value> base, YoutubeFormatProcessor* processor,
+    YoutubeSession& session) {
     if (std::getenv("YTDLP_CPP_YT_SIG_DEBUG"))
         std::fprintf(stderr, "[sig] enrich enabled=%d\n",
-                     sig_enrichment_enabled() ? 1 : 0);
-    if (!sig_enrichment_enabled()) return base;
+                     sig_enrichment_enabled(ctx.params) ? 1 : 0);
+    if (!sig_enrichment_enabled(ctx.params)) return base;
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool used_cache = false;
         std::optional<YoutubePlayerSolver> solver;
         if (attempt == 0) {
-            solver = load_cached_solver();
+            solver = load_cached_solver(ctx);
             used_cache = solver.has_value();
         }
         if (!solver) {
@@ -1726,13 +2089,15 @@ std::optional<Value> enrich_with_sig_clients(
             if (!js) return base;
             solver = YoutubePlayerSolver::from_player_js(std::move(*js));
             if (!solver || !solver->sts()) return base;
-            store_cached_solver(*solver);
+            store_cached_solver(ctx, *solver);
         }
+        solver->set_js_runtime_specs(
+            js_runtime_specs_from_params(ctx.params));
         long long sts = *solver->sts();
         Client tv = tv_samsung_client();
         Client safari = web_safari_client();
-        auto tv_pr = player_request(ctx, video_id, tv, sts);
-        auto safari_pr = player_request(ctx, video_id, safari, sts);
+        auto tv_pr = player_request(ctx, video_id, tv, sts, session);
+        auto safari_pr = player_request(ctx, video_id, safari, sts, session);
         bool tv_ok = tv_pr && dig_str(*tv_pr, {"playabilityStatus", "status"}) ==
                                   std::optional<std::string>("OK");
         if (!tv_ok && used_cache) continue;  // stale sts: refetch once
@@ -1832,6 +2197,8 @@ std::optional<Value> enrich_with_sig_clients(
             options.player_url =
                 "https://www.youtube.com/s/player/enrichment/base.js";
             options.storyboard = !info.has_value();
+            options.get_translated_subs =
+                get_translated_subs_param(ctx.params);
             try {
                 Value tv_info = info_from_player_response(
                     *tv_pr, video_id, tv.name, tv.user_agent, options);
@@ -1899,37 +2266,345 @@ std::optional<Value> enrich_with_sig_clients(
     return base;
 }
 
+// ---- comments paging + live_chat entry (watch-page path) ----
+// Upstream _get_comments/_comment_entries with the pure helpers
+// doing sort-menu/thread parsing. Hard caps where upstream is
+// unbounded: 200 next requests, 10000 comments (max_comments
+// extractor-arg can lower/raise within the request cap), depth 10.
+struct YoutubeCommentFetcher {
+    ExtractContext& ctx;
+    std::string video_id;
+    Value ytcfg;
+    YoutubeSession& session;
+    YoutubeCommentTracker tracker;
+    std::vector<Value> out;
+    long long requests = 0;
+    long long max_total = 10000;
+    long long max_parents = 10000;
+    long long max_replies = 10000;
+    long long max_replies_per_thread = 10000;
+    long long max_depth = 10;
+    bool truncated = false;
+
+    bool capped() {
+        if (static_cast<long long>(out.size()) >= max_total ||
+            requests >= 200) {
+            truncated = true;
+            return true;
+        }
+        return false;
+    }
+    std::optional<Value> next_page(const Value& continuation) {
+        if (capped()) return std::nullopt;
+        ++requests;
+        Value body = Value::object({});
+        std::string lang =
+            youtube_preferred_lang(ctx.params).value_or("en");
+        body.set("context", youtube_extract_context(ytcfg, lang));
+        for (auto& [k, v] : continuation.as_object()) body.set(k, v);
+        FetchRequest req;
+        req.url = "https://www.youtube.com/youtubei/v1/next";
+        req.video_id = video_id;
+        req.data = body.dump();
+        req.headers = youtube_generate_api_headers(
+            ctx.params, ytcfg, session.visitor_data, "www.youtube.com");
+        req.headers["Content-Type"] = "application/json";
+        req.query = {{"prettyPrint", "false"}};
+        std::string key = ytcfg.get_string("INNERTUBE_API_KEY");
+        if (!key.empty() &&
+            key.find_first_not_of(
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                "0123456789_-") == std::string::npos)
+            req.query["key"] = key;
+        try {
+            auto res = ctx.fetch(req);
+            if (!res) return std::nullopt;
+            Value response = parse_json(res->content);
+            session.absorb(ctx.params, {response, ytcfg});
+            return response;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    static std::vector<Value> continuation_items(const Value& response) {
+        std::vector<Value> pages;
+        const Value* eps = response.find("onResponseReceivedEndpoints");
+        if (!eps || !eps->is_array()) return pages;
+        for (const Value& ep : eps->as_array())
+            for (const char* cmd : {"reloadContinuationItemsCommand",
+                                    "appendContinuationItemsAction"})
+                if (const Value* items = dig(ep, {cmd, "continuationItems"});
+                    items && items->is_array())
+                    pages.push_back(*items);
+        return pages;
+    }
+    void run(std::optional<Value> continuation,
+             const std::optional<std::string>& parent, long long depth,
+             bool first) {
+        while (continuation && depth <= max_depth && !capped()) {
+            auto response = next_page(*continuation);
+            continuation = std::nullopt;
+            if (!response) return;
+            Value mutations = Value::array({});
+            if (const Value* m = dig(*response,
+                    {"frameworkUpdates", "entityBatchUpdate", "mutations"});
+                m && m->is_array())
+                mutations = *m;
+            for (const Value& items : continuation_items(*response)) {
+                if (first) {
+                    std::string sort = "top";
+                    auto cfg = configuration_arg(ctx.params, "comment_sort",
+                                                 "youtube", std::nullopt,
+                                                 false);
+                    if (!cfg.empty()) sort = cfg[0];
+                    if (auto q = youtube_comment_sort_continuation(items, sort)) {
+                        continuation = q;
+                        first = false;
+                        break;
+                    }
+                    first = false;
+                }
+                long long now = std::chrono::duration_cast<
+                                    std::chrono::seconds>(
+                                    std::chrono::system_clock::now()
+                                        .time_since_epoch())
+                                    .count();
+                auto entries = youtube_comment_thread_entries(
+                    items, mutations, parent, now, tracker);
+                for (auto& e : entries) {
+                    if (static_cast<long long>(out.size()) >= max_total)
+                        break;
+                    out.push_back(std::move(e));
+                }
+                if (tracker.looping_detected) return;
+                process_replies(items, mutations, depth);
+                if (auto q = youtube_extract_continuation(
+                        Value::object({{"contents", items}}))) {
+                    continuation = q;
+                    break;
+                }
+            }
+        }
+    }
+    void process_replies(const Value& items, const Value& mutations,
+                         long long depth) {
+        if (depth >= max_depth || !items.is_array()) return;
+        for (const Value& content : items.as_array()) {
+            if (capped() ||
+                tracker.total_reply_comments >= max_replies)
+                return;
+            const Value* thread = content.find("commentThreadRenderer");
+            if (!thread) continue;
+            const Value* replies =
+                dig(*thread, {"replies", "commentRepliesRenderer"});
+            if (!replies) continue;
+            std::optional<std::string> parent_id;
+            if (auto id = dig_str(*thread,
+                    {"comment", "commentRenderer", "commentId"}))
+                parent_id = id;
+            else if (auto id = dig_str(*thread,
+                         {"commentRenderer", "commentId"}))
+                parent_id = id;
+            if (!parent_id) continue;
+            long long before = tracker.total_reply_comments;
+            if (const Value* sub = replies->find("subThreads");
+                sub && sub->is_array() && !sub->as_array().empty()) {
+                long long now = std::chrono::duration_cast<
+                                    std::chrono::seconds>(
+                                    std::chrono::system_clock::now()
+                                        .time_since_epoch())
+                                    .count();
+                auto entries = youtube_comment_thread_entries(
+                    *sub, mutations, parent_id, now, tracker);
+                for (auto& e : entries) {
+                    if (static_cast<long long>(out.size()) >= max_total ||
+                        tracker.total_reply_comments - before >
+                            max_replies_per_thread)
+                        break;
+                    out.push_back(std::move(e));
+                }
+            }
+            if (tracker.total_reply_comments - before >=
+                max_replies_per_thread)
+                continue;
+            if (auto q = youtube_extract_continuation(*replies))
+                run(q, parent_id, depth + 1, false);
+        }
+    }
+};
+
+long long config_ll(const std::vector<std::string>& cfg, size_t i,
+                    long long fallback) {
+    if (i >= cfg.size() || cfg[i].empty()) return fallback;
+    try {
+        size_t pos = 0;
+        long long n = std::stoll(cfg[i], &pos);
+        if (pos == cfg[i].size() && n >= 0) return n;
+    } catch (...) {
+    }
+    return fallback;
+}
+
+bool param_truthy(const Value& params, const char* key) {
+    const Value* v = params.find(key);
+    return v && v->truthy();
+}
+
+// Watch-page enrichment, only when comments/subtitles were asked
+// for: visitorData/dataSyncId absorb, live_chat subtitle entry
+// (continuation token presence is the gate, as upstream), and
+// comment paging. Failures warn explicitly, never silently.
+Value enrich_with_watch_page(ExtractContext& ctx,
+                             const std::string& video_id, Value info,
+                             YoutubeSession& session) {
+    bool want_comments = param_truthy(ctx.params, "get_comments");
+    bool want_subs = param_truthy(ctx.params, "writesubtitles") ||
+                     param_truthy(ctx.params, "writeautomaticsub") ||
+                     param_truthy(ctx.params, "allsubtitles");
+    if (!want_comments && !want_subs) return info;
+    auto page = ctx.webpage("https://www.youtube.com/watch?v=" + video_id,
+                            video_id, /*fatal=*/false);
+    if (!page) {
+        if (ctx.warn)
+            ctx.warn(video_id +
+                     ": unable to download watch page; comments/"
+                     "live_chat unavailable");
+        return info;
+    }
+    Value ytcfg = youtube_extract_ytcfg(*page);
+    auto initial = youtube_extract_yt_initial_data(*page);
+    session.absorb(ctx.params,
+                   {ytcfg, initial ? *initial : Value::object({})});
+    if (initial) {
+        std::string live_status = info.get_string("live_status");
+        if (auto sub =
+                youtube_live_chat_subtitle(*initial, video_id, live_status)) {
+            Value subs = Value::object({});
+            if (const Value* existing = info.find("subtitles");
+                existing && existing->is_object())
+                subs = existing->deep_copy();
+            subs.set("live_chat", Value::array({*sub}));
+            info.set("subtitles", subs);
+        }
+    }
+    if (!want_comments) return info;
+    std::optional<Value> continuation;
+    if (initial) {
+        if (const Value* contents = dig(*initial,
+                {"contents", "twoColumnWatchNextResults", "results",
+                 "results", "contents"});
+            contents && contents->is_array())
+            for (const Value& item : contents->as_array())
+                if (const Value* renderer = item.find("itemSectionRenderer");
+                    renderer &&
+                    renderer->get_string("sectionIdentifier") ==
+                        "comment-item-section")
+                    continuation = youtube_extract_continuation(*renderer);
+    }
+    bool forced = !continuation.has_value();
+    if (forced)
+        continuation = youtube_build_api_continuation_query(
+            youtube_generate_comment_continuation(video_id));
+    YoutubeCommentFetcher fetcher{ctx, video_id, ytcfg, session};
+    auto cfg = configuration_arg(ctx.params, "max_comments", "youtube",
+                                 std::nullopt, false);
+    fetcher.max_total = config_ll(cfg, 0, 10000);
+    fetcher.max_parents = config_ll(cfg, 1, fetcher.max_total);
+    fetcher.max_replies = config_ll(cfg, 2, fetcher.max_total);
+    fetcher.max_replies_per_thread =
+        config_ll(cfg, 3, fetcher.max_total);
+    fetcher.max_depth = std::min<long long>(config_ll(cfg, 4, 10), 32);
+    fetcher.run(continuation, std::nullopt, 1, true);
+    if (fetcher.out.empty() && ctx.warn)
+        ctx.warn(video_id +
+                 ": no comments downloaded (comments may be "
+                 "disabled or unavailable)");
+    if (fetcher.truncated && ctx.warn)
+        ctx.warn(video_id +
+                 ": comment extraction stopped at the safety cap (" +
+                 std::to_string(fetcher.out.size()) + " comments, " +
+                 std::to_string(fetcher.requests) + " requests)");
+    Value::Array arr;
+    arr.reserve(fetcher.out.size());
+    for (auto& c : fetcher.out) arr.push_back(std::move(c));
+    info.set("comments", Value(std::move(arr)));
+    return info;
+}
+
 class YoutubeIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "Youtube"; }
     std::string valid_url() const override {
         // Simplified upstream _VALID_URL (see header). No lookahead:
         // PyRegex/std::regex cannot express it, so suitable() below
-        // excludes embed/live_stream and embed/videoseries.
-        // Anchored at ^, scheme restricted to http/https (or
-        // protocol-relative / bare host, as upstream), the fragment
-        // prefix may not contain '?' (so a query string cannot fake
-        // a #/watch path), and the 11-char id must be followed by a
-        // non-id character or end-of-string (a 12+ char id is a
-        // different id, not a prefix match).
-        return R"RE(^(?:https?://|//)?(?:(?:[\w-]+\.)?(?:youtube(?:-nocookie|kids)?\.com)/(?:[^?#]*\#/)?(?:(?:v|embed|e|shorts|live)/|(?:(?:watch|movie)(?:_popup)?(?:\.php)?/?)?(?:\?|#!?)(?:[^#]*[&;])?v=)|youtu\.be/)(?P<id>[0-9A-Za-z_-]{11})(?:[^0-9A-Za-z_-]|$))RE";
+        // reproduces the (?!videoseries|live_stream) after
+        // v|embed|e|shorts|live/ and YoutubeIE.suitable's list=
+        // rejection. Anchored at ^; like upstream the scheme is
+        // required (http/https or protocol-relative -- a bare host
+        // does not match), the optional subdomain is a single \w+
+        // label (no hyphen), and the youtube label is
+        // case-insensitive per-letter ([yY][oO]...[eE], while
+        // -nocookie/kids/.com stay lowercase). The whole prefix is
+        // optional so a naked 11-char id matches, as upstream;
+        // suitable() then restricts what may follow it. The
+        // fragment prefix may not contain '?' (so a query string
+        // cannot fake a #/watch path), and the 11-char id must be
+        // followed by a non-id character or end-of-string (a 12+
+        // char id is a different id, not a prefix match -- a
+        // deliberate hardening deviation from upstream, which
+        // truncates).
+        return R"RE(^(?:(?:https?://|//)(?:(?:\w+\.)?[yY][oO][uU][tT][uU][bB][eE](?:-nocookie|kids)?\.com/(?:[^?#]*\#/)?(?:(?:v|embed|e|shorts|live)/|(?:(?:watch|movie)(?:_popup)?(?:\.php)?/?)?(?:\?|#!?)(?:[^#]*[&;])?v=)|youtu\.be/))?(?P<id>[0-9A-Za-z_-]{11})(?:[^0-9A-Za-z_-]|$))RE";
     }
     bool suitable(const std::string& url) const override {
         // Whitespace/control characters never appear in a real URL
         // and are a classic smuggling vector (e.g. an embedded
-        // newline splitting the request line downstream).
+        // newline splitting the request line downstream). Upstream
+        // accepts a trailing space/tab/newline after the id; this
+        // rejection is a deliberate hardening deviation.
         for (unsigned char c : url)
             if (c <= 0x20 || c == 0x7F) return false;
-        if (url.find("/embed/live_stream") != std::string::npos ||
-            url.find("/embed/videoseries") != std::string::npos)
+        if (!InfoExtractor::suitable(url)) return false;
+        // Naked id (no scheme/host prefix): upstream's
+        // (?(1).+)?(?:#|$) allows only the id itself or id#frag.
+        bool has_prefix = url.rfind("http://", 0) == 0 ||
+                          url.rfind("https://", 0) == 0 ||
+                          url.rfind("//", 0) == 0;
+        if (!has_prefix &&
+            !(url.size() == 11 || (url.size() > 11 && url[11] == '#')))
             return false;
-        return InfoExtractor::suitable(url);
+        // Upstream YoutubeIE.suitable: a non-empty list= query
+        // param defers to the playlist extractors.
+        QueryParams qs = parse_qs(url);
+        if (auto* list = qs.get("list");
+            list && !list->empty() && !list->front().empty())
+            return false;
+        // Upstream lookahead: (?:v|embed|e|shorts|live)/
+        // (?!videoseries|live_stream). Only that branch is
+        // excluded -- watch?v=videoseries, youtu.be/videoseries
+        // and the naked id still match, and a videoseries mention
+        // in the query/fragment (?next=/embed/videoseries) does
+        // not veto a real id.
+        auto id = match_valid_url(url).first["id"];
+        if (id == "videoseries" || id == "live_stream") {
+            std::string region = url.substr(0, url.find('?'));
+            for (const char* seg : {"v", "embed", "e", "shorts", "live"})
+                if (region.find("/" + std::string(seg) + "/" + id) !=
+                    std::string::npos)
+                    return false;
+        }
+        return true;
     }
 
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         std::string video_id = match_id(url).value_or("");
         if (video_id.empty()) throw UnsupportedError(url);
 
+        YoutubeSession session;
+        session.absorb(ctx.params, {});
+        auto finish = [&](Value info) {
+            return enrich_with_watch_page(ctx, video_id, std::move(info),
+                                          session);
+        };
         std::optional<std::string> playability_msg;
         bool fetch_failed = false;
         bool ok_but_no_formats = false;
@@ -1943,7 +2618,7 @@ public:
             -> std::optional<AttemptResult> {
             Value body = Value::object({});
             body.set("context",
-                     Value::object({{"client", client.context_client}}));
+                     Value::object({{"client", session.context_client(client)}}));
             body.set("videoId", Value(video_id));
             Value checkok = youtube_get_checkok_params();
             for (auto& [k, v] : checkok.as_object()) body.set(k, v);
@@ -1953,6 +2628,7 @@ public:
             req.data = body.dump();
             req.headers = {{"Content-Type", "application/json"},
                            {"User-Agent", client.user_agent}};
+            session.apply_headers(req.headers);
             req.query = {{"prettyPrint", "false"}};
             if (api_key) req.query["key"] = *api_key;
             std::optional<FetchResult> res;
@@ -1968,6 +2644,7 @@ public:
             Value pr;
             try {
                 pr = parse_json(res->content);
+                session.absorb(ctx.params, {pr});
             } catch (...) {
                 fetch_failed = true;
                 return std::nullopt;
@@ -1976,6 +2653,8 @@ public:
                 AttemptResult result;
                 InfoOptions options;
                 options.processor = &result.processor;
+                options.get_translated_subs =
+                    get_translated_subs_param(ctx.params);
                 Value info = info_from_player_response(
                     pr, video_id, client.name, client.user_agent, options);
                 const Value* fmts = info.find("formats");
@@ -2013,8 +2692,8 @@ public:
             if (auto result = attempt(client, std::nullopt)) {
                 auto enriched = enrich_with_sig_clients(
                     ctx, video_id, std::move(result->info),
-                    &result->processor);
-                if (enriched) return *enriched;
+                    &result->processor, session);
+                if (enriched) return finish(std::move(*enriched));
             }
         }
 
@@ -2036,8 +2715,9 @@ public:
                         if (auto result = attempt(clients().front(), key)) {
                             auto enriched = enrich_with_sig_clients(
                                 ctx, video_id, std::move(result->info),
-                                &result->processor);
-                            if (enriched) return *enriched;
+                                &result->processor, session);
+                            if (enriched)
+                                return finish(std::move(*enriched));
                         }
                     }
                 }
@@ -2048,8 +2728,8 @@ public:
             // Plain clients yielded nothing usable; the cipher
             // client may still work once sig/n are solved.
             if (auto rescued = enrich_with_sig_clients(
-                    ctx, video_id, std::nullopt, nullptr))
-                return *rescued;
+                    ctx, video_id, std::nullopt, nullptr, session))
+                return finish(std::move(*rescued));
         }
         if (playability_msg) throw ExtractorError(*playability_msg, true);
         if (ok_but_no_formats)

@@ -375,6 +375,80 @@ int main() {
 #endif
     }
 
+#if defined(__unix__) || defined(__APPLE__)
+    // ---- symlinked section dir / entry are refused ----
+    {
+        std::string outside = tmp + "/outside-cache-target";
+        CHECK(::mkdir(outside.c_str(), 0755) == 0);
+        CHECK(::mkdir(root.c_str(), 0755) == 0 || file_exists(root));
+        CHECK(::symlink(outside.c_str(), (root + "/evilsec").c_str()) == 0);
+        TestCb t;
+        Cache c(CacheConfig{root, true}, t.cb);
+        c.store("evilsec", "k", "{\"a\": 1}");
+        CHECK(!t.warns.empty());  // refused, warned
+        CHECK(!file_exists(outside + "/k.json"));
+        // Entry swapped for a symlink: load must not follow it.
+        CHECK(write_file(outside + "/planted.json",
+                         "{\"yt-dlp_version\": \"2026.12.06\", \"data\": {\"x\": 1}}"));
+        CHECK(::mkdir((root + "/sec2").c_str(), 0755) == 0);
+        CHECK(::symlink((outside + "/planted.json").c_str(),
+                        (root + "/sec2/k.json").c_str()) == 0);
+        CHECK(!c.load("sec2", "k").has_value());
+    {
+        // Dot-final roots name the cwd/parent, not a cache dir:
+        // ".", "..", "cache/.." and "" are refused even when an
+        // ancestor component contains "cache" (they used to
+        // delete the cwd/parent tree).
+        std::string work = tmp + "/cache-work/sub";
+        CHECK(::mkdir((tmp + "/cache-work").c_str(), 0755) == 0);
+        CHECK(::mkdir(work.c_str(), 0755) == 0);
+        CHECK(write_file(work + "/keep.txt", "keep"));
+        char cwd[4096];
+        CHECK(::getcwd(cwd, sizeof cwd) != nullptr);
+        CHECK(::chdir(work.c_str()) == 0);
+        for (const char* bad : {".", "./", "..", "../", "cache/..",
+                                "cache/../", ""}) {
+            TestCb t;
+            Cache c(CacheConfig{std::string(bad), true}, t.cb);
+            CHECK_THROWS(c.remove());
+        }
+        CHECK(::chdir(cwd) == 0);
+        CHECK_EQ(read_file(work + "/keep.txt"), "keep");
+        // A named cache dir under the same tree still removes.
+        std::string named = tmp + "/cache-work/yt-cache";
+        CHECK(::mkdir(named.c_str(), 0755) == 0);
+        CHECK(write_file(named + "/x.json", "{}"));
+        {
+            TestCb t;
+            Cache c(CacheConfig{named, true}, t.cb);
+            c.remove();
+        }
+        CHECK(!file_exists(named));
+        CHECK_EQ(read_file(work + "/keep.txt"), "keep");
+    }
+#if !defined(_WIN32) && !defined(__CYGWIN__)
+    {
+        // A symlinked section directory must not redirect
+        // store()/load() outside the cache root.
+        std::string root3 = tmp + "/section-cache";
+        std::string outside = tmp + "/section-outside";
+        CHECK(::mkdir(root3.c_str(), 0755) == 0);
+        CHECK(::mkdir(outside.c_str(), 0755) == 0);
+        CHECK(::symlink(outside.c_str(), (root3 + "/sec").c_str()) == 0);
+        TestCb t;
+        Cache c(CacheConfig{root3, true}, t.cb);
+        c.store("sec", "k", "{\"x\": 1}");
+        CHECK_EQ(t.warns.size(), size_t(1));
+        CHECK(!file_exists(outside + "/k.json"));
+        CHECK(write_file(outside + "/k.json",
+                         "{\"yt-dlp_version\": \"2026.12.06\", "
+                         "\"data\": {\"x\": 1}}"));
+        CHECK(!c.load("sec", "k").has_value());
+    }
+#endif
+    }
+#endif
+
     int rc = ::system(("rm -rf " + tmp).c_str());
     (void)rc;
     return test_finish("test_cache");

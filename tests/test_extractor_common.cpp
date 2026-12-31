@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "extractor_common.hpp"
+#include "manifest_budget.hpp"
 #include "test_common.hpp"
 #include "utils_errors.hpp"
 #include "utils_str.hpp"
@@ -394,6 +395,23 @@ int main() {
         CHECK(ch3 && ch3->is_array() && ch3->as_array().size() == 1);
         // No duration -> nullopt.
         CHECK(!extract_chapters_from_description("00:00 Intro", std::nullopt));
+        // Zero duration -> nullopt (Python `if not duration`).
+        CHECK(!extract_chapters_from_description("00:00 Intro", 0.0));
+        // Link-bearing titles keep the URL; bare youtu.be?t= links
+        // are not chapters upstream.
+        auto chl = extract_chapters_from_description(
+            "0:00 Intro https://example.com/a?b=1\n1:05 Main", 180.0);
+        CHECK(chl && chl->as_array().size() == 2);
+        CHECK_EQ(s(chl->as_array()[0], "title"),
+                 "Intro https://example.com/a?b=1");
+        auto chn = extract_chapters_from_description(
+            "https://youtu.be/abcdefghijk?t=0 Intro", 180.0);
+        CHECK(chn && chn->as_array().empty());
+        // (?m) separator \s crosses the newline: a bare timestamp
+        // line takes the next line as its title.
+        auto chx = extract_chapters_from_description("0:00\n1:05 Main", 180.0);
+        CHECK(chx && chx->as_array().size() == 1);
+        CHECK_EQ(s(chx->as_array()[0], "title"), "1:05 Main");
         // Helper directly: strict=false sorts; None start warns.
         auto h = extract_chapters_helper(
             {{83.0, "B"}, {0.0, "A"}, {std::nullopt, "?"}, {9000.0, "Far"}},
@@ -420,6 +438,51 @@ int main() {
                                 },
                                 true);
         CHECK(v3 && v3->find("a"));
+        // Node amplification: "[0,0,...]" is 2 bytes per node.
+        // Past the per-document cap (1M nodes) the parse is
+        // rejected instead of building the whole tree; just
+        // under it still parses.
+        std::string big = "[";
+        for (int i = 0; i < 600000; ++i) big += "0,";
+        big.back() = ']';
+        auto vbig = parse_json_ie(big);
+        CHECK(vbig && vbig->as_array().size() == 600000);
+        std::string huge = "[";
+        for (int i = 0; i < 1100000; ++i) huge += "0,";
+        huge.back() = ']';
+        CHECK_THROWS(parse_json_ie(huge));
+        CHECK(!parse_json_ie(huge, std::nullopt, nullptr, false, "",
+                             false, recorder()));
+        // Shared pool: with an ambient budget installed,
+        // successive documents draw from one allowance, and a
+        // rejected parse still deducts what it allocated.
+        auto budget = std::make_shared<ManifestBudget>();
+        budget->json_nodes_left = 10;
+        {
+            ScopedManifestBudget ambient(budget);
+            auto small = parse_json_ie("[1,2,3]");  // 4 nodes
+            CHECK(small && small->as_array().size() == 3);
+            CHECK(budget->json_nodes_left == 6);
+            // 8 nodes wanted, 6 left: rejected, pool drained.
+            CHECK_THROWS(parse_json_ie("[1,2,3,4,5,6,7]"));
+            CHECK(budget->json_nodes_left == 0);
+            CHECK_THROWS(parse_json_ie("[1]"));
+        }
+        // Direct capped parse (archive.org playlist / RTP atob
+        // array sites): same per-document cap and shared pool,
+        // invalid_argument on excess like plain parse_json.
+        auto capped = parse_json_capped("[1,2,3]");
+        CHECK(capped.is_array() && capped.as_array().size() == 3);
+        CHECK_THROWS(parse_json_capped(huge));
+        auto budget2 = std::make_shared<ManifestBudget>();
+        budget2->json_nodes_left = 5;
+        {
+            ScopedManifestBudget ambient(budget2);
+            CHECK(parse_json_capped("[1,2]").as_array().size() == 2);
+            CHECK(budget2->json_nodes_left == 2);
+            CHECK_THROWS(parse_json_capped("[1,2,3]"));
+            CHECK(budget2->json_nodes_left == 0);
+        }
     }
     {
         std::string page = R"(<html><head><script>var DATA = {"title": "Hi", "n": 3};</script></head></html>)";

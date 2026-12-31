@@ -748,7 +748,7 @@ int main() {
         CHECK(contains(ty2.errs[0], "Unable to verify the new executable"));
         ::unlink(path2.c_str());
 
-        // No checksum (404): update still succeeds but restart is blocked.
+        // No checksum (404): fail closed, nothing installed.
         char tmpl3[] = "/tmp/test_update_bin_XXXXXX";
         fd = ::mkstemp(tmpl3);
         CHECK(fd >= 0);
@@ -766,12 +766,10 @@ int main() {
         auto info3 = u3.query_update();
         CHECK(info3.has_value());
         CHECK(!info3->checksum.has_value());
-        CHECK(u3.update(info3));
-        CHECK_EQ(read_file(path3), "NEWBIN");
-        CHECK(u3.restart_blocked());
-        CHECK_EQ(u3.restart(), 100);  // blocked: reports error, returns retcode
+        CHECK(!u3.update(info3));
+        CHECK_EQ(read_file(path3), "OLDBIN");
         CHECK(!ty3.errs.empty());
-        CHECK(contains(ty3.errs.back(), "Automatically restarting into unverified builds"));
+        CHECK(contains(ty3.errs.back(), "refusing to install an unverified executable"));
         ::unlink(path3.c_str());
 
         // Non-updateable variant -> false with the source message.
@@ -1053,6 +1051,111 @@ int main() {
         }, std::nullopt, cfg3);
         CHECK_EQ(u3.current_git_head().value_or(""), expected);
         CHECK_EQ(run_process({"rm", "-rf", repo_dir}).returncode, 0);
+    }
+
+
+    // ---- own releases (kubobeem/ytdlp.cpp asset selection) ----
+    {
+        // Asset naming per platform/arch, incl. the ARM64 archive.
+        CHECK_EQ(own_release_asset_name("v0.1.5", "linux", "x86_64").value_or(""),
+                 "ytdlp-cpp-v0.1.5-linux-x86_64.tar.gz");
+        CHECK_EQ(own_release_asset_name("v0.1.5", "linux", "aarch64").value_or(""),
+                 "ytdlp-cpp-v0.1.5-linux-arm64.tar.gz");
+        CHECK_EQ(own_release_asset_name("v0.1.5", "linux", "arm64").value_or(""),
+                 "ytdlp-cpp-v0.1.5-linux-arm64.tar.gz");
+        CHECK_EQ(own_release_asset_name("v0.1.5", "windows", "amd64").value_or(""),
+                 "ytdlp-cpp-v0.1.5-windows-x86_64.zip");
+        CHECK(!own_release_asset_name("v0.1.5", "windows", "arm64").has_value());
+        CHECK(!own_release_asset_name("v0.1.5", "darwin", "arm64").has_value());
+        CHECK(!own_release_asset_name("v0.1.5", "linux", "riscv64").has_value());
+        // Malformed tags cannot smuggle a path into the filename.
+        CHECK(!own_release_asset_name("../v1", "linux", "x86_64").has_value());
+        CHECK(!own_release_asset_name("v1/2", "linux", "x86_64").has_value());
+        CHECK(!own_release_asset_name("v1..2", "linux", "x86_64").has_value());
+        CHECK(!own_release_asset_name("", "linux", "x86_64").has_value());
+
+        auto asset_json = [](const std::string& name) {
+            return "{\"name\":\"" + name +
+                   "\",\"browser_download_url\":\"https://github.com/"
+                   "kubobeem/ytdlp.cpp/releases/download/v0.1.5/" +
+                   name + "\",\"size\":123}";
+        };
+        std::string rel_json =
+            "{\"tag_name\":\"v0.1.5\",\"html_url\":\"https://github.com/"
+            "kubobeem/ytdlp.cpp/releases/tag/v0.1.5\",\"assets\":[" +
+            asset_json("ytdlp-cpp-v0.1.5-linux-x86_64.tar.gz") + "," +
+            asset_json("ytdlp-cpp-v0.1.5-linux-arm64.tar.gz") + "," +
+            asset_json("ytdlp-cpp-v0.1.5-windows-x86_64.zip") + "," +
+            asset_json("SHA256SUMS") + "]}";
+        auto rel = parse_own_release(rel_json);
+        CHECK(rel.has_value());
+        CHECK_EQ(rel->tag, "v0.1.5");
+        CHECK_EQ(rel->version, "0.1.5");
+        CHECK_EQ(rel->assets.size(), 4u);
+        auto arm = select_own_release_assets(*rel, "linux", "aarch64");
+        CHECK(arm.has_value());
+        CHECK_EQ(arm->first.name, "ytdlp-cpp-v0.1.5-linux-arm64.tar.gz");
+        CHECK_EQ(arm->second.name, "SHA256SUMS");
+        auto win = select_own_release_assets(*rel, "windows", "x86_64");
+        CHECK(win.has_value());
+        CHECK_EQ(win->first.name, "ytdlp-cpp-v0.1.5-windows-x86_64.zip");
+        CHECK(!select_own_release_assets(*rel, "windows", "arm64").has_value());
+
+        // Missing SHA256SUMS or archive: no selection (fail-closed).
+        std::string no_sums =
+            "{\"tag_name\":\"v0.1.5\",\"assets\":[" +
+            asset_json("ytdlp-cpp-v0.1.5-linux-arm64.tar.gz") + "]}";
+        auto rel2 = parse_own_release(no_sums);
+        CHECK(rel2.has_value());
+        CHECK(!select_own_release_assets(*rel2, "linux", "aarch64").has_value());
+        // Duplicate asset names and off-host URLs are rejected.
+        std::string dup =
+            "{\"tag_name\":\"v0.1.5\",\"assets\":[" + asset_json("SHA256SUMS") +
+            "," + asset_json("SHA256SUMS") + "]}";
+        CHECK(!parse_own_release(dup).has_value());
+        std::string evil =
+            "{\"tag_name\":\"v0.1.5\",\"assets\":[{\"name\":\"SHA256SUMS\","
+            "\"browser_download_url\":\"https://evil.example/SHA256SUMS\"}]}";
+        CHECK(!parse_own_release(evil).has_value());
+        std::string traversal =
+            "{\"tag_name\":\"v0.1.5\",\"assets\":[{\"name\":\"../SHA256SUMS\","
+            "\"browser_download_url\":\"https://github.com/x/y\"}]}";
+        CHECK(!parse_own_release(traversal).has_value());
+        CHECK(!parse_own_release("not json").has_value());
+        CHECK(!parse_own_release("{\"assets\":[]}").has_value());
+
+        // SHA256SUMS: exact filename only, duplicates rejected.
+        std::string archive = "FAKE-ARM64-ARCHIVE";
+        std::string hash = sha256_hex(bytes_of(archive));
+        std::string sums = hash +
+            "  ytdlp-cpp-v0.1.5-linux-arm64.tar.gz\n" +
+            std::string(64, '0') +
+            "  ytdlp-cpp-v0.1.5-linux-x86_64.tar.gz\n";
+        CHECK_EQ(sha256sums_entry(sums, "ytdlp-cpp-v0.1.5-linux-arm64.tar.gz")
+                     .value_or(""),
+                 hash);
+        CHECK(verify_sha256sums_entry(
+            bytes_of(archive), sums, "ytdlp-cpp-v0.1.5-linux-arm64.tar.gz"));
+        CHECK(!verify_sha256sums_entry(
+            bytes_of("TAMPERED"), sums, "ytdlp-cpp-v0.1.5-linux-arm64.tar.gz"));
+        // Suffix lookalike must not match (upstream endswith would).
+        CHECK(!sha256sums_entry(sums, "linux-arm64.tar.gz").has_value());
+        CHECK(!sha256sums_entry(sums, "ytdlp-cpp-v0.1.5-windows-x86_64.zip")
+                   .has_value());
+        std::string dup_sums = sums + hash +
+            "  ytdlp-cpp-v0.1.5-linux-arm64.tar.gz\n";
+        CHECK(!sha256sums_entry(dup_sums, "ytdlp-cpp-v0.1.5-linux-arm64.tar.gz")
+                   .has_value());
+        std::string bad_sums =
+            "zzzz  ytdlp-cpp-v0.1.5-linux-arm64.tar.gz\n";
+        CHECK(!sha256sums_entry(bad_sums, "ytdlp-cpp-v0.1.5-linux-arm64.tar.gz")
+                   .has_value());
+        // Binary-mode marker form is accepted.
+        std::string star_sums = hash +
+            " *ytdlp-cpp-v0.1.5-linux-arm64.tar.gz\n";
+        CHECK_EQ(sha256sums_entry(star_sums, "ytdlp-cpp-v0.1.5-linux-arm64.tar.gz")
+                     .value_or(""),
+                 hash);
     }
 
     return test_finish("test_update");

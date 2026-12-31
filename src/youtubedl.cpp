@@ -6,7 +6,9 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <cstring>
 #include <random>
+#include <string_view>
 
 #include "format_sorter.hpp"
 #include "minicurses.hpp"
@@ -36,6 +38,12 @@ std::string replace_all(std::string s, const std::string& from, const std::strin
         pos += to.size();
     }
     return s;
+}
+
+// std::string(set).find(c) without the temporary; NUL is never in
+// the set (strchr would match the terminator).
+bool in_char_set(const char* set, char c) {
+    return c != '\0' && std::strchr(set, c) != nullptr;
 }
 
 std::string strip_str(const std::string& s) {
@@ -68,9 +76,6 @@ struct SpecMatch {
     bool has_conv = false;
 };
 
-bool key_matches_escape(const std::string& key) { return key.empty(); }
-bool key_matches_validate(const std::string& /*key*/) { return true; }
-
 // Try to match a spec starting at pos (s[pos] == '%', not preceded by
 // '%').  Returns nullopt when nothing matches here.
 std::optional<SpecMatch> match_spec(const std::string& s, size_t pos, bool escape_mode) {
@@ -93,19 +98,15 @@ std::optional<SpecMatch> match_spec(const std::string& s, size_t pos, bool escap
         if (cur < s.size() && s[cur] == '(') {
             size_t close = s.find(')', cur + 1);
             if (close != std::string::npos) {
-                std::string key = s.substr(cur + 1, close - (cur + 1));
-                bool key_ok = escape_mode ? key_matches_escape(key) : key_matches_validate(key);
-                if (key_ok) {
-                    // In escape mode the key must be empty, i.e. "()".
-                    // In validate mode any [^)]* key is fine.
-                    if (escape_mode && !key.empty()) {
-                        // fall through: no key
-                    } else {
-                        m.has_key = true;
-                        m.key_start = cur + 1;
-                        m.key_end = close;
-                        cur = close + 1;
-                    }
+                // In escape mode the key must be empty, i.e. "()";
+                // in validate mode any [^)]* key is fine.  Neither
+                // needs the key materialized (it was a substr alloc
+                // per spec, incl. long NUL-bearing dict keys).
+                if (!escape_mode || close == cur + 1) {
+                    m.has_key = true;
+                    m.key_start = cur + 1;
+                    m.key_end = close;
+                    cur = close + 1;
                 }
             }
         }
@@ -139,11 +140,11 @@ std::optional<SpecMatch> match_spec(const std::string& s, size_t pos, bool escap
                 return m;
             }
         } else {
-            if (!(f < s.size() && std::string("ljhqBUDS").find(s[f]) != std::string::npos) &&
+            if (!(f < s.size() && in_char_set("ljhqBUDS", s[f])) &&
                 had_len) {
                 --f;
             }
-            if (f < s.size() && std::string("ljhqBUDS").find(s[f]) != std::string::npos) {
+            if (f < s.size() && in_char_set("ljhqBUDS", s[f])) {
                 m.end = f + 1;
                 m.conv_pos = f;
                 m.has_conv = true;
@@ -153,6 +154,18 @@ std::optional<SpecMatch> match_spec(const std::string& s, size_t pos, bool escap
         if (pairs == 0) break;
     }
     return std::nullopt;
+}
+
+
+// CPython's % mapping key scans with paren balancing:
+// '%((title))s' has key '(title)', not '(title'.
+size_t find_key_close(const std::string& s, size_t open) {
+    int depth = 0;
+    for (size_t i = open; i < s.size(); ++i) {
+        if (s[i] == '(') ++depth;
+        else if (s[i] == ')' && --depth == 0) return i;
+    }
+    return std::string::npos;
 }
 
 // Python's `%` operator with a defaultdict(int) mapping, used by
@@ -172,7 +185,7 @@ std::optional<std::string> percent_format_check(const std::string& s) {
         size_t cur = i + 1;
         std::optional<std::string> key;
         if (cur < s.size() && s[cur] == '(') {
-            size_t close = s.find(')', cur + 1);
+            size_t close = find_key_close(s, cur);
             if (close == std::string::npos) return "incomplete format";
             key = s.substr(cur + 1, close - (cur + 1));
             cur = close + 1;
@@ -185,17 +198,27 @@ std::optional<std::string> percent_format_check(const std::string& s) {
             if (s[cur] == '*') return "not all arguments converted during string formatting";
             ++cur;
         }
-        while (cur < s.size() && std::isdigit((unsigned char)s[cur])) ++cur;
+        {
+            long long w = 0;
+            while (cur < s.size() && std::isdigit((unsigned char)s[cur])) {
+                w = w * 10 + (s[cur++] - '0');
+                if (w > 1000000) return "width too big";
+            }
+        }
         if (cur < s.size() && s[cur] == '.') {
             ++cur;
             if (cur < s.size() && s[cur] == '*')
                 return "not all arguments converted during string formatting";
-            while (cur < s.size() && std::isdigit((unsigned char)s[cur])) ++cur;
+            long long pr = 0;
+            while (cur < s.size() && std::isdigit((unsigned char)s[cur])) {
+                pr = pr * 10 + (s[cur++] - '0');
+                if (pr > 1000000) return "precision too big";
+            }
         }
         if (cur < s.size() && (s[cur] == 'h' || s[cur] == 'l' || s[cur] == 'L')) ++cur;
         if (cur >= s.size()) return "incomplete format";
         char conv = s[cur];
-        if (std::string("diouxXeEfFgGcrsa").find(conv) == std::string::npos) {
+        if (!in_char_set("diouxXeEfFgGcrsau", conv)) {
             return std::string("unsupported format character '") + conv + "'";
         }
         if (!key.has_value()) {
@@ -431,9 +454,17 @@ std::unordered_map<std::string, std::string> YoutubeDL::outtmpl_types() {
 
 std::string YoutubeDL::escape_outtmpl(const std::string& outtmpl) {
     std::string result;
+    result.reserve(outtmpl.size() + 8);
     size_t i = 0;
     while (i < outtmpl.size()) {
-        if (outtmpl[i] != '%' || (i > 0 && outtmpl[i - 1] == '%')) {
+        if (outtmpl[i] != '%') {
+            size_t next = outtmpl.find('%', i);
+            if (next == std::string::npos) next = outtmpl.size();
+            result.append(outtmpl, i, next - i);
+            i = next;
+            continue;
+        }
+        if (i > 0 && outtmpl[i - 1] == '%') {
             result += outtmpl[i];
             ++i;
             continue;
@@ -444,17 +475,24 @@ std::string YoutubeDL::escape_outtmpl(const std::string& outtmpl) {
             ++i;
             continue;
         }
-        std::string whole = outtmpl.substr(m->start, m->end - m->start);
-        result += (m->has_key ? "" : "%") + whole;
+        if (!m->has_key) result += '%';
+        result.append(outtmpl, m->start, m->end - m->start);
         i = m->end;
     }
     return result;
 }
 
 std::string YoutubeDL::outtmpl_expandpath(const std::string& outtmpl) {
+    // Fast path: the random separator only protects literal %% / $$
+    // from expand_path; without either there is nothing to protect,
+    // so skip the per-call random_device + mt19937 seeding (the
+    // dominant cost of prepare_filename for plain templates) and
+    // the three full-string replace_all passes.
+    if (outtmpl.find("%%") == std::string::npos &&
+        outtmpl.find("$$") == std::string::npos)
+        return expand_path(outtmpl);
     static const char letters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    std::random_device rd;
-    std::mt19937 gen(rd());
+    thread_local std::mt19937 gen(std::random_device{}());
     std::uniform_int_distribution<size_t> dist(0, sizeof(letters) - 2);
     std::string sep;
     for (int k = 0; k < 32; ++k) sep += letters[dist(gen)];
@@ -469,8 +507,16 @@ std::optional<std::string> YoutubeDL::validate_outtmpl(const std::string& outtmp
     std::string rewritten;
     size_t i = 0;
     std::string expanded = outtmpl_expandpath(outtmpl);
+    rewritten.reserve(expanded.size());
     while (i < expanded.size()) {
-        if (expanded[i] != '%' || (i > 0 && expanded[i - 1] == '%')) {
+        if (expanded[i] != '%') {
+            size_t next = expanded.find('%', i);
+            if (next == std::string::npos) next = expanded.size();
+            rewritten.append(expanded, i, next - i);
+            i = next;
+            continue;
+        }
+        if (i > 0 && expanded[i - 1] == '%') {
             rewritten += expanded[i];
             ++i;
             continue;
@@ -481,7 +527,8 @@ std::optional<std::string> YoutubeDL::validate_outtmpl(const std::string& outtmp
             ++i;
             continue;
         }
-        rewritten += expanded.substr(m->start, m->conv_pos - m->start) + "s";
+        rewritten.append(expanded, m->start, m->conv_pos - m->start);
+        rewritten += 's';
         i = m->end;
     }
     std::string escaped = escape_outtmpl(rewritten);
@@ -524,11 +571,29 @@ std::string YoutubeDL::get_output_path(const std::string& dir_type,
                 sub = strip_str(d->as_string());
         }
     }
-    std::string path = expand_path(home);
-    if (!sub.empty()) path = path.empty() ? expand_path(sub) : path + "/" + expand_path(sub);
-    if (!filename.empty()) path = path.empty() ? filename : path + "/" + filename;
+    // os.path.join semantics: an absolute component discards
+    // everything before it, so an absolute filename (or an
+    // absolute per-type path) ignores --paths home instead of
+    // being nested under it.
+    auto join = [](std::string a, const std::string& b) {
+        if (b.empty()) return a;
+        bool absolute =
+            b[0] == '/' || b[0] == '\\' ||
+            (b.size() >= 3 &&
+             std::isalpha(static_cast<unsigned char>(b[0])) &&
+             b[1] == ':' && (b[2] == '/' || b[2] == '\\'));
+        if (absolute || a.empty()) return b;
+        if (a.back() == '/') return a + b;
+        return a + "/" + b;
+    };
+    std::string path = join(join(expand_path(home), expand_path(sub)),
+                            filename);
     bool force = param_bool("windowsfilenames", false);
+#ifdef _WIN32
+    return sanitize_path(path, force, true);
+#else
     return sanitize_path(path, force);
+#endif
 }
 
 // ---- part 2: outtmpl template engine ----
@@ -676,9 +741,18 @@ std::string py_repr_str(const std::string& s, bool ascii_only) {
             else if (cp < 0x10000) std::snprintf(buf, sizeof buf, "\\u%04x", cp);
             else std::snprintf(buf, sizeof buf, "\\U%08x", cp);
             out += buf;
-        } else if (cp < 0x20 || cp == 0x7F) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\x%02x", cp);
+        } else if (cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) || cp == 0x00A0 || cp == 0x00AD ||
+                   cp == 0x061C || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200F) ||
+                   cp == 0x2028 || cp == 0x2029 || (cp >= 0x202A && cp <= 0x202E) ||
+                   cp == 0x202F || cp == 0x205F || (cp >= 0x2060 && cp <= 0x2064) ||
+                   (cp >= 0x2066 && cp <= 0x206F) || cp == 0x3000 || cp == 0xFEFF ||
+                   (cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xFFF0 && cp <= 0xFFFF)) {
+            // Python repr escapes non-printable characters (str.isprintable
+            // is False for Zs except ASCII space, Zl/Zp, Cf, Co, ...).
+            char buf[16];
+            if (cp < 0x100) std::snprintf(buf, sizeof buf, "\\x%02x", cp);
+            else if (cp < 0x10000) std::snprintf(buf, sizeof buf, "\\u%04x", cp);
+            else std::snprintf(buf, sizeof buf, "\\U%08x", cp);
             out += buf;
         } else {
             out += s.substr(i, len);
@@ -847,8 +921,59 @@ std::string json_dumps_py(const Value& v, int indent, bool ensure_ascii, int lev
 // only the NFKC compatibility mapping for fullwidth ASCII and U+3000
 // (the part sanitize_filename's minimal NFKC also covers).  NFC/NFD
 // without K are the identity here.
+// Canonical decomposition for Latin-1 letters (U+00C0..U+00FF except
+// \u00d7/\u00f7): {cp, base, combining mark}.  Full Unicode
+// normalization needs the whole UCD table; this covers the common
+// Western-European titles %()#U / %()U see in practice.
+const uint32_t kLatin1Decomp[][3] = {
+    {192,65,768},{193,65,769},{194,65,770},{195,65,771},{196,65,776},{197,65,778},
+    {199,67,807},{200,69,768},{201,69,769},{202,69,770},{203,69,776},{204,73,768},
+    {205,73,769},{206,73,770},{207,73,776},{209,78,771},{210,79,768},{211,79,769},
+    {212,79,770},{213,79,771},{214,79,776},{217,85,768},{218,85,769},{219,85,770},
+    {220,85,776},{221,89,769},{224,97,768},{225,97,769},{226,97,770},{227,97,771},
+    {228,97,776},{229,97,778},{231,99,807},{232,101,768},{233,101,769},{234,101,770},
+    {235,101,776},{236,105,768},{237,105,769},{238,105,770},{239,105,776},{241,110,771},
+    {242,111,768},{243,111,769},{244,111,770},{245,111,771},{246,111,776},{249,117,768},
+    {250,117,769},{251,117,770},{252,117,776},{253,121,769},{255,121,776},
+};
+
 std::string normalize_unicode_approx(const std::string& s, const std::string& form) {
-    if (form.find('K') == std::string::npos) return s;
+    bool decompose = form.find('D') != std::string::npos;
+    if (decompose || form.find('K') == std::string::npos) {
+        // NFD/NFKD: decompose; NFC: compose base+mark pairs back.
+        std::vector<uint32_t> cps;
+        size_t i = 0;
+        while (i < s.size()) {
+            size_t len = 0;
+            uint32_t cp = utf8_decode(s, i, len);
+            if (form.find('K') != std::string::npos) {
+                if (cp >= 0xFF01 && cp <= 0xFF5E) cp -= 0xFEE0;
+                else if (cp == 0x3000) cp = ' ';
+            }
+            cps.push_back(cp);
+            i += len;
+        }
+        std::string out;
+        if (decompose) {
+            for (uint32_t cp : cps) {
+                bool done = false;
+                for (const auto& d : kLatin1Decomp)
+                    if (d[0] == cp) { out += utf8_encode(d[1]); out += utf8_encode(d[2]); done = true; break; }
+                if (!done) out += utf8_encode(cp);
+            }
+        } else {
+            for (size_t k = 0; k < cps.size(); ++k) {
+                bool done = false;
+                if (k + 1 < cps.size())
+                    for (const auto& d : kLatin1Decomp)
+                        if (d[1] == cps[k] && d[2] == cps[k + 1]) {
+                            out += utf8_encode(d[0]); ++k; done = true; break;
+                        }
+                if (!done) out += utf8_encode(cps[k]);
+            }
+        }
+        return out;
+    }
     std::string out;
     size_t i = 0;
     while (i < s.size()) {
@@ -873,10 +998,26 @@ std::optional<std::string> strftime_value(const Value& v, const std::string& fmt
         if (s.size() != 8) return std::nullopt;
         for (char c : s)
             if (c < '0' || c > '9') return std::nullopt;
-        try {
-            epoch = datetime_from_str(s, "auto", "%Y%m%d").to_unix();
-        } catch (...) {
+        // Fast path for a valid YYYYMMDD: datetime_from_str runs two
+        // std::regex matches (the relative-date probe and a
+        // regex-built strptime), ~1600 allocs per entry.
+        // Python's strptime rejects out-of-range fields (month 13,
+        // Feb 30, year 0); an invalid date is nullopt, not the
+        // rollover / today fallback datetime_from_str would give.
+        int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+        int month = (s[4] - '0') * 10 + (s[5] - '0');
+        int day = (s[6] - '0') * 10 + (s[7] - '0');
+        static const int kDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        if (year < 1 || month < 1 || month > 12 || day < 1 ||
+            day > kDays[month - 1] + (month == 2 && leap ? 1 : 0))
             return std::nullopt;
+        {
+            DateTime dt;
+            dt.year = year;
+            dt.month = month;
+            dt.day = day;
+            epoch = dt.to_unix();
         }
     } else {
         return std::nullopt;
@@ -922,27 +1063,29 @@ std::optional<FmtSpec> parse_fmt_spec(const std::string& s, size_t pos, size_t& 
     while (i < s.size() && (s[i] == '#' || s[i] == '0' || s[i] == '-' || s[i] == '+' || s[i] == ' '))
         sp.flags += s[i++];
     if (i < s.size() && s[i] == '*')
-        throw std::invalid_argument("unsupported format character '*'");
+        throw PercentTypeError("not enough arguments for format string");
     while (i < s.size() && std::isdigit((unsigned char)s[i])) {
         sp.has_width = true;
         sp.width = sp.width * 10 + (s[i] - '0');
+        if (sp.width > 1000000) throw std::invalid_argument("width too big");
         ++i;
     }
     if (i < s.size() && s[i] == '.') {
         ++i;
         if (i < s.size() && s[i] == '*')
-            throw std::invalid_argument("unsupported format character '*'");
+            throw PercentTypeError("* wants int");
         sp.has_prec = true;
         sp.prec = 0;
         while (i < s.size() && std::isdigit((unsigned char)s[i])) {
             sp.prec = sp.prec * 10 + (s[i] - '0');
+            if (sp.prec > 1000000) throw std::invalid_argument("precision too big");
             ++i;
         }
     }
     if (i < s.size() && (s[i] == 'h' || s[i] == 'l' || s[i] == 'L')) ++i;
     if (i >= s.size()) return std::nullopt;
     char c = s[i];
-    if (std::string("diouxXeEfFgGcrsa%").find(c) == std::string::npos) {
+    if (!in_char_set("diouxXeEfFgGcrsau%", c)) {
         char buf[64];
         std::snprintf(buf, sizeof buf, "unsupported format character '%c' (0x%02x) at index %zu", c,
                       (unsigned char)c, i);
@@ -985,36 +1128,70 @@ std::string apply_fmt_spec(const FmtSpec& sp, const Value& v) {
         } else {
             throw PercentTypeError("%c requires int or char");
         }
-        return pad_string_value(std::move(s), sp);
+        FmtSpec sp2 = sp;
+        sp2.has_prec = false;  // Python ignores precision for %c
+        return pad_string_value(std::move(s), sp2);
     }
-    if (conv == 'd' || conv == 'i') {
+    if (conv == 'd' || conv == 'i' || conv == 'u') {  // %u: obsolete alias of %d
         if (!v.is_number() && !v.is_bool())
-            throw PercentTypeError(std::string("%") + conv + " format: a number is required, not " +
+            throw PercentTypeError(std::string("%") + conv +
+                                   " format: a real number is required, not " +
                                    py_type_name(v));
         double d = v.is_bool() ? (v.as_bool() ? 1.0 : 0.0) : v.as_number();
         if (!std::isfinite(d)) throw PercentTypeError("integer argument expected, got float");
-        long long n = (long long)d;
-        std::string fmt = "%" + sp.flags;
-        if (sp.has_width) fmt += std::to_string(sp.width);
-        if (sp.has_prec) fmt += "." + std::to_string(sp.prec);
-        fmt += "lld";
-        char buf[128];
-        std::snprintf(buf, sizeof buf, fmt.c_str(), n);
-        return buf;
+        // Manual formatting: C snprintf drops the '0' flag when a
+        // precision is given and prints %.0d of 0 as empty; Python
+        // does neither.  Large doubles go through %.0f, not a cast.
+        bool neg = d < 0;
+        std::string digits;
+        if (std::fabs(d) < 9.0e18) {
+            long long n = (long long)std::fabs(std::trunc(d));
+            digits = std::to_string(n);
+        } else {
+            int need = std::snprintf(nullptr, 0, "%.0f", std::fabs(std::trunc(d)));
+            std::string buf((size_t)need + 1, '\0');
+            std::snprintf(buf.data(), buf.size(), "%.0f", std::fabs(std::trunc(d)));
+            digits = buf.c_str();
+        }
+        if (sp.has_prec && (long long)digits.size() < sp.prec)
+            digits = std::string((size_t)(sp.prec - (long long)digits.size()), '0') + digits;
+        std::string sign = neg ? "-" : sp.flags.find('+') != std::string::npos ? "+"
+                           : sp.flags.find(' ') != std::string::npos ? " " : "";
+        std::string body = sign + digits;
+        if (sp.has_width && (long long)body.size() < sp.width) {
+            size_t pad = (size_t)(sp.width - (long long)body.size());
+            if (sp.flags.find('-') != std::string::npos) body += std::string(pad, ' ');
+            else if (sp.flags.find('0') != std::string::npos)
+                body = sign + std::string(pad, '0') + digits;
+            else body = std::string(pad, ' ') + body;
+        }
+        return body;
     }
-    if (conv == 'o' || conv == 'x' || conv == 'X' || conv == 'u') {
+    if (conv == 'o' || conv == 'x' || conv == 'X') {
         // In the prepare_outtmpl pipeline every number reaching here was
         // float()ed, so Python raises TypeError too; Value cannot tell
         // int from float, so numbers always raise here (bools are ints).
         if (v.is_bool()) {
             unsigned long long n = v.as_bool() ? 1 : 0;
-            std::string fmt = "%" + sp.flags;
-            if (sp.has_width) fmt += std::to_string(sp.width);
-            if (sp.has_prec) fmt += "." + std::to_string(sp.prec);
-            fmt += conv == 'o' ? "llo" : conv == 'u' ? "llu" : conv == 'x' ? "llx" : "llX";
-            char buf[128];
-            std::snprintf(buf, sizeof buf, fmt.c_str(), n);
-            return buf;
+            char tmp[32];
+            std::snprintf(tmp, sizeof tmp, conv == 'o' ? "%llo" : conv == 'x' ? "%llx" : "%llX", n);
+            std::string digits = tmp;
+            if (sp.has_prec && (long long)digits.size() < sp.prec)
+                digits = std::string((size_t)(sp.prec - (long long)digits.size()), '0') + digits;
+            std::string prefix;
+            if (sp.flags.find('#') != std::string::npos)
+                prefix = conv == 'o' ? "0o" : conv == 'x' ? "0x" : "0X";
+            std::string sign = sp.flags.find('+') != std::string::npos ? "+"
+                               : sp.flags.find(' ') != std::string::npos ? " " : "";
+            std::string body = sign + prefix + digits;
+            if (sp.has_width && (long long)body.size() < sp.width) {
+                size_t pad = (size_t)(sp.width - (long long)body.size());
+                if (sp.flags.find('-') != std::string::npos) body += std::string(pad, ' ');
+                else if (sp.flags.find('0') != std::string::npos)
+                    body = sign + prefix + std::string(pad, '0') + digits;
+                else body = std::string(pad, ' ') + body;
+            }
+            return body;
         }
         throw PercentTypeError(std::string("%") + conv +
                                " format: an integer is required, not " +
@@ -1024,13 +1201,33 @@ std::string apply_fmt_spec(const FmtSpec& sp, const Value& v) {
         if (!v.is_number() && !v.is_bool())
             throw PercentTypeError("must be real number, not " + py_type_name(v));
         double d = v.is_bool() ? (v.as_bool() ? 1.0 : 0.0) : v.as_number();
+        if (!std::isfinite(d)) {
+            // Python zero-pads inf/nan and drops the NaN sign; C does
+            // the opposite on both counts.
+            std::string word = std::isnan(d) ? "nan" : "inf";
+            if (conv == 'E' || conv == 'F' || conv == 'G')
+                for (auto& ch : word) ch = (char)std::toupper((unsigned char)ch);
+            std::string sign = (!std::isnan(d) && d < 0) ? "-"
+                               : sp.flags.find('+') != std::string::npos ? "+"
+                               : sp.flags.find(' ') != std::string::npos ? " " : "";
+            std::string body = sign + word;
+            if (sp.has_width && (long long)body.size() < sp.width) {
+                size_t pad = (size_t)(sp.width - (long long)body.size());
+                if (sp.flags.find('-') != std::string::npos) body += std::string(pad, ' ');
+                else if (sp.flags.find('0') != std::string::npos)
+                    body = sign + std::string(pad, '0') + word;
+                else body = std::string(pad, ' ') + body;
+            }
+            return body;
+        }
         std::string fmt = "%" + sp.flags;
         if (sp.has_width) fmt += std::to_string(sp.width);
         if (sp.has_prec) fmt += "." + std::to_string(sp.prec);
         fmt += conv;
-        char buf[128];
-        std::snprintf(buf, sizeof buf, fmt.c_str(), d);
-        return buf;
+        int need = std::snprintf(nullptr, 0, fmt.c_str(), d);
+        std::string buf((size_t)need + 1, '\0');
+        std::snprintf(buf.data(), buf.size(), fmt.c_str(), d);
+        return buf.c_str();
     }
     throw std::invalid_argument(std::string("unsupported format character '") + conv + "'");
 }
@@ -1419,6 +1616,16 @@ std::optional<InternalFmt> complete_internal(
 }
 
 std::optional<InternalFmt> parse_internal(const std::string& key) {
+    // Fast path: a pure word key is exactly fields=key (field_ends
+    // yields only the whole key, parse_remaining is trivially done);
+    // skip the vector/recursion machinery for the common case.
+    if (!key.empty() &&
+        std::all_of(key.begin(), key.end(),
+                    [](unsigned char c) { return is_word_byte(c); })) {
+        InternalFmt out;
+        out.fields = key;
+        return out;
+    }
     size_t start = 0;
     bool negate = false;
     if (start < key.size() && key[start] == '-') {
@@ -1470,6 +1677,19 @@ TravKey from_user_input(const std::string& field) {
 // _traverse_infodict: split fields on '.' except inside {…}, build a
 // TravPath and traverse with traverse_string=True.
 Value traverse_infodict_fields(const Value& info_dict, const std::string& fields_str) {
+    // Fast path: a single plain field on an object is a dict lookup
+    // (from_user_input makes a str key when it cannot be an int;
+    // traverse discards null / empty-dict results).  Anything else
+    // takes the full path below unchanged.
+    if (info_dict.is_object() && !fields_str.empty() &&
+        !(fields_str[0] >= '0' && fields_str[0] <= '9') &&
+        std::all_of(fields_str.begin(), fields_str.end(),
+                    [](unsigned char c) { return is_word_byte(c); })) {
+        const Value* v = info_dict.find(fields_str);
+        if (!v || v->is_null() || (v->is_object() && v->as_object().empty()))
+            return Value();
+        return *v;
+    }
     std::vector<std::string> pieces;
     {
         std::string cur;
@@ -1560,6 +1780,13 @@ Value get_value_internal(const Value& info, const InternalFmt& m, bool sanitize_
         value = f ? Value(-*f) : Value();
     }
     if (!m.maths.empty()) {
+        // An empty operand that is not last (e.g. '+-5' parses as
+        // (+,'') (-,'5')) raises in upstream get_value regardless of
+        // the base value; a trailing operator ('duration+') has no
+        // operand item at all and just float()s the value.
+        for (size_t k = 0; k + 1 < m.maths.size(); ++k)
+            if (m.maths[k].second.empty())
+                throw std::out_of_range("string index out of range");
         auto cur = float_or_none(value);
         if (!cur) {
             value = Value();
@@ -1567,8 +1794,7 @@ Value get_value_internal(const Value& info, const InternalFmt& m, bool sanitize_
             double v = *cur;
             bool ok = true;
             for (const auto& [op, item] : m.maths) {
-                if (item.empty())
-                    throw std::out_of_range("string index out of range");
+                if (item.empty()) break;  // trailing operator
                 bool neg = item[0] == '-';
                 std::string it = neg ? item.substr(1) : item;
                 auto off = float_or_none(Value(it));
@@ -1648,11 +1874,11 @@ std::optional<ExtSpec> match_external_spec(const std::string& s, size_t pos) {
             had_len = true;
         }
         if (!(f < s.size() &&
-              std::string("diouxXeEfFgGcrsa" "ljhqBUDS").find(s[f]) != std::string::npos) &&
+              in_char_set("diouxXeEfFgGcrsaljhqBUDS", s[f])) &&
             had_len) {
             --f;
         }
-        if (f < s.size() && std::string("diouxXeEfFgGcrsa" "ljhqBUDS").find(s[f]) != std::string::npos) {
+        if (f < s.size() && in_char_set("diouxXeEfFgGcrsaljhqBUDS", s[f])) {
             m.end = f + 1;
             m.conv = s[f];
             m.conversion = flags;
@@ -1673,10 +1899,14 @@ bool is_int_like(const Value& v) {
 
 std::string YoutubeDL::percent_format(const std::string& tmpl, const Value& mapping) {
     std::string out;
+    out.reserve(tmpl.size());
     size_t i = 0;
     while (i < tmpl.size()) {
         if (tmpl[i] != '%') {
-            out += tmpl[i++];
+            size_t next = tmpl.find('%', i);
+            if (next == std::string::npos) next = tmpl.size();
+            out.append(tmpl, i, next - i);
+            i = next;
             continue;
         }
         if (i + 1 < tmpl.size() && tmpl[i + 1] == '%') {
@@ -1685,11 +1915,11 @@ std::string YoutubeDL::percent_format(const std::string& tmpl, const Value& mapp
             continue;
         }
         size_t cur = i + 1;
-        std::optional<std::string> key;
+        std::optional<std::string_view> key;
         if (cur < tmpl.size() && tmpl[cur] == '(') {
-            size_t close = tmpl.find(')', cur + 1);
+            size_t close = find_key_close(tmpl, cur);
             if (close == std::string::npos) throw std::invalid_argument("incomplete format key");
-            key = tmpl.substr(cur + 1, close - (cur + 1));
+            key = std::string_view(tmpl).substr(cur + 1, close - (cur + 1));
             cur = close + 1;
         }
         size_t spec_end = 0;
@@ -1697,12 +1927,24 @@ std::string YoutubeDL::percent_format(const std::string& tmpl, const Value& mapp
         const Value* v = nullptr;
         if (key) {
             // Python looks the mapping key up before validating the
-            // format: KeyError beats ValueError here.
-            v = mapping.find(*key);
-            if (!v) throw std::out_of_range("KeyError: '" + *key + "'");
+            // format: KeyError beats ValueError here.  Compare by
+            // view: dict keys carry NULs and exceed SSO, so the old
+            // substr + find(string) allocated per spec.
+            if (mapping.is_object()) {
+                for (const auto& kv : mapping.as_object()) {
+                    if (kv.first.size() == key->size() &&
+                        std::memcmp(kv.first.data(), key->data(), key->size()) == 0) {
+                        v = &kv.second;
+                        break;
+                    }
+                }
+            }
+            if (!v) throw std::out_of_range("KeyError: '" + std::string(*key) + "'");
         }
         spec = parse_fmt_spec(tmpl, cur, spec_end);
         if (!spec) throw std::invalid_argument("incomplete format");
+        if (spec->conv == '%')
+            throw std::invalid_argument("unsupported format character '%'");
         if (!key) {
             // Bare spec with a mapping argument: %s/%r/%a format the
             // mapping itself, anything else is a TypeError in Python.
@@ -1821,10 +2063,14 @@ std::pair<std::string, Value> YoutubeDL::prepare_outtmpl(const std::string& outt
         return false;
     };
 
+    // Hoisted out of the per-value sanitizer: params do not change
+    // during one prepare_outtmpl call.
     // filename_sanitizer(key, value, restricted)
+    const bool compat_filename_sanitization = has_compat_opt("filename-sanitization");
+    const bool restrict_filenames = param_bool("restrictfilenames", false);
     auto filename_sanitizer = [&](const std::string& key, const Value& value, bool restricted) {
         std::optional<bool> is_id;
-        if (has_compat_opt("filename-sanitization")) {
+        if (compat_filename_sanitization) {
             bool hit = false;
             size_t i = 0;
             while (i < key.size()) {
@@ -1849,7 +2095,7 @@ std::pair<std::string, Value> YoutubeDL::prepare_outtmpl(const std::string& outt
         sanitize_fn_local = opts.sanitize_fn;
     } else if (!opts.sanitize) {
         // pass: sanitize stays falsy, never called
-    } else if (!param_bool("restrictfilenames", false)) {
+    } else if (!restrict_filenames) {
         const Value* wf = params.find("windowsfilenames");
         bool wf_false = wf && wf->is_bool() && !wf->as_bool();
         if (wf_false) {
@@ -1861,12 +2107,12 @@ std::pair<std::string, Value> YoutubeDL::prepare_outtmpl(const std::string& outt
             };
         } else {
             sanitize_fn_local = [&](const std::string& key, const Value& value) {
-                return filename_sanitizer(key, value, param_bool("restrictfilenames", false));
+                return filename_sanitizer(key, value, restrict_filenames);
             };
         }
     } else {
         sanitize_fn_local = [&](const std::string& key, const Value& value) {
-            return filename_sanitizer(key, value, param_bool("restrictfilenames", false));
+            return filename_sanitizer(key, value, restrict_filenames);
         };
     }
 
@@ -1920,7 +2166,7 @@ std::pair<std::string, Value> YoutubeDL::prepare_outtmpl(const std::string& outt
         }
 
         if (opts.exec) {
-            if (std::string("difq").find(fmt.back()) == std::string::npos) {
+            if (!in_char_set("difq", fmt.back())) {
                 throw UnsafeExecExpansionError(
                     "Unsafe conversion(s) in exec command: '" + outtmpl +
                     "'\nConversions such as %()s are too dangerous to be used in "
@@ -1962,6 +2208,12 @@ std::pair<std::string, Value> YoutubeDL::prepare_outtmpl(const std::string& outt
             // variadic(value).as_array() would dangle (the temporary
             // Value is the sole shared_ptr owner of the array).
             Value items = variadic(value);
+            if (value.is_object()) {
+                // variadic(dict) in upstream iterates the keys.
+                std::vector<Value> keys;
+                for (const auto& kv : value.as_object()) keys.push_back(Value(kv.first));
+                items = Value(Value::Array(std::move(keys)));
+            }
             for (const auto& el : items.as_array()) {
                 if (!first) joined += delim;
                 first = false;
@@ -2023,7 +2275,7 @@ std::pair<std::string, Value> YoutubeDL::prepare_outtmpl(const std::string& outt
             } else {
                 fmt = str_fmt;
             }
-        } else if (std::string("rsa").find(fmt.back()) == std::string::npos) {
+        } else if (!in_char_set("rsa", fmt.back())) {
             auto f = float_or_none(value);
             if (!f) {
                 value = Value(default_val);
@@ -2041,21 +2293,46 @@ std::pair<std::string, Value> YoutubeDL::prepare_outtmpl(const std::string& outt
                 value = Value(py_ascii_repr(value));
                 fmt = str_fmt;
             }
-            if (std::string("csra").find(fmt.back()) != std::string::npos) {
+            if (in_char_set("csra", fmt.back())) {
                 value = Value(sanitize_fn_local(last_field, value));
             }
         }
 
-        std::string dict_key =
-            replace_all(key, "%", std::string("%") + '\0') + '\0' + outer.format;
+        std::string dict_key;
+        dict_key.reserve(key.size() + outer.format.size() + 2);
+        if (key.find('%') == std::string::npos) {
+            dict_key = key;
+        } else {
+            for (char c : key) {
+                dict_key += c;
+                if (c == '%') dict_key += '\0';
+            }
+        }
+        dict_key += '\0';
+        dict_key += outer.format;
         tmpl_dict.set(dict_key, value);
-        return outer.prefix + "%(" + dict_key + ")" + fmt;
+        std::string rewritten;
+        rewritten.reserve(outer.prefix.size() + dict_key.size() + fmt.size() + 3);
+        rewritten += outer.prefix;
+        rewritten += "%(";
+        rewritten += dict_key;
+        rewritten += ')';
+        rewritten += fmt;
+        return rewritten;
     };
 
     std::string out;
+    out.reserve(outtmpl.size() + 16);
     size_t i = 0;
     while (i < outtmpl.size()) {
-        if (outtmpl[i] == '%' && (i == 0 || outtmpl[i - 1] != '%')) {
+        if (outtmpl[i] != '%') {
+            size_t next = outtmpl.find('%', i);
+            if (next == std::string::npos) next = outtmpl.size();
+            out.append(outtmpl, i, next - i);
+            i = next;
+            continue;
+        }
+        if (i == 0 || outtmpl[i - 1] != '%') {
             auto m = match_external_spec(outtmpl, i);
             if (m) {
                 out += create_key(*m);
@@ -2087,10 +2364,12 @@ std::optional<std::string> YoutubeDL::prepare_filename_impl(
                 tmpl = v->as_string();
             } else {
                 const Value* d = ot->find("default");
-                tmpl = d && d->is_string() ? d->as_string() : default_outtmpl().at("default");
+                static const auto kDefaults = default_outtmpl();
+                tmpl = d && d->is_string() ? d->as_string() : kDefaults.at("default");
             }
         } else {
-            tmpl = default_outtmpl().at("default");
+            static const auto kDefaults = default_outtmpl();
+            tmpl = kDefaults.at("default");
         }
     } else {
         tmpl = *outtmpl;
@@ -2115,7 +2394,7 @@ std::optional<std::string> YoutubeDL::prepare_filename_impl(
                     filename = replace_extension(filename, ext->as_string(), fe->as_string());
             }
         } else if (tmpl_type && !tmpl_type->empty()) {
-            auto types = outtmpl_types();
+            static const auto types = outtmpl_types();
             auto it = types.find(*tmpl_type);
             if (it != types.end() && !it->second.empty()) {
                 const Value* ext = info_dict.find("ext");
@@ -2161,7 +2440,7 @@ std::optional<std::string> YoutubeDL::prepare_filename_impl(
 
 std::string YoutubeDL::prepare_filename(const Value& info_dict, const std::string& dir_type,
                                         const std::optional<std::string>& outtmpl, bool warn) {
-    if (outtmpl && !dir_type.empty())
+    if (outtmpl && (!dir_type.empty() || outtmpl->empty()))
         throw std::invalid_argument("outtmpl and dir_type are mutually exclusive");
     std::optional<std::string> tmpl_type = outtmpl ? std::nullopt : std::optional<std::string>(dir_type);
     auto filename = prepare_filename_impl(info_dict, outtmpl, tmpl_type);

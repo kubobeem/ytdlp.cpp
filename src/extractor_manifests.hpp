@@ -24,9 +24,13 @@
 //    extractors passes one).
 //  - MPD: a Representation without @mimeType is skipped (Python raises
 //    KeyError). A SegmentTimeline <S> without @d is skipped (Python
-//    raises KeyError). $...$ template substitution supports the
-//    %d-style formats yt-dlp actually generates (width/zero-pad);
-//    exotic %-formats fall back to the raw template text.
+//    raises KeyError). $...$ template substitution follows Python's
+//    % formatting (flags/width/precision/conversion), with width and
+//    precision capped at 32 so a hostile template cannot force a
+//    huge padding allocation; the fragment budget charges the
+//    capped expanded length. A $Bandwidth$ template without a
+//    bandwidth keeps the inherited initialization URL / substitutes
+//    0 in media templates (Python raises TypeError).
 //  - ISM: a manifest without a Duration attribute returns empty
 //    (Python raises KeyError).
 //  - Akamai/Wowza: the manifest-URL rewriting is verbatim; the http
@@ -107,7 +111,8 @@ std::optional<std::pair<XmlNode, std::string>> download_xml_doc(
     const WebpageFetcher& fetch, const std::string& url,
     const std::optional<std::string>& video_id = std::nullopt,
     bool fatal = true, bool fix_ampersands = false,
-    ManifestBudgetPtr budget = nullptr, WarnFn2 warn = nullptr);
+    ManifestBudgetPtr budget = nullptr, WarnFn2 warn = nullptr,
+    ManifestKind expected = ManifestKind::Xml);
 
 // ---- F4M ----
 

@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -294,6 +295,20 @@ std::string executable_dir_compute() {
         if (n < 0) return "";
         if (static_cast<size_t>(n) < buf.size()) {
             std::string path(buf.data(), static_cast<size_t>(n));
+#ifdef __ANDROID__
+            // Termux system-linker-exec: /proc/self/exe is
+            // /system/bin/linker64, so the exe directory (searched
+            // for a bundled libcurl / ca-bundle.crt) would be
+            // /system/bin. termux-exec exports the real path; only
+            // trust it when the linker really is what /proc says.
+            std::string base = path.substr(path.rfind('/') + 1);
+            if (base == "linker" || base == "linker64") {
+                if (const char* real =
+                        std::getenv("TERMUX_EXEC__PROC_SELF_EXE");
+                    real && real[0] == '/')
+                    path = real;
+            }
+#endif
             size_t slash = path.rfind('/');
             return slash == std::string::npos ? "" : path.substr(0, slash);
         }
@@ -502,9 +517,69 @@ std::optional<PreparedRequest> prepare(const FetchRequest& req,
                                        SessionJar* jar) {
     std::map<std::string, std::string> base;
     std::string explicit_cookie;
+    std::set<std::string> seen;
+    // Session default headers (--add-headers/--referer/
+    // --user-agent) sit under the request's own headers: a
+    // same-name request header wins (case-insensitive), like
+    // upstream params http_headers under info/request headers.
+    // A default Cookie is dropped, never sent unscoped; the
+    // CLI scopes header cookies into the jar instead.  The
+    // same wire-safety filters as request headers apply:
+    // internal control and hop-by-hop/framing headers are
+    // never forwarded, case-variant duplicates keep the first.
+    {
+        std::set<std::string> seen_default;
+        for (const auto& [k, v] : opts.default_headers) {
+            std::string lk = lower(k);
+            if (lk == "cookie" || lk == "ytdl-request-proxy" ||
+                lk == "ytdl-socks-proxy" ||
+                lk == "youtubedl-no-compression" ||
+                is_hop_by_hop_header_name(k))
+                continue;
+            if (!seen_default.insert(lk).second) continue;
+            base[k] = v;
+        }
+    }
     for (const auto& [k, v] : req.headers) {
-        if (lower(k) == "cookie") explicit_cookie = v;
-        else base[k] = v;
+        std::string lk = lower(k);
+        // Internal control headers (upstream clean_proxies/clean_headers
+        // pop these before sending). They must never reach the wire:
+        // Ytdl-request-proxy can carry proxy credentials.
+        if (lk == "ytdl-request-proxy" || lk == "ytdl-socks-proxy" ||
+            lk == "youtubedl-no-compression")
+            continue;
+        // Hop-by-hop/framing headers are never forwarded (see
+        // is_hop_by_hop_header_name): the transport sets its own
+        // Host/Content-Length for this hop.
+        if (is_hop_by_hop_header_name(k)) continue;
+        // Case-variant duplicates ("X-A" + "x-a") would both be
+        // sent from a case-sensitive map; keep the first only.
+        if (!seen.insert(lk).second) continue;
+        if (lk == "cookie") {
+            explicit_cookie = v;
+            continue;
+        }
+        // Request header wins over a same-name default header
+        // (case-insensitive), without leaving both spellings.
+        for (auto it = base.begin(); it != base.end();) {
+            if (lower(it->first) == lk)
+                it = base.erase(it);
+            else
+                ++it;
+        }
+        base[k] = v;
+    }
+    // Session default headers (--add-headers/--referer/XFF) sit
+    // under per-request headers; being in base, they persist
+    // across redirect hops and sensitive ones are stripped on
+    // origin change exactly like extractor-supplied headers.
+    for (const auto& [k, v] : opts.default_headers) {
+        bool present = false;
+        for (const auto& [bk, bv] : base) {
+            (void)bv;
+            if (lower(bk) == lower(k)) { present = true; break; }
+        }
+        if (!present) base[k] = v;
     }
     std::string url = build_url_with_query(req.url, req.query);
     return prepare_hop(url, req.data, std::move(base), explicit_cookie,
@@ -549,7 +624,8 @@ std::optional<RawResponse> raw_fetch_redirects(
     const PreparedRequest& p, const HttpOptions& opts, std::FILE* file_out,
     const std::string& file_path, const DownloadProgress& progress,
     SessionJar* jar, std::atomic<bool>* abort_flag,
-    std::int64_t body_cap, bool cumulative_cap) {
+    std::int64_t body_cap, bool cumulative_cap,
+    const std::shared_ptr<RequestThrottle>& throttle) {
     PreparedRequest cur = p;
     std::int64_t file_start = -1;
     if (file_out) file_start = file_tell64(file_out);
@@ -566,25 +642,33 @@ std::optional<RawResponse> raw_fetch_redirects(
     // transferred 90000 bytes charged as 0, repeatable
     // against the byte pool. Report a network-error
     // response carrying the cumulative count instead.
-    auto fail_spent = [&]() -> std::optional<RawResponse> {
-        if (spent <= 0) return std::nullopt;
+    auto fail_spent = [&](bool no_retry = false)
+        -> std::optional<RawResponse> {
+        if (spent <= 0 && !no_retry) return std::nullopt;
         RawResponse out;
         out.network_error = true;
+        out.no_retry = no_retry;
         out.downloaded_bytes = spent;
         out.final_url = cur.url;
         if (cumulative_cap && body_cap >= 0 && spent >= body_cap)
             out.body_overflow = true;
         return out;
     };
+    const long max_redirects = clamp_max_redirects(opts.max_redirects);
     for (long hop = 0;; ++hop) {
+        if (deadline_remaining_ms(opts) == 0) return fail_spent();
         // Every hop, including headers added after prepare()
         // (Range), must stay a valid http/https request.
         if (!is_http_or_https_url(cur.url) ||
             !valid_http_headers(cur.headers))
-            return fail_spent();
+            return fail_spent(true);
         std::int64_t hop_cap = body_cap;
         if (cumulative_cap && body_cap >= 0)
             hop_cap = body_cap > spent ? body_cap - spent : 0;
+        // --sleep-requests pacing per hop: the initial request
+        // and every internal redirect hop reserve a start slot.
+        if (throttle && !throttle->wait(abort_flag))
+            return fail_spent();
         auto resp = raw_fetch_once(cur, opts, file_out, file_path, progress,
                                    abort_flag, hop_cap);
         if (!resp) return fail_spent();
@@ -592,12 +676,18 @@ std::optional<RawResponse> raw_fetch_redirects(
             resp->downloaded_bytes >= 0
                 ? resp->downloaded_bytes
                 : static_cast<std::int64_t>(resp->body.size());
-        spent += hop_bytes;
+        spent = hop_bytes > 0 &&
+                        spent > std::numeric_limits<std::int64_t>::max() -
+                                    hop_bytes
+                    ? std::numeric_limits<std::int64_t>::max()
+                    : spent + hop_bytes;
         resp->downloaded_bytes = spent;
         if (cumulative_cap && body_cap >= 0 && spent > body_cap)
             resp->body_overflow = true;
         resp->final_url = cur.url;
-        if (jar)
+        // A detached hedge loser must not write the jar
+        // after the download returned (save/probe race).
+        if (jar && !(abort_flag && abort_flag->load()))
             for (const auto& sc : resp->set_cookies)
                 jar->store_from_header(cur.url, sc);
         bool redirect = !resp->network_error &&
@@ -619,9 +709,17 @@ std::optional<RawResponse> raw_fetch_redirects(
             }
             return resp;
         }
-        if (hop >= opts.max_redirects) {
-            if (cumulative_cap) return resp;
+        if (hop >= max_redirects) {
+            // Hop limit: a failure, never the last redirect
+            // body as a successful response. The cumulative
+            // path used to return the 302 resp untouched, so
+            // the budgeted fetcher / get_bytes handed the
+            // caller a redirect-loop body as content (charged,
+            // but successful). downloaded_bytes already
+            // carries the whole chain for billing; no_retry
+            // because re-asking repeats the same loop.
             resp->network_error = true;
+            resp->no_retry = true;
             resp->body.clear();
             return resp;
         }
@@ -634,7 +732,17 @@ std::optional<RawResponse> raw_fetch_redirects(
         }
         std::string next_url = resolve_url(cur.url, resp->location);
         // A redirect must not bounce the client to file:/ftp:/...
-        if (!is_http_or_https_url(next_url)) return fail_spent();
+        if (!is_http_or_https_url(next_url)) return fail_spent(true);
+        // 307/308 resend the POST body; on an https->http
+        // downgrade that body (often a token/login payload)
+        // would cross in cleartext even though Authorization
+        // and the explicit Cookie are stripped by origin.
+        // Refuse instead of silently dropping the body into
+        // a GET the caller never asked for. 301/302/303
+        // already drop the body below, any origin.
+        if (cur.data && !cur.data->empty() &&
+            is_https_downgrade(cur.url, next_url))
+            return fail_spent(true);
         // Discard the redirect body if this hop actually wrote
         // one to the file (libcurl path). The curl-CLI path
         // commits only kept responses, so its file position is
@@ -702,7 +810,7 @@ std::optional<RawResponse> raw_fetch_redirects(
         auto next = prepare_hop(next_url, data, std::move(base),
                                 cur.explicit_cookie,
                                 cur.explicit_cookie_origin, opts, jar);
-        if (!next) return fail_spent();
+        if (!next) return fail_spent(true);
         cur = std::move(*next);
     }
 }
@@ -724,9 +832,10 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
                                      SessionJar* jar,
                                      std::atomic<bool>* abort_flag,
                                      std::int64_t body_cap,
-                                     bool cumulative_cap) {
-    int attempts = opts.retries;
-    if (attempts < 1) attempts = 1;
+                                     bool cumulative_cap,
+                                     std::shared_ptr<RequestThrottle>
+                                         throttle) {
+    int attempts = clamp_http_retries(opts.retries);
     std::int64_t file_start = file_out ? file_tell64(file_out) : -1;
     auto aborted = [&] {
         return abort_flag && abort_flag->load();
@@ -762,9 +871,14 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
             attempt_cap = body_cap > spent ? body_cap - spent : 0;
         resp = raw_fetch_redirects(p, opts, file_out, file_path, progress,
                                    jar, abort_flag, attempt_cap,
-                                   cumulative_cap);
+                                   cumulative_cap, throttle);
         if (resp && resp->downloaded_bytes >= 0) {
-            spent += resp->downloaded_bytes;
+            spent =
+                resp->downloaded_bytes > 0 &&
+                        spent > std::numeric_limits<std::int64_t>::max() -
+                                    resp->downloaded_bytes
+                    ? std::numeric_limits<std::int64_t>::max()
+                    : spent + resp->downloaded_bytes;
             resp->downloaded_bytes = spent;
             if (cumulative_cap && body_cap >= 0 &&
                 spent > body_cap)
@@ -779,6 +893,7 @@ std::optional<RawResponse> raw_fetch(const PreparedRequest& p,
                          resp ? resp->body.size() : size_t(0));
         }
         if (aborted()) break;
+        if (resp && resp->no_retry) break;
         if (resp && !resp->network_error &&
             resp->status != 429 && resp->status < 500)
             break;

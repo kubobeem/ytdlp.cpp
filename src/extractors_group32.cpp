@@ -904,6 +904,7 @@ public:
         if (const auto* p_values = url_qs.get("p");
             p_values && !p_values->empty())
             part_id = int_or_none(Value(p_values->back()));
+        if (part_id && *part_id == 0) part_id = std::nullopt;  // ?p=0 is falsy upstream
 
         if (is_anthology && !part_id &&
             yes_playlist(ctx.params, video_id, video_id, Value(), "playlist",
@@ -1249,13 +1250,12 @@ public:
                     "This video is for premium members only");
         }
 
+        // Python: play_check.play_detail == 'PLAY_PREVIEW' or
+        // play_video_type == 'preview'.
         bool is_preview = false;
-        for (const char* key : {"play_check", "play_detail"}) {
-            if (const Value* detail = bb_get(play_info, key)) {
-                if (bb_str(*detail, "play_video_type").value_or("") == "PLAY_PREVIEW")
-                    is_preview = true;
-            }
-        }
+        if (const Value* check = bb_get(play_info, "play_check");
+            check && bb_str(*check, "play_detail").value_or("") == "PLAY_PREVIEW")
+            is_preview = true;
         if (bb_str(play_info, "play_video_type").value_or("") == "preview")
             is_preview = true;
         if (is_preview)
@@ -1959,12 +1959,19 @@ class BilibiliCollectionListIE : public InfoExtractor,
 public:
     std::string ie_key() const override { return "BilibiliCollectionList"; }
     std::string valid_url() const override {
-        return R"RE(https?://space\.bilibili\.com/(?P<mid>\d+)/channel/collectiondetail/?\?sid=(?P<sid>\d+)|https?://space\.bilibili\.com/(?P<mid>\d+)/lists/(?P<sid>\d+))RE";
+        return R"RE(https?://space\.bilibili\.com/(?P<mid>\d+)/channel/collectiondetail/?\?sid=(?P<sid>\d+)|https?://space\.bilibili\.com/(?P<mid2>\d+)/lists/(?P<sid2>\d+))RE";
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         auto groups = match_valid_url(url).first;
-        std::string mid = bb2_group(groups, "mid");
-        std::string sid = bb2_group(groups, "sid");
+        // Second pattern branch uses mid2/sid2 (PyRegex named groups
+        // must be unique; duplicate names made branch 1 unusable).
+        auto pick = [&groups](const char* a, const char* b) {
+            auto it = groups.find(a);
+            if (it != groups.end() && !it->second.empty()) return it->second;
+            return bb2_group(groups, b);
+        };
+        std::string mid = pick("mid", "mid2");
+        std::string sid = pick("sid", "sid2");
         std::string playlist_id = mid + "_" + sid;
 
         auto fetch_page = [&](long long page_idx) -> Value {
@@ -2021,12 +2028,19 @@ class BilibiliSeriesListIE : public InfoExtractor,
 public:
     std::string ie_key() const override { return "BilibiliSeriesList"; }
     std::string valid_url() const override {
-        return R"RE(https?://space\.bilibili\.com/(?P<mid>\d+)/channel/seriesdetail/?\?\bsid=(?P<sid>\d+)|https?://space\.bilibili\.com/(?P<mid>\d+)/lists/(?P<sid>\d+)/?\?(?:[^#]+&)?type=series(?:[&#]|$))RE";
+        return R"RE(https?://space\.bilibili\.com/(?P<mid>\d+)/channel/seriesdetail/?\?\bsid=(?P<sid>\d+)|https?://space\.bilibili\.com/(?P<mid2>\d+)/lists/(?P<sid2>\d+)/?\?(?:[^#]+&)?type=series(?:[&#]|$))RE";
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         auto groups = match_valid_url(url).first;
-        std::string mid = bb2_group(groups, "mid");
-        std::string sid = bb2_group(groups, "sid");
+        // Second pattern branch uses mid2/sid2 (PyRegex named groups
+        // must be unique; duplicate names made branch 1 unusable).
+        auto pick = [&groups](const char* a, const char* b) {
+            auto it = groups.find(a);
+            if (it != groups.end() && !it->second.empty()) return it->second;
+            return bb2_group(groups, b);
+        };
+        std::string mid = pick("mid", "mid2");
+        std::string sid = pick("sid", "sid2");
         std::string playlist_id = mid + "_" + sid;
 
         // Playlist meta is fetched separately, fatal=False upstream.
@@ -3302,7 +3316,7 @@ private:
 
 class BiliIntlSeriesIE : public InfoExtractor, public BiliIntlBaseIE {
 public:
-    std::string ie_key() const override { return "biliIntl:series"; }
+    std::string ie_key() const override { return "BiliIntlSeries"; }  // IE_NAME is biliIntl:series
     std::string valid_url() const override {
         return R"RE(https?://(?:www\.)?bili(?:bili\.tv|intl\.com)/(?:[a-zA-Z]{2}/)?(?:play|media)/(?P<id>\d+)/?(?:[?#]|$))RE";
     }

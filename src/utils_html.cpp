@@ -5,6 +5,7 @@
 #include <regex>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 #include "html_entities.hpp"
 
 namespace ytdlp {
@@ -450,13 +451,20 @@ Value extract_attributes(const std::string& html_element) {
     ScannedTag tag = scan_tag(html_element, html_element.find('<'));
     Value::Object out;
     if (!tag.is_tag) return Value(std::move(out));
+    // Index attribute names; a find_if over `out` per attribute
+    // made a tag with many attributes O(n^2).
+    std::unordered_map<std::string, size_t> index;
+    index.reserve(tag.attrs.size() * 2);
     for (auto& attr : tag.attrs) {
         std::string name = lower_str(attr.first);
         Value v;
         if (attr.second) v = Value(unescape_html(*attr.second));
-        auto it = std::find_if(out.begin(), out.end(), [&](const auto& kv) { return kv.first == name; });
-        if (it != out.end()) it->second = v;
-        else out.push_back({name, v});
+        auto it = index.find(name);
+        if (it != index.end()) out[it->second].second = v;
+        else {
+            index.emplace(name, out.size());
+            out.push_back({name, v});
+        }
     }
     return Value(std::move(out));
 }

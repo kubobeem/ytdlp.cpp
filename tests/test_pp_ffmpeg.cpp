@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <tuple>
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
@@ -242,6 +243,34 @@ int main() {
         CHECK(t3 && *t3 == "best" && !s3);
         auto [t4, s4] = resolve_mapping("", "best");
         CHECK(t4 && *t4 == "best");
+        // Oracle (upstream resolve_mapping): split('>', 1) only,
+        // mapping lowercased, source compared case-sensitively,
+        // Python strip() whitespace.
+        auto [t5, s5] = resolve_mapping("mp3", "mp3>wav>flac");
+        CHECK(t5 && *t5 == "wav>flac" && !s5);
+        auto [t6, s6] = resolve_mapping("mp4", "mp3>wav>flac");
+        CHECK(!t6 && s6);
+        auto [t7, s7] = resolve_mapping("mp4", "webm>opus/MP4>MP3");
+        CHECK(t7 && *t7 == "mp3" && !s7);
+        auto [t8, s8] = resolve_mapping("MP3", "mp3");
+        CHECK(t8 && *t8 == "mp3" && !s8);
+        auto [t9, s9] = resolve_mapping("mp4", " mp4 >\vmp3\f");
+        CHECK(t9 && *t9 == "mp3" && !s9);
+        auto [t10, s10] = resolve_mapping("mp4", "");
+        CHECK(t10 && t10->empty() && !s10);
+        // FORMAT_RE (create_mapping_re over best+ACODECS keys).
+        std::vector<std::string> audio_supported = {
+            "best", "mp3", "aac", "m4a", "opus", "vorbis", "flac", "alac", "wav"};
+        CHECK(mapping_matches("best", audio_supported));
+        CHECK(mapping_matches("mp4>mp3/webm>opus", audio_supported));
+        CHECK(mapping_matches(" mp3 ", audio_supported));
+        CHECK(mapping_matches("mp3\n", audio_supported));
+        CHECK(!mapping_matches("MP3", audio_supported));
+        CHECK(!mapping_matches("mp3x", audio_supported));
+        CHECK(!mapping_matches("mp3/", audio_supported));
+        CHECK(!mapping_matches("/mp3", audio_supported));
+        CHECK(!mapping_matches("mp3>", audio_supported));
+        CHECK(!mapping_matches(">mp3", audio_supported));
     }
     {
         CHECK_EQ(imghdr_what_bytes({0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A}).value_or(""),
@@ -526,18 +555,149 @@ int main() {
         CHECK(fs::exists(info.get_string("filepath")));
     }
     {
-        // quality_args: libmp3lame q=5 -> -q:a 5; q>10 -> -b:a.
+        // quality_args oracle (upstream _quality_args, quality is
+        // a Python float): f'{q}k' / f'{v}' keep '.0' and full
+        // shortest-repr digits.
         PpYdl ydl = make_ydl();
         FakeRunner fake;
-        FFmpegExtractAudioPP pp(&ydl, "mp3", 5.0, false, fake.as_runner());
-        auto args = pp.quality_args("libmp3lame");
-        CHECK_EQ(args.size(), 2u);
-        CHECK_EQ(args[0], "-q:a");
-        CHECK_EQ(args[1], "5");
-        FFmpegExtractAudioPP pp2(&ydl, "mp3", 192.0, false, fake.as_runner());
-        auto args2 = pp2.quality_args("libmp3lame");
-        CHECK_EQ(args2[0], "-b:a");
-        CHECK_EQ(args2[1], "192k");
+        auto qa = [&](std::optional<double> q, const std::string& codec) {
+            FFmpegExtractAudioPP pp(&ydl, "mp3", q, false, fake.as_runner());
+            return pp.quality_args(codec);
+        };
+        CHECK(qa(std::nullopt, "libmp3lame").empty());
+        CHECK(qa(5.0, "libopus").empty());
+        CHECK(qa(5.0, "flac").empty());
+        CHECK(qa(5.0, "").empty());  // Python codec=None
+        CHECK_EQ(qa(0.0, "libmp3lame")[1], "0.0");
+        CHECK_EQ(qa(5.0, "libmp3lame")[1], "5.0");
+        CHECK_EQ(qa(10.0, "libmp3lame")[1], "10.0");
+        CHECK_EQ(qa(0.0, "libvorbis")[1], "10.0");
+        CHECK_EQ(qa(10.0, "libvorbis")[1], "0.0");
+        CHECK_EQ(qa(5.0, "aac")[1], "2.05");
+        CHECK_EQ(qa(10.0, "aac")[1], "0.10000000000000009");
+        CHECK_EQ(qa(0.0, "aac")[1], "4.0");
+        CHECK_EQ(qa(5.0, "libfdk_aac")[0], "-vbr");
+        CHECK_EQ(qa(5.0, "libfdk_aac")[1], "3");  // int(3.0) truncates
+        CHECK_EQ(qa(0.0, "libfdk_aac")[1], "5");
+        CHECK_EQ(qa(10.0, "libfdk_aac")[1], "1");
+        CHECK_EQ(qa(-5.0, "libmp3lame")[1], "-5.0");
+        CHECK_EQ(qa(10.5, "libmp3lame")[0], "-b:a");
+        CHECK_EQ(qa(10.5, "libmp3lame")[1], "10.5k");
+        CHECK_EQ(qa(192.0, "libmp3lame")[1], "192.0k");
+        CHECK_EQ(qa(128.5, "flac")[1], "128.5k");  // q>10: any codec
+        CHECK_EQ(qa(1000000.0, "libmp3lame")[1], "1000000.0k");
+        CHECK_EQ(qa(1234567.5, "libmp3lame")[1], "1234567.5k");
+        CHECK_EQ(qa(1e16, "libmp3lame")[1], "1e+16k");
+        // Non-finite quality never reaches the argv / int() cast.
+        FFmpegExtractAudioPP ppnan(&ydl, "mp3",
+                                   std::numeric_limits<double>::quiet_NaN(),
+                                   false, fake.as_runner());
+        CHECK_THROWS(ppnan.quality_args("libfdk_aac"));
+        FFmpegExtractAudioPP ppinf(&ydl, "mp3",
+                                   std::numeric_limits<double>::infinity(),
+                                   false, fake.as_runner());
+        CHECK_THROWS(ppinf.quality_args("libmp3lame"));
+    }
+    {
+        // alac/wav: ACODECS encoder is None upstream, so no
+        // -acodec flag at all (and the ACODECS opts are replaced
+        // by the quality args when re-encoding). Never '-acodec' ''.
+        for (const char* target : {"alac", "wav", "vorbis"}) {
+            std::string dir = tmpdir(std::string("extract_") + target);
+            std::string file = dir + "/song.mp4";
+            write_file(file, "data");
+            PpYdl ydl = make_ydl();
+            FakeRunner fake;
+            fake.ffprobe_flat =
+                "[STREAM]\nindex=0\ncodec_name=opus\ncodec_type=audio\n[/STREAM]\n";
+            FFmpegExtractAudioPP pp(&ydl, target, 5.0, false, fake.as_runner());
+            auto [del, info] = pp.run_wrapped(info_with(file, "mp4"));
+            std::string want_ext =
+                std::string(target) == "alac" ? "m4a"
+                : std::string(target) == "wav" ? "wav" : "ogg";
+            CHECK_EQ(info.get_string("ext"), want_ext);
+            bool saw_vn = false, saw_empty = false;
+            for (const auto& c : fake.calls) {
+                if (has_arg(c, "-vn")) {
+                    saw_vn = true;
+                    CHECK(!has_arg(c, ""));
+                    if (std::string(target) == "vorbis") {
+                        CHECK(has_pair(c, "-acodec", "libvorbis"));
+                        CHECK(has_pair(c, "-q:a", "5.0"));
+                    } else {
+                        CHECK(!has_arg(c, "-acodec"));
+                    }
+                }
+                if (has_arg(c, "")) saw_empty = true;
+            }
+            CHECK(saw_vn);
+            CHECK(!saw_empty);
+        }
+    }
+    {
+        // aac target, opus filecodec, q=5: re-encode branch
+        // replaces ACODECS opts, so '-f adts' is dropped upstream
+        // and only the quality args remain.
+        std::string dir = tmpdir("extract_aac_recode");
+        std::string file = dir + "/song.mp4";
+        write_file(file, "data");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.ffprobe_flat =
+            "[STREAM]\nindex=0\ncodec_name=opus\ncodec_type=audio\n[/STREAM]\n";
+        FFmpegExtractAudioPP pp(&ydl, "aac", 5.0, false, fake.as_runner());
+        auto [del, info] = pp.run_wrapped(info_with(file, "mp4"));
+        CHECK_EQ(info.get_string("ext"), "m4a");
+        bool saw = false;
+        for (const auto& c : fake.calls) {
+            if (has_pair(c, "-acodec", "aac")) {
+                saw = true;
+                CHECK(has_pair(c, "-q:a", "2.05"));
+                CHECK(!has_pair(c, "-f", "adts"));
+            }
+        }
+        CHECK(saw);
+    }
+    {
+        // best + unknown filecodec -> mp3/libmp3lame fallback;
+        // best + common audio ext -> skip before any probe;
+        // empty preferredcodec -> 'best' (Python `or 'best'`).
+        std::string dir = tmpdir("extract_best_unknown");
+        std::string file = dir + "/song.mp4";
+        write_file(file, "data");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        fake.ffprobe_flat =
+            "[STREAM]\nindex=0\ncodec_name=wmav2\ncodec_type=audio\n[/STREAM]\n";
+        FFmpegExtractAudioPP pp(&ydl, "best", std::nullopt, false, fake.as_runner());
+        auto [del, info] = pp.run_wrapped(info_with(file, "mp4"));
+        CHECK_EQ(info.get_string("ext"), "mp3");
+        bool saw = false;
+        for (const auto& c : fake.calls)
+            if (has_pair(c, "-acodec", "libmp3lame")) saw = true;
+        CHECK(saw);
+
+        std::string file2 = dir + "/song2.wma";
+        write_file(file2, "data");
+        FakeRunner fake2;
+        FFmpegExtractAudioPP pp2(&ydl, "", std::nullopt, false, fake2.as_runner());
+        auto [del2, info2] = pp2.run_wrapped(info_with(file2, "wma"));
+        CHECK(del2.empty());
+        CHECK(fake2.calls.empty());  // skipped: no version/ffprobe
+    }
+    {
+        // Unsupported target (mapping bypassing FORMAT_RE) is a
+        // PostProcessingError, not std::out_of_range, and the raw
+        // target never reaches an ffmpeg argv.
+        std::string dir = tmpdir("extract_bad_target");
+        std::string file = dir + "/song.mp4";
+        write_file(file, "data");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegExtractAudioPP pp(&ydl, "xyz;rm", std::nullopt, false,
+                                fake.as_runner());
+        CHECK_THROWS(pp.run_wrapped(info_with(file, "mp4")));
+        for (const auto& c : fake.calls) CHECK(!has_arg(c, "-vn"));
     }
 
     // ---- VideoConvertor / Remuxer ----
@@ -568,6 +728,106 @@ int main() {
         }
         CHECK(xvid);
         CHECK_EQ(info.get_string("ext"), "avi");
+    }
+
+    {
+        // SUPPORTED_EXTS / FORMAT_RE parity (18 exts, upstream order).
+        const auto& sup = video_convertor_supported_exts();
+        CHECK_EQ(sup.size(), 18u);
+        CHECK_EQ(sup.front(), "avi");
+        CHECK_EQ(sup[6], "webm");
+        CHECK_EQ(sup[7], "aac");
+        CHECK_EQ(sup.back(), "wav");
+        CHECK(mapping_matches("aac>m4a/mov>mp4/mkv", sup));
+        CHECK(mapping_matches("gif", sup));
+        CHECK(mapping_matches("vorbis", sup));
+        CHECK(!mapping_matches("ts", sup));
+        CHECK(!mapping_matches("MP4", sup));
+        CHECK(!mapping_matches("mp4>mkv>avi", sup));
+        CHECK(!mapping_matches("best", sup));
+        // resolve_mapping: split('>', 1) and Python strip() set.
+        auto [tm, sm] = resolve_mapping("mp4", "mp4>mkv>avi");
+        CHECK(tm && *tm == "mkv>avi" && !sm);
+        auto [tv, sv] = resolve_mapping("mp4", "mp4>\vMKV\f");
+        CHECK(tv && *tv == "mkv" && !sv);
+        auto [tn, sn] = resolve_mapping("mp4", "webm>mkv");
+        CHECK(!tn && sn);
+    }
+    {
+        // Remux must stream-copy (-c copy), not re-encode: the
+        // inherited run_impl used to call the static recode
+        // options_for, so every remux target lost -c copy and avi
+        // even gained libxvid.
+        for (const char* target : {"mkv", "avi", "mp4"}) {
+            std::string dir = tmpdir(std::string("remux_") + target);
+            std::string file = dir + "/v.webm";
+            write_file(file, "data");
+            PpYdl ydl = make_ydl();
+            FakeRunner fake;
+            FFmpegVideoRemuxerPP pp(&ydl, target, fake.as_runner());
+            CHECK_EQ(pp.pp_key(), "VideoRemuxer");
+            auto [del, info] = pp.run_wrapped(info_with(file, "webm"));
+            CHECK_EQ(info.get_string("ext"), target);
+            bool copy = false, xvid = false;
+            for (const auto& c : fake.calls) {
+                if (has_pair(c, "-c", "copy")) copy = true;
+                if (has_pair(c, "-c:v", "libxvid")) xvid = true;
+            }
+            CHECK(copy);
+            CHECK(!xvid);
+        }
+        // Recode must NOT stream-copy.
+        std::string dir = tmpdir("recode_nocopy");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "data");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegVideoConvertorPP pp(&ydl, "mkv", fake.as_runner());
+        CHECK_EQ(pp.pp_key(), "VideoConvertor");
+        auto [del, info] = pp.run_wrapped(info_with(file, "mp4"));
+        CHECK_EQ(info.get_string("ext"), "mkv");
+        for (const auto& c : fake.calls) CHECK(!has_pair(c, "-c", "copy"));
+    }
+    {
+        // Mapping rules + skip decisions: same-format and
+        // no-mapping sources never invoke ffmpeg.
+        std::string dir = tmpdir("remux_rules");
+        std::string file = dir + "/v.mov";
+        write_file(file, "data");
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegVideoRemuxerPP pp(&ydl, "aac>m4a/mov>mp4/mkv", fake.as_runner());
+        auto [del, info] = pp.run_wrapped(info_with(file, "mov"));
+        CHECK_EQ(info.get_string("ext"), "mp4");
+        CHECK(!del.empty());
+
+        PpYdl ydl2 = make_ydl();
+        FakeRunner fake2;
+        FFmpegVideoRemuxerPP same(&ydl2, "mp4", fake2.as_runner());
+        auto [del2, info2] = same.run_wrapped(info_with(file, "mp4"));
+        CHECK(del2.empty());
+        CHECK(fake2.calls.empty());
+        CHECK_EQ(info2.get_string("ext"), "mp4");
+
+        PpYdl ydl3 = make_ydl();
+        FakeRunner fake3;
+        FFmpegVideoConvertorPP nomap(&ydl3, "webm>mkv", fake3.as_runner());
+        auto [del3, info3] = nomap.run_wrapped(info_with(file, "mp4"));
+        CHECK(del3.empty());
+        CHECK(fake3.calls.empty());
+    }
+    {
+        // Unsupported / injection-shaped targets are refused before
+        // any ffmpeg argv is built (target becomes the output ext).
+        for (const char* bad : {"ts", "-y", "..", "mkv;rm", "", "mp4>mkv>avi"}) {
+            PpYdl ydl = make_ydl();
+            FakeRunner fake;
+            FFmpegVideoRemuxerPP pp(&ydl, bad, fake.as_runner());
+            auto [del, info] = pp.run_wrapped(info_with("/tmp/v.mp4", "mp4"));
+            CHECK(del.empty());
+            CHECK(fake.calls.empty());
+            CHECK_EQ(info.get_string("ext"), "mp4");
+        }
     }
 
     // ---- EmbedSubtitle ----
@@ -605,6 +865,65 @@ int main() {
             if (has_pair(c, "-metadata:s:s:0", "language=eng")) mapped = true;
         }
         CHECK(mapped);
+    }
+    {
+        // Decision matrix vs the pinned upstream oracle
+        // (scripts/oracle_embed_subtitle.py, 119 cases): embed
+        // iff container in {mp4,mov,m4a,webm,mkv,mka}, sub ext
+        // != json, and webm only takes vtt. -c:s mov_text only
+        // for the mp4 family; -map -0:s/-dn/-ignore_unknown
+        // always; no subtitle disposition.
+        std::string dir = tmpdir("embedsub_matrix");
+        const std::vector<std::string> containers = {
+            "mp4", "mov", "m4a", "webm", "mkv", "mka", "avi", "MP4"};
+        const std::vector<std::string> sub_exts = {
+            "vtt", "srt", "ass", "json", "json3", "srv3", "ttml"};
+        int cases = 0;
+        for (const auto& ext : containers) {
+            for (const auto& sub_ext : sub_exts) {
+                ++cases;
+                std::string file = dir + "/v." + ext;
+                std::string sub = dir + "/en." + sub_ext;
+                write_file(file, "data");
+                write_file(sub, "x");
+                PpYdl ydl = make_ydl();
+                FakeRunner fake;
+                FFmpegEmbedSubtitlePP pp(&ydl, false, fake.as_runner());
+                Value info = info_with(file, ext);
+                Value sub_info = Value::object({
+                    {"filepath", Value(sub)},
+                    {"ext", Value(sub_ext)},
+                    {"name", Value("English")},
+                });
+                Value subs = Value::object({});
+                subs.set("en", sub_info);
+                info.set("requested_subtitles", subs);
+                auto [del, out_info] = pp.run_wrapped(info);
+                bool supported = ext == "mp4" || ext == "mov" ||
+                                 ext == "m4a" || ext == "webm" ||
+                                 ext == "mkv" || ext == "mka";
+                bool expect = supported && sub_ext != "json" &&
+                              (ext != "webm" || sub_ext == "vtt");
+                bool ran = false;
+                for (const auto& c : fake.calls) {
+                    if (!has_pair(c, "-map", "-0:s")) continue;
+                    ran = true;
+                    CHECK(has_arg(c, "-dn"));
+                    CHECK(has_arg(c, "-ignore_unknown"));
+                    bool mov_text =
+                        ext == "mp4" || ext == "mov" || ext == "m4a";
+                    CHECK_EQ(has_pair(c, "-c:s", "mov_text"), mov_text);
+                    CHECK(!has_arg(c, "-disposition:s:s:0"));
+                    CHECK(has_pair(c, "-metadata:s:s:0",
+                                   "handler_name=English"));
+                    CHECK(has_pair(c, "-metadata:s:s:0",
+                                   "title=English"));
+                }
+                CHECK_EQ(ran, expect);
+                CHECK_EQ(del.size(), expect ? 1u : 0u);
+            }
+        }
+        CHECK_EQ(cases, 56);
     }
 
     // ---- Metadata ----
@@ -692,6 +1011,134 @@ int main() {
         CHECK(map_v);
         CHECK(map_a);
     }
+    {
+        // Multi-audio merge (oracle: FFmpegMergerPP.run on the
+        // pinned upstream): every requested format maps its own
+        // a:0/v:0, audio before video within a format, and the
+        // m3u8 AAC fixup indexes OUTPUT audio streams in order.
+        std::string dir = tmpdir("merger_multi");
+        std::vector<std::string> files;
+        for (const char* n : {"v.mp4", "a1.m4a", "a2.webm", "both.mp4"}) {
+            write_file(dir + "/" + n, "x");
+            files.push_back(dir + "/" + n);
+        }
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;  // ffprobe reports aac
+        FFmpegMergerPP pp(&ydl, fake.as_runner());
+        Value info = info_with(dir + "/out.mkv", "mkv");
+        auto fmt = [](const std::string& fp, const char* vc, const char* ac,
+                      const char* proto) {
+            return Value::object({{"filepath", Value(fp)},
+                                  {"vcodec", Value(std::string(vc))},
+                                  {"acodec", Value(std::string(ac))},
+                                  {"protocol", Value(std::string(proto))}});
+        };
+        info.set("requested_formats",
+                 Value::array({fmt(files[0], "avc1", "none", "https"),
+                               fmt(files[1], "none", "mp4a", "m3u8_native"),
+                               fmt(files[2], "none", "opus", "m3u8"),
+                               fmt(files[3], "avc1", "mp4a", "https")}));
+        Value merge_list = Value::array({});
+        for (const auto& f : files) merge_list.as_array().push_back(Value(f));
+        info.set("__files_to_merge", merge_list);
+        auto [del, out] = pp.run_wrapped(info);
+        CHECK_EQ(del.size(), 4u);
+        bool seq = false;
+        for (const auto& c : fake.calls) {
+            // The exact -map/-bsf subsequence, in order.
+            std::vector<std::string> got;
+            for (size_t i = 0; i + 1 < c.size(); ++i) {
+                if (c[i] == "-map" || c[i].rfind("-bsf:a:", 0) == 0) {
+                    got.push_back(c[i]);
+                    got.push_back(c[i + 1]);
+                }
+            }
+            std::vector<std::string> want = {
+                "-map", "0:v:0", "-map", "1:a:0", "-bsf:a:0", "aac_adtstoasc",
+                "-map", "2:a:0", "-bsf:a:1", "aac_adtstoasc",
+                "-map", "3:a:0", "-map", "3:v:0"};
+            if (got == want) seq = true;
+        }
+        CHECK(seq);
+    }
+    {
+        // Mismatched / empty / stdin merge inputs are refused
+        // before ffmpeg runs (an extra file would be deleted
+        // unmerged; no -map would drop all but one audio).
+        std::string dir = tmpdir("merger_mismatch");
+        std::string v = dir + "/v.mp4", a = dir + "/a.m4a";
+        write_file(v, "v");
+        write_file(a, "a");
+        auto try_merge = [&](Value rf, Value files) {
+            PpYdl ydl = make_ydl();
+            FakeRunner fake;
+            FFmpegMergerPP pp(&ydl, fake.as_runner());
+            Value info = info_with(dir + "/out.mkv", "mkv");
+            if (!rf.is_null()) info.set("requested_formats", rf);
+            if (!files.is_null()) info.set("__files_to_merge", files);
+            bool threw = false;
+            try {
+                pp.run_wrapped(info);
+            } catch (const PostProcessingError&) {
+                threw = true;
+            }
+            // No conversion call may have happened.
+            for (const auto& c : fake.calls) CHECK(!has_arg(c, "-map"));
+            return threw;
+        };
+        Value one_fmt = Value::array({Value::object(
+            {{"filepath", Value(v)}, {"vcodec", Value(std::string("avc1"))},
+             {"acodec", Value(std::string("none"))}})});
+        CHECK(try_merge(one_fmt, Value::array({Value(v), Value(a)})));  // extra
+        CHECK(try_merge(one_fmt, Value::array({})));                    // missing
+        CHECK(try_merge(Value(), Value::array({Value(v)})));            // no rf
+        CHECK(try_merge(one_fmt, Value::array({Value(std::string("-"))})));
+        CHECK(try_merge(one_fmt,
+                        Value::array({Value(std::string("pipe:0"))})));
+    }
+    {
+        // Language metadata per stream (oracle:
+        // FFmpegMetadataPP._get_metadata_opts): explicit
+        // meta<i>_language wins (setdefault), multi-audio formats
+        // advance the stream index one by one, a combined
+        // format counts 2, region tags collapse via short2long.
+        PpYdl ydl = make_ydl();
+        FakeRunner fake;
+        FFmpegMetadataPP pp(&ydl, true, false, Value(false), fake.as_runner());
+        Value info = Value::object({
+            {"meta0_language", Value(std::string("fra"))},
+            {"meta2_language", Value(std::string("deu"))},
+            {"requested_formats",
+             Value::array({
+                 Value::object({{"vcodec", Value(std::string("avc1"))},
+                                {"acodec", Value(std::string("none"))},
+                                {"language", Value(std::string("en"))}}),
+                 Value::object({{"vcodec", Value(std::string("none"))},
+                                {"acodec", Value(std::string("mp4a"))},
+                                {"language", Value(std::string("ja"))}}),
+                 Value::object({{"vcodec", Value(std::string("none"))},
+                                {"acodec", Value(std::string("opus"))},
+                                {"language", Value(std::string("es-419"))}}),
+                 Value::object({{"vcodec", Value(std::string("avc1"))},
+                                {"acodec", Value(std::string("mp4a"))},
+                                {"language", Value(std::string("PT-BR"))}}),
+                 Value::object({{"vcodec", Value(std::string("none"))},
+                                {"acodec", Value(std::string("none"))},
+                                {"language", Value(std::string("xx"))}}),
+                 Value::object({{"language", Value(std::string("yue"))}}),
+             })},
+        });
+        auto opts = pp.metadata_opts(info);
+        CHECK(has_pair(opts, "-metadata:s:0", "language=fra"));  // explicit
+        CHECK(has_pair(opts, "-metadata:s:1", "language=jpn"));
+        CHECK(has_pair(opts, "-metadata:s:2", "language=deu"));  // explicit
+        CHECK(!has_pair(opts, "-metadata:s:2", "language=spa"));
+        CHECK(has_pair(opts, "-metadata:s:3", "language=por"));
+        CHECK(has_pair(opts, "-metadata:s:4", "language=por"));
+        CHECK(has_pair(opts, "-metadata:s:5", "language=xx"));
+        CHECK(has_pair(opts, "-metadata:s:6", "language=yue"));
+        CHECK(has_pair(opts, "-metadata:s:7", "language=yue"));
+    }
 
     // ---- Fixups ----
     {
@@ -707,7 +1154,7 @@ int main() {
         auto [del, out] = pp.run_wrapped(info);
         bool aspect = false;
         for (const auto& c : fake.calls) {
-            if (has_pair(c, "-aspect", "1.5")) aspect = true;
+            if (has_pair(c, "-aspect", "1.500000")) aspect = true;
         }
         CHECK(aspect);
     }
@@ -720,6 +1167,10 @@ int main() {
         FakeRunner fake;
         FFmpegFixupM4aPP pp(&ydl, fake.as_runner());
         Value info = info_with(file, "m4a");
+        // Audio-only fixup: upstream _restrict_to classifies a
+        // missing vcodec as video, so the fixture must say so.
+        info.set("vcodec", Value("none"));
+        info.set("acodec", Value("aac"));
         info.set("container", Value("m4a_dash"));
         auto [del, out] = pp.run_wrapped(info);
         bool fmp4 = false;
@@ -727,6 +1178,66 @@ int main() {
             if (has_pair(c, "-f", "mp4")) fmp4 = true;
         }
         CHECK(fmp4);
+    }
+    {
+        // Fixup判定 parity (oracle: upstream FFmpegFixup*PP.run):
+        // Stretched fires only for video with ratio not in (1, None);
+        // M4a fires only for audio with container m4a_dash (a missing
+        // acodec counts as audio); images never fire.
+        auto count_fixups = [](FakeRunner& fake) {
+            int n = 0;
+            for (const auto& c : fake.calls) {
+                if (has_pair(c, "-aspect", "1.500000") || has_pair(c, "-f", "mp4")) ++n;
+            }
+            return n;
+        };
+        std::string dir = tmpdir("fixup_parity");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "data");
+        PpYdl ydl = make_ydl();
+        for (auto [vcodec, acodec, ratio, want] : std::vector<std::tuple<const char*, const char*, double, int>>{
+                 {"avc", "aac", 1.5, 1}, {"avc", "aac", 1.0, 0},
+                 {"none", "aac", 1.5, 0}, {"none", "none", 1.5, 0}}) {
+            FakeRunner fake;
+            FFmpegFixupStretchedPP pp(&ydl, fake.as_runner());
+            Value info = info_with(file, "mp4");
+            info.set("vcodec", Value(vcodec));
+            info.set("acodec", Value(acodec));
+            info.set("stretched_ratio", Value(ratio));
+            pp.run_wrapped(info);
+            CHECK_EQ(count_fixups(fake), want);
+        }
+        {
+            FakeRunner fake;
+            FFmpegFixupStretchedPP pp(&ydl, fake.as_runner());
+            Value info = info_with(file, "mp4");  // no stretched_ratio
+            info.set("vcodec", Value("avc"));
+            pp.run_wrapped(info);
+            CHECK_EQ(count_fixups(fake), 0);
+        }
+        for (auto [vcodec, acodec, container, want] :
+             std::vector<std::tuple<const char*, const char*, const char*, int>>{
+                 {"none", "aac", "m4a_dash", 1}, {"avc", "aac", "m4a_dash", 0},
+                 {"none", "none", "m4a_dash", 0}, {"none", "aac", "mp4", 0}}) {
+            FakeRunner fake;
+            FFmpegFixupM4aPP pp(&ydl, fake.as_runner());
+            Value info = info_with(file, "m4a");
+            info.set("vcodec", Value(vcodec));
+            info.set("acodec", Value(acodec));
+            info.set("container", Value(container));
+            pp.run_wrapped(info);
+            CHECK_EQ(count_fixups(fake), want);
+        }
+        {
+            // vcodec=none, acodec key absent: upstream counts as audio.
+            FakeRunner fake;
+            FFmpegFixupM4aPP pp(&ydl, fake.as_runner());
+            Value info = info_with(file, "m4a");
+            info.set("vcodec", Value("none"));
+            info.set("container", Value("m4a_dash"));
+            pp.run_wrapped(info);
+            CHECK_EQ(count_fixups(fake), 1);
+        }
     }
     {
         // M3u8 fixup: mpegts-in-mp4 needs fixup; mp4 does not.
@@ -739,6 +1250,11 @@ int main() {
         info.set("protocol", Value("m3u8_native"));
         CHECK(pp.needs_fixup(info));
         fake.ffprobe_json = R"({"streams":[],"format":{"format_name":"mp4"}})";
+        CHECK(!pp.needs_fixup(info));
+        // traverse_obj(casesense=False): key-insensitive, value exact.
+        fake.ffprobe_json = R"({"streams":[],"format":{"FORMAT_NAME":"mpegts"}})";
+        CHECK(pp.needs_fixup(info));
+        fake.ffprobe_json = R"({"streams":[],"format":{"format_name":"MPEGTS"}})";
         CHECK(!pp.needs_fixup(info));
     }
     {
@@ -843,6 +1359,217 @@ int main() {
             if (has_arg(c, "-ss")) ++runs;
         }
         CHECK_EQ(runs, 2);
+    }
+    {
+        // SplitChapters argv parity: -ss/-t are Python str(float)
+        // (shortest round-trip), not %g's 6 significant digits.
+        std::string dir = tmpdir("split_precision");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "data");
+        PpYdl ydl = make_ydl();
+        int n = 0;
+        ydl.prepare_filename = [&](const Value&, const std::string&) {
+            return dir + "/c" + std::to_string(++n) + ".mp4";
+        };
+        FakeRunner fake;
+        FFmpegSplitChaptersPP pp(&ydl, false, fake.as_runner());
+        Value info = info_with(file, "mp4");
+        info.set("chapters", Value::array({
+            Value::object({{"start_time", Value(3661.123456789)},
+                           {"end_time", Value(3722.987654321)},
+                           {"title", Value("A")}}),
+            Value::object({{"start_time", Value(0.00001)},
+                           {"end_time", Value(0.00002)},
+                           {"title", Value("B")}}),
+            Value::object({{"start_time", Value(1e16)},
+                           {"end_time", Value(1e16 + 2)},
+                           {"title", Value("C")}}),
+        }));
+        pp.run_wrapped(info);
+        bool ss = false, t = false, tiny = false, huge = false;
+        for (const auto& c : fake.calls) {
+            if (has_pair(c, "-ss", "3661.123456789")) ss = true;
+            if (has_pair(c, "-t", "61.86419753199971")) t = true;
+            if (has_pair(c, "-ss", "1e-05")) tiny = true;
+            if (has_pair(c, "-ss", "1e+16")) huge = true;
+        }
+        CHECK(ss && t && tiny && huge);
+    }
+    {
+        // Missing chapter title -> section_title is null (upstream
+        // chapter.get), never a stale section_* from the info dict.
+        std::string dir = tmpdir("split_stale");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "data");
+        PpYdl ydl = make_ydl();
+        Value seen;
+        ydl.prepare_filename = [&](const Value& inf, const std::string&) {
+            seen = inf;
+            return dir + "/c1.mp4";
+        };
+        FakeRunner fake;
+        FFmpegSplitChaptersPP pp(&ydl, false, fake.as_runner());
+        Value info = info_with(file, "mp4");
+        info.set("section_title", Value("STALE"));
+        info.set("section_start", Value(999.0));
+        info.set("chapters", Value::array({Value::object(
+                     {{"start_time", Value(0.0)}, {"end_time", Value(5.0)}})}));
+        pp.run_wrapped(info);
+        const Value* st = seen.find("section_title");
+        CHECK(st && st->is_null());
+        CHECK_EQ(seen.get_number("section_start"), 0.0);
+        CHECK_EQ(seen.get_number("section_number"), 1.0);
+    }
+    {
+        // Invalid intervals throw before any ffmpeg run, including
+        // when an earlier chapter was valid (no partial split).
+        std::string dir = tmpdir("split_invalid");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "data");
+        auto chapter = [](Value s, Value e) {
+            Value c = Value::object({});
+            if (!s.is_null()) c.set("start_time", s);
+            if (!e.is_null()) c.set("end_time", e);
+            c.set("title", Value("A"));
+            return c;
+        };
+        std::vector<Value> bad = {
+            chapter(Value(), Value(5.0)),                 // missing start
+            chapter(Value("-i"), Value(5.0)),             // argv injection attempt
+            chapter(Value(true), Value(5.0)),             // bool is not a time
+            chapter(Value(std::numeric_limits<double>::quiet_NaN()), Value(5.0)),
+            chapter(Value(0.0), Value(std::numeric_limits<double>::infinity())),
+            chapter(Value(-3.0), Value(5.0)),             // negative start
+            chapter(Value(10.0), Value(5.0)),             // end before start
+            chapter(Value(5.0), Value(5.0)),              // zero length
+            Value("not-a-chapter"),
+        };
+        for (const auto& b : bad) {
+            PpYdl ydl = make_ydl();
+            int n = 0;
+            ydl.prepare_filename = [&](const Value&, const std::string&) {
+                return dir + "/c" + std::to_string(++n) + ".mp4";
+            };
+            FakeRunner fake;
+            FFmpegSplitChaptersPP pp(&ydl, false, fake.as_runner());
+            Value info = info_with(file, "mp4");
+            info.set("chapters", Value::array(
+                         {chapter(Value(0.0), Value(5.0)), b,
+                          chapter(Value(5.0), Value(9.0))}));
+            CHECK_THROWS(pp.run_wrapped(info));
+            int runs = 0;
+            for (const auto& c : fake.calls)
+                if (has_arg(c, "-ss")) ++runs;
+            CHECK_EQ(runs, 0);
+        }
+        // Missing end_time on a non-last chapter (fixup only fills
+        // the last one).
+        PpYdl ydl = make_ydl();
+        ydl.prepare_filename = [dir](const Value&, const std::string&) {
+            return dir + "/c.mp4";
+        };
+        FakeRunner fake;
+        FFmpegSplitChaptersPP pp(&ydl, false, fake.as_runner());
+        Value info = info_with(file, "mp4");
+        info.set("chapters", Value::array({chapter(Value(0.0), Value()),
+                                           chapter(Value(5.0), Value(9.0))}));
+        CHECK_THROWS(pp.run_wrapped(info));
+    }
+    {
+        // Duplicate destinations, a destination aliasing the input,
+        // "-" and "" all throw before any ffmpeg run; the input is
+        // left untouched.
+        std::string dir = tmpdir("split_dup");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "data");
+        auto two_chapters = [&] {
+            Value info = info_with(file, "mp4");
+            info.set("chapters", Value::array({
+                Value::object({{"start_time", Value(0.0)}, {"end_time", Value(5.0)}, {"title", Value("A")}}),
+                Value::object({{"start_time", Value(5.0)}, {"end_time", Value(9.0)}, {"title", Value("A")}}),
+            }));
+            return info;
+        };
+        for (const std::string& dest :
+             {dir + "/same.mp4", dir + "/./v.mp4", dir + "/sub/../v.mp4",
+              std::string("-"), std::string("")}) {
+            PpYdl ydl = make_ydl();
+            ydl.prepare_filename = [dest](const Value&, const std::string&) {
+                return dest;
+            };
+            FakeRunner fake;
+            FFmpegSplitChaptersPP pp(&ydl, false, fake.as_runner());
+            CHECK_THROWS(pp.run_wrapped(two_chapters()));
+            int runs = 0;
+            for (const auto& c : fake.calls)
+                if (has_arg(c, "-ss")) ++runs;
+            CHECK_EQ(runs, 0);
+        }
+        CHECK_EQ(read_file(file), "data");
+        // ensure_dir_exists failure is an error, not a silent skip.
+        PpYdl ydl = make_ydl();
+        int n = 0;
+        ydl.prepare_filename = [&](const Value&, const std::string&) {
+            return dir + "/c" + std::to_string(++n) + ".mp4";
+        };
+        ydl.ensure_dir_exists = [](const std::string&) { return false; };
+        FakeRunner fake;
+        FFmpegSplitChaptersPP pp(&ydl, false, fake.as_runner());
+        CHECK_THROWS(pp.run_wrapped(two_chapters()));
+    }
+
+    {
+        // Duplicate destinations through a symlinked parent (neither
+        // file exists yet), a destination that is an existing
+        // directory, and a rejected plan creating no directories:
+        // all throw before any ffmpeg run.
+        std::string dir = tmpdir("split_alias");
+        std::string file = dir + "/v.mp4";
+        write_file(file, "data");
+        fs::create_directories(dir + "/real");
+        fs::create_directories(dir + "/adir");
+        std::error_code ec;
+        fs::create_directory_symlink(dir + "/real", dir + "/link", ec);
+        auto two_chapters = [&] {
+            Value info = info_with(file, "mp4");
+            info.set("chapters", Value::array({
+                Value::object({{"start_time", Value(0.0)}, {"end_time", Value(5.0)}, {"title", Value("A")}}),
+                Value::object({{"start_time", Value(5.0)}, {"end_time", Value(9.0)}, {"title", Value("B")}}),
+            }));
+            return info;
+        };
+        if (!ec) {
+            PpYdl ydl = make_ydl();
+            std::vector<std::string> dests = {dir + "/link/c.mp4", dir + "/real/c.mp4"};
+            size_t k = 0;
+            int ensures = 0;
+            ydl.prepare_filename = [&](const Value&, const std::string&) {
+                return dests.at(k++);
+            };
+            ydl.ensure_dir_exists = [&](const std::string&) { ++ensures; return true; };
+            FakeRunner fake;
+            FFmpegSplitChaptersPP pp(&ydl, false, fake.as_runner());
+            CHECK_THROWS(pp.run_wrapped(two_chapters()));
+            CHECK_EQ(ensures, 0);
+            int runs = 0;
+            for (const auto& c : fake.calls)
+                if (has_arg(c, "-ss")) ++runs;
+            CHECK_EQ(runs, 0);
+        }
+        {
+            PpYdl ydl = make_ydl();
+            ydl.prepare_filename = [dir](const Value&, const std::string&) {
+                return dir + "/adir";
+            };
+            FakeRunner fake;
+            FFmpegSplitChaptersPP pp(&ydl, false, fake.as_runner());
+            CHECK_THROWS(pp.run_wrapped(two_chapters()));
+            int runs = 0;
+            for (const auto& c : fake.calls)
+                if (has_arg(c, "-ss")) ++runs;
+            CHECK_EQ(runs, 0);
+        }
+        CHECK_EQ(read_file(file), "data");
     }
 
     // ---- ThumbnailsConvertor ----
@@ -1314,8 +2041,9 @@ int main() {
         CHECK_EQ(read_file(out), "keep-me");
     }
     {
-        // replace_file onto an existing destination replaces it and
-        // removes the source (webp fixup rename).
+        // Webp fixup rename must not clobber an existing t.webp
+        // (a user's own file): it renames to a claimed .webp
+        // sibling, removes the source and updates filepath.
         std::string dir = tmpdir("replace_existing");
         std::string thumb = dir + "/t.jpg";
         write_file(thumb, std::string("RIFF\x00\x00\x00\x00WEBP", 12) + "new");
@@ -1331,7 +2059,15 @@ int main() {
         info.set("thumbnails", thumbs_arr);
         pp.fixup_webp(info, -1);
         CHECK(!fs::exists(thumb));
-        CHECK(read_file(dir + "/t.webp").find("new") != std::string::npos);
+        CHECK_EQ(read_file(dir + "/t.webp"), "old");
+        const Value* thumbs = info.find("thumbnails");
+        CHECK(thumbs && thumbs->is_array() && thumbs->as_array().size() == 1);
+        std::string fixed =
+            thumbs->as_array()[0].get_string("filepath");
+        CHECK(fixed != dir + "/t.webp");
+        CHECK(fixed.size() > 5 &&
+              fixed.compare(fixed.size() - 5, 5, ".webp") == 0);
+        CHECK(read_file(fixed).find("new") != std::string::npos);
         for (const auto& e : fs::directory_iterator(dir)) {
             CHECK(e.path().filename().string().find(".replace-") == std::string::npos);
         }

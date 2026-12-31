@@ -1794,8 +1794,11 @@ public:
     std::string valid_url() const override {
         return R"RE(https?://(?:www\.)?linkedin\.com/learning/(?P<id>[^/?#]+))RE";
     }
-    // Python suitable() excludes LinkedInLearningIE URLs; not
-    // virtual here -- registration order handles it (see header).
+    // Python: suitable() is False when LinkedInLearningIE matches.
+    bool suitable(const std::string& url) const override {
+        return !LinkedInLearningIE().suitable(url) &&
+               InfoExtractor::suitable(url);
+    }
 
     Value real_extract(const std::string& url,
                        ExtractContext& ctx) override {

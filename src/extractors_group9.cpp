@@ -485,11 +485,25 @@ IE_CLASS(DLiveVODIE, "dlive:vod",
     });
 IE_END
 
-IE_CLASS(DLiveStreamIE, "dlive:stream",
-         // Note: Python has (?!p/) here; PyRegex has no lookaround, so the
-         // exclusion is dropped — DLiveVODIE is registered first and wins
-         // /p/ URLs in dispatch.
-         R"RE(https?://(?:www\.)?dlive\.tv/(?P<id>[\w.-]+))RE")
+// Python _VALID_URL has (?!p/); PyRegex has no lookaround, so the
+// exclusion lives in suitable() (base suitable() is virtual).
+class DLiveStreamIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "dlive:stream"; }
+    std::string valid_url() const override {
+        return R"RE(https?://(?:www\.)?dlive\.tv/(?P<id>[\w.-]+))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        size_t host = url.find("://");
+        size_t path = host == std::string::npos
+                          ? std::string::npos
+                          : url.find('/', host + 3);
+        if (path != std::string::npos &&
+            url.compare(path + 1, 2, "p/") == 0)
+            return false;
+        return InfoExtractor::suitable(url);
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string display_name = match_id(url).value_or("");
     std::string body = "{\"query\": \"query {\\n  userByDisplayName(displayname:\\\"" +
         display_name + "\\\") {\\n    livestream {\\n      content\\n      createdAt\\n      title\\n      thumbnailUrl\\n      watchingCount\\n    }\\n    username\\n  }\\n}\"}";

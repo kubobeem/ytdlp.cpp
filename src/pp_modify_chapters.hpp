@@ -12,6 +12,15 @@
 //  - The chapter title template is evaluated through
 //    PpYdl::evaluate_outtmpl (core); tests inject a minimal evaluator
 //    for %(...)s / %(...)l.
+//  - Interval hardening (Python crashes or emits garbage concat
+//    specs): duplicate remove_ranges collapse (set semantics,
+//    first-seen order); inverted/NaN ranges throw at construction;
+//    a remove range may end at +inf ("*10-"); empty cuts are
+//    dropped and negative cut starts clamp to 0 in
+//    remove_marked_arrange_sponsors; make_concat_opts clamps cuts
+//    to [0, duration], drops empty/out-of-file intervals, sorts
+//    and merges touching cuts; cuts that clamp away entirely skip
+//    the ffmpeg concat in run_impl.
 #pragma once
 
 #include <functional>

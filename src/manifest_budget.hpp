@@ -63,9 +63,11 @@
 // degrades to fewer formats, like fragment truncation.
 #pragma once
 
+#include <cctype>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -109,11 +111,39 @@ struct ManifestBudget {
     // sub-manifests cannot add up to gigabytes of downloads.
     static constexpr long long kMaxSubManifestHops = 256;
     static constexpr long long kMaxSubManifestBytes = 64LL << 20;
+    // Per-document manifest cap, inside the pooled byte
+    // budget above: without it one document could spend the
+    // whole 64 MiB pool (and be buffered/parsed whole) while
+    // every later manifest starved.  32 MiB matches the F4M
+    // downloader's pre-existing manifest limit and is far
+    // above a real master/media playlist or MPD (a few MiB
+    // at most); the pool still bounds the total across hops.
+    static constexpr long long kMaxManifestBytes = 32LL << 20;
     // Total DASH template source bytes prepared.  Real
     // templates are a few hundred bytes and a manifest carries
     // a handful of distinct ones; this only binds when
     // preparation itself is being amplified.
     static constexpr long long kMaxPrepareBytes = 64LL << 20;
+    // Ordinary JSON documents parsed for one extraction
+    // (parse_json_ie: _download_json, embedded player/config
+    // JSON, search_json, ...).  A webpage-capped 64 MiB text
+    // like "[0,0,0,...]" describes ~32M values; each Value is
+    // ~80 bytes plus container overhead, so the finished tree
+    // is gigabytes -- node amplification the manifest pools
+    // above never see, because it happens before any format
+    // is built.  Per document the cap matches devalue's
+    // (1M nodes / 64 MiB of decoded strings, far above a real
+    // player response); the shared pool across the extraction
+    // is larger, since successive documents are usually
+    // discarded after use, but still bounds total parse work
+    // and retained trees when an extractor keeps them all.
+    // Retries (ignore_extra truncation) and failed parses
+    // draw from the same pool: the partial tree was allocated.
+    static constexpr long long kMaxJsonNodesPerDocument = 1LL << 20;
+    static constexpr long long kMaxJsonStringBytesPerDocument =
+        64LL << 20;
+    static constexpr long long kMaxJsonNodes = 4LL << 20;
+    static constexpr long long kMaxJsonStringBytes = 128LL << 20;
 
     long long formats_left = kMaxFormats;
     long long retained_bytes_left = kMaxRetainedBytes;
@@ -122,6 +152,8 @@ struct ManifestBudget {
     long long hops_left = kMaxSubManifestHops;
     long long hop_bytes_left = kMaxSubManifestBytes;
     long long prepare_bytes_left = kMaxPrepareBytes;
+    long long json_nodes_left = kMaxJsonNodes;
+    long long json_string_bytes_left = kMaxJsonStringBytes;
     bool warned_formats = false;
     bool warned_fragments = false;
     bool warned_hops = false;
@@ -164,10 +196,15 @@ struct ManifestBudget {
     // per-entry overhead, before expanding/allocating it.
     bool take_fragment(const WarnFn& warn, long long expanded_url_bytes) {
         if (expanded_url_bytes < 0) expanded_url_bytes = 0;
-        long long charge = expanded_url_bytes + kFragmentOverheadCharge;
-        if (fragments_left > 0 && fragment_bytes_left >= charge) {
+        // Compare before adding the overhead: an absurd
+        // expanded_url_bytes near LLONG_MAX would overflow the
+        // charge into a negative, apparently affordable value.
+        if (fragments_left > 0 &&
+            expanded_url_bytes <=
+                fragment_bytes_left - kFragmentOverheadCharge) {
             --fragments_left;
-            fragment_bytes_left -= charge;
+            fragment_bytes_left -=
+                expanded_url_bytes + kFragmentOverheadCharge;
             return true;
         }
         if (!warned_fragments) {
@@ -187,8 +224,8 @@ struct ManifestBudget {
     bool fragment_budget_spent_for(long long expanded_url_bytes) const {
         if (expanded_url_bytes < 0) expanded_url_bytes = 0;
         return fragments_left <= 0 ||
-               fragment_bytes_left <
-                   expanded_url_bytes + kFragmentOverheadCharge;
+               expanded_url_bytes >
+                   fragment_bytes_left - kFragmentOverheadCharge;
     }
     // True when one format/track of `retained_bytes` could
     // be charged right now, without charging it.  Callers
@@ -249,6 +286,23 @@ struct ManifestBudget {
                      "templates; truncating the fragment list");
         }
         return false;
+    }
+    // Deduct what one JSON parse actually consumed (nodes and
+    // decoded string bytes, as reported by
+    // parse_json_budgeted).  Called on failure too: a rejected
+    // parse still allocated its partial tree, so retrying
+    // against a fresh allowance would multiply the work.
+    // Saturates at zero; the caller caps the parse itself at
+    // min(per-document cap, pool remaining).
+    void charge_json(long long nodes, long long string_bytes) {
+        if (nodes > 0)
+            json_nodes_left =
+                nodes >= json_nodes_left ? 0 : json_nodes_left - nodes;
+        if (string_bytes > 0)
+            json_string_bytes_left =
+                string_bytes >= json_string_bytes_left
+                    ? 0
+                    : json_string_bytes_left - string_bytes;
     }
 
 private:
@@ -387,6 +441,139 @@ inline long long manifest_retained_estimate(const Value& root,
             return kCap + 1;
     }
     return total;
+}
+
+// ---- manifest Content-Type classification ----
+//
+// The transport used to drop Content-Type entirely, so a
+// manifest fetch could not tell an HTML error page, a JSON
+// error body or a media file from a playlist except by
+// feeding it to the parser, and a direct manifest URL served
+// without a manifest extension could not be recognised by
+// type at all.  Classification is deliberately conservative:
+// only a type that unambiguously names a manifest kind (or
+// generic XML), or one that unambiguously is not a manifest,
+// is classified; everything else -- missing, text/plain,
+// application/octet-stream and other misconfigurations real
+// CDNs serve playlists with -- is Unknown and accepted, so
+// the body sniff / parser remains the arbiter there.
+enum class ManifestKind {
+    Unknown,      // missing / generic / unrecognised: accept
+    Hls,
+    Dash,
+    F4m,
+    Smil,
+    Ism,
+    Xml,          // generic XML (text/xml, *+xml, ...)
+    NotManifest,  // html / json / image / media / pdf / ...
+};
+
+inline ManifestKind classify_manifest_content_type(
+    std::string_view content_type) {
+    // A header value is a short token; an implausibly long
+    // one is not evidence of anything (and must not be
+    // retained or echoed into a warning whole).
+    if (content_type.size() > 1024) return ManifestKind::Unknown;
+    // Duplicate Content-Type headers are joined with ", " by
+    // Response::get_header; the last one wins, like the
+    // transport's own header handling.  Commas inside a
+    // quoted parameter (codecs="a,b") do not separate.
+    size_t start = 0;
+    bool quoted = false;
+    for (size_t i = 0; i < content_type.size(); ++i) {
+        char c = content_type[i];
+        if (c == '"' && (i == 0 || content_type[i - 1] != '\\'))
+            quoted = !quoted;
+        else if (c == ',' && !quoted)
+            start = i + 1;
+    }
+    std::string_view v = content_type.substr(start);
+    // Strip parameters ("; charset=utf-8", "; codecs=...").
+    v = v.substr(0, v.find(';'));
+    while (!v.empty() &&
+           std::isspace(static_cast<unsigned char>(v.front())))
+        v.remove_prefix(1);
+    while (!v.empty() &&
+           std::isspace(static_cast<unsigned char>(v.back())))
+        v.remove_suffix(1);
+    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
+        v.remove_prefix(1);
+        v.remove_suffix(1);
+    }
+    std::string mt;
+    mt.reserve(v.size());
+    for (char c : v) {
+        unsigned char u = static_cast<unsigned char>(c);
+        // A media type is token/token; whitespace, controls
+        // or a missing slash make it unusable as evidence.
+        if (u <= 0x20 || u == 0x7f) return ManifestKind::Unknown;
+        mt += static_cast<char>(std::tolower(u));
+    }
+    size_t slash = mt.find('/');
+    if (slash == std::string::npos || slash == 0 ||
+        slash + 1 >= mt.size() ||
+        mt.find('/', slash + 1) != std::string::npos)
+        return ManifestKind::Unknown;
+    std::string type = mt.substr(0, slash);
+    std::string subtype = mt.substr(slash + 1);
+
+    if (mt == "application/vnd.apple.mpegurl" ||
+        mt == "application/x-mpegurl" ||
+        mt == "application/mpegurl" ||
+        mt == "audio/mpegurl" || mt == "audio/x-mpegurl" ||
+        mt == "application/vnd.apple.mpegurl.audio")
+        return ManifestKind::Hls;
+    if (mt == "application/dash+xml") return ManifestKind::Dash;
+    if (mt == "application/f4m+xml" ||
+        mt == "application/hds+xml" || mt == "video/f4m")
+        return ManifestKind::F4m;
+    if (mt == "application/smil" || mt == "application/smil+xml")
+        return ManifestKind::Smil;
+    if (mt == "application/vnd.ms-sstr+xml")
+        return ManifestKind::Ism;
+    if (mt == "text/html" || mt == "application/xhtml+xml" ||
+        mt == "application/json" || mt == "application/pdf" ||
+        type == "image" || type == "font")
+        return ManifestKind::NotManifest;
+    // Media files are not manifests (the manifest types
+    // under audio/video were matched above).
+    if (type == "video" || type == "audio")
+        return ManifestKind::NotManifest;
+    if (subtype == "xml" ||
+        (subtype.size() > 4 &&
+         subtype.compare(subtype.size() - 4, 4, "+xml") == 0))
+        return ManifestKind::Xml;
+    return ManifestKind::Unknown;
+}
+
+// True when a document fetched as `expected` may be parsed
+// as such given its Content-Type: Unknown always may (see
+// above), a specific kind must match itself or generic XML,
+// generic XML accepts every XML manifest kind, and a
+// NotManifest type never may.
+inline bool manifest_content_type_acceptable(
+    ManifestKind expected, std::string_view content_type) {
+    if (expected == ManifestKind::Unknown) return true;
+    ManifestKind got = classify_manifest_content_type(content_type);
+    if (got == ManifestKind::Unknown) return true;
+    if (got == ManifestKind::NotManifest) return false;
+    if (expected == ManifestKind::Xml)
+        return got != ManifestKind::Hls;
+    return got == expected || got == ManifestKind::Xml;
+}
+
+inline const char* manifest_kind_name(ManifestKind kind) {
+    switch (kind) {
+        case ManifestKind::Hls: return "HLS";
+        case ManifestKind::Dash: return "DASH";
+        case ManifestKind::F4m: return "F4M";
+        case ManifestKind::Smil: return "SMIL";
+        case ManifestKind::Ism: return "ISM";
+        case ManifestKind::Xml: return "XML";
+        case ManifestKind::NotManifest: return "non-manifest";
+        case ManifestKind::Unknown: return "unknown";
+    }
+    return "unknown";
 }
 
 }  // namespace ytdlp

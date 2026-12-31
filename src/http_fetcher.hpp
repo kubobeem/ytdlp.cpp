@@ -36,10 +36,13 @@
 // fetcher contract: download_* decides fatal vs non-fatal.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -53,8 +56,12 @@ struct HttpOptions {
     std::string user_agent;  // empty -> default_user_agent()
     long timeout_sec = 30;   // whole request; 0 = no limit (downloads)
     long connect_timeout_sec = 15;
-    long max_redirects = 10;
-    int retries = 3;  // transient-failure attempts (non-file requests)
+    long max_redirects = 10;  // clamped to [0, 30] at fetch time
+    // Absolute total budget across redirect hops/retries
+    // (v0.1.5 A-4): timeout_sec alone is per-hop, so a probe
+    // with 10 redirects could run 11x its nominal timeout.
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+    int retries = 3;  // transient-failure attempts; clamped [1, 10]
     // HTTP/2 for API/extraction requests; media downloads turn
     // this off (measured 2026-12-25: googlevideo Range chunks over
     // HTTP/2 were consistently slower and far more variable than
@@ -76,13 +83,59 @@ struct HttpOptions {
     // <= 0 disables the cap.
     std::int64_t max_webpage_bytes = 64 << 20;
     std::int64_t max_get_bytes = 256 << 20;
-    // --sleep-requests: seconds to sleep between extraction
-    // requests (0 = off). Applied by the CLI fetch wrapper.
+    // --sleep-requests: minimum seconds between request starts
+    // (0 = off). One RequestThrottle per HttpSession applies it
+    // to every session request path: fetcher, get_bytes,
+    // download_file/download_stream (each chunk/hedge attempt),
+    // retries, and every internal redirect hop. Requests made
+    // outside the session (external downloader tools and their
+    // redirect probe, the update check) are not covered.
     double sleep_interval_requests = 0;
+    // Resolved proxy map (resolve_proxies output). Only consulted
+    // when proxies_set: then every request explicitly gets the
+    // selected proxy, or direct ("") when none applies / no_proxy
+    // matches. Unset is also direct: the backend always pins
+    // CURLOPT_PROXY/--proxy ("" when unset), so curl's own env
+    // lookup never applies implicitly (secaudit mid). A caller
+    // that wants env proxies must resolve them explicitly into
+    // this map (library compat path, YoutubeDL::proxies()).
+    std::map<std::string, std::optional<std::string>> proxies;
+    bool proxies_set = false;
+    // --source-address / -4 (0.0.0.0) / -6 (::): the wildcard
+    // forms select the address family, any other IP literal is
+    // bound as the local interface address.
+    std::optional<std::string> source_address;
+    // --add-headers/--referer/--user-agent: sent on every request
+    // unless the request sets the same header name itself
+    // (case-insensitive). A Cookie entry is never sent from here
+    // (unscoped cookies must not leak to every host); redirect
+    // handling drops sensitive entries cross-origin as usual.
+    std::map<std::string, std::string> default_headers;
+    // Raw network proxy (cli_wire_network): only for callers that
+    // never resolved proxies; the CLI path always resolves into
+    // the map above (explicit-only, env never implicit).
+    std::optional<std::string> proxy;
+    int ip_resolve = 0;  // 0 = either, 4, 6 (library callers)
+    // --buffer-size: curl receive buffer (0 = default 256 KiB;
+    // validated 1 KiB..512 KiB by the CLI wire module).
+    long buffer_size = 0;
+    // --http-chunk-size: parallel Range chunk size override
+    // (0 = auto plan / env).  Validated <= 64 MiB by the CLI.
+    std::int64_t http_chunk_size = 0;
 };
+
+// Proxy for one URL under opts: nullopt = proxies_set is false
+// (backend default), "" = direct, otherwise the cleaned proxy URL
+// (scheme-less -> http://, socks5 -> socks5h, socks -> socks4).
+std::optional<std::string> proxy_for_url(const HttpOptions& opts,
+                                         const std::string& url);
 
 // --sleep-requests throttle: first request passes, later ones
 // wait until interval seconds after the previous request start.
+// Thread-safe: concurrent callers (parallel chunk workers, hedge
+// racers) reserve staggered start slots under the mutex, then
+// sleep outside it, so starts stay interval-spaced without
+// serializing the transfers themselves.
 class RequestThrottle {
  public:
   explicit RequestThrottle(double interval_sec)
@@ -90,9 +143,14 @@ class RequestThrottle {
   // Seconds the caller should sleep before this request; records
   // the request start as now + returned delay.
   double delay_for_next(double now_sec);
+  // Reserve a start slot and sleep until it. Returns false when
+  // abort_flag was set before the slot arrived (the slot stays
+  // reserved, so pacing for later callers is unchanged).
+  bool wait(std::atomic<bool>* abort_flag = nullptr);
  private:
   double interval_;
   double last_start_ = -1;
+  std::mutex mu_;
 };
 
 // Directory containing the running executable ("" when unknown).
@@ -209,7 +267,8 @@ using DownloadSink = std::function<bool(const char* data, size_t size)>;
 // instead of being buffered up to the 256 MiB default first.
 std::optional<std::string> http_get_bytes(
     const std::string& url, const std::map<std::string, std::string>& headers,
-    const HttpOptions& opts = {}, std::int64_t max_bytes = -1);
+    const HttpOptions& opts = {}, std::int64_t max_bytes = -1,
+    std::int64_t* downloaded_bytes = nullptr);
 
 // One HTTP session: extraction fetcher + downloads sharing a cookie
 // jar (CDNs such as TikTok's require cookies set during extraction).
@@ -234,10 +293,16 @@ public:
         const DownloadSink& sink, const DownloadProgress& progress = nullptr,
         std::int64_t expected_size = -1, std::int64_t max_bytes = -1,
         bool* max_bytes_exceeded = nullptr);
+    // downloaded_bytes, when given, receives the cumulative
+    // bytes transferred for this call (redirect/retry
+    // intermediate bodies included), on success and failure
+    // alike, so a caller budgeting by max_bytes can charge
+    // the whole chain instead of only the final body.
     std::optional<std::string> get_bytes(
         const std::string& url,
         const std::map<std::string, std::string>& headers,
-        std::int64_t max_bytes = -1);
+        std::int64_t max_bytes = -1,
+        std::int64_t* downloaded_bytes = nullptr);
     // The session cookie jar (initial cookies + Set-Cookie updates).
     std::shared_ptr<YoutubeDLCookieJar> cookie_jar();
 

@@ -176,16 +176,65 @@ IE_CLASS(SimplecastIE, "simplecast",
     return simplecast_parse_episode(ctx, *episode);
 IE_END
 
-IE_CLASS(SimplecastEpisodeIE, "simplecast:episode",
-         R"RE(https?://[^/]+\.simplecast\.com/episodes/(?P<id>[^/?&#]+))RE")
+// Upstream guards these with negative lookaheads PyRegex cannot
+// express: Episode excludes the api. host prefix, Podcast excludes
+// api/cdn/embed/feeds/player host prefixes and /episodes/<id> paths
+// (the latter normally dispatch to Episode, registered first).
+// suitable() overrides restore them; without them e.g.
+// https://feeds.simplecast.com/<id> was claimed as a podcast whose
+// subdomain is "feeds".
+bool simplecast_host_has_prefix(const std::string& url,
+                                const std::vector<std::string>& prefixes) {
+    size_t begin = url.find("://");
+    if (begin == std::string::npos) return false;
+    begin += 3;
+    for (const auto& p : prefixes)
+        if (url.compare(begin, p.size(), p) == 0) return true;
+    return false;
+}
+
+class SimplecastEpisodeIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "simplecast:episode"; }
+    std::string valid_url() const override {
+        return R"RE(https?://[^/]+\.simplecast\.com/episodes/(?P<id>[^/?&#]+))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        if (simplecast_host_has_prefix(url, {"api."})) return false;
+        return InfoExtractor::suitable(url);
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     auto [named, groups] = match_valid_url(url);
     auto episode = simplecast_search(ctx, "episode", named["id"], groups[0]);
     if (!episode) throw ExtractorError("Unable to download JSON metadata");
     return simplecast_parse_episode(ctx, *episode);
 IE_END
 
-IE_CLASS(SimplecastPodcastIE, "simplecast:podcast",
-         R"RE(https?://(?P<id>[^/]+)\.simplecast\.com)RE")
+class SimplecastPodcastIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "simplecast:podcast"; }
+    std::string valid_url() const override {
+        return R"RE(https?://(?P<id>[^/]+)\.simplecast\.com)RE";
+    }
+    bool suitable(const std::string& url) const override {
+        if (simplecast_host_has_prefix(
+                url, {"api.", "cdn.", "embed.", "feeds.", "player."}))
+            return false;
+        // (?!/episodes/[^/?&#]+) after the host; the first
+        // ".simplecast.com" is the one regex backtracking can use.
+        size_t host_end = url.find(".simplecast.com");
+        if (host_end != std::string::npos) {
+            std::string rest = url.substr(host_end + 15);
+            const std::string ep = "/episodes/";
+            if (rest.compare(0, ep.size(), ep) == 0 &&
+                rest.size() > ep.size() &&
+                std::string("/?&#").find(rest[ep.size()]) ==
+                    std::string::npos)
+                return false;
+        }
+        return InfoExtractor::suitable(url);
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string subdomain = *match_id(url);
     auto site = simplecast_search(ctx, "site", subdomain, url);
     if (!site) throw ExtractorError("Unable to download JSON metadata");

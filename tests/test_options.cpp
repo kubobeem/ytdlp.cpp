@@ -211,12 +211,57 @@ static void test_callbacks() {
     CHECK_EQ(v.get_string("audioformat"), "mp3");
     CHECK(p.has_alias_group());
     CHECK_EQ(p.alias_option_count(), (size_t)1);
+    // alias format semantics vs upstream oracle (2026.12.12):
+    // mixing automatic/manual numbering is an error both ways
+    CHECK_THROWS(p.parse_args({"--alias", "m1", "-f {} {0}", "--m1", "x"}));
+    CHECK_THROWS(p.parse_args({"--alias", "m2", "-f {0} {}", "--m2", "x"}));
+    // precision truncates, index access works, bad access errors
+    v = parse_ok(p, {"--alias", "tr", "-f {0:.2}", "--tr", "abcd"});
+    CHECK_EQ(v.get_string("format"), "ab");
+    v = parse_ok(p, {"--alias", "ix", "-f {0[1]}", "--ix", "abcd"});
+    CHECK_EQ(v.get_string("format"), "b");
+    CHECK_THROWS(p.parse_args({"--alias", "ix2", "-f {0[foo]}", "--ix2", "ab"}));
+    CHECK_THROWS(p.parse_args({"--alias", "ix3", "-f {0.x}", "--ix3", "ab"}));
+    CHECK_THROWS(p.parse_args({"--alias", "ix4", "-f {0[9]}", "--ix4", "ab"}));
+    // nested spec field consumes an argument like CPython
+    CHECK_THROWS(p.parse_args({"--alias", "ns", "-f {0:{1}}", "--ns", "ab"}));
+    // center padding parity and zero fill (quoted so shlex keeps it)
+    v = parse_ok(p, {"--alias", "ct", "-f '{0:*^7}'", "--ct", "ab"});
+    CHECK_EQ(v.get_string("format"), "**ab***");
+    v = parse_ok(p, {"--alias", "zf", "-f '{0:07}'", "--zf", "ab"});
+    CHECK_EQ(v.get_string("format"), "ab00000");
+    // !a escapes non-ASCII
+    v = parse_ok(p, {"--alias", "ar", "-f {0!a}", "--ar", "\xC3\xA9"});
+    CHECK_EQ(v.get_string("format"), "'\\xe9'");
+    // invalid alias names fail at definition time (optparse rules)
+    CHECK_THROWS(p.parse_args({"--alias", "", "-f best"}));
+    CHECK_THROWS(p.parse_args({"--alias", "foo,,bar", "-f best"}));
+    CHECK_THROWS(p.parse_args({"--alias", "-ab", "-f best"}));
+    CHECK_THROWS(p.parse_args({"--alias", "---x", "-f best"}));
+    CHECK_THROWS(p.parse_args({"--alias", "-", "-f best"}));
     // dict callback: --paths (default_key none, multiple_keys False)
     v = parse_ok(p, {"--paths", "home:/tmp/x"});
     CHECK_EQ(dict_str(v.get("paths"), "home"), "/tmp/x");
     // dict callback: --extractor-args (lambda process)
     v = parse_ok(p, {"--extractor-args", "youtube:player_client=web;skip=dash"});
     CHECK_EQ(v.get("extractor_args").as_dict_plain().count("youtube"), (size_t)1);
+    // extractor-args oracle cases: escaped comma, empty segments,
+    // key normalization, later same-IE occurrence overwrites
+    v = parse_ok(p, {"--extractor-args", "youtube:foo=a\\,b,c;bar"});
+    {
+        auto yt = v.get("extractor_args").as_dict_plain()["youtube"].as_dict_plain();
+        CHECK_EQ(yt["foo"].as_str_list(), (std::vector<std::string>{"a,b", "c"}));
+        CHECK_EQ(yt["bar"].as_str_list(), (std::vector<std::string>{""}));
+    }
+    v = parse_ok(p, {"--extractor-args", "youtube:a=1;",
+                     "--extractor-args", "YOUTUBE:b=2"});
+    {
+        auto yt = v.get("extractor_args").as_dict_plain()["youtube"].as_dict_plain();
+        CHECK_EQ(yt.size(), (size_t)1);
+        CHECK_EQ(yt["b"].as_str_list(), (std::vector<std::string>{"2"}));
+    }
+    CHECK_THROWS(p.parse_args({"--extractor-args", ":a=1"}));
+    CHECK_THROWS(p.parse_args({"--extractor-args", "youtube :a=1"}));
     // dict callback with default_key: --color green -> both stdout/stderr
     v = parse_ok(p, {"--color", "green"});
     CHECK_EQ(dict_str(v.get("color"), "stdout"), "green");
@@ -317,6 +362,13 @@ static void test_hide_login_info() {
     // a value-taking short swallows the rest: -fmp4 has no -p in it
     CHECK_EQ(Config::hide_login_info({"-fmp4", "--user-agent", "ua"}),
              (std::vector<std::string>{"-fmp4", "--user-agent", "ua"}));
+    // twofactor codes and netrc commands are private too
+    CHECK_EQ(Config::hide_login_info(
+                 {"--twofactor", "123456", "-2", "654321",
+                  "--netrc-cmd=pass show netrc", "-2123456"}),
+             (std::vector<std::string>{"--twofactor", "PRIVATE", "-2",
+                                       "PRIVATE", "--netrc-cmd=PRIVATE",
+                                       "-2PRIVATE"}));
     // after '--' everything is positional
     CHECK_EQ(Config::hide_login_info({"--", "-p", "not-a-password"}),
              (std::vector<std::string>{"--", "-p", "not-a-password"}));
@@ -633,6 +685,32 @@ static void test_env_paths() {
         }
         auto parsed = Config::read_file_default(path);
         CHECK(parsed && parsed->size() == 2);
+        // invalid UTF-8 without a coding declaration is a parse error
+        {
+            std::ofstream out(path, std::ios::binary);
+            out << "--format \xFF" "bad\n";
+        }
+        CHECK_THROWS(Config::read_file_default(path));
+        // latin-1 coding declaration on line 1 transcodes to UTF-8
+        {
+            std::ofstream out(path, std::ios::binary);
+            out << "# coding: latin-1\n--format caf\xE9\n";
+        }
+        parsed = Config::read_file_default(path);
+        CHECK(parsed && parsed->size() == 2 &&
+              (*parsed)[1] == "caf\xC3\xA9");
+        // a coding declaration not on line 1 does not count upstream
+        {
+            std::ofstream out(path, std::ios::binary);
+            out << "# comment\n# coding: latin-1\n--format caf\xE9\n";
+        }
+        CHECK_THROWS(Config::read_file_default(path));
+        // unknown encoding is a parse error
+        {
+            std::ofstream out(path, std::ios::binary);
+            out << "# coding: no-such-enc\n--format mp4\n";
+        }
+        CHECK_THROWS(Config::read_file_default(path));
         std::remove(path);
     }
 }

@@ -161,7 +161,10 @@ std::string sha256_hex(const std::string& input);
 std::string url_encode(const std::vector<std::pair<std::string, std::string>>& pairs);
 
 // MetadataParserPP: --parse-metadata FROM:TO interpretation and
-// --replace-in-metadata field replacement (pure parts).
+// --replace-in-metadata field replacement (pure parts). These
+// delegate to MetadataParserPP (pp_metadataparser.hpp) and raise
+// std::invalid_argument on invalid formats/patterns, like
+// to_action/validate_action upstream.
 std::string metadata_field_to_template(const std::string& tmpl);
 std::string metadata_format_to_regex(const std::string& fmt);
 Value metadata_parse_from_field(

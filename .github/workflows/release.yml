@@ -7,13 +7,51 @@ on:
 permissions:
   contents: read
 
+# One run per tag at a time: a re-pushed tag or a manual re-run
+# must not race the original run's publish/winget steps.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  linux:
+  verify:
     runs-on: ubuntu-latest
-    env:
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Fail in seconds, not after three platform builds: the tag,
+      # the CMake version (what --version prints) and the CHANGELOG
+      # section that becomes the release notes must all agree.
+      - name: Check tag, version and release notes agree
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          version="${version%%-*}"  # prerelease suffix, as in publish
+          cmake_version=$(sed -n 's/^project([^)]*VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)
+          if [ "$cmake_version" != "$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME but CMakeLists.txt VERSION is $cmake_version"
+            exit 1
+          fi
+          scripts/extract-release-notes.sh "$GITHUB_REF_NAME" > /tmp/release-notes.md
+          cat /tmp/release-notes.md
+
+  linux:
+    needs: verify
+    # Pin the runner (like linux-arm64 below): ubuntu-latest floats,
+    # so the shipped binary's glibc floor would rise silently whenever
+    # GitHub moves "latest" to a newer Ubuntu. ubuntu-24.04 = glibc
+    # 2.39 / gcc 13; that is the documented Linux compatibility floor.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -25,8 +63,8 @@ jobs:
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-linux-main-${{ github.sha }}
-          restore-keys: ccache-linux-main-
+          key: ccache-linux~main~${{ github.sha }}
+          restore-keys: ccache-linux~main~
 
       # Build only the shipped exe: with a static library, linking
       # all ~150 test binaries against it in parallel thrashes the
@@ -34,31 +72,75 @@ jobs:
       # The full suite already ran in CI on this same commit
       # (shared-library build); here we just smoke the packaged
       # binary below.
+      # Static libgcc/libstdc++/libcrypto, dynamic glibc: drops the
+      # GLIBCXX_/CXXABI_/OPENSSL_ version floors (gcc 13 would require
+      # up to GLIBCXX_3.4.32, OpenSSL 3.x) so the only hard floor left
+      # is glibc itself. Fully static / musl is NOT possible today:
+      # libcurl and libsqlite3 are dlopen'ed at runtime (with a curl
+      # CLI fallback for HTTP only), and getaddrinfo needs NSS --
+      # both break under a static binary. Keep glibc dynamic.
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++"
           cmake --build build -j"$(nproc)" --target ytdlp-cpp
 
       - name: Package
         run: |
-          mkdir -p dist
-          cp build/ytdlp-cpp README.md LICENSE dist/
-          strip dist/ytdlp-cpp
-          ./dist/ytdlp-cpp --version
-          ls -la dist
-          tar -czf "ytdlp-cpp-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" -C dist .
+          pkg="ytdlp-cpp-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "dist/$pkg"
+          cp build/ytdlp-cpp README.md LICENSE "dist/$pkg/"
+          strip "dist/$pkg/ytdlp-cpp"
+          "./dist/$pkg/ytdlp-cpp" --version
+          # Compatibility gate: print the dynamic dependencies and the
+          # highest versioned symbols required, and fail if the glibc
+          # floor ever exceeds the pinned runner's 2.39 or a
+          # GLIBCXX_/CXXABI_/OPENSSL_ requirement creeps back in.
+          ldd "dist/$pkg/ytdlp-cpp"
+          objdump -T "dist/$pkg/ytdlp-cpp" > /tmp/dynsym.txt
+          grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' /tmp/dynsym.txt | sort -Vu | tail -n 5
+          max_glibc="$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' /tmp/dynsym.txt | sed 's/^GLIBC_//' | sort -V | tail -n 1)"
+          echo "max GLIBC requirement: ${max_glibc:-none} (floor budget: 2.39)"
+          if [ "$(printf '%s\n2.39\n' "$max_glibc" | sort -V | tail -n 1)" != "2.39" ]; then
+            echo "::error::glibc floor $max_glibc exceeds the documented 2.39 budget"
+            exit 1
+          fi
+          if grep -qE 'GLIBCXX_|CXXABI_|OPENSSL_' /tmp/dynsym.txt; then
+            echo "::error::unexpected GLIBCXX_/CXXABI_/OPENSSL_ requirement; static runtime linking regressed"
+            grep -oE '(GLIBCXX|CXXABI|OPENSSL)_[0-9.]+' /tmp/dynsym.txt | sort -Vu
+            exit 1
+          fi
+          ls -la "dist/$pkg"
+          # One top-level directory (extracting must not drop a bare
+          # README.md/LICENSE into the cwd) and a reproducible archive:
+          # sorted names, root ownership, commit-time mtimes, and
+          # gzip -n (no embedded timestamp/filename).
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$SOURCE_DATE_EPOCH" \
+            -cf - -C dist "$pkg" | gzip -n > "$pkg.tar.gz"
+          tar -tzf "$pkg.tar.gz"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: linux
           path: ytdlp-cpp-*-linux-x86_64.tar.gz
+          if-no-files-found: error
+          # Intermediate artifact for the publish job in this same
+          # run; 7 days is enough to re-run a failed publish.
+          retention-days: 7
+          compression-level: 0
 
   linux-arm64:
+    needs: verify
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -67,11 +149,14 @@ jobs:
 
       # Reuse the CI linux ccache (same flags) so the LTO release
       # build does not recompile the world from cold.
+      # The key must use CI's '~' delimiter form
+      # (ccache-linux-arm64~main~<sha>); a '-' form never
+      # prefix-matches anything CI saved.
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-linux-arm64-main-${{ github.sha }}
-          restore-keys: ccache-linux-arm64-main-
+          key: ccache-linux-arm64~main~${{ github.sha }}
+          restore-keys: ccache-linux-arm64~main~
 
       # Build only the shipped exe: with a static library, linking
       # all ~150 test binaries against it in parallel thrashes the
@@ -79,34 +164,70 @@ jobs:
       # The full suite already ran in CI on this same commit
       # (shared-library build); here we just smoke the packaged
       # binary below.
+      # Static libgcc/libstdc++/libcrypto, dynamic glibc: see the
+      # linux (x86_64) job for the rationale. Fully static / musl is
+      # blocked by the dlopen'ed libcurl/libsqlite3 and NSS.
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc -static-libstdc++"
           cmake --build build -j"$(nproc)" --target ytdlp-cpp
 
       - name: Package
         run: |
-          mkdir -p dist
-          cp build/ytdlp-cpp README.md LICENSE dist/
-          strip dist/ytdlp-cpp
-          ./dist/ytdlp-cpp --version
-          ls -la dist
-          tar -czf "ytdlp-cpp-${GITHUB_REF_NAME}-linux-arm64.tar.gz" -C dist .
+          # Asset arch stays "arm64" (linux-arm64): publish's exact
+          # asset list, install.sh and the update asset selection all
+          # key on that spelling; do not rename to aarch64 here alone.
+          pkg="ytdlp-cpp-${GITHUB_REF_NAME}-linux-arm64"
+          mkdir -p "dist/$pkg"
+          cp build/ytdlp-cpp README.md LICENSE "dist/$pkg/"
+          strip "dist/$pkg/ytdlp-cpp"
+          "./dist/$pkg/ytdlp-cpp" --version
+          # Compatibility gate: same glibc-floor budget as x86_64.
+          ldd "dist/$pkg/ytdlp-cpp"
+          objdump -T "dist/$pkg/ytdlp-cpp" > /tmp/dynsym.txt
+          grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' /tmp/dynsym.txt | sort -Vu | tail -n 5
+          max_glibc="$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' /tmp/dynsym.txt | sed 's/^GLIBC_//' | sort -V | tail -n 1)"
+          echo "max GLIBC requirement: ${max_glibc:-none} (floor budget: 2.39)"
+          if [ "$(printf '%s\n2.39\n' "$max_glibc" | sort -V | tail -n 1)" != "2.39" ]; then
+            echo "::error::glibc floor $max_glibc exceeds the documented 2.39 budget"
+            exit 1
+          fi
+          if grep -qE 'GLIBCXX_|CXXABI_|OPENSSL_' /tmp/dynsym.txt; then
+            echo "::error::unexpected GLIBCXX_/CXXABI_/OPENSSL_ requirement; static runtime linking regressed"
+            grep -oE '(GLIBCXX|CXXABI|OPENSSL)_[0-9.]+' /tmp/dynsym.txt | sort -Vu
+            exit 1
+          fi
+          ls -la "dist/$pkg"
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$SOURCE_DATE_EPOCH" \
+            -cf - -C dist "$pkg" | gzip -n > "$pkg.tar.gz"
+          tar -tzf "$pkg.tar.gz"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: linux-arm64
           path: ytdlp-cpp-*-linux-arm64.tar.gz
+          if-no-files-found: error
+          # Intermediate artifact for the publish job in this same
+          # run; 7 days is enough to re-run a failed publish.
+          retention-days: 7
+          compression-level: 0
 
   windows:
+    needs: verify
     runs-on: windows-latest
+    timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
     defaults:
       run:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
@@ -119,6 +240,7 @@ jobs:
             openssl-devel
             libcurl-devel
             curl
+            ca-certificates
             sqlite3
             git
             python
@@ -130,8 +252,8 @@ jobs:
         id: ccache-restore
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-windows-${{ github.ref_name }}-${{ github.sha }}
-          restore-keys: ccache-windows-main-
+          key: ccache-windows~${{ github.ref_name }}~${{ github.sha }}
+          restore-keys: ccache-windows~main~
 
       - name: Build
         run: |
@@ -146,12 +268,12 @@ jobs:
         if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-windows-${{ github.ref_name }}-${{ github.sha }}
+          key: ccache-windows~${{ github.ref_name }}~${{ github.sha }}
 
       - name: Test
         # Same symlink mode as CI: without native symlinks the
         # cli symlink tests fail (145/146 on the v0.1.3 attempt).
-        run: MSYS=winsymlinks:nativestrict PATH="/ucrt64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)"
+        run: MSYS=winsymlinks:nativestrict PATH="/ucrt64/bin:$PATH" ctest --test-dir build --output-on-failure --timeout 300 -j"$(nproc)"
 
       - name: Package
         run: |
@@ -225,6 +347,8 @@ jobs:
           test -s smoke/ca-bundle.crt
           grep -q "BEGIN CERTIFICATE" smoke/ca-bundle.crt
           test -s smoke/msys-curl-4.dll
+          test -s smoke/msys-sqlite3-0.dll
+          test -s smoke/msys-2.0.dll
           cat > smoke-run.bat <<'BAT'
           @echo off
           set PATH=C:\Windows\System32;C:\Windows
@@ -284,6 +408,11 @@ jobs:
         with:
           name: windows
           path: ytdlp-cpp-*-windows-x86_64.zip
+          # Intermediate artifact for the publish job in this same
+          # run; 7 days is enough to re-run a failed publish.
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
 
   termux:
     runs-on: ubuntu-latest
@@ -314,58 +443,135 @@ jobs:
   publish:
     needs: [linux, linux-arm64, windows, termux]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      # Check out the tag so the publish step can read CHANGELOG.md.
+      # Check out the tag so the publish step can read CHANGELOG.md
+      # and CMakeLists.txt. This job never pushes, so do not leave
+      # the write token in .git/config.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: assets
           merge-multiple: true
 
+      # Idempotent: safe to re-run after a failure at any point
+      # (including after the release was already created/published,
+      # e.g. when only the winget job failed). An existing release
+      # for this tag gets its assets re-uploaded with --clobber and
+      # its title/notes refreshed instead of dying on
+      # "release already exists"; a new one is created as a draft,
+      # filled, and only then published, so a failed upload never
+      # leaves a public release with missing assets.
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          tag="$GITHUB_REF_NAME"
+          # Tag shape: vX.Y.Z, optionally -prerelease. The trigger
+          # is v*, so reject anything else before publishing.
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Tag '$tag' is not vX.Y.Z[-prerelease]; refusing to publish."
+            exit 1
+          fi
+          # Tag/version consistency: the binaries embed the CMake
+          # project version, so it must match the tag (ignoring a
+          # -prerelease suffix) or users get e.g. a v0.2.0 release
+          # whose --version says 0.1.4.
+          tag_version="${tag#v}"
+          tag_version="${tag_version%%-*}"
+          cmake_version=$(sed -n 's/^project(yt_dlp_cpp VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)
+          if [ "$cmake_version" != "$tag_version" ]; then
+            echo "::error::Tag $tag does not match CMakeLists.txt project VERSION '$cmake_version'; refusing to publish."
+            exit 1
+          fi
+          # Exact asset set: upload-artifact only warns when its
+          # glob matches nothing, so a renamed/missing package
+          # would otherwise publish an incomplete release. Fail on
+          # any missing, empty, or unexpected file.
+          expected=(
+            "ytdlp-cpp-${tag}-linux-x86_64.tar.gz"
+            "ytdlp-cpp-${tag}-linux-arm64.tar.gz"
+            "ytdlp-cpp-${tag}-windows-x86_64.zip"
+          )
           ls -la assets
-          (cd assets && sha256sum -- ytdlp-cpp-* > SHA256SUMS && sha256sum -c SHA256SUMS)
+          for f in "${expected[@]}"; do
+            if [ ! -s "assets/$f" ]; then
+              echo "::error::Expected asset assets/$f is missing or empty."
+              exit 1
+            fi
+          done
+          actual_count=$(find assets -maxdepth 1 -type f | wc -l)
+          if [ "$actual_count" -ne "${#expected[@]}" ]; then
+            echo "::error::Expected exactly ${#expected[@]} assets, found $actual_count:"
+            find assets -maxdepth 1 -type f
+            exit 1
+          fi
+          # SHA256SUMS over the explicit list (not a glob, so a
+          # stray file can never slip in), then verify it.
+          (cd assets && sha256sum -- "${expected[@]}" > SHA256SUMS && sha256sum -c SHA256SUMS)
           cat assets/SHA256SUMS
           # Release notes come from the CHANGELOG.md section for this
-          # tag ("## vX.Y.Z" up to the next "## " heading). If there is
-          # no such section, fall back to GitHub's generated notes.
-          notes=""
-          if [ -f CHANGELOG.md ]; then
-            notes=$(awk -v tag="$GITHUB_REF_NAME" '
-              /^## / { if (found) exit; if ($2 == tag) { found=1; next } }
-              found { print }
-            ' CHANGELOG.md)
-          fi
-          if printf '%s' "$notes" | grep -q '[^[:space:]]'; then
-            printf '%s\n' "$notes" > release-notes.md
-            cat release-notes.md
-            gh release create "$GITHUB_REF_NAME" assets/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+          # tag. The verify job already checked it exists; fail here
+          # rather than publish generated notes if it went missing
+          # (fail-closed: no --generate-notes fallback).
+          scripts/extract-release-notes.sh "$tag" > release-notes.md
+          cat release-notes.md
+          prerelease=false
+          case "$tag" in *-*) prerelease=true ;; esac
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refreshing assets/notes (re-run)."
           else
-            echo "::warning::No CHANGELOG.md section for $GITHUB_REF_NAME; using generated notes."
-            gh release create "$GITHUB_REF_NAME" assets/* \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$GITHUB_REF_NAME" --generate-notes
+            create_args=(--repo "$GITHUB_REPOSITORY" --verify-tag --draft
+                         --title "$tag")
+            if [ "$prerelease" = true ]; then
+              create_args+=(--prerelease)
+            fi
+            create_args+=(--notes-file release-notes.md)
+            gh release create "$tag" "${create_args[@]}"
           fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+            "assets/${expected[0]}" "assets/${expected[1]}" \
+            "assets/${expected[2]}" assets/SHA256SUMS
+          edit_args=(--repo "$GITHUB_REPOSITORY" --draft=false
+                     --prerelease="$prerelease" --title "$tag")
+          edit_args+=(--notes-file release-notes.md)
+          gh release edit "$tag" "${edit_args[@]}"
+          # Post-publish check: the release must carry exactly the
+          # 3 packages + SHA256SUMS (catches stale assets left by
+          # an earlier partial/manual upload).
+          published=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name' | sort)
+          wanted=$(printf '%s\n' "${expected[@]}" SHA256SUMS | sort)
+          if [ "$published" != "$wanted" ]; then
+            echo "::error::Published asset set mismatch. Got:"
+            printf '%s\n' "$published"
+            echo "Wanted:"
+            printf '%s\n' "$wanted"
+            exit 1
+          fi
+          echo "Published $tag with 4 assets (3 packages + SHA256SUMS)."
 
   # Keep packaging/winget in lockstep with the release just
   # published: bump version/URL/SHA from the release's SHA256SUMS
   # and commit to main. (Submitting to microsoft/winget-pkgs is
-  # still a manual PR from these files.)
+  # still a manual PR from these files.) Prerelease tags are
+  # skipped: winget manifests track stable releases only (and
+  # update-winget-manifest.sh rejects non-numeric versions, which
+  # used to fail this job after a prerelease was published).
   winget:
     needs: [publish]
+    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
 
@@ -374,8 +580,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          gh release download "$GITHUB_REF_NAME"             --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir /tmp/rel
-          sha=$(awk -v f="ytdlp-cpp-${GITHUB_REF_NAME}-windows-x86_64.zip"             '$2 == f {print $1}' /tmp/rel/SHA256SUMS)
+          gh release download "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir /tmp/rel
+          sha=$(awk -v f="ytdlp-cpp-${GITHUB_REF_NAME}-windows-x86_64.zip" \
+            '$2 == f {print $1}' /tmp/rel/SHA256SUMS)
           test -n "$sha"
           scripts/update-winget-manifest.sh "$version" "$sha"
           if git diff --quiet -- packaging/winget; then
@@ -386,4 +594,18 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add packaging/winget
           git commit -m "packaging: winget manifests for v$version"
-          git push origin HEAD:main
+          # main may have moved since checkout; rebase and retry
+          # instead of failing the whole release run on a
+          # non-fast-forward push. A rebase conflict (manifests
+          # changed upstream) still fails loudly via set -e.
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              exit 0
+            fi
+            echo "push attempt $attempt rejected; rebasing onto origin/main"
+            git fetch origin main
+            git rebase origin/main
+            sleep $((attempt * 5))
+          done
+          echo "::error::Could not push winget manifest update after 3 attempts."
+          exit 1

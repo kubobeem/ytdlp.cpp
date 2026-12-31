@@ -371,7 +371,8 @@ IE_END
 
 // ---- getcourseru.py ----
 // Deviation: login flow not ported; page must already be accessible.
-// Negative lookaheads dropped; player registers before the site catch-all.
+// Negative lookaheads encoded without lookahead (player02 host and
+// pl//teach/ path prefixes excluded); player registers first.
 IE_CLASS(GetCourseRuPlayerIE, "GetCourseRuPlayer",
          R"RE(https?://(?:player02\.getcourse\.ru|cf-api-2\.vhcdn\.com)/sign-player/?\?(?:[^#]+&)?json=[^#&]+)RE")
     auto webpage = ctx.webpage(url, std::nullopt);
@@ -393,7 +394,7 @@ IE_CLASS(GetCourseRuPlayerIE, "GetCourseRuPlayer",
 IE_END
 
 IE_CLASS(GetCourseRuIE, "GetCourseRu",
-         R"RE(https?://(?:[a-zA-Z0-9-]+\.getcourse\.(?:ru|io)|academymel\.online|marafon\.mani-beauty\.com|on\.psbook\.ru)/(?:(?:pl/)?teach/control/lesson/view\?(?:[^#]+&)?id=(?P<lesson_id>\d+)|(?P<id>[^?#]+)))RE")
+         R"RE(https?://(?:(?:[a-zA-Z0-9-]{1,7}|[a-zA-Z0-9-]{9,}|[a-oq-zA-Z0-9-][a-zA-Z0-9-]{7}|p[a-km-zA-Z0-9-][a-zA-Z0-9-]{6}|pl[b-zA-Z0-9-][a-zA-Z0-9-]{4}|pla[a-xzA-Z0-9-][a-zA-Z0-9-]{4}|play[a-df-zA-Z0-9-][a-zA-Z0-9-]{3}|playe[a-qs-zA-Z0-9-][a-zA-Z0-9-]{2}|player[a-zA-Z1-9-][a-zA-Z0-9-]|player0[a-zA-Z013-9-])\.getcourse\.(?:ru|io)|academymel\.online|marafon\.mani-beauty\.com|on\.psbook\.ru)/(?:(?:pl/)?teach/control/lesson/view\?(?:[^#]+&)?id=(?P<lesson_id>\d+)|(?P<id>(?:[^pt?#][^?#]*|p(?:[^l?#][^?#]*|l(?:[^/?#][^?#]*|)|)|t(?:[^e?#][^?#]*|e(?:[^a?#][^?#]*|a(?:[^c?#][^?#]*|c(?:[^h?#][^?#]*|h(?:[^/?#][^?#]*|)|)|)|)|)|))(?:[?#]|$)))RE")
     auto [named, groups] = match_valid_url(url);
     std::string display_id = named.count("lesson_id") &&
                                      !named["lesson_id"].empty()

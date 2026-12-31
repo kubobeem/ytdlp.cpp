@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -68,6 +69,7 @@ struct ChunkResult {
     bool range_ignored = false;
     bool aborted = false;  // hedge loser, result discarded
     bool hedged = false;   // a duplicate request was launched
+    bool overflow = false;  // cumulative cap spent (206/3xx)
 };
 
 // One hedged chunk race. shared_ptr: detached racer threads
@@ -171,6 +173,7 @@ struct ChunkedDownload {
     PreparedRequest p;
     HttpOptions opts;
     std::shared_ptr<SessionJar> jar;
+    std::shared_ptr<RequestThrottle> throttle;
     std::string path;      // file mode when non-empty
     DownloadSink sink;     // stream mode when set
     DownloadProgress progress;
@@ -320,12 +323,14 @@ struct ChunkedDownload {
             if (offset == 0) whole_file_bytes = r.written;
             else wrote_beyond_zero = true;
         }
+        if (r.overflow) over_limit = true;
     }
 
     struct ChunkFetchCtx {
         PreparedRequest p;
         HttpOptions opts;
         std::shared_ptr<SessionJar> jar;
+        std::shared_ptr<RequestThrottle> throttle;
         std::string path;
     };
 
@@ -337,9 +342,18 @@ struct ChunkedDownload {
         const ChunkFetchCtx& ctx, std::int64_t offset, std::int64_t size,
         std::FILE* cfp, std::string* mem, std::atomic<bool>* abort_flag,
         const std::function<void(std::int64_t)>& on_bytes,
-        std::int64_t body_cap = -1) {
+        std::int64_t body_cap = -1, bool cumulative_cap = false) {
         ChunkResult r;
         long last_status = 0;
+        // Cumulative cap (max_bytes set): redirect hop bodies
+        // and failed-attempt bodies count against this
+        // chunk's cap, not just the final 206 body.  Without
+        // it each hop/attempt got the full cap and only the
+        // written chunk was charged (302 with a 90k body +
+        // 100k chunk succeeded against a 100k limit after
+        // transferring 190k; plain GET below transferred
+        // 900100 against the same limit).
+        std::int64_t spent = 0;
         for (int attempt = 0; attempt < 3; ++attempt) {
             if (abort_flag && abort_flag->load()) {
                 r.aborted = true;
@@ -378,19 +392,38 @@ struct ChunkedDownload {
                     on_bytes(std::min(now, size));
                 };
             }
+            std::int64_t attempt_cap = body_cap;
+            if (cumulative_cap && body_cap >= 0) {
+                if (spent >= body_cap) return r;
+                attempt_cap = body_cap - spent;
+            }
             std::optional<RawResponse> resp;
             {
                 ChunkDownloadGuard guard(cfp != nullptr);
                 resp = cfp ? raw_fetch(pc, ctx.opts, cfp, ctx.path, wrapped,
-                                       ctx.jar.get(), abort_flag, body_cap)
+                                       ctx.jar.get(), abort_flag,
+                                       attempt_cap, cumulative_cap,
+                                       ctx.throttle)
                            : raw_fetch(pc, ctx.opts, nullptr, "", wrapped,
-                                       ctx.jar.get(), abort_flag, body_cap);
+                                       ctx.jar.get(), abort_flag,
+                                       attempt_cap, cumulative_cap,
+                                       ctx.throttle);
             }
+            if (cumulative_cap && resp &&
+                resp->downloaded_bytes > 0)
+                spent += resp->downloaded_bytes;
             if (abort_flag && abort_flag->load()) {
                 r.aborted = true;
                 return r;
             }
             if (resp) last_status = resp->status;
+            if (resp && resp->no_retry) {
+                // Deterministic redirect refusal (hop limit /
+                // refused target): chunk retries would repeat
+                // the same chain and re-spend its bodies.
+                r.status = resp->status;
+                return r;
+            }
             if (resp && resp->body_overflow) {
                 // Body exceeded the racer cap and was dropped:
                 // a 200 means Range was ignored and the whole
@@ -410,6 +443,7 @@ struct ChunkedDownload {
                     return r;
                 }
                 if (resp->status >= 400) continue;  // retry w/ backoff
+                r.overflow = cumulative_cap;
                 return r;  // oversize 206/3xx: retrying repeats it
             }
             std::int64_t written = 0;
@@ -448,7 +482,21 @@ struct ChunkedDownload {
                 size_t slash = resp->content_range.rfind('/');
                 if (slash != std::string::npos) {
                     std::string t = resp->content_range.substr(slash + 1);
-                    if (t != "*") r.total = std::atoll(t.c_str());
+                    if (t != "*") {
+                        // atoll overflow is UB and junk suffixes
+                        // were accepted; strict digits, clamped.
+                        std::int64_t v = 0;
+                        bool ok = !t.empty();
+                        for (char c : t) {
+                            if (c < '0' || c > '9') { ok = false; break; }
+                            int digit = c - '0';
+                            if (v > ((std::numeric_limits<std::int64_t>::max)() - digit) / 10)
+                                v = (std::numeric_limits<std::int64_t>::max)();
+                            else
+                                v = v * 10 + digit;
+                        }
+                        if (ok) r.total = v;
+                    }
                 }
                 if (written == size ||
                     (r.total > 0 && offset + written >= r.total) ||
@@ -471,7 +519,7 @@ struct ChunkedDownload {
                             std::FILE* cfp, std::string* mem,
                             const std::function<bool()>& tail_phase) {
         auto t0 = std::chrono::steady_clock::now();
-        ChunkFetchCtx ctx{p, opts, jar, path};
+        ChunkFetchCtx ctx{p, opts, jar, throttle, path};
         // Chunk layer owns retries (3 attempts in
         // fetch_chunk_attempts); raw_fetch must not multiply
         // them with its own 429/5xx retry loop.
@@ -492,7 +540,12 @@ struct ChunkedDownload {
         // cap (was 8 MiB) halves the env-tuned worst case;
         // losers additionally free their partial body at the
         // first write after abort (write_to_string).
+        // No hedging under a byte cap: racers duplicate the
+        // chunk transfer and only the winner is charged, so
+        // up to hedge_racers x chunk_size could move against
+        // a max_bytes budget that sees one chunk.
         bool eligible = hedge_ms != 0 && hedge_max > 0 &&
+                        max_bytes < 0 &&
                         size >= (64 << 10) && size <= (4 << 20) &&
                         (expected_size > 0 || verified_total->load() > 0) &&
                         !failed.load() && !range_ignored.load();
@@ -519,7 +572,7 @@ struct ChunkedDownload {
                 ctx, offset, size, cfp, mem, cancel_flag.get(),
                 progress ? std::function<void(std::int64_t)>(on_bytes)
                          : nullptr,
-                size /* body_cap */);
+                size /* body_cap */, max_bytes >= 0);
             apply_result(r, offset);
             if (r.ok)
                 record_chunk_time(
@@ -978,8 +1031,17 @@ struct ChunkedDownload {
             // path sets that when Range is ignored, which is
             // exactly when this plain GET takes over.
             std::atomic<bool> plain_abort{false};
+            // cumulative_cap: max_bytes is a transfer budget,
+            // not a per-hop allowance. Redirect hop bodies and
+            // 429/5xx retry bodies count against it (raw_fetch
+            // accumulates across both); per-hop caps let
+            // 302x10 with 90k bodies + a 100-byte final succeed
+            // against a 100k limit after transferring 900100
+            // bytes, charged as 100. With max_bytes=-1 the
+            // cumulative flag only keeps the spent count.
             auto resp = raw_fetch(p, opts, fp, path, progress, jar.get(),
-                                  &plain_abort, max_bytes);
+                                  &plain_abort, max_bytes,
+                                  /*cumulative_cap=*/true, throttle);
             std::fclose(fp);
             if (resp && resp->body_overflow && max_bytes >= 0)
                 over_limit = true;
@@ -1032,7 +1094,7 @@ struct ChunkedDownload {
 
     std::optional<std::int64_t> run() {
 #ifdef YTDLP_POSIX
-        std::int64_t chunk_override = 0;
+        std::int64_t chunk_override = opts.http_chunk_size;
         bool chunking_off = false;
         if (const char* env = std::getenv("YTDLP_CPP_CHUNK_SIZE")) {
             chunk_override = std::atoll(env);
@@ -1076,14 +1138,20 @@ struct ChunkedDownload {
         if (!path.empty()) {
             std::FILE* fp = open_output_file(path, false);
             if (!fp) return std::nullopt;
-            if (expected_size > 0 &&
-                ftruncate(fileno(fp),
-                          static_cast<off_t>(max_bytes >= 0
-                                                 ? std::min(expected_size,
-                                                            max_bytes)
-                                                 : expected_size)) != 0) {
-                std::fclose(fp);
-                return std::nullopt;
+            if (expected_size > 0) {
+                // expected_size is an untrusted metadata hint:
+                // preallocating it at face value lets a hostile
+                // filesize claim a multi-exabyte sparse file (or
+                // fail the whole download on filesystems that
+                // refuse it) for a small real body.  Cap the
+                // preallocation and treat failure as non-fatal;
+                // workers extend the file at their offsets and
+                // the final ftruncate uses the verified total.
+                constexpr std::int64_t kMaxPrealloc = std::int64_t(1) << 40;
+                std::int64_t prealloc = std::min(expected_size, kMaxPrealloc);
+                if (max_bytes >= 0) prealloc = std::min(prealloc, max_bytes);
+                if (ftruncate(fileno(fp), static_cast<off_t>(prealloc)) != 0)
+                    (void)ftruncate(fileno(fp), 0);
             }
             std::fclose(fp);
         }
@@ -1236,6 +1304,7 @@ std::optional<std::int64_t> HttpSession::download_file(
     dl.opts.timeout_sec = 0;  // downloads may be long; connect timeout stays
     dl.opts.allow_http2 = false;  // media: HTTP/1.1 chunks (see HttpOptions)
     dl.jar = impl_->jar;
+    dl.throttle = impl_->throttle;
     dl.path = path;
     dl.progress = progress;
     dl.expected_size = expected_size;
@@ -1263,6 +1332,7 @@ std::optional<std::int64_t> HttpSession::download_stream(
     dl.opts.timeout_sec = 0;
     dl.opts.allow_http2 = false;
     dl.jar = impl_->jar;
+    dl.throttle = impl_->throttle;
     dl.sink = sink;
     dl.progress = progress;
     dl.expected_size = expected_size;

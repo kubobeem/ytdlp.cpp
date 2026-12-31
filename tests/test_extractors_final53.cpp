@@ -459,6 +459,11 @@ int main() {
         CHECK_EQ(first_key("https://www.mixcloud.com/alice/playlists/my-list/"),
                  "MixcloudPlaylist");
         CHECK_EQ(first_key("https://www.mixcloud.com/alice/mix-one/"), "Mixcloud");
+        // Python lookahead: slug starting with a reserved word is not
+        // a Mixcloud cloudcast (streaming-*, uploads-* included).
+        CHECK_EQ(first_key("https://www.mixcloud.com/alice/streaming-mix/"),
+                 "");
+        CHECK_EQ(first_key("https://www.mixcloud.com/alice/uploads-x/"), "");
         CHECK_EQ(first_key("https://www.ted.com/talks/talk-title"), "TedTalk");
         CHECK_EQ(first_key("https://www.ted.com/series/the_way_we_work"), "TedSeries");
         CHECK_EQ(first_key("https://www.ted.com/playlists/171/popular"), "TedPlaylist");

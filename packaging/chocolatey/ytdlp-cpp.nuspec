@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chocolatey package template. Not published: no Chocolatey
+     package exists yet, and publishing is deferred (winget + Scoop
+     cover Windows first). See packaging/README.md. -->
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>ytdlp-cpp</id>
+    <version>0.1.4</version>
+    <title>ytdlp.cpp</title>
+    <authors>kubobeem</authors>
+    <projectUrl>https://github.com/kubobeem/ytdlp.cpp</projectUrl>
+    <licenseUrl>https://github.com/kubobeem/ytdlp.cpp/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <description>A C++17 port of yt-dlp: extractors, downloaders and utilities as a standalone CLI. ffmpeg is recommended for merging formats and audio extraction.</description>
+    <tags>yt-dlp downloader video cli</tags>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

@@ -606,9 +606,8 @@ public:
 };
 
 // ---- PolskieRadioCategoryIE (legacy sites) ----
-// Python suitable() excludes PolskieRadioLegacyIE URLs; suitable()
-// is not virtual here, so Legacy must be registered BEFORE this
-// class (see register_polskie_extractors).
+// Python suitable() excludes PolskieRadioLegacyIE URLs (the
+// category pattern also matches legacy URLs with id=<section id>).
 
 class PolskieRadioCategoryIE : public InfoExtractor {
 public:
@@ -617,6 +616,10 @@ public:
     }
     std::string valid_url() const override {
         return R"RE(https?://(?:www\.)?polskieradio\.pl/(?:\d+(?:,[^/]+)?/|[^/]+/Tag)(?P<id>\d+))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        return !PolskieRadioLegacyIE().suitable(url) &&
+               InfoExtractor::suitable(url);
     }
     Value real_extract(const std::string& url,
                        ExtractContext& ctx) override {

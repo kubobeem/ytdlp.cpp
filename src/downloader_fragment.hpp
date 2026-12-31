@@ -16,7 +16,20 @@
 //  - The concurrent path uses std::thread with an atomic index and
 //    ordered results instead of ThreadPoolExecutor.map; an external
 //    `tpe` cannot be injected. KeyboardInterrupt handling is omitted
-//    (interrupt_trigger is still honoured).
+//    (interrupt_trigger is still honoured: fragments never started
+//    because of it fail closed with DownloadCancelled, except live).
+//    concurrent_fragment_downloads semantics: values <=1, NaN/inf or
+//    non-numbers run sequentially (the CLI parser rejects those
+//    spellings up front); larger values give
+//    ceil(N / max_progress) workers, capped at 32 and at the
+//    fragment count.  Each worker downloads through its own inner
+//    HttpFD, so transfers really overlap; the injected UrlOpener
+//    must therefore be thread-safe when N>1 (upstream makes the
+//    same assumption of ydl.urlopen under ThreadPoolExecutor).
+//    Appends happen strictly in fragment order, and a worker
+//    exception is rethrown at its fragment's position, after the
+//    successful prefix has been appended (ThreadPoolExecutor.map
+//    order), with unappended temp fragments cleaned up.
 //  - fragment filetime comes from HttpFD::last_filetime() (Python
 //    mutates the fragment info dict in place).
 #pragma once
@@ -89,10 +102,11 @@ struct FragCtx {
     long long frag_resume_len = 0;
     std::shared_ptr<HttpFD> dl;
     std::shared_ptr<OutputSink> dest_stream;
-    // Guards the shared dl/dest_stream above: FragCtx copies (the
-    // concurrent path) share both pointers AND this mutex, so worker
-    // threads cannot race inside HttpFD/OutputSink.  Never null in a
-    // default-constructed ctx; copies share the same mutex.
+    // Guards the shared dest_stream above (append/close): FragCtx
+    // copies (the concurrent path) share the pointer AND this
+    // mutex.  dl is only a template -- each fragment download
+    // clones it, so transfers do not take this lock.  Never null
+    // in a default-constructed ctx; copies share the same mutex.
     std::shared_ptr<std::mutex> io_mutex = std::make_shared<std::mutex>();
     long long complete_frags_downloaded_bytes = 0;
     // Bytes already in the destination (resume length plus every
@@ -170,9 +184,17 @@ public:
     bool do_ytdl_file(const FragCtx& ctx) const;
 
     // Returns false when the fragment download itself failed.
+    // byte_range is (start, end-exclusive; nullopt end is
+    // open-ended) for manifest byte-range fragments: the
+    // response must prove it is that slice and the finished
+    // fragment must be exactly end-start bytes, or the
+    // fragment fails (skip/fatal policy) instead of
+    // appending wrong or truncated bytes.
     bool download_fragment(FragCtx& ctx, const std::string& frag_url, const Value& info_dict,
                            const std::optional<HTTPHeaderDict>& headers = std::nullopt,
-                           const std::optional<std::string>& request_data = std::nullopt);
+                           const std::optional<std::string>& request_data = std::nullopt,
+                           const std::optional<std::pair<long long, std::optional<long long>>>&
+                               byte_range = std::nullopt);
     // nullopt when there is no fragment file to read.
     std::optional<std::vector<uint8_t>> read_fragment(FragCtx& ctx);
     void append_fragment(FragCtx& ctx, const std::vector<uint8_t>& frag_content);
@@ -194,9 +216,13 @@ public:
     void prepare_external_frag_download(FragCtx& ctx);
 
     // decrypt_fragment(fragment, content): nullopt content passes
-    // through as nullopt (Python returns None).
+    // through as nullopt (Python returns None).  Content is taken
+    // by value so the non-AES path moves it through instead of
+    // copying the whole fragment; callers that still need their
+    // buffer pass an lvalue and pay the one copy they used to
+    // pay on the return value.
     using Decrypter =
-        std::function<std::optional<std::vector<uint8_t>>(Fragment&, const std::optional<std::vector<uint8_t>>&)>;
+        std::function<std::optional<std::vector<uint8_t>>(Fragment&, std::optional<std::vector<uint8_t>>)>;
     Decrypter decrypter(const Value& info_dict);
 
     bool download_and_append_fragments(FragCtx& ctx, std::vector<Fragment> fragments,
@@ -212,6 +238,11 @@ protected:
     std::shared_ptr<Response> urlopen_request(const Request& req) const;
 
 private:
+    // Serializes YdlHooks output (to_screen/report_error/...) when
+    // worker threads or parallel ctxs report at the same time; the
+    // constructor wraps the hooks with it, and copies of the hooks
+    // (inner HttpFDs) share the same mutex.
+    std::shared_ptr<std::mutex> hook_mutex_ = std::make_shared<std::mutex>();
     // append_fragment closure (true to continue, false to stop).
     bool append_one_fragment(FragCtx& ctx,
                              const std::optional<std::vector<uint8_t>>& frag_content,

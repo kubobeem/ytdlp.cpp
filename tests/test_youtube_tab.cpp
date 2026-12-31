@@ -222,6 +222,42 @@ int main() {
     CHECK_EQ(youtube_extract_availability(pub).value_or(""),
              "public");
     CHECK(!youtube_extract_availability(parse_json("{}")).has_value());
+    // Sidebar badges/dropdown never seen (upstream tuple bug);
+    // header dropdown: first selected entry wins (oracle 2026-12-31).
+    auto sidebar_priv = parse_json(
+        "{\"sidebar\":{\"playlistSidebarRenderer\":{\"items\":"
+        "[{\"playlistSidebarPrimaryInfoRenderer\":{\"badges\":"
+        "[{\"metadataBadgeRenderer\":{\"icon\":{\"iconType\":"
+        "\"PRIVACY_PRIVATE\"}}}]}}]}}}");
+    CHECK(!youtube_extract_availability(sidebar_priv).has_value());
+    auto header_form = [](const char* first, const char* second) {
+      std::string entries =
+          std::string("{\"privacyDropdownItemRenderer\":{\"isSelected\":"
+                      "true,\"icon\":{\"iconType\":\"") +
+          first + "\"}}}";
+      if (second)
+        entries += std::string(",{\"privacyDropdownItemRenderer\":{"
+                               "\"isSelected\":true,\"icon\":"
+                               "{\"iconType\":\"") +
+                   second + "\"}}}";
+      return parse_json(
+          "{\"header\":{\"playlistHeaderRenderer\":{\"privacyForm\":"
+          "{\"dropdownFormFieldRenderer\":{\"dropdown\":"
+          "{\"dropdownRenderer\":{\"entries\":[" +
+          entries + "]}}}}}}}");
+    };
+    CHECK_EQ(youtube_extract_availability(
+                 header_form("PRIVACY_PRIVATE", "PRIVACY_PUBLIC"))
+                 .value_or(""),
+             "private");
+    CHECK_EQ(youtube_extract_availability(
+                 header_form("PRIVACY_PUBLIC", "PRIVACY_PRIVATE"))
+                 .value_or(""),
+             "public");
+    CHECK_EQ(youtube_extract_availability(
+                 header_form("PRIVACY_UNLISTED", nullptr))
+                 .value_or(""),
+             "unlisted");
   }
   {
     Value contents = parse_json(
@@ -332,5 +368,327 @@ int main() {
   }
   CHECK_EQ(youtube_inline_playlist_start({"a", "b", "c"}, "a"), 1);
   CHECK_EQ(youtube_inline_playlist_start({"a", "b"}, "x"), 0);
+  {
+    // _extract_inline_playlist query construction
+    Value playlist = parse_json(
+        R"({"contents":[{"playlistPanelVideoRenderer":{"navigationEndpoint":{"watchEndpoint":{"videoId":"NEXT1","index":7,"params":"XYZ"}}}}]})");
+    Value q = youtube_inline_playlist_query(playlist, "PL1", "LAST1", 5);
+    CHECK_EQ(q.get_string("playlistId"), std::string("PL1"));
+    CHECK_EQ(q.get_string("videoId"), std::string("NEXT1"));
+    CHECK_EQ(q.get_number("index"), 7.0);
+    CHECK_EQ(q.get_string("params"), std::string("XYZ"));
+    Value q2 = youtube_inline_playlist_query(parse_json("{}"), "PL1",
+                                            "LAST1", 5);
+    CHECK_EQ(q2.get_string("videoId"), std::string("LAST1"));
+    CHECK_EQ(q2.get_number("index"), 5.0);
+    CHECK_EQ(q2.get_string("params"), std::string("OAE%3D"));
+  }
+  {
+    // _notification_menu_entries continuation query
+    Value cont = parse_json(
+        R"({"continuationEndpoint":{"getNotificationMenuEndpoint":{"ctoken":"CT1"}}})");
+    CHECK_EQ(youtube_notification_menu_query(cont).get_string("ctoken"),
+             std::string("CT1"));
+    CHECK(youtube_notification_menu_query(std::nullopt)
+              .as_object()
+              .empty());
+  }
+  {
+    // _extract_metadata_from_tabs full fields (oracle fixture,
+    // upstream yt-dlp 2026.12.12, now pinned for modified_date)
+    Value chan = youtube_extract_metadata_from_tabs(
+        "x",
+        parse_json(
+            "{\"metadata\":{\"channelMetadataRenderer\":{\"title\":"
+            "\"Chan\",\"externalId\":\"UC1234567890123456789012\","
+            "\"description\":\"about\",\"keywords\":\"alpha \\\"beta "
+            "gamma\\\" delta\",\"vanityChannelUrl\":"
+            "\"https://www.youtube.com/@chan\",\"avatar\":"
+            "{\"thumbnails\":[{\"url\":"
+            "\"https://yt3.example/avatar=s88-c\",\"width\":88}]}}},"
+            "\"header\":{\"c4TabbedHeaderRenderer\":"
+            "{\"subscriberCountText\":{\"simpleText\":"
+            "\"1.23M subscribers\"},\"banner\":{\"thumbnails\":"
+            "[{\"url\":\"https://yt3.example/banner=w1060\","
+            "\"width\":1060}]},\"badges\":[{\"metadataBadgeRenderer\":"
+            "{\"icon\":{\"iconType\":\"CHECK_CIRCLE_THICK\"}}}]}}"
+            ",\"microformat\":{\"microformatDataRenderer\":"
+            "{\"tags\":[],\"noindex\":false}}}"),
+        1798716860);
+    CHECK_EQ(chan.get_number("channel_follower_count"), 1230000.0);
+    CHECK(chan.get_bool("channel_is_verified"));
+    CHECK_EQ(chan.get_string("availability"), "public");
+    CHECK_EQ(chan.find("tags")->as_array().size(), size_t(3));
+    CHECK_EQ(chan.find("tags")->as_array()[1].as_string(),
+             "beta gamma");
+    CHECK_EQ(chan.find("thumbnails")->as_array().size(), size_t(4));
+    CHECK_EQ(chan.find("thumbnails")->as_array()[1].get_string("id"),
+             "avatar_uncropped");
+    CHECK_EQ(chan.find("thumbnails")->as_array()[1].get_string("url"),
+             "https://yt3.example/avatar=s0");
+    CHECK_EQ(chan.find("thumbnails")->as_array()[2].get_number(
+                 "preference"),
+             -10.0);
+    CHECK_EQ(chan.find("thumbnails")->as_array()[3].get_string("id"),
+             "banner_uncropped");
+    CHECK_EQ(chan.get_string("channel_url"),
+             "https://www.youtube.com/channel/"
+             "UC1234567890123456789012");
+    CHECK_EQ(chan.get_string("uploader"), "Chan");
+    CHECK(chan.find("view_count")->is_null());
+    CHECK(chan.find("modified_date")->is_null());
+
+    Value pl = youtube_extract_metadata_from_tabs(
+        "PL123",
+        parse_json(
+            "{\"metadata\":{\"playlistMetadataRenderer\":"
+            "{\"title\":\"My PL\",\"description\":\"pldesc\"}},"
+            "\"header\":{\"playlistHeaderRenderer\":"
+            "{\"privacy\":\"UNLISTED\",\"viewCountText\":"
+            "{\"simpleText\":\"1,234 views\"},\"byline\":"
+            "[{\"playlistBylineRenderer\":{\"text\":"
+            "{\"simpleText\":\"42 videos\"}}},"
+            "{\"playlistBylineRenderer\":{\"text\":"
+            "{\"simpleText\":\"Updated today\"}}}],\"ownerText\":"
+            "{\"runs\":[{\"text\":\"Owner Chan\","
+            "\"navigationEndpoint\":{\"browseEndpoint\":"
+            "{\"browseId\":\"UC1234567890123456789012\","
+            "\"canonicalBaseUrl\":\"/@owner\"}}}]},"
+            "\"playlistHeaderBanner\":"
+            "{\"heroPlaylistThumbnailRenderer\":{\"thumbnail\":"
+            "{\"thumbnails\":[{\"url\":"
+            "\"https://i.example/pl.jpg\"}]}}}}}}"),
+        1798716860);
+    CHECK_EQ(pl.get_string("availability"), "unlisted");
+    CHECK_EQ(pl.get_string("channel"), "Owner Chan");
+    CHECK_EQ(pl.get_string("channel_id"),
+             "UC1234567890123456789012");
+    CHECK_EQ(pl.get_string("uploader_id"), "@owner");
+    CHECK_EQ(pl.get_number("view_count"), 1234.0);
+    CHECK_EQ(pl.get_number("playlist_count"), 42.0);
+    CHECK_EQ(pl.get_string("modified_date"), "20261231");
+    CHECK_EQ(pl.find("thumbnails")->as_array().size(), size_t(1));
+    CHECK(pl.find("channel_follower_count")->is_null());
+  }
+  {
+    // _grid_entries generic endpoint branch (oracle fixture)
+    auto grid = youtube_grid_entries(parse_json(
+        "{\"items\":["
+        "{\"gridRenderer\":{\"navigationEndpoint\":"
+        "{\"commandMetadata\":{\"webCommandMetadata\":"
+        "{\"url\":\"/@chan/videos\"}}},\"title\":"
+        "{\"simpleText\":\"Vids\"}}},"
+        "{\"gridRenderer\":{\"navigationEndpoint\":"
+        "{\"commandMetadata\":{\"webCommandMetadata\":"
+        "{\"url\":\"/playlist?list=PLxyz\"}}},\"title\":"
+        "{\"simpleText\":\"PL\"}}},"
+        "{\"gridRenderer\":{\"navigationEndpoint\":"
+        "{\"commandMetadata\":{\"webCommandMetadata\":"
+        "{\"url\":\"/watch?v=abc12345678\"}}},\"title\":"
+        "{\"simpleText\":\"W\"}}}]}"));
+    CHECK_EQ(grid.size(), size_t(3));
+    CHECK_EQ(grid[0].get_string("ie_key"), "YoutubeTab");
+    CHECK_EQ(grid[0].get_string("id"), "@chan");
+    CHECK_EQ(grid[1].get_string("id"), "PLxyz");
+    CHECK_EQ(grid[2].get_string("ie_key"), "Youtube");
+    CHECK_EQ(grid[2].get_string("id"), "abc12345678");
+    // urljoin(base, None) == base upstream for shelf/hashtag
+    auto shelf = youtube_shelf_entries(parse_json(
+        "{\"title\":{\"simpleText\":\"S\"},\"content\":{}}"));
+    CHECK_EQ(shelf.size(), size_t(1));
+    CHECK_EQ(shelf[0].get_string("url"), "https://www.youtube.com");
+    auto tag = youtube_hashtag_tile_entry(parse_json("{}"));
+    CHECK(tag.has_value());
+    CHECK_EQ(tag->get_string("url"), "https://youtube.com");
+  }
+  {
+    // _search_results content_keys: first non-empty path wins.
+    std::optional<Value> scont;
+    auto vid = [](const char* id) {
+      return std::string(
+                 "{\"itemSectionRenderer\":{\"contents\":"
+                 "[{\"videoRenderer\":{\"videoId\":\"") +
+             id + "\",\"title\":{\"simpleText\":\"T\"}}}]}}";
+    };
+    auto sentries = youtube_search_entries_from_response(
+        parse_json(
+            "{\"contents\":{\"twoColumnSearchResultsRenderer\":"
+            "{\"primaryContents\":{\"sectionListRenderer\":"
+            "{\"contents\":[" +
+            vid("s1") +
+            ",{\"continuationItemRenderer\":"
+            "{\"continuationEndpoint\":"
+            "{\"continuationCommand\":{\"token\":\"TOK2\"},"
+            "\"clickTrackingParams\":\"CTP2\"}}}]}}}},"
+            "\"onResponseReceivedCommands\":"
+            "[{\"appendContinuationItemsAction\":"
+            "{\"continuationItems\":[" +
+            vid("other") + "]}}]}"),
+        scont);
+    CHECK_EQ(sentries.size(), size_t(1));
+    CHECK_EQ(sentries[0].get_string("id"), "s1");
+    CHECK(scont.has_value());
+    CHECK_EQ(scont->get_string("continuation"), "TOK2");
+    CHECK_EQ(scont->find("clickTracking")
+                 ->get_string("clickTrackingParams"),
+             "CTP2");
+    // Continuation page shape (onResponseReceivedCommands).
+    sentries = youtube_search_entries_from_response(
+        parse_json(
+            "{\"onResponseReceivedCommands\":"
+            "[{\"appendContinuationItemsAction\":"
+            "{\"continuationItems\":[" +
+            vid("s2") + "]}}]}"),
+        scont);
+    CHECK_EQ(sentries.size(), size_t(1));
+    CHECK_EQ(sentries[0].get_string("id"), "s2");
+    CHECK(!scont.has_value());
+    // ytmusic tabbed shape.
+    sentries = youtube_search_entries_from_response(
+        parse_json(
+            "{\"contents\":{\"tabbedSearchResultsRenderer\":"
+            "{\"tabs\":[{\"tabRenderer\":{\"content\":"
+            "{\"sectionListRenderer\":{\"contents\":[" +
+            vid("m1") + "]}}}}]}}}"),
+        scont);
+    CHECK_EQ(sentries.size(), size_t(1));
+    CHECK_EQ(sentries[0].get_string("id"), "m1");
+    // continuationContents dict is variadic-wrapped.
+    sentries = youtube_search_entries_from_response(
+        parse_json(
+            "{\"continuationContents\":"
+            "{\"musicShelfContinuation\":{\"contents\":"
+            "[{\"videoRenderer\":{\"videoId\":\"m2\","
+            "\"title\":{\"simpleText\":\"T\"}}}]}}}"),
+        scont);
+    CHECK_EQ(sentries.size(), size_t(1));
+    CHECK_EQ(sentries[0].get_string("id"), "m2");
+    // reportHistorySectionRenderer without a table overwrites
+    // an earlier continuation with None (upstream order).
+    std::optional<Value> rcont;
+    youtube_extract_entries(
+        parse_json(
+            "{\"contents\":[{\"itemSectionRenderer\":"
+            "{\"contents\":[{\"videoRenderer\":"
+            "{\"videoId\":\"r1\"}}],\"continuations\":"
+            "[{\"nextContinuationData\":"
+            "{\"continuation\":\"TOK\"}}]}},"
+            "{\"reportHistorySectionRenderer\":{}}]}"),
+        rcont);
+    CHECK(!rcont.has_value());
+  }
+
+  // channel/community/post semantics (fixture oracle vs upstream
+  // _tab.py 2026.12.12, run 2026-12-31; no credentials/network)
+  {
+    Value data = parse_json(
+        R"JSON({"metadata":{"channelMetadataRenderer":{"title":"Chan","externalId":"UC1234567890123456789012","description":"about","vanityChannelUrl":"https://www.youtube.com/@chan","keywords":"alpha \"beta gamma\" delta","avatar":{"thumbnails":[{"url":"https://yt3.example/avatar=s88-c","width":88,"height":88}]}}},"header":{"c4TabbedHeaderRenderer":{"subscriberCountText":{"simpleText":"1.23M subscribers"},"channelHandleText":{"simpleText":"@headerhandle"},"badges":[{"metadataBadgeRenderer":{"icon":{"iconType":"CHECK_CIRCLE_THICK"}}}],"banner":{"thumbnails":[{"url":"https://yt3.example/banner=w1060","width":1060}]},"mobileBanner":{"thumbnails":[{"url":"https://yt3.example/mbanner=w640"}]}}},"microformat":{"microformatDataRenderer":{"tags":[]}},"contents":{"twoColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"channelAboutFullMetadataRenderer":{"viewCountText":{"simpleText":"9,876 views"}}}]}}]}}}}]}}})JSON");
+    Value info = youtube_extract_metadata_from_tabs("x", data, 1735689600);
+    CHECK_EQ(info.get_number("channel_follower_count"), 1230000.0);
+    CHECK(info.get_bool("channel_is_verified"));
+    CHECK_EQ(info.get_string("channel_url"),
+             "https://www.youtube.com/channel/UC1234567890123456789012");
+    CHECK_EQ(info.get_string("uploader"), "Chan");
+    CHECK_EQ(info.get_string("uploader_id"), "@chan");
+    CHECK_EQ(info.get_number("view_count"), 9876.0);
+    CHECK(info.find("playlist_count")->is_null());
+    CHECK(info.find("modified_date")->is_null());
+    auto& tags = info.find("tags")->as_array();
+    CHECK_EQ(tags.size(), size_t(3));
+    CHECK_EQ(tags[1].as_string(), "beta gamma");
+    auto& thumbs = info.find("thumbnails")->as_array();
+    CHECK_EQ(thumbs.size(), size_t(5));
+    CHECK_EQ(thumbs[1].get_string("id"), "avatar_uncropped");
+    CHECK_EQ(thumbs[1].get_number("preference"), 1.0);
+    CHECK_EQ(thumbs[2].get_number("preference"), -10.0);
+    CHECK_EQ(thumbs[4].get_string("id"), "banner_uncropped");
+    CHECK_EQ(thumbs[4].get_string("url"),
+             "https://yt3.example/banner=s0");
+  }
+  {
+    // pageHeaderViewModel: subscribers part + CHECK_CIRCLE_FILLED +
+    // banner sources; no handle anywhere -> uploader_id absent
+    Value info = youtube_extract_metadata_from_tabs(
+        "y",
+        parse_json(
+            R"JSON({"metadata":{"channelMetadataRenderer":{"title":"Chan2","externalId":"UC1234567890123456789012","description":"d"}},"header":{"pageHeaderRenderer":{"content":{"pageHeaderViewModel":{"title":{"dynamicTextViewModel":{"text":{"attachmentRuns":[{"element":{"type":{"imageType":{"image":{"sources":[{"clientResource":{"imageName":"CHECK_CIRCLE_FILLED"}}]}}}}}]}}},"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"@h2"}},{"text":{"content":"45.6K subscribers"}}]}]}},"banner":{"imageBannerViewModel":{"image":{"sources":[{"url":"https://yt3.example/b2=w100","width":100}]}}}}}}}})JSON"),
+        1735689600);
+    CHECK_EQ(info.get_number("channel_follower_count"), 45600.0);
+    CHECK(info.get_bool("channel_is_verified"));
+    CHECK(info.find("uploader_id") == nullptr);
+    CHECK(info.find("uploader_url")->is_null());
+    CHECK_EQ(info.find("thumbnails")->as_array().size(), size_t(2));
+    CHECK_EQ(info.find("tags")->as_array().size(), size_t(0));
+  }
+  {
+    // empty data: every channel field null, description null
+    Value info = youtube_extract_metadata_from_tabs(
+        "PL9", parse_json("{}"), 1735689600);
+    CHECK(info.find("channel")->is_null());
+    CHECK(info.find("channel_id")->is_null());
+    CHECK(info.find("channel_url")->is_null());
+    CHECK(info.find("uploader")->is_null());
+    CHECK(info.find("uploader_id")->is_null());
+    CHECK(info.find("description")->is_null());
+    CHECK(info.find("channel_follower_count")->is_null());
+    CHECK(info.find("channel_is_verified") == nullptr);
+    // 0 subscribers counts as missing upstream; {simpleText} handle
+    // text does not yield a handle
+    Value zero = youtube_extract_metadata_from_tabs(
+        "x",
+        parse_json(
+            R"JSON({"metadata":{"channelMetadataRenderer":{"title":"C","externalId":"UC1234567890123456789012"}},"header":{"c4TabbedHeaderRenderer":{"channelHandleText":{"simpleText":"@hdr"},"subscriberCountText":{"simpleText":"0 subscribers"}}}})JSON"),
+        1735689600);
+    CHECK(zero.find("channel_follower_count")->is_null());
+    CHECK(zero.find("uploader_id") == nullptr);
+    CHECK_EQ(zero.get_string("description"), "");
+  }
+  {
+    // playlist header owner fallback + byline stats
+    Value info = youtube_extract_metadata_from_tabs(
+        "PL1",
+        parse_json(
+            R"JSON({"metadata":{"playlistMetadataRenderer":{"title":"PL","description":"pd"}},"header":{"playlistHeaderRenderer":{"ownerText":{"runs":[{"text":"by Alice and 2 others","navigationEndpoint":{"browseEndpoint":{"browseId":"UC1234567890123456789012","canonicalBaseUrl":"/@alice"}}}]},"viewCountText":{"simpleText":"1,000 views"},"byline":[{"playlistBylineRenderer":{"text":{"simpleText":"12 videos"}}},{"playlistBylineRenderer":{"text":{"simpleText":"Updated 3 days ago"}}}]}}})JSON"),
+        1735689600);
+    CHECK_EQ(info.get_string("channel"), "Alice");
+    CHECK_EQ(info.get_string("uploader_id"), "@alice");
+    CHECK_EQ(info.get_number("view_count"), 1000.0);
+    CHECK_EQ(info.get_number("playlist_count"), 12.0);
+    CHECK_EQ(info.get_string("modified_date"), "20241229");
+    // sidebar stats + secondary owner ("by Bob" kept verbatim)
+    Value side = youtube_extract_metadata_from_tabs(
+        "PL2",
+        parse_json(
+            R"JSON({"metadata":{"playlistMetadataRenderer":{"title":"PL"}},"sidebar":{"playlistSidebarRenderer":{"items":[{"playlistSidebarPrimaryInfoRenderer":{"stats":[{"simpleText":"7 videos"},{"simpleText":"8,000 views"},{"simpleText":"Updated 2 days ago"}],"thumbnailRenderer":{"playlistVideoThumbnailRenderer":{"thumbnail":{"thumbnails":[{"url":"https://i/pl.jpg","width":10}]}}}}},{"playlistSidebarSecondaryInfoRenderer":{"videoOwner":{"videoOwnerRenderer":{"title":{"runs":[{"text":"by Bob","navigationEndpoint":{"browseEndpoint":{"browseId":"UC1234567890123456789012","canonicalBaseUrl":"/@bob"}}}]}}}}}]}}})JSON"),
+        1735689600);
+    CHECK_EQ(side.get_string("channel"), "by Bob");
+    CHECK_EQ(side.get_number("playlist_count"), 7.0);
+    CHECK_EQ(side.get_number("view_count"), 8000.0);
+    CHECK_EQ(side.get_string("modified_date"), "20241230");
+    CHECK_EQ(side.find("thumbnails")->as_array().size(), size_t(1));
+  }
+  {
+    // community post: playlist attachment + inline links; duplicates
+    // kept, /post + community?lb + watch&list + foreign host dropped
+    auto post = youtube_post_thread_entries(parse_json(
+        R"JSON({"post":{"backstagePostRenderer":{"backstageAttachment":{"playlistRenderer":{"playlistId":"PLpost"}},"contentText":{"runs":[{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/watch?v=aaaaaaaaaaa"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/watch?v=aaaaaaaaaaa"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://youtu.be/bbbbbbbbbbb?t=3"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/shorts/ccccccccccc"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/live/ddddddddddd"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/embed/eeeeeeeeeee"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://music.youtube.com/watch?v=fffffffffff"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/post/Ugkx123"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/channel/UC1234567890123456789012/community?lb=Ugkx123"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/watch?v=ggggggggggg&list=PLx"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/watch?list=PLx&v=ggggggggggg"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://example.com/watch?v=hhhhhhhhhhh"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/watch?v=short"}}},{"text":"plain"}]}}}})JSON"));
+    CHECK_EQ(post.size(), size_t(8));
+    CHECK_EQ(post[0].get_string("id"), "PLpost");
+    CHECK_EQ(post[0].get_string("ie_key"), "YoutubeTab");
+    CHECK_EQ(post[1].get_string("id"), "aaaaaaaaaaa");
+    CHECK_EQ(post[2].get_string("id"), "aaaaaaaaaaa");
+    CHECK_EQ(post[7].get_string("id"), "fffffffffff");
+    // video attachment: same id inline dropped, watch&list dropped
+    auto attach = youtube_post_thread_entries(parse_json(
+        R"JSON({"post":{"backstagePostRenderer":{"backstageAttachment":{"videoRenderer":{"videoId":"attach12345","title":{"simpleText":"A"}}},"contentText":{"runs":[{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/watch?v=attach12345"}}},{"navigationEndpoint":{"urlEndpoint":{"url":"https://www.youtube.com/watch?v=other123456&list=PLx"}}}]}}}})JSON"));
+    CHECK_EQ(attach.size(), size_t(1));
+    CHECK_EQ(attach[0].get_string("id"), "attach12345");
+    // continuation mixes post threads and plain videos
+    auto cont_entries = youtube_post_thread_continuation_entries(
+        parse_json(
+            R"JSON({"contents":[{"backstagePostThreadRenderer":{"post":{"backstagePostRenderer":{"backstageAttachment":{"videoRenderer":{"videoId":"attach12345"}}}}}},{"videoRenderer":{"videoId":"vvvvvvvvvvv","title":{"simpleText":"V"}}},{"backstagePostThreadRenderer":{"post":{}}}]})JSON"));
+    CHECK_EQ(cont_entries.size(), size_t(2));
+    CHECK_EQ(cont_entries[1].get_string("id"), "vvvvvvvvvvv");
+  }
   return test_finish("test_youtube_tab");
 }

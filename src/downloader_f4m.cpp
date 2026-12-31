@@ -2,7 +2,6 @@
 #include "downloader_f4m.hpp"
 
 #include <unordered_map>
-#include <random>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -13,31 +12,15 @@
 #include <thread>
 
 #include "cookies.hpp"  // base64_decode_bytes, is_valid_utf8
+#include "manifest_budget.hpp"
 #include "safe_parse.hpp"
+#include "seeded_hash.hpp"
 #include "utils_errors.hpp"
 #include "utils_html.hpp"  // fix_xml_ampersands
 #include "utils_url.hpp"
 
 namespace ytdlp {
 namespace {
-// Randomly seeded string hash: std::hash<string> is
-// deterministic, so crafted names flood one bucket
-// (393 KiB / 30000 names took 10.7 s vs 0.024 s random).
-struct SeededStringHash {
-    size_t operator()(const std::string& s) const {
-        static const size_t seed = [] {
-            std::random_device rd;
-            return (static_cast<size_t>(rd()) << 32) ^ rd();
-        }();
-        size_t h = seed ^ s.size();
-        for (unsigned char c : s) {
-            h ^= c;
-            h *= 1099511628211ull;
-            h ^= h >> 29;
-        }
-        return h;
-    }
-};
 
 
 // ---- FlvReader helpers ----
@@ -201,8 +184,18 @@ struct XmlParser {
         std::shared_ptr<const NsScope> parent;
         std::unordered_map<std::string, std::string,
                            SeededStringHash> decls;
-        const std::string* lookup(const std::string& prefix) const {
-            for (const NsScope* cur = this; cur; cur = cur->parent.get()) {
+        // levels_out counts chain links walked: each one
+        // re-hashes the prefix, so the caller charges
+        // prefix.size() * levels against the tree budget.
+        // A long undeclared prefix at depth 256 otherwise
+        // amplifies ~1 MiB of input into seconds of hashing
+        // (1 MB -> 4.6 s, 10 MB -> 23.1 s measured).
+        const std::string* lookup(const std::string& prefix,
+                                  std::int64_t& levels_out) const {
+            levels_out = 0;
+            for (const NsScope* cur = this; cur;
+                 cur = cur->parent.get()) {
+                ++levels_out;
                 auto it = cur->decls.find(prefix);
                 if (it != cur->decls.end()) return &it->second;
             }
@@ -214,12 +207,17 @@ struct XmlParser {
     std::pair<std::string, std::string> resolve_name(
         const std::string& name, const NsScope& scope) {
         size_t colon = name.find(':');
-        if (colon == std::string::npos) {
-            const std::string* uri = scope.lookup("");
-            return {uri ? *uri : "", name};
-        }
-        const std::string* uri = scope.lookup(name.substr(0, colon));
-        return {uri ? *uri : "", name.substr(colon + 1)};
+        std::string prefix = colon == std::string::npos
+                                 ? ""
+                                 : name.substr(0, colon);
+        std::int64_t levels = 0;
+        const std::string* uri = scope.lookup(prefix, levels);
+        charge((static_cast<std::int64_t>(prefix.size()) + 8) *
+               levels);
+        return {uri ? *uri : "",
+                colon == std::string::npos
+                    ? name
+                    : name.substr(colon + 1)};
     }
 
     XmlElement parse_element(
@@ -233,9 +231,6 @@ struct XmlParser {
         ++pos;
         std::string qname = parse_name();
         XmlElement el;
-        std::tie(el.ns, el.local) = resolve_name(qname, *scope);
-        charge(static_cast<std::int64_t>(el.ns.size() +
-                                         el.local.size()));
         // Attributes (xmlns declarations update the scope for
         // children). Own declarations go in a fresh chain link;
         // inherited ones are never copied.
@@ -293,10 +288,13 @@ struct XmlParser {
         // Own xmlns declarations apply to this element too
         // (XML namespaces), not only to its children: a root
         // <manifest xmlns="..."> resolved against the empty
-        // parent scope before.
-        if (own_scope)
-            std::tie(el.ns, el.local) =
-                resolve_name(qname, *own_scope);
+        // parent scope before. Resolve once, here, instead
+        // of before and after the attribute loop (the first
+        // resolution was discarded and re-walked the chain).
+        std::tie(el.ns, el.local) = resolve_name(
+            qname, own_scope ? *own_scope : *scope);
+        charge(static_cast<std::int64_t>(el.ns.size() +
+                                         el.local.size()));
         if (self_closing) return el;
         // Children / text.
         while (true) {
@@ -636,6 +634,84 @@ std::optional<std::string> get_base_url_local(const XmlElement& doc) {
     return t.empty() ? std::nullopt : std::optional<std::string>(t);
 }
 
+// Python: raw.decode('utf-8', 'ignore') -- invalid bytes and
+// truncated/overlong/surrogate sequences are dropped, not an
+// error.  Dropping one byte at a time on a bad sequence gives
+// the same output: the continuation bytes that follow are
+// themselves invalid lead bytes and are dropped in turn.
+std::string utf8_decode_ignore(const std::vector<uint8_t>& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size();) {
+        uint8_t c = raw[i];
+        if (c < 0x80) {
+            out += static_cast<char>(c);
+            ++i;
+            continue;
+        }
+        size_t len = 0;
+        uint32_t cp = 0;
+        uint32_t min_cp = 0;
+        if ((c & 0xE0) == 0xC0) {
+            len = 2;
+            cp = c & 0x1F;
+            min_cp = 0x80;
+        } else if ((c & 0xF0) == 0xE0) {
+            len = 3;
+            cp = c & 0x0F;
+            min_cp = 0x800;
+        } else if ((c & 0xF8) == 0xF0) {
+            len = 4;
+            cp = c & 0x07;
+            min_cp = 0x10000;
+        } else {
+            ++i;  // continuation byte or 0xF8..0xFF lead
+            continue;
+        }
+        bool ok = i + len <= raw.size();
+        for (size_t k = 1; ok && k < len; ++k) {
+            uint8_t cc = raw[i + k];
+            if ((cc & 0xC0) != 0x80) {
+                ok = false;
+                break;
+            }
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!ok || cp < min_cp || cp > 0x10FFFF ||
+            (cp >= 0xD800 && cp <= 0xDFFF)) {
+            ++i;
+            continue;
+        }
+        out.append(reinterpret_cast<const char*>(raw.data() + i), len);
+        i += len;
+    }
+    return out;
+}
+
+// Python int(s) for the media bitrate: surrounding whitespace
+// and single underscores between digits are accepted; anything
+// else raises (ValueError), it does not default to -1.
+long long py_int_strict(const std::string& s) {
+    std::string t = trim_local2(s);
+    std::string cleaned;
+    cleaned.reserve(t.size());
+    for (size_t k = 0; k < t.size(); ++k) {
+        if (t[k] == '_') {
+            bool prev_digit =
+                k > 0 && std::isdigit(static_cast<unsigned char>(t[k - 1]));
+            bool next_digit = k + 1 < t.size() &&
+                              std::isdigit(static_cast<unsigned char>(t[k + 1]));
+            if (!prev_digit || !next_digit)
+                throw DownloadError("F4M: invalid bitrate: " + s);
+            continue;
+        }
+        cleaned += t[k];
+    }
+    auto v = parse_ll(cleaned);
+    if (!v) throw DownloadError("F4M: invalid bitrate: " + s);
+    return *v;
+}
+
 }  // namespace
 
 F4mFD::F4mFD(YdlHooks hooks, Value params, UrlOpener urlopen)
@@ -685,12 +761,20 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
 
     auto urlh = urlopen_request(prepare_url(info_dict, man_url));
     man_url = urlh->url();
-    std::vector<uint8_t> raw = urlh->read();
-    if (raw.size() > (32u << 20))
+    if (!manifest_content_type_acceptable(
+            ManifestKind::F4m,
+            urlh->get_header("Content-Type").value_or("")))
+        throw DownloadError("F4M: manifest Content-Type is not F4M");
+    // Bounded read (one byte past the cap), not read() whole
+    // and a size check afterwards.
+    std::vector<uint8_t> raw = urlh->read(
+        static_cast<size_t>(ManifestBudget::kMaxManifestBytes) + 1);
+    if (static_cast<long long>(raw.size()) >
+        ManifestBudget::kMaxManifestBytes)
         throw DownloadError("F4M: manifest too large");
-    if (!is_valid_utf8(raw))
-        throw DownloadError("F4M: manifest is not valid UTF-8");
-    std::string manifest = trim_local2(fix_xml_ampersands(std::string(raw.begin(), raw.end())));
+    // Python decodes with errors='ignore', not strict UTF-8.
+    std::string manifest =
+        trim_local2(fix_xml_ampersands(utf8_decode_ignore(raw)));
 
     XmlElement doc = parse_xml_document(manifest);
     bool allow_unplayable = param_bool("allow_unplayable_formats", false);
@@ -702,13 +786,14 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
     for (const XmlElement* m : media_list) {
         long long bitrate = -1;
         auto it = m->attrib.find("bitrate");
-        if (it != m->attrib.end())
-            bitrate = parse_ll(it->second).value_or(-1);
+        if (it != m->attrib.end()) bitrate = py_int_strict(it->second);
         formats.emplace_back(bitrate, m);
     }
     const XmlElement* media = nullptr;
     if (!requested_bitrate || formats.size() == 1) {
-        std::sort(formats.begin(), formats.end(),
+        // Python sorted() is stable: among equal bitrates the
+        // last media in document order is the "best" one.
+        std::stable_sort(formats.begin(), formats.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
         media = formats.back().second;
     } else {
@@ -737,7 +822,12 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
     std::optional<std::string> bootstrap_url;
     auto get_bootstrap_from_url = [this](const std::string& url) {
         auto resp = urlopen_request(Request(url));
-        return read_bootstrap_info(resp->read());
+        std::vector<uint8_t> bytes = resp->read(
+            static_cast<size_t>(ManifestBudget::kMaxManifestBytes) + 1);
+        if (static_cast<long long>(bytes.size()) >
+            ManifestBudget::kMaxManifestBytes)
+            throw DownloadError("F4M: bootstrap info too large");
+        return read_bootstrap_info(bytes);
     };
     std::function<std::vector<std::pair<long long, long long>>(const std::string&, long long)>
         update_live_fragments = [&](const std::string& url, long long latest_fragment) {
@@ -758,7 +848,9 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
         };
     {
         auto bu_it = bootstrap_node->attrib.find("url");
-        if (bu_it != bootstrap_node->attrib.end()) {
+        // Python: if bootstrap_url: -- an empty url attribute
+        // falls back to the inline bootstrap info.
+        if (bu_it != bootstrap_node->attrib.end() && !bu_it->second.empty()) {
             auto u = urljoin(man_base_url, bu_it->second);
             bootstrap_url = u ? *u : bu_it->second;
             boot_info = get_bootstrap_from_url(*bootstrap_url);
@@ -803,7 +895,11 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
     bool test = param_bool("test", false);
     if (test && !fragments_list.empty()) fragments_list.resize(1);
     long long total_frags = (long long)fragments_list.size();
-    std::optional<std::string> akamai_pv = xpath_text_local(doc, "pv-2.0");
+    // Python: xpath_text(doc, _add_ns('pv-2.0')) -- 1.0
+    // namespace only, unlike get_base_url's 1.0/2.0 pair.
+    std::optional<std::string> akamai_pv;
+    if (const XmlElement* pv_el = doc.find(kF4mNs1, "pv-2.0"))
+        akamai_pv = pv_el->text;
 
     FragCtx ctx;
     ctx.filename = filename;
@@ -849,10 +945,15 @@ bool F4mFD::real_download(const std::string& filename, const Value& info_dict) {
         std::string name = "Seg" + std::to_string(seg_i) + "-Frag" + std::to_string(frag_i);
         std::vector<std::string> query;
         if (!base_url_parsed.query.empty()) query.push_back(base_url_parsed.query);
-        if (akamai_pv) {
-            std::string pv = trim_local2(*akamai_pv);
-            while (!pv.empty() && pv.back() == ';') pv.pop_back();
-            if (!pv.empty()) query.push_back(pv);
+        if (akamai_pv && !akamai_pv->empty()) {
+            // Python: akamai_pv.strip(';') -- semicolons from
+            // both ends, no whitespace trim, and the result is
+            // appended even when it becomes empty.
+            size_t b = akamai_pv->find_first_not_of(';');
+            size_t e = akamai_pv->find_last_not_of(';');
+            query.push_back(b == std::string::npos
+                                ? std::string()
+                                : akamai_pv->substr(b, e - b + 1));
         }
         std::string eps = info_dict.get_string("extra_param_to_segment_url");
         if (!eps.empty()) query.push_back(eps);

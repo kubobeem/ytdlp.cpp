@@ -358,8 +358,31 @@ void omny_yield_clips(const Value& clips, const std::string& uploader_id,
         }
 }
 
-IE_CLASS(OmnyfmIE, "Omnyfm",
-         R"(https?://omny\.fm/shows/(?P<uploader_id>[\w-]+)/(?P<id>[\w-]+)(?:/embed)?)")
+// Upstream id is (?P<id>(?!playlists(?:[/?#"']|$))[\w-]+) with a
+// trailing (?=[?#"']|$) terminator. PyRegex has no lookahead: the
+// terminator is consuming in the pattern and the playlists guard
+// is a suitable() override, so shows/<u>/playlists[/...] stays
+// with OmnyfmPlaylistIE instead of becoming a clip id "playlists".
+class OmnyfmIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "Omnyfm"; }
+    std::string valid_url() const override {
+        return R"(https?://omny\.fm/shows/(?P<uploader_id>[\w-]+)/(?P<id>[\w-]+)(?:/embed)?(?:$|[?#"']))";
+    }
+    bool suitable(const std::string& url) const override {
+        size_t shows = url.find("/shows/");
+        if (shows != std::string::npos) {
+            size_t seg = url.find('/', shows + 7);
+            if (seg != std::string::npos) {
+                ++seg;
+                size_t end = url.find_first_of("/?#\"'", seg);
+                if (url.substr(seg, end - seg) == "playlists")
+                    return false;
+            }
+        }
+        return InfoExtractor::suitable(url);
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     auto groups = match_valid_url(url).first;
     std::string uploader_id = groups["uploader_id"];
     std::string audio_id = groups["id"];
@@ -433,8 +456,11 @@ IE_CLASS(OmnyfmIE, "Omnyfm",
     return info;
 IE_END
 
+// Upstream ends the pattern with (?=[?#"']|$); PyRegex has no
+// lookahead, so the terminator is consuming (same suitable/id).
+// Without it, playlists/<id>/extra and playlistsXYZ also matched.
 IE_CLASS(OmnyfmPlaylistIE, "OmnyfmPlaylist",
-         R"(https?://omny\.fm/shows/(?P<uploader_id>[\w-]+)/playlists(?:/(?P<id>[\w-]+))?(?:/embed)?/?)")
+         R"(https?://omny\.fm/shows/(?P<uploader_id>[\w-]+)/playlists(?:/(?P<id>[\w-]+))?(?:/embed)?/?(?:$|[?#"']))")
     auto groups = match_valid_url(url).first;
     std::string uploader_id = groups["uploader_id"];
     std::string playlist_id = groups.count("id") ? groups["id"] : "";

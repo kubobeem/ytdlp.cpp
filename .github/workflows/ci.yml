@@ -8,13 +8,35 @@ on:
 permissions:
   contents: read
 
+# Superseded PR runs are pure waste (each is 5 jobs incl. two
+# sanitizer builds); cancel them. Pushes to main are not
+# cancelled: they are the runs that save the shared ccache and
+# produce the artifacts people download.
+concurrency:
+  # PR runs group by PR number (superseded pushes cancel);
+  # push runs group by run id so main runs never queue behind
+  # or cancel each other.
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.number) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # Cap each job's cache: ccache's default max is 5G and the
+      # repo-wide Actions cache quota is 10G, so 5 uncapped job
+      # caches (build/arm64/asan/tsan/windows) evict each other.
+      # 1G x 5 leaves headroom; raise from the printed ccache
+      # stats if a job sits at the cap with a low hit rate.
+      CCACHE_MAXSIZE: 1G
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # No job in this workflow pushes; don't leave the token
+          # in .git/config where build/test code could read it.
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -35,7 +57,9 @@ jobs:
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-linux~${{ github.ref_name }}~${{ github.sha }}
-          restore-keys: ccache-linux~${{ github.ref_name }}~
+          restore-keys: |
+            ccache-linux~${{ github.ref_name }}~
+            ccache-linux~main~
 
       # Shared library (like windows): with a static lib, each of
       # the ~150 test binaries links the whole section-split
@@ -52,26 +76,39 @@ jobs:
         run: ccache -s
 
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-linux~${{ github.ref_name }}~${{ github.sha }}
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+        run: ctest --test-dir build --output-on-failure --timeout 300 -j"$(nproc)"
 
       - name: Upload binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ytdlp-cpp-linux-x86_64
           path: build/ytdlp-cpp
+          if-no-files-found: error
+          retention-days: 7
 
   arm64:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # Cap each job's cache: ccache's default max is 5G and the
+      # repo-wide Actions cache quota is 10G, so 5 uncapped job
+      # caches (build/arm64/asan/tsan/windows) evict each other.
+      # 1G x 5 leaves headroom; raise from the printed ccache
+      # stats if a job sits at the cap with a low hit rate.
+      CCACHE_MAXSIZE: 1G
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # No job in this workflow pushes; don't leave the token
+          # in .git/config where build/test code could read it.
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -92,7 +129,9 @@ jobs:
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-linux-arm64~${{ github.ref_name }}~${{ github.sha }}
-          restore-keys: ccache-linux-arm64~${{ github.ref_name }}~
+          restore-keys: |
+            ccache-linux-arm64~${{ github.ref_name }}~
+            ccache-linux-arm64~main~
 
       # Shared library (like windows): with a static lib, each of
       # the ~150 test binaries links the whole section-split
@@ -109,19 +148,104 @@ jobs:
         run: ccache -s
 
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-linux-arm64~${{ github.ref_name }}~${{ github.sha }}
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+        run: ctest --test-dir build --output-on-failure --timeout 300 -j"$(nproc)"
 
       - name: Upload binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ytdlp-cpp-linux-arm64
           path: build/ytdlp-cpp
+          if-no-files-found: error
+          retention-days: 7
+
+  # macOS (Apple Silicon): the only job that compiles the
+  # __APPLE__ branches (mach-o exe path, Safari cookies, xattr
+  # 6-arg form, ld64 -dead_strip) and the Homebrew OpenSSL route.
+  # macos-15 is pinned (arm64, 3 CPU / 7 GB): macos-14 was
+  # retired 2026-11-02 and macos-latest now rolls to macOS 26.
+  # Intel (macos-15-intel) is deliberately not in CI yet: add it
+  # as a second leg once this job is green, before shipping an
+  # x86_64 release asset. No nproc on macOS: sysctl hw.ncpu.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Only OpenSSL is a build dependency, and macOS ships no
+      # usable headers for it: Homebrew's keg-only openssl@3.
+      # libcurl/libsqlite3 are dlopen'd from the system copies
+      # (/usr/lib/libcurl.4.dylib, /usr/lib/libsqlite3.dylib),
+      # so no brew curl/sqlite. ffmpeg is for the pp tests.
+      - name: Install dependencies
+        run: brew install openssl@3 ffmpeg ccache
+
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: ccache-restore
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-macos-arm64~${{ github.ref_name }}~${{ github.sha }}
+          restore-keys: |
+            ccache-macos-arm64~${{ github.ref_name }}~
+            ccache-macos-arm64~main~
+
+      # Shared library + LTO, same as linux: a static lib makes
+      # each of the ~150 test links carry the whole library.
+      # OPENSSL_ROOT_DIR is explicit here even though CMake also
+      # probes the two brew prefixes, so CI logs show the path.
+      - name: Configure
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DYTDLP_CPP_LTO=ON -DBUILD_SHARED_LIBS=ON
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+
+      - name: Build
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+      - name: ccache stats
+        if: always()
+        run: ccache -s
+
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-macos-arm64~${{ github.ref_name }}~${{ github.sha }}
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j"$(sysctl -n hw.ncpu)"
+
+      # Smoke + linkage record: the exe links Homebrew OpenSSL
+      # by absolute path, so this artifact is NOT standalone
+      # (a release tarball needs static OpenSSL or bundling +
+      # install_name_tool; see the macOS audit report).
+      - name: Smoke
+        run: |
+          ./build/ytdlp-cpp --version
+          otool -L build/ytdlp-cpp
+          file build/ytdlp-cpp
+
+      - name: Upload binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ytdlp-cpp-macos-arm64
+          path: |
+            build/ytdlp-cpp
+            build/libytdlp_cpp*.dylib
+          if-no-files-found: error
+          retention-days: 7
 
   # Termux (Android bionic, aarch64): cross-build with the NDK so
   # install.sh can ship a ready binary instead of compiling on the
@@ -174,8 +298,15 @@ jobs:
             test_regex: >-
               ^(socks|progress|minicurses|downloader_fragment|downloader_http|downloader_hls|cli|cookies)$
     name: sanitizers (${{ matrix.name }})
+    timeout-minutes: 90
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # Cap each job's cache: ccache's default max is 5G and the
+      # repo-wide Actions cache quota is 10G, so 5 uncapped job
+      # caches (build/arm64/asan/tsan/windows) evict each other.
+      # 1G x 5 leaves headroom; raise from the printed ccache
+      # stats if a job sits at the cap with a low hit rate.
+      CCACHE_MAXSIZE: 1G
       # UBSan: abort (don't just log) on the first finding, with a
       # stack trace. Leak detection is off: Value/JSValue graphs
       # contain deliberate shared_ptr cycles (self-referential info
@@ -186,6 +317,10 @@ jobs:
       TSAN_OPTIONS: halt_on_error=1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # No job in this workflow pushes; don't leave the token
+          # in .git/config where build/test code could read it.
+          persist-credentials: false
 
       - name: Install dependencies
         run: |
@@ -197,7 +332,9 @@ jobs:
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-sanitizers~${{ matrix.name }}~${{ github.ref_name }}~${{ github.sha }}
-          restore-keys: ccache-sanitizers~${{ matrix.name }}~${{ github.ref_name }}~
+          restore-keys: |
+            ccache-sanitizers~${{ matrix.name }}~${{ github.ref_name }}~
+            ccache-sanitizers~${{ matrix.name }}~main~
 
       # -O1 -g1 + shared library: the first ASan run (static lib,
       # -O2, full debug info) filled the runner disk linking ~150
@@ -227,7 +364,7 @@ jobs:
         run: ccache -s
 
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-sanitizers~${{ matrix.name }}~${{ github.ref_name }}~${{ github.sha }}
@@ -235,20 +372,31 @@ jobs:
       - name: Test
         run: |
           if [ -n "${{ matrix.test_regex }}" ]; then
-            ctest --test-dir build --output-on-failure -j"$(nproc)" -R "${{ matrix.test_regex }}"
+            ctest --test-dir build --output-on-failure --timeout 300 -j"$(nproc)" -R "${{ matrix.test_regex }}"
           else
-            ctest --test-dir build --output-on-failure -j"$(nproc)"
+            ctest --test-dir build --output-on-failure --timeout 300 -j"$(nproc)"
           fi
 
   windows:
     runs-on: windows-latest
+    timeout-minutes: 120
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
+      # Cap each job's cache: ccache's default max is 5G and the
+      # repo-wide Actions cache quota is 10G, so 5 uncapped job
+      # caches (build/arm64/asan/tsan/windows) evict each other.
+      # 1G x 5 leaves headroom; raise from the printed ccache
+      # stats if a job sits at the cap with a low hit rate.
+      CCACHE_MAXSIZE: 1G
     defaults:
       run:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # No job in this workflow pushes; don't leave the token
+          # in .git/config where build/test code could read it.
+          persist-credentials: false
 
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
@@ -261,6 +409,7 @@ jobs:
             openssl-devel
             libcurl-devel
             curl
+            ca-certificates
             sqlite3
             git
             python
@@ -275,7 +424,9 @@ jobs:
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-windows~${{ github.ref_name }}~${{ github.sha }}
-          restore-keys: ccache-windows~${{ github.ref_name }}~
+          restore-keys: |
+            ccache-windows~${{ github.ref_name }}~
+            ccache-windows~main~
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DBUILD_SHARED_LIBS=ON
@@ -288,7 +439,7 @@ jobs:
         run: ccache -s
 
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.ccache-restore.outputs.cache-hit != 'true' }}
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-windows~${{ github.ref_name }}~${{ github.sha }}
@@ -300,7 +451,7 @@ jobs:
         # not at hand.
         run: |
           set +e
-          MSYS=winsymlinks:nativestrict PATH="/ucrt64/bin:$PATH" ctest --test-dir build --output-on-failure -j"$(nproc)" > ctest-windows.log 2>&1
+          MSYS=winsymlinks:nativestrict PATH="/ucrt64/bin:$PATH" ctest --test-dir build --output-on-failure --timeout 300 -j"$(nproc)" > ctest-windows.log 2>&1
           rc=$?
           cat ctest-windows.log
           if [ $rc -ne 0 ]; then
@@ -323,11 +474,12 @@ jobs:
       - name: Windows ffmpeg smoke (native CreateProcess)
         if: ${{ !cancelled() }}
         run: |
+          fail=0
           set +e
           mkdir -p win-smoke
           PATH="/ucrt64/bin:$PATH" /ucrt64/bin/g++ -std=c++17 -O2 -pthread -Wall -Wextra -Isrc \
             tests/windows_ffmpeg_smoke.cpp src/process_runner.cpp \
-            -o win-smoke/windows_ffmpeg_smoke.exe > win-smoke-build.log 2>&1; rc=$?; cat win-smoke-build.log; if [ $rc -ne 0 ]; then echo "::error::compile-rc=$rc"; tail -n 40 win-smoke-build.log | while IFS= read -r line; do echo "::error::build: ${line//%/%25}"; done; fi; [ $rc -eq 0 ]
+            -o win-smoke/windows_ffmpeg_smoke.exe > win-smoke-build.log 2>&1; rc=$?; cat win-smoke-build.log; if [ $rc -ne 0 ]; then fail=1; echo "::error::compile-rc=$rc"; tail -n 40 win-smoke-build.log | while IFS= read -r line; do echo "::error::build: ${line//%/%25}"; done; fi
           cp /ucrt64/bin/libstdc++-6.dll /ucrt64/bin/libgcc_s_seh-1.dll /ucrt64/bin/libwinpthread-1.dll win-smoke/ 2>/dev/null || true
           cp win-smoke/windows_ffmpeg_smoke.exe win-smoke/ffmpeg.exe
           cat > win-smoke-exedir.bat <<'BAT'
@@ -338,7 +490,7 @@ jobs:
           echo exedir-rc=%RC%
           exit /b %RC%
           BAT
-          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-exedir.bat > win-smoke-exedir.log 2>&1; rc=$?; cat win-smoke-exedir.log; if [ $rc -ne 0 ]; then echo "::error::exedir-rc=$rc"; tail -n 30 win-smoke-exedir.log | while IFS= read -r line; do echo "::error::exedir: ${line//%/%25}"; done; fi; [ $rc -eq 0 ]
+          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-exedir.bat > win-smoke-exedir.log 2>&1; rc=$?; cat win-smoke-exedir.log; if [ $rc -ne 0 ]; then fail=1; echo "::error::exedir-rc=$rc"; tail -n 30 win-smoke-exedir.log | while IFS= read -r line; do echo "::error::exedir: ${line//%/%25}"; done; fi
           rm win-smoke/ffmpeg.exe
           MINGW_BIN_WIN=$(cygpath -w /ucrt64/bin)
           cat > win-smoke-full.bat <<BAT
@@ -349,7 +501,8 @@ jobs:
           echo full-rc=%RC%
           exit /b %RC%
           BAT
-          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-full.bat > win-smoke-full.log 2>&1; rc=$?; cat win-smoke-full.log; if [ $rc -ne 0 ]; then echo "::error::full-rc=$rc"; tail -n 40 win-smoke-full.log | while IFS= read -r line; do echo "::error::full: ${line//%/%25}"; done; ls -la "win-smoke/work dir" 2>&1 | while IFS= read -r line; do echo "::error::ls: ${line//%/%25}"; done; fi; [ $rc -eq 0 ]
+          MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/cmd.exe /c win-smoke-full.bat > win-smoke-full.log 2>&1; rc=$?; cat win-smoke-full.log; if [ $rc -ne 0 ]; then fail=1; echo "::error::full-rc=$rc"; tail -n 40 win-smoke-full.log | while IFS= read -r line; do echo "::error::full: ${line//%/%25}"; done; ls -la "win-smoke/work dir" 2>&1 | while IFS= read -r line; do echo "::error::ls: ${line//%/%25}"; done; fi
+          exit $fail
 
       # Only when the test step failed AND test_cookies itself is
       # the one failing; unrelated failures (or a build failure
@@ -434,6 +587,8 @@ jobs:
           test -s smoke/ca-bundle.crt
           grep -q "BEGIN CERTIFICATE" smoke/ca-bundle.crt
           test -s smoke/msys-curl-4.dll
+          test -s smoke/msys-sqlite3-0.dll
+          test -s smoke/msys-2.0.dll
           cat > smoke-run.bat <<'BAT'
           @echo off
           set PATH=C:\Windows\System32;C:\Windows
@@ -494,3 +649,7 @@ jobs:
         with:
           name: ytdlp-cpp-windows-x86_64
           path: ytdlp-cpp-windows-x86_64.zip
+          retention-days: 7
+          # Already a zip; don't spend CPU re-compressing it.
+          compression-level: 0
+          if-no-files-found: error

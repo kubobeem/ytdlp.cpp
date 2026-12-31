@@ -69,7 +69,8 @@ ParallelDownloadPlan parallel_download_plan(std::int64_t total,
     if (plan.parallel > 32) plan.parallel = 32;
     // Never spawn more workers than there are chunks.
     if (total > 0) {
-        std::int64_t chunks = (total + plan.chunk_size - 1) / plan.chunk_size;
+        std::int64_t chunks =
+            total / plan.chunk_size + (total % plan.chunk_size != 0);
         if (plan.parallel > chunks) plan.parallel = static_cast<int>(chunks);
         if (plan.parallel < 1) plan.parallel = 1;
     }

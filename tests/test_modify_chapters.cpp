@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 
 #include "pp_modify_chapters.hpp"
@@ -956,6 +957,149 @@ int main() {
         } catch (...) {
         }
         CHECK(threw_pp);
+    }
+
+    // ---- interval edges: empty / zero / negative / inf ----
+    // Oracle: upstream _remove_marked_arrange_sponsors raises
+    // IndexError on [], keeps zero-length cuts, and emits a
+    // negative outpoint for a negative cut; the C++ pure layer
+    // treats empty intervals as no-ops instead (see header).
+    {
+        ModifyChaptersPP pp_edge(&ydl);
+        auto [chs, cuts] = pp_edge.remove_marked_arrange_sponsors({});
+        CHECK(chs.empty());
+        CHECK(cuts.empty());
+        // Zero-length cuts (mid / at 0 / at end) remove nothing
+        // and must not split the chapter or force a concat.
+        check_arrange(pp_edge,
+                      {chapter(0, 70, "c"), chapter(10, 10, "x", true)},
+                      chapters_from_ends({70}, {"c"}), {});
+        check_arrange(pp_edge,
+                      {chapter(0, 70, "c"), chapter(0, 0, "x", true)},
+                      chapters_from_ends({70}, {"c"}), {});
+        check_arrange(pp_edge,
+                      {chapter(0, 70, "c"), chapter(70, 70, "x", true)},
+                      chapters_from_ends({70}, {"c"}), {});
+        // Zero-length sponsor segment marked for removal: same.
+        check_arrange(pp_edge,
+                      {chapter(0, 70, "c"), sponsor_chapter(10, 10, "sponsor", true)},
+                      chapters_from_ends({70}, {"c"}), {});
+        // Negative cut start clamps to 0; wholly-before-0 drops.
+        check_arrange(pp_edge,
+                      {chapter(0, 70, "c"), chapter(-10, 10, "x", true)},
+                      chapters_from_ends({60}, {"c"}),
+                      {chapter(0, 10, "", true)});
+        check_arrange(pp_edge,
+                      {chapter(0, 70, "c"), chapter(-20, -10, "x", true)},
+                      chapters_from_ends({70}, {"c"}), {});
+        // +inf cut end ("*10-") cuts to the end of the chapter.
+        const double inf = std::numeric_limits<double>::infinity();
+        check_arrange(pp_edge,
+                      {chapter(0, 70, "c"), chapter(10, inf, "x", true)},
+                      chapters_from_ends({10}, {"c"}),
+                      {chapter(10, inf, "", true)});
+        // +inf is only valid for a cut, NaN never is.
+        CHECK_THROWS(pp_edge.remove_marked_arrange_sponsors(
+            {chapter(0, inf, "c")}));
+        CHECK_THROWS(pp_edge.remove_marked_arrange_sponsors(
+            {chapter(0, 70, "c"),
+             chapter(10, std::numeric_limits<double>::quiet_NaN(), "x", true)}));
+    }
+    {
+        // Duplicate ranges collapse (Python set semantics);
+        // inverted / NaN ranges fail at construction.
+        ModifyChaptersPP pp_dup(&ydl, {}, {}, {{10, 20}, {10, 20}, {30, 40}});
+        auto [chs, spons] = pp_dup.mark_chapters_to_remove(
+            chapters_from_ends({70}, {"c"}), {});
+        CHECK_EQ(spons.size(), 2u);
+        CHECK_THROWS(ModifyChaptersPP(&ydl, {}, {}, {{60, 50}}));
+        CHECK_THROWS(ModifyChaptersPP(
+            &ydl, {}, {},
+            {{10, std::numeric_limits<double>::quiet_NaN()}}));
+        // Inf-ended range flows mark -> arrange.
+        const double inf = std::numeric_limits<double>::infinity();
+        ModifyChaptersPP pp_inf(&ydl, {}, {}, {{60, inf}});
+        auto [chs2, spons2] = pp_inf.mark_chapters_to_remove(
+            chapters_from_ends({70}, {"c"}), {});
+        std::vector<Value> all = chs2;
+        all.insert(all.end(), spons2.begin(), spons2.end());
+        auto [new_chs, cuts] = pp_inf.remove_marked_arrange_sponsors(all);
+        CHECK_EQ(new_chs.size(), 1u);
+        CHECK_EQ(new_chs[0].get_number("end_time"), 60);
+        CHECK_EQ(cuts.size(), 1u);
+        CHECK(cuts[0].get_number("end_time") == inf);
+    }
+    {
+        // make_concat_opts normalization: empty / negative /
+        // out-of-file / touching / unsorted cuts.
+        ModifyChaptersPP pp_edge(&ydl);
+        const double inf = std::numeric_limits<double>::infinity();
+        auto opts = pp_edge.make_concat_opts({}, 70);
+        CHECK_EQ(opts.size(), 1u);
+        CHECK(opts[0].empty());
+        opts = pp_edge.make_concat_opts({chapter(10, 10, "x", true)}, 70);
+        CHECK_EQ(opts.size(), 1u);
+        CHECK(opts[0].empty());
+        opts = pp_edge.make_concat_opts({chapter(-10, 10, "x", true)}, 70);
+        CHECK_EQ(opts.size(), 1u);
+        CHECK_EQ(opts[0].at("inpoint"), "10.000000");
+        CHECK(opts[0].count("outpoint") == 0);
+        opts = pp_edge.make_concat_opts({chapter(80, 90, "x", true)}, 70);
+        CHECK_EQ(opts.size(), 1u);
+        CHECK(opts[0].empty());
+        // Touching cuts merge: no zero-length chunk between them.
+        opts = pp_edge.make_concat_opts(
+            {chapter(10, 20, "x", true), chapter(20, 30, "y", true)}, 70);
+        CHECK_EQ(opts.size(), 2u);
+        CHECK_EQ(opts[0].at("outpoint"), "10.000000");
+        CHECK_EQ(opts[1].at("inpoint"), "30.000000");
+        // Unsorted overlapping cuts sort + merge.
+        opts = pp_edge.make_concat_opts(
+            {chapter(30, 50, "x", true), chapter(10, 40, "y", true)}, 70);
+        CHECK_EQ(opts.size(), 2u);
+        CHECK_EQ(opts[0].at("outpoint"), "10.000000");
+        CHECK_EQ(opts[1].at("inpoint"), "50.000000");
+        // Inf end clamps to duration: no trailing chunk.
+        opts = pp_edge.make_concat_opts({chapter(10, inf, "x", true)}, 70);
+        CHECK_EQ(opts.size(), 1u);
+        CHECK_EQ(opts[0].at("outpoint"), "10.000000");
+        // Whole-file cut keeps Python's single inpoint spec
+        // (run_impl warns and returns before concat in this case).
+        opts = pp_edge.make_concat_opts({chapter(0, 70, "x", true)}, 70);
+        CHECK_EQ(opts.size(), 1u);
+        CHECK_EQ(opts[0].at("inpoint"), "70.000000");
+        CHECK_THROWS(pp_edge.make_concat_opts({chapter(10, 20, "x", true)}, 0));
+        CHECK_THROWS(pp_edge.make_concat_opts(
+            {chapter(10, 20, "x", true)},
+            std::numeric_limits<double>::quiet_NaN()));
+    }
+    {
+        // Cuts wholly outside the real file (or empty) skip the
+        // ffmpeg concat entirely and leave duration untouched.
+        for (auto ranges : {std::vector<std::pair<double, double>>{{80, 90}},
+                            std::vector<std::pair<double, double>>{{10, 10}}}) {
+            FfmpegRunner runner;
+            runner.real_duration =
+                [](const std::string&) { return std::optional<double>(70); };
+            bool concat_called = false;
+            runner.concat_files =
+                [&](const std::vector<std::string>&, const std::string&,
+                    const std::vector<ConcatOpts>&) { concat_called = true; };
+            ModifyChaptersPP pp_run(&ydl, {}, {}, ranges,
+                                    "[SponsorBlock]: %(category_names)l",
+                                    false, runner);
+            Value info = Value::object({
+                {"filepath", Value("/tmp/nope.mp4")},
+                {"title", Value("vid")},
+                {"duration", Value(70)},
+                {"vcodec", Value("h264")},
+                {"chapters", Value::array({chapter(0, 70, "c")})},
+            });
+            auto [files, out] = pp_run.run_wrapped(std::move(info));
+            CHECK(!concat_called);
+            CHECK(files.empty());
+            CHECK_EQ(out.get_number("duration"), 70);
+        }
     }
 
     return test_finish("modify_chapters");

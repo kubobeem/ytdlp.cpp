@@ -231,5 +231,104 @@ int main() {
         CHECK_EQ(chs->as_array()[1].get_string("category"), "outro");
     }
 
+    {
+        // Boundary fixtures from the upstream oracle
+        // (duration_filter): snap thresholds are inclusive,
+        // diff==1 needs len>20 (ratio<0.05), POI at EOF clamps.
+        PpYdl ydl;
+        SponsorBlockPP pp(&ydl);
+        auto ch = pp.sponsor_chapters_from_segments(
+            {seg(1, 20, "sponsor", "", "skip", 100),        // start==1 -> 0
+             seg(1.0001, 20, "intro", "", "skip", 100),     // no snap
+             seg(90, 99, "outro", "", "skip", 100),         // end==dur-1 -> dur
+             seg(80, 98.9999, "filler", "", "skip", 100)},  // no snap
+            100);
+        CHECK_EQ(ch.size(), 4u);
+        CHECK_EQ(ch[0].get_number("start_time"), 0);
+        CHECK_NEAR(ch[1].get_number("start_time"), 1.0001, 1e-9);
+        CHECK_EQ(ch[2].get_number("end_time"), 100);
+        CHECK_NEAR(ch[3].get_number("end_time"), 98.9999, 1e-9);
+        // diff == 1: len 20 -> ratio 0.05, not < 0.05, dropped;
+        // len 21 -> kept. diff == 5 always dropped.
+        CHECK(pp.sponsor_chapters_from_segments(
+                  {seg(10, 30, "sponsor", "", "skip", 99)}, 100)
+                  .empty());
+        CHECK_EQ(pp.sponsor_chapters_from_segments(
+                       {seg(10, 31, "sponsor", "", "skip", 99)}, 100)
+                     .size(),
+                 1u);
+        CHECK(pp.sponsor_chapters_from_segments(
+                  {seg(10, 90, "sponsor", "", "skip", 95)}, 100)
+                  .empty());
+        // POI point at / near EOF: +1s then clamp to duration.
+        auto poi = pp.sponsor_chapters_from_segments(
+            {seg(99, 99, "poi_highlight", "", "poi", 100),
+             seg(99.5, 99.5, "poi_highlight", "", "poi", 100)},
+            100);
+        CHECK_EQ(poi.size(), 2u);
+        CHECK_EQ(poi[0].get_number("end_time"), 100);
+        CHECK_EQ(poi[1].get_number("start_time"), 99.5);
+        CHECK_EQ(poi[1].get_number("end_time"), 100);
+        // Start past duration (end snaps back below start) and
+        // unknown category drop only that segment; Python keeps
+        // the former inverted and KeyErrors on the latter.
+        auto mixed = pp.sponsor_chapters_from_segments(
+            {seg(110, 120, "sponsor", "", "skip", 100),
+             seg(10, 20, "boguscat", "", "skip", 100),
+             seg(30, 40, "sponsor", "", "skip", 100)},
+            100);
+        CHECK_EQ(mixed.size(), 1u);
+        CHECK_EQ(mixed[0].get_number("start_time"), 30);
+        // The duplicate pure helper in postprocessor.cpp agrees:
+        // inverted / wholly-before-0 never keep, zero-length
+        // keeps only on a duration match.
+        CHECK(!sponsorblock_segment_keep(30, 20, 100, 100, "sponsor"));
+        CHECK(!sponsorblock_segment_keep(-20, -10, 100, 100, "sponsor"));
+        CHECK(!sponsorblock_segment_keep(110, 120, 100, 100, "sponsor"));
+        CHECK(sponsorblock_segment_keep(50, 50, 100, 100, "chapter"));
+        CHECK(!sponsorblock_segment_keep(50, 50, 100, 97, "chapter"));
+    }
+    {
+        // Unrequested / unknown categories and unknown action
+        // types from the API are dropped, not trusted.
+        std::string seen;
+        std::string body = R"([{"videoID": "abc", "segments": [
+            {"category": "bogus", "actionType": "skip", "segment": [1, 2], "videoDuration": 120},
+            {"category": "intro", "actionType": "skip", "segment": [3, 4], "videoDuration": 120},
+            {"category": "sponsor", "actionType": "explode", "segment": [5, 6], "videoDuration": 120},
+            {"category": "sponsor", "actionType": "skip", "segment": [10, 20], "videoDuration": 120}
+        ]}])";
+        PpYdl ydl = make_ydl_with_api(body, &seen);
+        SponsorBlockPP pp(&ydl, {"sponsor"});
+        Value info = Value::object({
+            {"id", Value("abc")},
+            {"extractor_key", Value("Youtube")},
+            {"duration", Value(120)},
+        });
+        auto [files, out] = pp.run_wrapped(std::move(info));
+        const Value* chs = out.find("sponsorblock_chapters");
+        CHECK(chs && chs->as_array().size() == 1);
+        CHECK_EQ(chs->as_array()[0].get_string("category"), "sponsor");
+    }
+    {
+        // Malformed (non-array) API reply: fail-closed throw,
+        // never silently "no segments".
+        std::string seen;
+        PpYdl ydl = make_ydl_with_api(R"({"error": "nope"})", &seen);
+        SponsorBlockPP pp(&ydl, {"sponsor"});
+        Value info = Value::object({
+            {"id", Value("abc")},
+            {"extractor_key", Value("Youtube")},
+            {"duration", Value(120)},
+        });
+        bool threw = false;
+        try {
+            pp.run_wrapped(std::move(info));
+        } catch (const PostProcessingError&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
     return test_finish("sponsorblock");
 }

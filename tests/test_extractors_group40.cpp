@@ -1257,6 +1257,10 @@ static std::string espn40_t_str(const Value& v, const char* k) {
 static bool espn40_t_has(const Value& v, const char* k) {
     return v.find(k) != nullptr;
 }
+static bool espn40_t_is_null(const Value& v, const char* k) {
+    const Value* p = v.find(k);
+    return p != nullptr && p->is_null();
+}
 static double espn40_t_num(const Value& v, const char* k) {
     const Value* p = v.find(k);
     return p && p->is_number() ? p->as_number() : -1e18;
@@ -1531,7 +1535,7 @@ static void test_espn_clip() {
     CHECK_EQ(espn40_t_num(v, "duration"), 1302.0);
     CHECK_EQ(espn40_t_num(v, "timestamp"), 1577934245.0);
     // Plain formats: mezzanine parent-key quirk + quality, hd parent
-    // id, top-level string leaf without format_id, mobile leaf.
+    // id, top-level string leaf with format_id=None, mobile leaf.
     const Value* mezz =
         espn40_t_format_by_url(v, "mezz_720p30_2500k.mp4");
     CHECK(mezz != nullptr);
@@ -1550,7 +1554,7 @@ static void test_espn_clip() {
         espn40_t_format_by_url(v, "plain_360p30_800k.mp4");
     CHECK(plain != nullptr);
     if (plain) {
-        CHECK(!espn40_t_has(*plain, "format_id"));
+        CHECK(espn40_t_is_null(*plain, "format_id"));
         CHECK_EQ(espn40_t_num(*plain, "height"), 360.0);
     }
     CHECK(espn40_t_format_by_url(v, "mobile.mp4") != nullptr);
@@ -1567,16 +1571,18 @@ static void test_espn_clip() {
     CHECK(espn40_t_format_by_url(v, "smil/movie.mp4") != nullptr);
     CHECK_EQ(espn40_t_arr(v, "formats"), 9u);
 
-    // Bare clip: null-valued keys dropped, formats always present.
+    // Bare clip: upstream dict literal keeps the keys with None
+    // values (dropped later by process_ie_result, not here);
+    // formats always present.
     auto ctx2 = espn40_ctx();
     Value bare = espn40_t_extract(
         "http://www.espn.com/video/clip?id=555", ctx2);
     CHECK_EQ(espn40_t_str(bare, "title"), std::string("Bare Clip"));
     CHECK_EQ(espn40_t_arr(bare, "formats"), 0u);
-    CHECK(!espn40_t_has(bare, "description"));
-    CHECK(!espn40_t_has(bare, "thumbnail"));
-    CHECK(!espn40_t_has(bare, "timestamp"));
-    CHECK(!espn40_t_has(bare, "duration"));
+    CHECK(espn40_t_is_null(bare, "description"));
+    CHECK(espn40_t_is_null(bare, "thumbnail"));
+    CHECK(espn40_t_is_null(bare, "timestamp"));
+    CHECK(espn40_t_is_null(bare, "duration"));
 
     // Missing headline: Python KeyError -> ExtractorError.
     auto ctx3 = espn40_ctx();
@@ -1635,9 +1641,9 @@ static void test_espn_cricinfo() {
         "https://www.espncricinfo.com/video/bare-777", ctx2);
     CHECK_EQ(espn40_t_arr(bare, "formats"), 0u);
     CHECK(espn40_t_has(bare, "subtitles"));
-    CHECK(!espn40_t_has(bare, "description"));
-    CHECK(!espn40_t_has(bare, "upload_date"));
-    CHECK(!espn40_t_has(bare, "duration"));
+    CHECK(espn40_t_is_null(bare, "description"));
+    CHECK(espn40_t_is_null(bare, "upload_date"));
+    CHECK(espn40_t_is_null(bare, "duration"));
 }
 
 static void test_watch_espn_free() {

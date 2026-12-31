@@ -10,6 +10,8 @@
 #include "utils_misc.hpp"
 #include "utils_url.hpp"
 #include "youtube_base.hpp"
+#include "utils_html.hpp"
+#include "utils_str.hpp"
 #include "cookies.hpp"
 
 namespace ytdlp {
@@ -278,16 +280,17 @@ std::optional<Value> youtube_extract_chapters_from_json(
                                  "decoratedPlayerBarRenderer",
                                  "decoratedPlayerBarRenderer", "playerBar",
                                  "chapteredPlayerBarRenderer", "chapters"});
-  std::vector<std::pair<std::optional<double>, std::string>> chapters;
+  std::vector<std::pair<std::optional<double>, std::optional<std::string>>>
+      chapters;
   if (list && list->is_array()) {
     for (auto& ch : list->as_array()) {
       std::optional<double> start;
       if (const Value* ms =
               dig(ch, {"chapterRenderer", "timeRangeStartMillis"}))
         start = float_or_none(*ms, 1000.0);
+      // Upstream title is simpleText only (runs -> None -> null).
       chapters.emplace_back(
-          start, dig_str(ch, {"chapterRenderer", "title", "simpleText"})
-                     .value_or(""));
+          start, dig_str(ch, {"chapterRenderer", "title", "simpleText"}));
     }
   }
   return extract_chapters_helper(chapters, duration);
@@ -302,15 +305,15 @@ Value youtube_extract_chapters_from_engagement_panel(
           dig(panel, {"engagementPanelSectionListRenderer", "content",
                       "macroMarkersListRenderer", "contents"});
       if (!contents || !contents->is_array()) continue;
-      std::vector<std::pair<std::optional<double>, std::string>> chapters;
+      std::vector<std::pair<std::optional<double>, std::optional<std::string>>>
+          chapters;
       for (auto& item : contents->as_array()) {
         const Value* r = dig(item, {"macroMarkersListItemRenderer"});
         if (!r) continue;
         auto time_text = youtube_get_text(*r, {{"timeDescription"}});
         auto title = youtube_get_text(*r, {{"title"}});
         chapters.emplace_back(
-            time_text ? parse_duration(*time_text) : std::nullopt,
-            title.value_or(""));
+            time_text ? parse_duration(*time_text) : std::nullopt, title);
       }
       auto result = extract_chapters_helper(chapters, duration);
       if (result && result->truthy()) return *result;
@@ -346,7 +349,9 @@ std::optional<Value> youtube_extract_heatmap(const Value& data) {
         entry.set("end_time", Value((*start_ms + *dur_ms) / 1000.0));
       if (const Value* v = mk.find("intensityScoreNormalized"))
         if (auto f = float_or_none(*v)) entry.set("value", Value(*f));
-      out.push_back(entry);
+      // traverse_obj dict template: an all-None marker becomes None
+      // and is filtered out of the branching result.
+      if (!entry.as_object().empty()) out.push_back(entry);
     }
   }
   if (out.empty()) return std::nullopt;
@@ -357,14 +362,29 @@ namespace {
 Value opt_str_value(const std::optional<std::string>& s) {
   return s ? Value(*s) : Value();
 }
+// Upstream: parent or 'root' (empty string also becomes 'root').
+std::string parent_or_root(const std::optional<std::string>& parent) {
+  return parent && !parent->empty() ? *parent : "root";
+}
 std::optional<std::string> author_url_of(const Value& endpoint_holder,
                                          std::initializer_list<const char*> pre) {
   // (browseEndpoint.canonicalBaseUrl) or (commandMetadata...url)
   const Value* holder = dig(endpoint_holder, pre);
   if (!holder) return std::nullopt;
-  auto rel = dig_str(*holder, {"browseEndpoint", "canonicalBaseUrl"});
-  if (!rel)
-    rel = dig_str(*holder, {"commandMetadata", "webCommandMetadata", "url"});
+  // traverse_obj branches: a present canonicalBaseUrl is the result
+  // (urljoin then rejects non-strings); only None/{} fall through
+  // to the commandMetadata alternative.
+  const Value* canonical =
+      dig(*holder, {"browseEndpoint", "canonicalBaseUrl"});
+  std::optional<std::string> rel;
+  if (canonical && !canonical->is_null() &&
+      !(canonical->is_object() && !canonical->truthy())) {
+    if (!canonical->is_string()) return std::nullopt;
+    rel = canonical->as_string();
+  } else {
+    rel = dig_str(*holder,
+                  {"commandMetadata", "webCommandMetadata", "url"});
+  }
   if (!rel) return std::nullopt;
   return urljoin("https://www.youtube.com", *rel);
 }
@@ -377,9 +397,17 @@ std::optional<Value> youtube_extract_comment(
   const Value* toolbar = nullptr;
   if (entities.is_array()) {
     for (auto& e : entities.as_array()) {
-      if (!payload) payload = dig(e, {"payload", "commentEntityPayload"});
-      if (!toolbar)
-        toolbar = dig(e, {"payload", "engagementToolbarStateEntityPayload"});
+      // get_first(..., {dict}): non-dicts and {} are discarded, so
+      // the first non-empty object payload of each kind wins.
+      if (!payload) {
+        const Value* p = dig(e, {"payload", "commentEntityPayload"});
+        if (p && p->is_object() && p->truthy()) payload = p;
+      }
+      if (!toolbar) {
+        const Value* t =
+            dig(e, {"payload", "engagementToolbarStateEntityPayload"});
+        if (t && t->is_object() && t->truthy()) toolbar = t;
+      }
     }
   }
   if (!payload) return std::nullopt;
@@ -389,7 +417,7 @@ std::optional<Value> youtube_extract_comment(
       dig_str(*payload, {"properties", "publishedTime"}).value_or("");
   Value info = Value::object({});
   info.set("id", Value(*comment_id));
-  info.set("parent", Value(parent.value_or("root")));
+  info.set("parent", Value(parent_or_root(parent)));
   if (auto t = dig_str(*payload, {"properties", "content", "content"}))
     info.set("text", Value(*t));
   if (auto likes = dig_str(*payload, {"toolbar", "likeCountA11y"}))
@@ -442,18 +470,19 @@ std::optional<Value> youtube_extract_comment_old(
     if (auto u = dig_str(thumbs->as_array().back(), {"url"}))
       thumb = url_or_none(*u);
   info.set("author_thumbnail", opt_str_value(thumb));
-  info.set("parent", Value(parent.value_or("root")));
+  info.set("parent", Value(parent_or_root(parent)));
   std::string time_text =
       youtube_get_text(r, {{"publishedTimeText"}}).value_or("");
   info.set("_time_text", Value(time_text));
   auto ts = youtube_parse_time_text(time_text, now);
   info.set("timestamp", ts ? Value(*ts) : Value());
   info.set("author_url", opt_str_value(author_url_of(r, {"authorEndpoint"})));
-  if (const Value* v = r.find("authorIsChannelOwner"))
+  if (const Value* v = r.find("authorIsChannelOwner");
+      v && !v->is_null())
     info.set("author_is_uploader", *v);
   if (const Value* abr =
           dig(r, {"actionButtons", "commentActionButtonsRenderer"});
-      abr && abr->is_object())
+      abr && abr->is_object() && abr->truthy())
     info.set("is_favorited", Value(abr->contains("creatorHeart")));
   Value badge_list = Value::array({});
   if (const Value* b = r.find("authorCommentBadge"))
@@ -516,6 +545,116 @@ bool youtube_is_unplayable(const Value& pr) {
 }
 bool youtube_is_error_response(const Value& pr) {
   return dig_str(pr, {"playabilityStatus", "status"}) == "ERROR";
+}
+
+int youtube_age_limit(std::optional<bool> is_family_safe,
+                      const std::optional<std::string>& meta_family_friendly,
+                      const std::optional<std::string>& og_age_restriction) {
+  return (is_family_safe == std::optional<bool>(false) ||
+          meta_family_friendly == std::optional<std::string>("false") ||
+          og_age_restriction == std::optional<std::string>("18+"))
+             ? 18
+             : 0;
+}
+
+std::optional<std::string> youtube_video_availability(
+    const std::vector<std::string>& badges,
+    std::optional<bool> is_private_detail,
+    std::optional<bool> is_unlisted_micro, bool has_initial_data,
+    int age_limit) {
+  auto has = [&](const char* t) { return youtube_has_badge(badges, t); };
+  if (has("AVAILABILITY_PUBLIC")) return std::string("public");
+  // is_private = badge or get_first(isPrivate, bool): a present
+  // badge forces True, otherwise the detail value (or unknown).
+  std::optional<bool> is_private =
+      has("AVAILABILITY_PRIVATE") ? std::optional<bool>(true)
+                                  : is_private_detail;
+  auto needs = [&](const char* t) -> std::optional<bool> {
+    if (has_initial_data && is_private) return has(t);
+    return std::nullopt;
+  };
+  std::optional<bool> is_unlisted;
+  if (is_private)
+    is_unlisted = has("AVAILABILITY_UNLISTED")
+                      ? std::optional<bool>(true)
+                      : is_unlisted_micro;
+  return availability(is_private, needs("AVAILABILITY_PREMIUM"),
+                      needs("AVAILABILITY_SUBSCRIPTION"), age_limit >= 18,
+                      is_unlisted);
+}
+
+std::optional<YoutubeNoFormatsError> youtube_classify_no_formats(
+    const std::vector<Value>& statuses, bool is_authenticated) {
+  auto first_obj = [&](std::initializer_list<const char*> path)
+      -> const Value* {
+    for (const auto& st : statuses) {
+      const Value* v = dig(st, path);
+      if (v && v->is_object()) return v;
+    }
+    return nullptr;
+  };
+  const Value* pemr = first_obj({"errorScreen", "playerErrorMessageRenderer"});
+  const Value* ivm = first_obj({"errorScreen", "playerInterstitialRenderer",
+                                "content", "interstitialViewModel"});
+  std::string reason;
+  if (pemr)
+    if (auto t = youtube_get_text(*pemr, {{"reason"}})) reason = *t;
+  if (reason.empty())
+    for (const auto& st : statuses)
+      if (auto r = dig_str(st, {"reason"}); r && !r->empty()) {
+        reason = *r;
+        break;
+      }
+  if (reason.empty() && ivm)
+    if (auto t = dig_str(*ivm, {"title", "content"})) reason = *t;
+  std::optional<std::string> subreason;
+  if (pemr) subreason = clean_html(youtube_get_text(*pemr, {{"subreason"}}));
+  if ((!subreason || subreason->empty()) && ivm)
+    subreason = clean_html(dig_str(*ivm, {"description", "content"}));
+  if (subreason && !subreason->empty()) {
+    if (starts_with(*subreason,
+                    "The uploader has not made this video available in "
+                    "your country"))
+      return YoutubeNoFormatsError{"geo", *subreason};
+    if (*subreason != reason) reason += ". " + *subreason;
+  }
+  if (reason.empty()) return std::nullopt;
+  std::string lower_reason = reason;
+  std::transform(lower_reason.begin(), lower_reason.end(),
+                 lower_reason.begin(),
+                 [](unsigned char ch) { return std::tolower(ch); });
+  auto strip = [](std::string v) {
+    size_t b = v.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return std::string();
+    size_t e = v.find_last_not_of(" \t\r\n");
+    return v.substr(b, e - b + 1);
+  };
+  if (lower_reason.find("sign in") != std::string::npos) {
+    reason = remove_end(reason, "This helps protect our community. Learn more");
+    reason = remove_end(strip(reason), ".") + ". " +
+             youtube_login_hint(
+                 "Use --cookies-from-browser or --cookies for the "
+                 "authentication. See  https://github.com/yt-dlp/yt-dlp/"
+                 "wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to "
+                 "manually pass cookies");
+    return YoutubeNoFormatsError{"sign_in", reason};
+  }
+  if (first_obj({"errorScreen", "playerCaptchaViewModel"}))
+    return YoutubeNoFormatsError{
+        "captcha",
+        reason + ". YouTube is requiring a captcha challenge before playback"};
+  if (reason.find("This content isn't available, try again later") !=
+      std::string::npos)
+    return YoutubeNoFormatsError{
+        "rate_limited",
+        remove_end(strip(reason), ".") + ". " +
+            (is_authenticated ? "Your account" : "The current session") +
+            " has been rate-limited by YouTube for up to an hour. It is "
+            "recommended to use `-t sleep` to add a delay between video "
+            "requests to avoid exceeding the rate limit. For more "
+            "information, refer to  https://github.com/yt-dlp/yt-dlp/wiki/"
+            "Extractors#this-content-isnt-available-try-again-later"};
+  return YoutubeNoFormatsError{"generic", reason};
 }
 
 std::vector<Value> youtube_extract_storyboard(
@@ -741,8 +880,14 @@ std::optional<Value> YoutubeFormatProcessor::process_format_stream(
   }
   if (itag && *itag == "17") quality = "tiny";
   if (quality) {
-    if (itag) itag_qualities[*itag] = *quality;
-    if (height) res_qualities[*height] = quality;
+    if (itag && !itag->empty()) itag_qualities[*itag] = *quality;
+    if (height && *height != 0) {
+      // dict assignment: update in place, keep insertion position.
+      bool found = false;
+      for (auto& [res, rq] : res_qualities)
+        if (res == *height) { rq = quality; found = true; break; }
+      if (!found) res_qualities.emplace_back(*height, quality);
+    }
   }
   auto [language_code, language_preference] =
       language_code_and_preference(fmt_stream);
@@ -794,16 +939,19 @@ std::optional<Value> YoutubeFormatProcessor::process_format_stream(
            : std::nullopt},
       ", ");
   std::optional<long long> filesize_approx;
-  if (tbr && format_duration)
-    filesize_approx =
-        static_cast<long long>(*format_duration * *tbr * (1000.0 / 8));
+  if (tbr && format_duration) {
+    double v = *format_duration * *tbr * (1000.0 / 8);
+    if (std::isfinite(v))
+      filesize_approx =
+          static_cast<long long>(std::clamp(v, -9.0e18, 9.0e18));
+  }
   Value dct = Value::object({
       {"asr", opt_num_value(int_or_none(
                   field_or_null(fmt_stream, "audioSampleRate")))},
       {"filesize",
        opt_num_value(int_or_none(field_or_null(fmt_stream, "contentLength")))},
-      {"format_id", format_id.empty() ? Value() : Value(format_id)},
-      {"format_note", format_note.empty() ? Value() : Value(format_note)},
+      {"format_id", Value(format_id)},
+      {"format_note", Value(format_note)},
       {"source_preference",
        Value((itag && *itag == "22" ? -5 : -1) +
              (name.find("Premium") != std::string::npos ? 100 : 0))},
@@ -875,13 +1023,17 @@ bool YoutubeFormatProcessor::process_manifest_format(
     sp -= 20;
   }
   seen.insert(key);
-  if (itag && all_formats) {
+  bool other_proto = false;
+  for (const auto& [p, lang] : seen)
+    if (p != proto) other_proto = true;
+  if (itag && !itag->empty() && all_formats) {
     f.set("format_id", Value(*itag + "-" + proto));
-  } else if (itag) {
-    bool other_proto = false;
-    for (const auto& [p, lang] : seen)
-      if (p != proto) other_proto = true;
-    f.set("format_id", Value(other_proto ? *itag + "-" + proto : *itag));
+  } else if (other_proto) {
+    // Upstream f'{itag}-{proto}' stringifies a missing itag as 'None'.
+    f.set("format_id",
+          Value((itag ? *itag : std::string("None")) + "-" + proto));
+  } else if (itag && !itag->empty()) {
+    f.set("format_id", Value(*itag));
   }
   if (language && original_language && *language == *original_language) {
     note = join_nonempty(
@@ -910,17 +1062,19 @@ bool YoutubeFormatProcessor::process_manifest_format(
   if (iq != itag_qualities.end()) qid = iq->second;
   int quality = youtube_format_quality_value(qid);
   if (quality == -1) {
-    if (auto height = int_or_none(field_or_null(f, "height"))) {
-      long long best = 0;
+    auto height = int_or_none(field_or_null(f, "height"));
+    if (height && *height != 0) {
+      // min(res_qualities, key=distance): earliest inserted wins ties.
+      std::optional<std::string> best_quality;
       long long best_diff = -1;
       for (const auto& [res, rq] : res_qualities) {
         long long diff = std::llabs(res - *height);
         if (best_diff < 0 || diff < best_diff) {
           best_diff = diff;
-          best = res;
+          best_quality = rq;
         }
       }
-      quality = youtube_format_quality_value(res_qualities[best]);
+      quality = youtube_format_quality_value(best_quality);
     }
   }
   f.set("quality", Value(quality));
@@ -930,10 +1084,9 @@ bool YoutubeFormatProcessor::process_manifest_format(
          youtube_short_client_name(client_name)},
         ", ");
   }
-  if (!note.empty() || f.contains("format_note"))
-    f.set("format_note", note.empty() ? Value() : Value(note));
+  if (!note.empty()) f.set("format_note", Value(note));
   auto fps = float_or_none(field_or_null(f, "fps"));
-  if (fps && *fps <= 1) f.erase("fps");
+  if (fps && *fps != 0 && *fps <= 1) f.erase("fps");
   if (proto == "hls" && field_or_null(f, "has_drm").truthy()) {
     f.set("has_drm", Value("maybe"));
     sp -= 5;
@@ -1075,10 +1228,7 @@ std::vector<Value> YoutubeFormatProcessor::process_https_formats(
         !field_or_null(fmt_stream, "drmFamilies").truthy())
       continue;
     auto sid = stream_id(fmt_stream);
-    if (!all_formats &&
-        std::find(stream_ids.begin(), stream_ids.end(), sid) !=
-            stream_ids.end())
-      continue;
+    if (!all_formats && stream_ids.count(sid)) continue;
     bool require_pot =
         !(std::get<0>(sid) && *std::get<0>(sid) == "18") &&
         youtube_gvs_pot_required(policy.required,
@@ -1137,10 +1287,10 @@ std::vector<Value> YoutubeFormatProcessor::process_https_formats(
     }
     if (pot) url = update_url_query(url, {{"pot", {*pot}}});
     fmt->set("url", Value(url));
-    if (std::get<0>(sid)) {
+    if (std::get<0>(sid) && !std::get<0>(sid)->empty()) {
       itags[std::get<0>(sid)].insert(
           {"https", str_field(*fmt, "language")});
-      stream_ids.push_back(sid);
+      stream_ids.insert(sid);
     }
     if (live_status != "is_live" && live_status != "post_live")
       fmt->set("available_at", opt_num_value(available_at));
@@ -1574,7 +1724,7 @@ std::string youtube_generate_comment_continuation(
   token += "\x12\r\x12\x0b";
   token += video_id;
   token += "\x18\x06";
-  token += "2\"\x11\"\x0b";
+  token += "2'\"\x11\"\x0b";
   token += video_id;
   token += "0";
   token.push_back('\0');
@@ -1640,8 +1790,12 @@ std::vector<Value> youtube_comment_thread_entries(
     YoutubeCommentTracker& tracker) {
   std::vector<Value> out;
   if (!contents.is_array()) return out;
-  bool has_entities = entity_payloads.is_array() &&
-                      !entity_payloads.as_array().empty();
+  // Upstream mutations are traverse_obj(..., {dict}): non-dicts and
+  // {} are discarded; none left means the old comment format.
+  bool has_entities = false;
+  if (entity_payloads.is_array())
+    for (const auto& e : entity_payloads.as_array())
+      if (e.is_object() && e.truthy()) has_entities = true;
   // Index entities by key once (was O(comments x entities)).
   std::map<std::string, std::vector<Value>> entity_index;
   if (has_entities) {
@@ -1654,13 +1808,21 @@ std::vector<Value> youtube_comment_thread_entries(
     const Value* thread = content.find("commentThreadRenderer");
     std::optional<Value> comment;
     if (!has_entities) {
+      // get_first(..., expected_type=dict): skip non-dicts and {}.
+      const Value* candidates[4] = {
+          thread ? thread->find("commentRenderer") : nullptr,
+          thread ? dig(*thread, {"comment", "commentRenderer"})
+                 : nullptr,
+          content.find("commentRenderer"),
+          dig(content, {"comment", "commentRenderer"})};
       const Value* renderer = nullptr;
-      if (thread) renderer = thread->find("commentRenderer");
-      if (!renderer && thread)
-        renderer = dig(*thread, {"comment", "commentRenderer"});
-      if (!renderer) renderer = content.find("commentRenderer");
-      if (!renderer)
-        renderer = dig(content, {"comment", "commentRenderer"});
+      for (const Value* candidate : candidates) {
+        if (candidate && candidate->is_object() &&
+            candidate->truthy()) {
+          renderer = candidate;
+          break;
+        }
+      }
       if (renderer)
         comment = youtube_extract_comment_old(*renderer, parent, now);
     } else {
@@ -1668,7 +1830,10 @@ std::vector<Value> youtube_comment_thread_entries(
       if (thread)
         view_model = dig(*thread, {"commentViewModel",
                                    "commentViewModel"});
-      if (!view_model) view_model = content.find("commentViewModel");
+      // traverse_obj(..., {dict}) or ...: {} / non-dict falls back.
+      if (!view_model || !view_model->is_object() ||
+          !view_model->truthy())
+        view_model = content.find("commentViewModel");
       if (!view_model || !view_model->is_object()) continue;
       std::set<std::string> keys;
       for (const char* k : {"commentKey", "toolbarStateKey"}) {
@@ -1711,27 +1876,102 @@ std::vector<Value> youtube_comment_thread_entries(
 }
 
 namespace {
+// upstream dict_get(skip_false_values=True): falsy values
+// (null/false/0/""/[]/{}) do not stop the search.
 const Value* dict_get_any(const Value& v,
                           std::initializer_list<const char*> keys) {
   for (const char* k : keys) {
-    if (const Value* p = v.find(k)) return p;
+    if (const Value* p = v.find(k); p && p->truthy()) return p;
   }
   return nullptr;
 }
+// upstream int_or_none(v, scale=divisor): int(v) // divisor, i.e.
+// bool counts as 1/0, floats truncate first, division floors
+// (not truncates) for negatives, and int(str) accepts surrounding
+// whitespace, a sign, and single underscores between digits.
+// Non-ASCII digits/whitespace and >int64 values are not accepted
+// (upstream Python accepts both; the struct cannot hold them).
 std::optional<long long> int_or_none_div(const Value* v,
                                          long long divisor) {
-  if (!v) return std::nullopt;
-  if (v->is_number())
-    return static_cast<long long>(v->as_number()) / divisor;
+  if (!v || divisor == 0) return std::nullopt;
+  auto floor_div = [divisor](long long n) {
+    long long q = n / divisor;
+    if (n % divisor != 0 && ((n < 0) != (divisor < 0))) --q;
+    return q;
+  };
+  if (v->is_bool()) return floor_div(v->as_bool() ? 1 : 0);
+  if (v->is_number()) {
+    double d = v->as_number();
+    if (!std::isfinite(d) || d >= 9223372036854775808.0 ||
+        d < -9223372036854775808.0)
+      return std::nullopt;
+    return floor_div(static_cast<long long>(std::trunc(d)));
+  }
   if (v->is_string()) {
+    const std::string& s = v->as_string();
+    size_t i = 0;
+    const size_t n = s.size();
+    auto ws = [](char c) {
+      return c == ' ' || c == '\t' || c == '\n' || c == '\v' ||
+             c == '\f' || c == '\r';
+    };
+    auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    while (i < n && ws(s[i])) ++i;
+    std::string cleaned;
+    if (i < n && (s[i] == '+' || s[i] == '-')) cleaned += s[i++];
+    bool any = false;
+    bool prev_digit = false;
+    for (; i < n; ++i) {
+      char c = s[i];
+      if (digit(c)) {
+        cleaned += c;
+        any = true;
+        prev_digit = true;
+      } else if (c == '_' && prev_digit && i + 1 < n &&
+                 digit(s[i + 1])) {
+        prev_digit = false;
+      } else {
+        break;
+      }
+    }
+    if (!any) return std::nullopt;
+    while (i < n && ws(s[i])) ++i;
+    if (i != n) return std::nullopt;
     try {
-      size_t pos = 0;
-      long long n = std::stoll(v->as_string(), &pos);
-      if (pos == v->as_string().size()) return n / divisor;
+      return floor_div(std::stoll(cleaned));
     } catch (...) {
+      return std::nullopt;
     }
   }
   return std::nullopt;
+}
+// upstream json.dumps(v, ensure_ascii=False) separators.
+std::string dump_python_json(const Value& v) {
+  if (v.is_array()) {
+    std::string out = "[";
+    bool first = true;
+    for (const auto& item : v.as_array()) {
+      if (!first) out += ", ";
+      first = false;
+      out += dump_python_json(item);
+    }
+    out += "]";
+    return out;
+  }
+  if (v.is_object()) {
+    std::string out = "{";
+    bool first = true;
+    for (const auto& kv : v.as_object()) {
+      if (!first) out += ", ";
+      first = false;
+      out += json_escape(kv.first);
+      out += ": ";
+      out += dump_python_json(kv.second);
+    }
+    out += "}";
+    return out;
+  }
+  return v.dump();
 }
 }  // namespace
 
@@ -1752,10 +1992,14 @@ std::optional<long long> youtube_parse_live_timestamp(
               "liveChatTickerSponsorItemRenderer",
               "liveChatBannerRenderer"});
   if (!renderer || !renderer->is_object()) return std::nullopt;
+  // upstream try_get(..., dict): a non-dict first getter falls
+  // through to contents; an empty dict stops the search but is
+  // falsy, so the original renderer is kept either way.
   const Value* parent = dig(*renderer, {"showItemEndpoint",
       "showLiveChatItemEndpoint", "renderer"});
-  if (!parent) parent = renderer->find("contents");
-  if (parent && parent->is_object()) {
+  if (!parent || !parent->is_object())
+    parent = renderer->find("contents");
+  if (parent && parent->is_object() && parent->truthy()) {
     renderer = dict_get_any(
         *parent, {"liveChatTextMessageRenderer",
                   "liveChatPaidMessageRenderer",
@@ -1774,22 +2018,29 @@ YoutubeLiveChatFragment youtube_parse_live_chat_replay(
       actions && actions->is_array()) {
     for (const auto& action : actions->as_array()) {
       if (const Value* replay = action.find("replayChatItemAction")) {
-        if (auto o = int_or_none_div(
-                replay->find("videoOffsetTimeMsec"), 1))
-          offset = o;
+        // upstream int(replay['videoOffsetTimeMsec']) raises on a
+        // missing/non-int value; flag it instead of silently
+        // keeping the previous offset (see header).
+        auto o = replay->is_object()
+                     ? int_or_none_div(
+                           replay->find("videoOffsetTimeMsec"), 1)
+                     : std::nullopt;
+        if (o) offset = o;
+        else r.offset_malformed = true;
       }
-      r.fragment += action.dump();
+      r.fragment += dump_python_json(action);
       r.fragment += "\n";
     }
   }
   if (offset) {
     r.offset = *offset;
+    r.has_offset = true;
     const Value* cont = dig(live_chat_continuation,
         {"continuations"});
     if (cont && cont->is_array() && !cont->as_array().empty()) {
       const Value* data = cont->as_array()[0].find(
           "liveChatReplayContinuationData");
-      if (data) {
+      if (data && data->is_object()) {
         r.continuation_id = dig_str(*data, {"continuation"});
         r.click_tracking_params =
             dig_str(*data, {"clickTrackingParams"});
@@ -1815,17 +2066,27 @@ YoutubeLiveChatFragment youtube_parse_live_chat_live(
           {"videoOffsetTimeMsec", Value(std::to_string(live_offset))},
           {"isLive", Value(true)},
       });
-      r.fragment += pseudo.dump();
+      r.fragment += dump_python_json(pseudo);
       r.fragment += "\n";
     }
   }
   r.offset = live_offset;
+  r.has_offset = true;
   const Value* conts = live_chat_continuation.find("continuations");
   if (conts && conts->is_array() && !conts->as_array().empty()) {
-    const Value* data = dict_get_any(
-        conts->as_array()[0],
-        {"invalidationContinuationData", "timedContinuationData"});
-    if (data) {
+    // upstream try_get over both getters with expected dict: a
+    // non-dict invalidation value falls through to timed, while
+    // an empty dict wins and then yields no continuation/timeout.
+    const Value* data = nullptr;
+    for (const char* k : {"invalidationContinuationData",
+                          "timedContinuationData"}) {
+      const Value* cand = conts->as_array()[0].find(k);
+      if (cand && cand->is_object()) {
+        data = cand;
+        break;
+      }
+    }
+    if (data && data->truthy()) {
       r.continuation_id = dig_str(*data, {"continuation"});
       r.click_tracking_params = dig_str(*data, {"clickTrackingParams"});
       r.timeout_ms = int_or_none_div(data->find("timeoutMs"), 1);
@@ -1844,12 +2105,152 @@ youtube_live_chat_refresh_beginning(
     return std::nullopt;
   const Value* refresh = dig(items->as_array()[1],
       {"continuation", "reloadContinuationData"});
-  if (!refresh) return std::nullopt;
+  // upstream: only a truthy dict refreshes; anything else falls
+  // back to parse_actions_replay, signalled here by nullopt.
+  if (!refresh || !refresh->is_object() || !refresh->truthy())
+    return std::nullopt;
   YoutubeLiveChatFragment r;
   r.continuation_id = dig_str(*refresh, {"continuation"});
   r.offset = 0;
+  r.has_offset = true;
   r.click_tracking_params = dig_str(*refresh, {"trackingParams"});
   return r;
+}
+
+YoutubeLiveChatParseMode youtube_live_chat_parse_mode(
+    const std::string& protocol, long long frag_index) {
+  if (protocol == "youtube_live_chat")
+    return YoutubeLiveChatParseMode::Live;
+  if (frag_index == 1)
+    return YoutubeLiveChatParseMode::RefreshBeginning;
+  return YoutubeLiveChatParseMode::Replay;
+}
+
+std::optional<std::string> youtube_live_chat_initial_continuation(
+    const Value& initial_data) {
+  const Value* conts = dig(initial_data,
+      {"contents", "twoColumnWatchNextResults",
+       "conversationBar", "liveChatRenderer", "continuations"});
+  if (!conts || !conts->is_array() || conts->as_array().empty())
+    return std::nullopt;
+  return dig_str(conts->as_array()[0],
+                 {"reloadContinuationData", "continuation"});
+}
+
+Value youtube_live_chat_continuation_contents(const Value& data) {
+  const Value* cont = dig(data, {"continuationContents",
+                                 "liveChatContinuation"});
+  if (!cont || !cont->is_object()) return Value::object({});
+  return *cont;
+}
+
+std::optional<YoutubeLiveChatEndpoints> youtube_live_chat_endpoints(
+    const std::string& protocol, const std::string& api_key,
+    const std::string& continuation_id) {
+  if (protocol == "youtube_live_chat_replay") {
+    return YoutubeLiveChatEndpoints{
+        "https://www.youtube.com/youtubei/v1/live_chat/"
+        "get_live_chat_replay?key=" + api_key,
+        "https://www.youtube.com/live_chat_replay?continuation=" +
+            continuation_id};
+  }
+  if (protocol == "youtube_live_chat") {
+    return YoutubeLiveChatEndpoints{
+        "https://www.youtube.com/youtubei/v1/live_chat/"
+        "get_live_chat?key=" + api_key,
+        "https://www.youtube.com/live_chat?continuation=" +
+            continuation_id};
+  }
+  return std::nullopt;
+}
+
+Value youtube_live_chat_request_body(
+    const Value& innertube_context,
+    const std::string& continuation_id, long long frag_index,
+    long long offset,
+    const std::optional<std::string>& click_tracking_params) {
+  // Value copies share storage; deep-copy so clickTracking
+  // injection never mutates the caller's context.
+  Value context = innertube_context.deep_copy();
+  Value body = Value::object({
+      {"context", context},
+      {"continuation", Value(continuation_id)},
+  });
+  if (frag_index > 1) {
+    long long player_offset = offset > 5000 ? offset - 5000 : 0;
+    body.set("currentPlayerState",
+             Value::object({{"playerOffsetMs",
+                             Value(std::to_string(player_offset))}}));
+    if (click_tracking_params) {
+      if (context.is_object()) {
+        context.set("clickTracking",
+                    Value::object({{"clickTrackingParams",
+                                    Value(*click_tracking_params)}}));
+        body.set("context", context);
+      }
+    }
+  }
+  return body;
+}
+
+std::optional<long long> youtube_live_chat_sleep_ms(
+    std::optional<long long> timeout_ms) {
+  if (!timeout_ms || *timeout_ms <= 0) return std::nullopt;
+  const long long kCapMs = 120000;
+  return *timeout_ms > kCapMs ? kCapMs : *timeout_ms;
+}
+
+YoutubeLiveChatLoopState youtube_live_chat_begin(
+    const std::string& protocol,
+    std::optional<std::string> initial_continuation) {
+  YoutubeLiveChatLoopState state;
+  state.protocol = protocol;
+  state.continuation_id = initial_continuation;
+  if (initial_continuation)
+    state.seen_continuations.insert(*initial_continuation);
+  return state;
+}
+
+std::optional<YoutubeLiveChatRequest> youtube_live_chat_next_request(
+    YoutubeLiveChatLoopState& state, const std::string& api_key,
+    const Value& innertube_context) {
+  if (!state.continuation_id) return std::nullopt;
+  auto endpoints = youtube_live_chat_endpoints(
+      state.protocol, api_key, *state.continuation_id);
+  if (!endpoints) return std::nullopt;
+  state.frag_index += 1;
+  YoutubeLiveChatRequest req;
+  req.frag_index = state.frag_index;
+  req.parse_mode =
+      youtube_live_chat_parse_mode(state.protocol, state.frag_index);
+  if (state.frag_index == 1) {
+    req.url = endpoints->chat_page_url;
+  } else {
+    req.url = endpoints->api_url;
+    req.body = youtube_live_chat_request_body(
+        innertube_context, *state.continuation_id,
+        state.frag_index, state.offset,
+        state.click_tracking_params);
+  }
+  return req;
+}
+
+YoutubeLiveChatLoopStep youtube_live_chat_advance(
+    YoutubeLiveChatLoopState& state,
+    const YoutubeLiveChatFragment& fragment, bool success,
+    bool test) {
+  if (!success) return YoutubeLiveChatLoopStep::Fail;
+  state.continuation_id = fragment.continuation_id;
+  state.offset = fragment.offset;
+  state.click_tracking_params = fragment.click_tracking_params;
+  if (test) return YoutubeLiveChatLoopStep::TestBreak;
+  if (!state.continuation_id) return YoutubeLiveChatLoopStep::Finish;
+  if (state.seen_continuations.count(*state.continuation_id)) {
+    state.looping_detected = true;
+    return YoutubeLiveChatLoopStep::Looping;
+  }
+  state.seen_continuations.insert(*state.continuation_id);
+  return YoutubeLiveChatLoopStep::Continue;
 }
 
 std::optional<std::string> youtube_invalid_player_response(
@@ -1913,6 +2314,93 @@ YoutubeRequestedClients youtube_get_requested_clients(
       out.requested.push_back(client);
     }
   }
+  return out;
+}
+
+YoutubeResolvedClients youtube_resolve_requested_clients(
+    const std::vector<std::string>& configured, bool authenticated,
+    bool premium, bool js_runtime_available, const std::string& url,
+    bool smuggled_is_music_url) {
+  // _DEFAULT_CLIENTS / _DEFAULT_JSLESS_CLIENTS /
+  // _DEFAULT_AUTHED_CLIENTS / _DEFAULT_PREMIUM_CLIENTS
+  std::vector<std::string> default_clients;
+  bool jsless_default = false;
+  if (premium)
+    default_clients = {"tv_downgraded", "web"};
+  else if (authenticated)
+    default_clients = {"tv_downgraded", "web"};
+  else if (!js_runtime_available) {
+    default_clients = {"visionos"};
+    jsless_default = true;
+  } else
+    default_clients = {"tv_samsung", "visionos"};
+  std::vector<std::string> allowed =
+      youtube_allowed_innertube_clients();
+  YoutubeResolvedClients out;
+  std::vector<std::string> requested, excluded;
+  for (const auto& client : configured) {
+    if (client == "default") {
+      requested.insert(requested.end(), default_clients.begin(),
+                       default_clients.end());
+    } else if (client == "all") {
+      requested.insert(requested.end(), allowed.begin(),
+                       allowed.end());
+    } else if (!client.empty() && client[0] == '-') {
+      excluded.push_back(client.substr(1));
+    } else if (std::find(allowed.begin(), allowed.end(), client) ==
+               allowed.end()) {
+      out.warnings.push_back("Skipping unsupported client \"" +
+                             client + "\"");
+    } else {
+      requested.push_back(client);
+    }
+  }
+  if (requested.empty() && excluded.empty() && jsless_default)
+    out.warnings.push_back(
+        "No supported JavaScript runtime could be found. Only deno "
+        "is enabled by default; to use another runtime add  "
+        "--js-runtimes RUNTIME[:PATH]  to your command/config. "
+        "YouTube extraction without a JS runtime has been "
+        "deprecated, and some formats may be missing. See  "
+        "https://github.com/yt-dlp/yt-dlp/wiki/EJS  for details on "
+        "installing one");
+  if (requested.empty())
+    requested.insert(requested.end(), default_clients.begin(),
+                     default_clients.end());
+  for (const auto& client : excluded) {
+    auto it = std::find(requested.begin(), requested.end(), client);
+    if (it != requested.end()) requested.erase(it);
+  }
+  if (requested.empty()) {
+    out.error = "No player clients have been requested";
+    return out;
+  }
+  if (authenticated) {
+    if ((smuggled_is_music_url || youtube_is_music_url(url)) &&
+        std::find(requested.begin(), requested.end(), "web_music") ==
+            requested.end())
+      requested.push_back("web_music");
+    Value table = youtube_innertube_clients();
+    std::vector<std::string> unsupported;
+    for (const auto& client : requested)
+      if (const Value* cfg = table.find(client);
+          cfg && !cfg->get_bool("SUPPORTS_COOKIES"))
+        unsupported.push_back(client);
+    for (const auto& client : unsupported) {
+      std::string warning = "Skipping client \"" + client +
+                            "\" since it does not support cookies";
+      if (std::find(out.warnings.begin(), out.warnings.end(),
+                    warning) == out.warnings.end())
+        out.warnings.push_back(warning);  // report_warning only_once
+      auto it = std::find(requested.begin(), requested.end(), client);
+      if (it != requested.end()) requested.erase(it);
+    }
+  }
+  // orderedSet
+  for (const auto& client : requested)
+    if (std::find(out.clients.begin(), out.clients.end(), client) ==
+        out.clients.end())
+      out.clients.push_back(client);
   return out;
 }
 
@@ -1997,5 +2485,146 @@ bool youtube_live_lack_early_segments(long long download_start,
                                       long long live_start) {
   if (live_start == 0) live_start = download_start;
   return download_start - live_start > 432000;
+}
+
+YoutubeWebpageClient youtube_webpage_client(
+    const std::optional<std::string>& configured) {
+  // _WEBPAGE_CLIENTS / _DEFAULT_WEBPAGE_CLIENT (oracle 2026.12.12).
+  std::string client = configured.value_or("web");
+  if (client == "web" || client == "web_safari") return {client, std::nullopt};
+  return {"web", "Invalid webpage_client \"" + client +
+                     "\" requested; falling back to web"};
+}
+
+namespace {
+// Python base64.urlsafe_b64decode + urlsafe_b64encode round-trip:
+// unquote first (caller), discard non-alphabet characters, require
+// canonical padding. Embedded '=' quirks of binascii are not
+// reproduced (documented divergence); sane tokens round-trip exact.
+std::optional<std::string> normalize_po_token(const std::string& raw) {
+  std::string cleaned;
+  for (char c : url_unquote(raw)) {
+    if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' ||
+        c == '_' || c == '+' || c == '/' || c == '=')
+      cleaned += c;
+  }
+  if (cleaned.empty()) return std::string("");
+  // '=' only as trailing padding, total length a multiple of 4.
+  size_t pad = cleaned.find('=');
+  std::string data =
+      pad == std::string::npos ? cleaned : cleaned.substr(0, pad);
+  if (pad != std::string::npos &&
+      cleaned.find_first_not_of('=', pad) != std::string::npos)
+    return std::nullopt;
+  if (cleaned.size() % 4 != 0) return std::nullopt;
+  if (data.size() % 4 == 1) return std::nullopt;
+  std::string std_b64 = data;
+  for (char& c : std_b64) {
+    if (c == '-') c = '+';
+    if (c == '_') c = '/';
+  }
+  while (std_b64.size() % 4) std_b64 += '=';
+  Bytes bytes;
+  try {
+    bytes = base64_decode_bytes(std_b64);
+  } catch (...) {
+    return std::nullopt;
+  }
+  std::string out = base64_encode_bytes(bytes);
+  for (char& c : out) {
+    if (c == '+') c = '-';
+    if (c == '/') c = '_';
+  }
+  return out;
+}
+bool is_default_pot_client(const std::string& client_name) {
+  // _DEFAULT_CLIENTS + _DEFAULT_AUTHED_CLIENTS (oracle 2026.12.12).
+  return client_name == "tv_samsung" || client_name == "visionos" ||
+         client_name == "tv_downgraded" || client_name == "web";
+}
+}  // namespace
+
+YoutubeConfigPoToken youtube_get_config_po_token(
+    const std::vector<std::string>& token_strs,
+    const std::string& client, const std::string& context) {
+  YoutubeConfigPoToken result;
+  for (const std::string& token_str : token_strs) {
+    size_t plus = token_str.find('+');
+    if (plus == std::string::npos) {
+      result.warnings.push_back(
+          "Invalid po_token configuration format. Expected "
+          "\"CLIENT.CONTEXT+PO_TOKEN\"");
+      continue;
+    }
+    std::string meta = token_str.substr(0, plus);
+    std::string token = token_str.substr(plus + 1);
+    size_t dot = meta.find('.');
+    std::string token_client = meta.substr(0, dot);
+    if (lower_str(token_client) != client) continue;
+    std::string token_context;
+    if (dot == std::string::npos) {
+      result.debug.push_back(
+          "po_token configuration for " + client +
+          " client is missing a context; assuming GVS. You can "
+          "provide a context with the format "
+          "\"CLIENT.CONTEXT+PO_TOKEN\"");
+      token_context = "gvs";
+    } else {
+      token_context = meta.substr(dot + 1);
+    }
+    if (lower_str(token_context) != context) continue;
+    auto normalized = normalize_po_token(token);
+    if (!normalized) {
+      result.warnings.push_back(
+          "Invalid po_token configuration for " + client + " client: " +
+          token_context +
+          " PO Token should be a base64url-encoded string.");
+      continue;
+    }
+    result.token = *normalized;
+    return result;
+  }
+  return result;
+}
+
+bool youtube_pot_format_skipped_is_warning(
+    const std::string& client_name) {
+  return !is_default_pot_client(client_name);
+}
+bool youtube_pot_subtitles_skipped_is_warning(
+    const std::string& client_name, bool subs_wanted) {
+  return subs_wanted && !is_default_pot_client(client_name);
+}
+
+std::vector<Value> youtube_prepare_live_from_start_formats(
+    const std::vector<Value>& formats, bool is_live) {
+  std::vector<Value> out;
+  for (const Value& f : formats) {
+    const Value* from_start = f.find("is_from_start");
+    if (!from_start || !from_start->truthy()) continue;
+    Value copy = f.deep_copy();
+    copy.set("is_live", Value(is_live));
+    copy.set("protocol", Value(is_live ? "http_dash_segments_generator"
+                                       : "http_dash_segments"));
+    if (!is_live) copy.erase("is_from_start");
+    out.push_back(std::move(copy));
+  }
+  return out;
+}
+
+int youtube_live_adaptive_url_feed_delay(int no_fragment_score) {
+  return no_fragment_score > 15 ? 5 : 18000;
+}
+bool youtube_live_adaptive_should_stop(int no_fragment_score) {
+  return no_fragment_score > 30;
+}
+
+std::pair<std::string, std::string> youtube_player_data_cache_id(
+    const std::string& name, const std::string& player_url,
+    const std::vector<std::optional<std::string>>& cache_keys) {
+  std::vector<std::optional<std::string>> parts;
+  parts.push_back(youtube_player_js_cache_key(player_url));
+  parts.insert(parts.end(), cache_keys.begin(), cache_keys.end());
+  return {"youtube-" + name, join_nonempty(parts)};
 }
 }  // namespace ytdlp

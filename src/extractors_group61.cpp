@@ -480,11 +480,27 @@ IE_CLASS(TvwTvChannelsIE, "tvw:tvchannels",
 IE_END
 
 // ---- huya.py ----
-IE_CLASS(HuyaLiveIE, "huya:live",
-         R"RE(https?://(?:www\.|m\.)?huya\.com/(?P<id>[^/#?&]+)(?:\D|$))RE")
+// Python _VALID_URL has (?!(?:video/play/)); PyRegex has no
+// lookaround, so the exclusion lives in suitable().  Note
+// huya.com/video (no /play/) still matches upstream.
+class HuyaLiveIE : public InfoExtractor {
+public:
+    std::string ie_key() const override { return "huya:live"; }
+    std::string valid_url() const override {
+        return R"RE(https?://(?:www\.|m\.)?huya\.com/(?P<id>[^/#?&]+)(?:\D|$))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        size_t host = url.find("://");
+        size_t path = host == std::string::npos
+                          ? std::string::npos
+                          : url.find('/', host + 3);
+        if (path != std::string::npos &&
+            url.compare(path + 1, 11, "video/play/") == 0)
+            return false;
+        return InfoExtractor::suitable(url);
+    }
+    Value real_extract(const std::string& url, ExtractContext& ctx) override {
     std::string video_id = match_id(url).value_or("");
-    if (video_id == "video")
-        throw UnsupportedError(url);  // /video/play/ is HuyaVideo
     std::string webpage = ctx.webpage(url, video_id).value_or("");
     Value stream_data = search_json(R"RE(stream:\s)RE", webpage, "stream",
                                     video_id, "", R"RE({(?s:.+)})RE", false,

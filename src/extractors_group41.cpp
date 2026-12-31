@@ -1086,9 +1086,9 @@ IE_CLASS_NW(NBAEmbedIE, "NBAEmbed",
     return nba_team_extract_video(ctx, result.as_array()[0], *team, true);
 IE_END
 
-// Python's (?!video/channel|series) lookahead is dropped (PyRegex has
-// no lookahead); NBAChannelIE is registered first so channel/series
-// URLs still route there. suitable() therefore also matches them here.
+// Python's (?!video/channel|series) lookahead cannot be expressed
+// in PyRegex, so it is reproduced in suitable() below; NBAChannelIE
+// is also registered first so channel/series URLs route there.
 class NBAIE : public InfoExtractor {
 public:
     std::string ie_key() const override { return "NBA"; }
@@ -1096,6 +1096,17 @@ public:
     std::string valid_url() const override {
         return std::string(kNbaTeamPattern) +
                R"RE(video/(?P<id>(?:[^/]+/)*[^/?#&]+))RE";
+    }
+    bool suitable(const std::string& url) const override {
+        // The lookahead sits right before the literal 'video/', so
+        // its 'series' alternative can never match there; it only
+        // excludes ids starting with 'channel' (a prefix match, so
+        // e.g. 'channelfoo' is excluded too, exactly as upstream).
+        // match_valid_url, not match_id: match_id calls suitable().
+        if (!InfoExtractor::suitable(url)) return false;
+        auto named = match_valid_url(url).first;
+        auto it = named.find("id");
+        return it == named.end() || it->second.rfind("channel", 0) != 0;
     }
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
         auto [team, display_id] = nba_resolve_display_id(
@@ -1635,8 +1646,8 @@ void register_group41_extractors(
     out.push_back(std::make_shared<NBAWatchCollectionIE>());
     out.push_back(std::make_shared<NBAWatchIE>());
     out.push_back(std::make_shared<NBAEmbedIE>());
-    // Channel before NBA: the dropped lookahead (see NBAIE) would
-    // otherwise swallow channel/series URLs.
+    // Channel before NBA (belt-and-braces; NBAIE::suitable now
+    // reproduces the upstream negative lookahead, see NBAIE).
     out.push_back(std::make_shared<NBAChannelIE>());
     out.push_back(std::make_shared<NBAIE>());
     out.push_back(std::make_shared<QQMusicIE>());

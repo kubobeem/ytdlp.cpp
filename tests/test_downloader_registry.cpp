@@ -20,8 +20,8 @@ const char* kFfmpegBanner =
     "  libavcodec     60.  3.100 / 60.  3.100\n"
     "  libavformat    60.  3.100 / 60.  3.100\n";
 
-// Fake runner: curl -V -> version banner; ffmpeg -bsfs -> ffmpeg
-// banner; everything else -> rc 0.  curl_missing makes curl -V fail.
+// Fake runner: curl -q -V -> version banner; ffmpeg -bsfs -> ffmpeg
+// banner; everything else -> rc 0.  curl_missing makes the probe fail.
 struct FakeRunner {
     bool curl_missing = false;
     bool wget_missing = false;
@@ -32,7 +32,10 @@ struct FakeRunner {
         return [this](const std::vector<std::string>& cmd, const ProcessOptions&) {
             ProcessResult r;
             r.returncode = 0;
-            if (!cmd.empty() && cmd[0] == "curl" && cmd.size() > 1 && cmd[1] == "-V") {
+            // Probe is `curl -q -V`: -q first so a .curlrc cannot
+            // add transfers/output to the availability check.
+            if (!cmd.empty() && cmd[0] == "curl" && cmd.size() > 2 &&
+                cmd[1] == "-q" && cmd[2] == "-V") {
                 if (curl_missing) {
                     r.returncode = -1;
                 } else {

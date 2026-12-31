@@ -6,7 +6,10 @@
 // Differences from Python (deliberate):
 //  - If the info dict has no duration but a segment carries a
 //    videoDuration, Python raises TypeError inside duration_filter;
-//    here the segment is dropped instead.
+//    here the segment is kept (no mismatch evidence).
+//  - Inverted / wholly-before-0 / unknown-category segments are
+//    dropped (Python keeps the first two as inverted chapters and
+//    dies with KeyError on the third).
 #pragma once
 
 #include <optional>

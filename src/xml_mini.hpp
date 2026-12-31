@@ -22,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -45,6 +46,7 @@ public:
         : p_(p ? std::move(p) : empty_ptr()) {}
     const std::string& str() const { return *p_; }
     operator const std::string&() const { return *p_; }
+    operator std::string_view() const { return std::string_view(*p_); }
     const char* c_str() const { return p_->c_str(); }
     size_t size() const { return p_->size(); }
     bool empty() const { return p_->empty(); }
@@ -67,6 +69,56 @@ public:
                           const XmlSharedString& b) {
         return *a.p_ < *b.p_;
     }
+    // Heterogeneous comparison against a plain string/view. Without
+    // these, `tag == some_std_string` silently constructs a temporary
+    // XmlSharedString (shared_ptr + string allocation) for every
+    // comparison -- find_children/findall_path/attr do that per node.
+    friend bool operator==(const XmlSharedString& a,
+                           std::string_view b) {
+        return std::string_view(*a.p_) == b;
+    }
+    friend bool operator==(std::string_view a,
+                           const XmlSharedString& b) {
+        return a == std::string_view(*b.p_);
+    }
+    friend bool operator!=(const XmlSharedString& a,
+                           std::string_view b) {
+        return !(a == b);
+    }
+    friend bool operator!=(std::string_view a,
+                           const XmlSharedString& b) {
+        return !(a == b);
+    }
+    // Exact std::string overloads: without them string -> view and
+    // string -> XmlSharedString conversions are ambiguous.
+    friend bool operator==(const XmlSharedString& a,
+                           const std::string& b) {
+        return *a.p_ == b;
+    }
+    friend bool operator==(const std::string& a,
+                           const XmlSharedString& b) {
+        return a == *b.p_;
+    }
+    friend bool operator!=(const XmlSharedString& a,
+                           const std::string& b) {
+        return !(a == b);
+    }
+    friend bool operator!=(const std::string& a,
+                           const XmlSharedString& b) {
+        return !(a == b);
+    }
+    friend bool operator==(const XmlSharedString& a, const char* b) {
+        return std::string_view(*a.p_) == std::string_view(b ? b : "");
+    }
+    friend bool operator==(const char* a, const XmlSharedString& b) {
+        return b == a;
+    }
+    friend bool operator!=(const XmlSharedString& a, const char* b) {
+        return !(a == b);
+    }
+    friend bool operator!=(const char* a, const XmlSharedString& b) {
+        return !(a == b);
+    }
     friend std::string operator+(const std::string& a,
                                  const XmlSharedString& b) {
         return a + *b.p_;
@@ -85,13 +137,46 @@ private:
     std::shared_ptr<const std::string> p_;
 };
 
+// Transparent comparator so attrib.find("name") / find(string) do
+// not construct a temporary XmlSharedString key (allocation) per
+// lookup. Ordering is plain lexicographic, same as before.
+struct XmlSharedStringLess {
+    using is_transparent = void;
+    bool operator()(const XmlSharedString& a,
+                    const XmlSharedString& b) const {
+        return a.str() < b.str();
+    }
+    bool operator()(const XmlSharedString& a,
+                    std::string_view b) const {
+        return std::string_view(a.str()) < b;
+    }
+    bool operator()(std::string_view a,
+                    const XmlSharedString& b) const {
+        return a < std::string_view(b.str());
+    }
+    bool operator()(const XmlSharedString& a, const char* b) const {
+        return std::string_view(a.str()) < std::string_view(b ? b : "");
+    }
+    bool operator()(const char* a, const XmlSharedString& b) const {
+        return std::string_view(a ? a : "") < std::string_view(b.str());
+    }
+    bool operator()(const XmlSharedString& a,
+                    const std::string& b) const {
+        return a.str() < b;
+    }
+    bool operator()(const std::string& a,
+                    const XmlSharedString& b) const {
+        return a < b.str();
+    }
+};
+
 struct XmlNode {
     // Expanded tag: "{uri}local" when namespaced, else the plain name.
     XmlSharedString tag;
     XmlSharedString ns;     // namespace URI ("" when none)
     XmlSharedString local;  // local name without prefix
     // Attribute map: keys are expanded the same way as tags.
-    std::map<XmlSharedString, std::string> attrib;
+    std::map<XmlSharedString, std::string, XmlSharedStringLess> attrib;
     std::vector<XmlNode> children;
     // Direct text content (concatenated, entity-unescaped). Whitespace
     // is kept verbatim; callers strip when Python does (.strip()).

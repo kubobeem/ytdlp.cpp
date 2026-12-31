@@ -10986,7 +10986,10 @@ bool is_public_suffix_domain(std::string_view bare) {
     }
     if (non_ascii) {
         try {
-            owned = idna_encode_netloc(std::string(bare));
+            // Fold ASCII case too: a mixed Unicode/upper-case
+            // domain ("例.FOO.SCH.UK") must reach the same
+            // lower-case probes as its A-label form.
+            owned = to_lower_str(idna_encode_netloc(std::string(bare)));
         } catch (const std::exception&) {
             return true;
         }
@@ -10996,6 +10999,29 @@ bool is_public_suffix_domain(std::string_view bare) {
         bare = owned;
     }
     if (bare.find('.') == std::string_view::npos) return true;
+    // Fail closed on a malformed domain: an empty label
+    // ("..foo.sch.uk", "foo..sch.uk", "co.uk.." after the
+    // single trailing dot stripped above), an over-long
+    // label/domain, or a character no hostname carries
+    // would otherwise miss every exact/wildcard probe below
+    // and be judged registrable. Such a domain is not a
+    // registrable domain either, so it is never widened to.
+    if (bare.size() > 253) return true;
+    size_t label_start = 0;
+    while (label_start <= bare.size()) {
+        size_t dot = bare.find('.', label_start);
+        if (dot == std::string_view::npos) dot = bare.size();
+        std::string_view label =
+            bare.substr(label_start, dot - label_start);
+        if (label.empty() || label.size() > 63) return true;
+        for (unsigned char c : label) {
+            bool ok = (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_';
+            if (!ok) return true;
+        }
+        if (dot == bare.size()) break;
+        label_start = dot + 1;
+    }
     const auto& rules = public_suffix_rules();
     // Exception rule (!city.kawasaki.jp): the domain itself is
     // registrable even though a wildcard covers its siblings.

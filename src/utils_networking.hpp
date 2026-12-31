@@ -88,6 +88,23 @@ std::string random_user_agent();
 HTTPHeaderDict std_headers();
 
 // proxies: key -> url, nullopt means None ('__noproxy__' / no proxy).
+using Proxies = std::map<std::string, std::optional<std::string>>;
+// urllib.request.getproxies_environment() over an explicit env list
+// (fixture-testable; no getenv). Two passes so lowercase *_proxy
+// wins over uppercase, a lowercase empty value removes the entry,
+// and REQUEST_METHOD (CGI, CVE-2016-1000110) drops non-lowercase
+// http_proxy. Any <scheme>_proxy is kept (http/https/all/no/ftp/...).
+std::vector<std::pair<std::string, std::string>> current_environment();
+Proxies getproxies_from_environment(
+    const std::vector<std::pair<std::string, std::string>>& env);
+// YoutubeDL.proxies: explicit --proxy (empty -> '__noproxy__') as
+// {'all': ...}, else environment + http->https compat fallback.
+Proxies resolve_proxies(
+    const std::optional<std::string>& param_proxy,
+    const std::vector<std::pair<std::string, std::string>>& env);
+// scheme://user:pass@host -> scheme://user:***@host; also the
+// scheme-less user:pass@host form. For logs/errors only.
+std::string redact_proxy_url(const std::string& proxy);
 void clean_proxies(std::map<std::string, std::optional<std::string>>& proxies,
                    HTTPHeaderDict& headers);
 void clean_headers(HTTPHeaderDict& headers);
@@ -126,6 +143,16 @@ bool is_http_or_https_url(const std::string& url);
 bool valid_http_header_name(const std::string& name);
 bool valid_http_header_value(const std::string& value);
 bool valid_http_headers(const std::map<std::string, std::string>& headers);
+// Hop-by-hop / message-framing headers (Host, Content-Length,
+// Transfer-Encoding, Connection, TE, Trailer, Upgrade,
+// Proxy-Connection, Expect, Proxy-Authorization, Keep-Alive):
+// these describe one transport hop, never the resource, so a
+// caller/extractor-supplied copy must not be forwarded -- a
+// foreign Host misroutes the request (cookie scope stays with
+// the URL host), a wrong Content-Length desyncs keep-alive
+// framing (request smuggling), and Proxy-Authorization belongs
+// to the proxy hop only. Case-insensitive.
+bool is_hop_by_hop_header_name(const std::string& name);
 ParsedUrl url_parse(const std::string& raw_url);
 std::string url_unparse(const ParsedUrl& p);
 // IDNA (ToASCII) encoding of a whole netloc, as in normalize_url.
@@ -172,8 +199,34 @@ std::optional<std::string> referer_for_target(const std::string& referer,
 std::optional<std::string> referer_origin_only(const std::string& referer);
 bool is_referer_header_name(const std::string& name);
 
+// Sub-request header scoping shared by the fragment downloader
+// and the CLI (HLS variant/key/init/segment, fragments,
+// sidecars): headers scoped to base_url keep sensitive entries
+// only when target_url is the same origin (scheme+host+port);
+// cross-origin, sensitive headers drop and Referer shrinks to
+// origin form.  An empty/unparseable base proves nothing about
+// the origin, so it strips too (fail-closed).
+std::map<std::string, std::string> strip_sensitive_headers_cross_origin(
+    const std::map<std::string, std::string>& headers,
+    const std::string& base_url, const std::string& target_url);
+
 // Cross-origin redirect check (legacy UrllibRH only).
 bool should_strip_sensitive_headers(const std::string& old_url, const std::string& new_url);
+
+// https -> http redirect (any host): headers and explicit
+// cookies are already stripped/bound by origin, but a POST
+// body resent on 307/308 would cross in cleartext.
+bool is_https_downgrade(const std::string& old_url,
+                        const std::string& new_url);
+
+// Fail-closed bounds for the in-process fetcher's redirect /
+// retry loops. The defaults are 10 redirects / 3 attempts and
+// no CLI option raises them; a programmatic huge value must
+// not turn a redirect loop or a 500 loop into an unbounded
+// transfer (each hop/attempt body is charged, but an empty
+// body charges 0 and would loop on count alone).
+long clamp_max_redirects(long value);   // [0, 30]
+int clamp_http_retries(int value);      // [1, 10]
 
 // Exposed for tests: urllib.request.proxy_bypass_environment equivalent.
 // hostport is "hostname[:port]"; no_proxy is the comma-separated list.

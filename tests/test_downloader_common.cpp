@@ -57,6 +57,11 @@ static void test_statics() {
     CHECK_EQ(FD::format_speed(0.0), "     0.00B/s");
     CHECK_EQ(FD::format_retries(std::numeric_limits<double>::infinity()), "inf");
     CHECK_EQ(FD::format_retries(3), "3");
+    CHECK_EQ(FD::format_retries(-std::numeric_limits<double>::infinity()), "0");
+    CHECK_EQ(FD::format_retries(std::numeric_limits<double>::quiet_NaN()), "0");
+    CHECK_EQ(FD::format_retries(-5), "0");
+    CHECK_EQ(FD::format_retries(2.9), "2");
+    CHECK_EQ(FD::format_retries(1e100), "2147483647");
     CHECK_EQ(FD::best_block_size(0, 100), 200);
     CHECK_EQ(FD::best_block_size(1, 100000), 100000);
     CHECK_EQ(FD::best_block_size(10, 1000), 500);

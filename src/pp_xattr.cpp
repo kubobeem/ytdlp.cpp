@@ -50,8 +50,26 @@ std::pair<std::vector<std::string>, Value> XAttrMetadataPP::run_impl(Value info)
             if (infoname == "upload_date") {
                 value = hyphenate_date(value);
             } else if (xattrname == "com.apple.metadata:kMDItemWhereFroms") {
+#if defined(__APPLE__)
+                // Finder/Spotlight expect a plist array, not the
+                // bare URL (Python wraps it the same way). Escape
+                // the XML metacharacters a URL can carry.
+                std::string escaped;
+                for (char c : value) {
+                    if (c == '&') escaped += "&amp;";
+                    else if (c == '<') escaped += "&lt;";
+                    else if (c == '>') escaped += "&gt;";
+                    else escaped += c;
+                }
+                std::string plist = apple_plist_template();
+                size_t pos = plist.find("%s");
+                if (pos != std::string::npos)
+                    plist.replace(pos, 2, escaped);
+                value = plist;
+#else
                 // Colon in xattr name throws errors on Windows/NTFS and Linux.
                 continue;  // darwin-only in Python
+#endif
             }
             write_xattr(filepath, xattrname,
                         std::vector<uint8_t>(value.begin(), value.end()));

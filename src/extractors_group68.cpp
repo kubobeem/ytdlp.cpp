@@ -501,10 +501,18 @@ IE_CLASS(FC2IE, "fc2",
     if (url.rfind("fc2:", 0) != 0) {
         auto webpage = ctx.webpage(url, video_id);
         if (webpage) {
-            title = rx_opt(
-                {R"RE(<h2\s+class="videoCnt_title">([^<]+?)</h2>)RE"},
-                *webpage, "title");
-            if (title) title = strip_tags(*title);
+            // Python _html_search_regex with all three patterns
+            // (the third uses a backreference; if the regex engine
+            // rejects it, the first two still apply).
+            {
+                SearchOpts o; o.fatal = false;
+                auto t = html_search_regex(
+                    {R"RE(<h2\s+class="videoCnt_title">([^<]+?)</h2>)RE",
+                     R"RE(\s+href="[^"]+"\s*title="([^"]+?)"\s*rel="nofollow">\s*<img)RE",
+                     R"RE(\s+href="[^"]+"\s*title="([^"]+?)"\s*rel="nofollow">\s*\1)RE"},
+                    *webpage, "title", o);
+                if (t && t->is_string()) title = t->as_string();
+            }
             thumbnail = og_opt("image", *webpage);
             description = og_opt("description", *webpage);
         }
@@ -515,16 +523,22 @@ IE_CLASS(FC2IE, "fc2",
     Value vidplaylist = pl_r ? *pl_r : info_obj();
     const Value* playlist = jget(vidplaylist, "playlist");
     auto vid_url = playlist ? jstr(*playlist, "nq") : std::nullopt;
-    if (!vid_url) throw ExtractorError("Unable to extract video URL");
+    if (!vid_url || vid_url->empty())
+        throw ExtractorError("Unable to extract video URL");
     auto abs = urljoin("https://video.fc2.com/", *vid_url).value_or(*vid_url);
     Value info = info_obj();
     info.set("id", Value(video_id));
     set_str(info, "title", title);
     info.set("url", Value(abs));
     info.set("ext", Value("mp4"));
-    info.set("protocol",
-             Value(jll(vidplaylist, "type").value_or(0) == 2
-                       ? "m3u8_native" : "https"));
+    {
+        // Python: vidplaylist.get('type') == 2 (a string "2" is not 2).
+        const Value* type_v = jget(vidplaylist, "type");
+        info.set("protocol",
+                 Value(type_v && type_v->is_number() &&
+                               type_v->as_number() == 2
+                           ? "m3u8_native" : "https"));
+    }
     set_str(info, "description", description);
     set_str(info, "thumbnail", thumbnail);
     return info;

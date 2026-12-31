@@ -4,6 +4,37 @@ Notable changes to ytdlp.cpp, newest first. The section for a version
 becomes the GitHub Release notes when its tag is pushed, so add a
 `## vX.Y.Z` section here before tagging a release.
 
+## Unreleased
+
+### Added
+
+- More yt-dlp CLI options are parsed and wired (date ranges
+  including relative expressions like `today-2weeks`, batch files,
+  `--list-extractors`, get-* fields, playlist reverse/random,
+  `--socket-timeout`, `--sleep-interval`/`--max-sleep-interval`,
+  `--sleep-requests`, `--console-title`, `--progress-with-newline`
+  and breaking match filters). Options that are only recorded in
+  params so far are listed under "Known divergences" in the README.
+- YouTube Innertube helpers ported from upstream: visitorData /
+  dataSyncId extraction (in upstream search order), comment and
+  live-chat continuation handling, tab renderers, ytcfg helpers,
+  client selection and availability checks.
+- SponsorBlock category, segment-retention and API URL helpers
+  (segment fetching is not wired yet; see the README).
+- Linux ARM64 build in CI and in the release workflow.
+
+### Fixed
+
+- Sleep/timeout option values are validated (non-finite and
+  out-of-range values are rejected) and header values containing
+  CR/LF are refused.
+- Comment entity payloads are indexed by key instead of scanned
+  quadratically.
+- Windows CI uses the UCRT64 MSYS2 packages after MINGW64 was
+  retired upstream.
+- A data race on the packed `vector<bool>` fragment results in
+  the parallel fragment downloader.
+
 ## v0.1.4 - 2026-12-28
 
 ### Fixed
@@ -142,7 +173,7 @@ becomes the GitHub Release notes when its tag is pushed, so add a
   match let them through).
 - Note on the v0.1.3 notes below: the byte-budget and
   full-PSL items described there landed after the v0.1.3 tag
-  and are part of Unreleased, not of the v0.1.3 binaries.
+  and are part of v0.1.4, not of the v0.1.3 binaries.
 - ffmpeg `-cookies` public-suffix judgement now uses the same
   complete embedded PSL as the cookie jar (the ffmpeg side had
   a 71-entry partial list, so host-only cookies for suffixes

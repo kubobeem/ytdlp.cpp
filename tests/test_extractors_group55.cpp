@@ -134,6 +134,28 @@ int main() {
             CHECK_EQ(strf(info, "_type"), "playlist");
             CHECK_EQ(arr_size(info, "entries"), 1);
         }
+        {
+            // Upstream negative-lookahead host/path guards.
+            std::vector<std::shared_ptr<InfoExtractor>> ies;
+            register_group55_extractors(ies);
+            auto suitable = [&](const char* key, const std::string& url) {
+                for (const auto& ie : ies)
+                    if (ie->ie_key() == key) return ie->suitable(url);
+                return false;
+            };
+            CHECK(suitable("simplecast:podcast",
+                           "https://pod.simplecast.com/"));
+            CHECK(!suitable("simplecast:podcast",
+                            "https://feeds.simplecast.com/abc"));
+            CHECK(!suitable("simplecast:podcast",
+                            "https://api.simplecast.com/podcasts/x"));
+            CHECK(!suitable("simplecast:podcast",
+                            "https://pod.simplecast.com/episodes/ep1"));
+            CHECK(suitable("simplecast:episode",
+                           "https://pod.simplecast.com/episodes/ep1"));
+            CHECK(!suitable("simplecast:episode",
+                            "https://api.simplecast.com/episodes/ep1"));
+        }
     } catch (const std::exception& e) {
         fprintf(stderr, "EXC: %s\n", e.what());
         return 1;
