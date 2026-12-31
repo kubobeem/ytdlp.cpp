@@ -122,3 +122,18 @@ re-requested on a fresh connection and the first finisher wins
 (`YTDLP_CPP_HEDGE_MS=0` disables it), which cuts the tail when
 googlevideo throttles individual connections. Absolute numbers
 move with the network.
+
+## Known divergences (params-only options)
+
+The following options are parsed and recorded in params but their
+consumer side is not yet implemented, so they currently have no
+effect: --add-metadata, --add-chapters, --embed-info-json,
+--split-chapters, --remux-video, --recode-video,
+--concat-playlist, --load-info-json, --update,
+--download-sections (range cutting), --exec-before-download,
+--js-runtimes, --remote-components, --print-traffic,
+--legacy-server-connect. SponsorBlock categories and segment
+filtering are implemented as pure helpers; fetching segments is
+not yet wired. --sleep-requests throttling applies to the CLI
+fetch path only, not to download_file/get_bytes or internal
+redirects.
