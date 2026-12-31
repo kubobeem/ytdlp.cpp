@@ -1426,6 +1426,15 @@ static void test_sidecar_no_follow() {
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir);
+    // Windows CI cannot create symlinks without privilege; the
+    // no-follow behaviour is covered on POSIX.
+    fs::create_symlink(dir / "probe_target", dir / "probe_link", ec);
+    if (ec) {
+        std::printf("sidecar_no_follow: symlink unavailable, skipped\n");
+        fs::remove_all(dir, ec);
+        return;
+    }
+    fs::remove(dir / "probe_link", ec);
     auto read_all = [](const fs::path& p) {
         std::ifstream in(p, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(in),

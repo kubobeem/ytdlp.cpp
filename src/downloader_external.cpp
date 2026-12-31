@@ -447,11 +447,18 @@ std::vector<OutputSnapshotEntry> output_snapshot(
             entry.identity =
                 std::to_string((unsigned long long)st.st_dev) + ":" +
                 std::to_string((unsigned long long)st.st_ino);
+#if defined(__APPLE__)
+            const auto& mtim = st.st_mtimespec;
+            const auto& ctim = st.st_ctimespec;
+#else
+            const auto& mtim = st.st_mtim;
+            const auto& ctim = st.st_ctim;
+#endif
             entry.stamp =
-                std::to_string((long long)st.st_mtim.tv_sec) + "." +
-                std::to_string((long long)st.st_mtim.tv_nsec) + "/" +
-                std::to_string((long long)st.st_ctim.tv_sec) + "." +
-                std::to_string((long long)st.st_ctim.tv_nsec) + "/" +
+                std::to_string((long long)mtim.tv_sec) + "." +
+                std::to_string((long long)mtim.tv_nsec) + "/" +
+                std::to_string((long long)ctim.tv_sec) + "." +
+                std::to_string((long long)ctim.tv_nsec) + "/" +
                 entry.identity;
         }
 #endif

@@ -67,8 +67,16 @@ void check_scaling(const char* name, size_t n,
     }
     std::printf("perf %-28s n=%zu %.4fs 4n=%.4fs ratio=%.2f\n", name, n,
                 t1, t4, t1 > 0 ? t4 / t1 : 0.0);
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    // Sanitizer overhead is not linear in n; timing ratios under
+    // ASan/TSan measure the instrumentation, not the algorithm.
+    // The fn() result checks above still run.
+    (void)t1;
+    (void)t4;
+#else
     CHECK(t4 < 9.0 * t1 + 0.5);  // linear ~4x, quadratic ~16x
     CHECK(t4 < 10.0);            // absolute blow-up cap
+#endif
 }
 
 std::string json_object(size_t n) {
