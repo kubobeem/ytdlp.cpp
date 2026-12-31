@@ -27,6 +27,13 @@ irm https://raw.githubusercontent.com/kubobeem/ytdlp.cpp/main/install.ps1 | iex
 This downloads the latest release zip, verifies its sha256, unpacks
 it into `%LOCALAPPDATA%\ytdlp-cpp`, and adds that to your user PATH.
 
+Or with winget (package submission
+[under review](https://github.com/microsoft/winget-pkgs/pull/521032)):
+
+```powershell
+winget install kubobeem.ytdlp.cpp
+```
+
 Manual downloads are on the
 [releases page](https://github.com/kubobeem/ytdlp.cpp/releases).
 
