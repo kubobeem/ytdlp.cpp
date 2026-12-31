@@ -32,13 +32,12 @@ if [ ! -f "$OPENSSL_PREFIX/lib/libcrypto.a" ]; then
     cd "$tmp/openssl-$OPENSSL_VERSION"
     export ANDROID_NDK_ROOT="$NDK"
     PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
-    # no-comp/no-jitterentropy: host-detected compression and
-    # jitterentropy would otherwise leak into the static link line
-    # as -lzstd / -l:libjitterentropy.a, which do not exist for
+    # no-comp: host-detected compression would otherwise leak into
+    # the static link line as -lzstd, which does not exist for
     # Android. We only need libcrypto primitives.
     ./Configure android-arm64 -D__ANDROID_API__=24 \
         no-shared no-tests no-apps \
-        no-comp no-zlib no-brotli no-zstd no-jitterentropy \
+        no-comp no-zlib no-brotli no-zstd \
         --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
     # Full build, not build_libs: install_sw after build_libs alone
     # installs neither the headers nor libcrypto.a.
@@ -51,6 +50,16 @@ if [ ! -f "$OPENSSL_PREFIX/lib/libcrypto.a" ]; then
     rm -rf "$tmp"
     trap - EXIT INT TERM
 fi
+
+# The installed pkgconfig/cmake metadata lists
+# -l:libjitterentropy.a (detected on the build host) in the
+# static link line; that library does not exist for Android
+# and libcrypto does not need it for our primitives. Runs
+# unconditionally so a cached prefix gets cleaned too.
+grep -rl 'jitterentropy' "$OPENSSL_PREFIX/lib/pkgconfig" \
+    "$OPENSSL_PREFIX/lib/cmake" 2>/dev/null | while read -r f; do
+    sed -i 's/-l:libjitterentropy\.a//g; s/-ljitterentropy//g' "$f"
+done
 
 cmake -S . -B build-termux \
     -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
