@@ -57,6 +57,9 @@ command when libcurl is absent).
 # Show info and download the best format
 ./build/ytdlp-cpp 'https://www.youtube.com/watch?v=...'
 
+# Interactive mode: enter a URL, pick a format, download
+./build/ytdlp-cpp --tui
+
 # List formats
 ./build/ytdlp-cpp -F URL
 

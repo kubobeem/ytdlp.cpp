@@ -53,6 +53,7 @@ namespace ytdlp {
 
 struct CliOptions {
     std::vector<std::string> urls;
+    bool tui = false;  // --tui (interactive format picker; not upstream)
     bool list_formats = false;
     bool dump_json = false;
     bool simulate = false;

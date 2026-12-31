@@ -578,6 +578,8 @@ std::string cli_help_text() {
         "format to the current directory.\n"
         "\n"
         "Options:\n"
+        "      --tui               Interactive mode: enter a URL, pick a\n"
+        "                          format with the arrow keys, download\n"
         "  -F, --list-formats      List available formats and exit\n"
         "  -j, --dump-json         Print the info dict as JSON and exit\n"
         "  -f, --format SPEC       Format selection: a format_id (see -F),\n"
@@ -665,6 +667,7 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             if (name == "--help") o.help = true;
             else if (name == "--version") o.version = true;
             else if (name == "--no-update-check") o.no_update_check = true;
+            else if (name == "--tui") o.tui = true;
             else if (name == "--list-formats") o.list_formats = true;
             else if (name == "--dump-json") o.dump_json = true;
             else if (name == "--simulate") o.simulate = true;
