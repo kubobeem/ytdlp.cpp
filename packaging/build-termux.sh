@@ -55,6 +55,9 @@ cmake -S . -B build-termux \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_FLAGS=-w \
     -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX" \
+    -DOPENSSL_INCLUDE_DIR="$OPENSSL_PREFIX/include" \
+    -DOPENSSL_CRYPTO_LIBRARY="$OPENSSL_PREFIX/lib/libcrypto.a" \
+    -DOPENSSL_SSL_LIBRARY="$OPENSSL_PREFIX/lib/libssl.a" \
     -DOPENSSL_USE_STATIC_LIBS=TRUE \
     -DCMAKE_BUILD_RPATH=/data/data/com.termux/files/usr/lib \
     -DCMAKE_INSTALL_RPATH=/data/data/com.termux/files/usr/lib
