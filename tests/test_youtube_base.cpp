@@ -135,6 +135,11 @@ int main() {
         youtube_extract_visitor_data({empty, vd4}).value_or(""),
         "vd4");
     CHECK(!youtube_extract_visitor_data({empty}).has_value());
+    // Pattern priority across args (upstream get_first): a later
+    // arg's VISITOR_DATA beats an earlier arg's responseContext.
+    CHECK_EQ(
+        youtube_extract_visitor_data({vd3, vd1}).value_or(""),
+        "vd1");
     Value ds1 = obj({{"DATASYNC_ID", Value("a||b")}});
     CHECK_EQ(youtube_extract_data_sync_id({ds1}).value_or(""),
              "a||b");

@@ -425,26 +425,28 @@ std::optional<std::string> youtube_extract_visitor_data(
   // get_first(args, [VISITOR_DATA,
   //   INNERTUBE_CONTEXT.client.visitorData,
   //   responseContext.visitorData])
-  for (const auto& a : args) {
+  // Upstream get_first is pattern-priority across all args.
+  for (const auto& a : args)
     if (auto v = nested_str(a, {"VISITOR_DATA"})) return v;
+  for (const auto& a : args)
     if (auto v = nested_str(
             a, {"INNERTUBE_CONTEXT", "client", "visitorData"}))
       return v;
+  for (const auto& a : args)
     if (auto v = nested_str(a, {"responseContext", "visitorData"}))
       return v;
-  }
   return std::nullopt;
 }
 
 std::optional<std::string> youtube_extract_data_sync_id(
     const std::vector<Value>& args) {
-  for (const auto& a : args) {
+  for (const auto& a : args)
     if (auto v = nested_str(a, {"DATASYNC_ID"})) return v;
+  for (const auto& a : args)
     if (auto v = nested_str(a, {"responseContext",
                                 "mainAppWebResponseContext",
                                 "datasyncId"}))
       return v;
-  }
   return std::nullopt;
 }
 
