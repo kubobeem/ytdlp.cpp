@@ -1318,6 +1318,7 @@ std::optional<double> parse_m3u8_vod_duration(
         // anything it does not consume whole (leading space/'+',
         // trailing space) falls back to stod with the same
         // whole-token + finite checks.
+#if defined(__cpp_lib_to_chars) && __cpp_lib_to_chars >= 201611L
         double value = 0;
         auto res = std::from_chars(num.data(), num.data() + num.size(),
                                    value);
@@ -1326,6 +1327,7 @@ std::optional<double> parse_m3u8_vod_duration(
             if (std::isfinite(value)) total += value;
             return true;
         }
+#endif
         try {
             std::string num_str(num);
             size_t used = 0;

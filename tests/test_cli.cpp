@@ -1827,7 +1827,7 @@ int main() {
     }
 #endif
 
-    fs::remove_all(tmp);
+    { std::error_code ec; fs::remove_all(tmp, ec); }
     fs::create_directories(tmp);
     {
         std::ostringstream out, err;
@@ -4168,7 +4168,7 @@ int main() {
     }
 #endif
 
-    fs::remove_all(tmp);
+    { std::error_code ec; fs::remove_all(tmp, ec); }
     {
         RequestThrottle throttle(2.0);
         CHECK_NEAR(throttle.delay_for_next(100.0), 0.0, 1e-9);
