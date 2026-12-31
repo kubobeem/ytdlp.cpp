@@ -32,8 +32,13 @@ if [ ! -f "$OPENSSL_PREFIX/lib/libcrypto.a" ]; then
     cd "$tmp/openssl-$OPENSSL_VERSION"
     export ANDROID_NDK_ROOT="$NDK"
     PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+    # no-comp/no-jitterentropy: host-detected compression and
+    # jitterentropy would otherwise leak into the static link line
+    # as -lzstd / -l:libjitterentropy.a, which do not exist for
+    # Android. We only need libcrypto primitives.
     ./Configure android-arm64 -D__ANDROID_API__=24 \
         no-shared no-tests no-apps \
+        no-comp no-zlib no-brotli no-zstd no-jitterentropy \
         --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
     # Full build, not build_libs: install_sw after build_libs alone
     # installs neither the headers nor libcrypto.a.
