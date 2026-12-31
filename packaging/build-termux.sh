@@ -35,8 +35,13 @@ if [ ! -f "$OPENSSL_PREFIX/lib/libcrypto.a" ]; then
     ./Configure android-arm64 -D__ANDROID_API__=24 \
         no-shared no-tests no-apps \
         --prefix="$OPENSSL_PREFIX" --openssldir="$OPENSSL_PREFIX/ssl"
-    make -j"$(nproc)" build_libs
+    # Full build, not build_libs: install_sw after build_libs alone
+    # installs neither the headers nor libcrypto.a.
+    make -j"$(nproc)"
     make install_sw
+    [ -f "$OPENSSL_PREFIX/lib/libcrypto.a" ] \
+        && [ -f "$OPENSSL_PREFIX/include/openssl/evp.h" ] \
+        || { echo "OpenSSL install incomplete under $OPENSSL_PREFIX" >&2; exit 1; }
     cd - >/dev/null
     rm -rf "$tmp"
     trap - EXIT INT TERM
