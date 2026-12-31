@@ -1642,6 +1642,14 @@ std::vector<Value> youtube_comment_thread_entries(
   if (!contents.is_array()) return out;
   bool has_entities = entity_payloads.is_array() &&
                       !entity_payloads.as_array().empty();
+  // Index entities by key once (was O(comments x entities)).
+  std::map<std::string, std::vector<Value>> entity_index;
+  if (has_entities) {
+    for (const auto& e : entity_payloads.as_array()) {
+      if (auto ek = dig_str(e, {"entityKey"}))
+        entity_index[*ek].push_back(e);
+    }
+  }
   for (const auto& content : contents.as_array()) {
     const Value* thread = content.find("commentThreadRenderer");
     std::optional<Value> comment;
@@ -1668,9 +1676,11 @@ std::vector<Value> youtube_comment_thread_entries(
       }
       if (keys.empty()) continue;
       std::vector<Value> entities;
-      for (const auto& e : entity_payloads.as_array()) {
-        auto ek = dig_str(e, {"entityKey"});
-        if (ek && keys.count(*ek)) entities.push_back(e);
+      for (const auto& k : keys) {
+        auto it = entity_index.find(k);
+        if (it != entity_index.end())
+          entities.insert(entities.end(), it->second.begin(),
+                          it->second.end());
       }
       comment = youtube_extract_comment(
           Value(Value::Array(entities)), parent, now);
