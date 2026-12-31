@@ -66,6 +66,63 @@ jobs:
           name: ytdlp-cpp-linux-x86_64
           path: build/ytdlp-cpp
 
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libcurl4-openssl-dev ffmpeg ccache
+
+      # LTO (fat objects) makes a cold compile several times
+      # slower; ccache keeps CI wall time in single-digit minutes
+      # like the windows/sanitizers jobs.
+      # Cache keys use '~' as the field delimiter: restore-keys is
+      # a prefix match, and with '-' delimiters the restore prefix
+      # for ref "main" (ccache-linux-main-) also matched caches
+      # saved by ref "main-foo" (ccache-linux-main-foo-<sha>).
+      # '~' cannot appear in a git ref name, so the prefix
+      # ccache-linux-arm64~<ref>~ can only match that exact ref.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        id: ccache-restore
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-linux-arm64~${{ github.ref_name }}~${{ github.sha }}
+          restore-keys: ccache-linux-arm64~${{ github.ref_name }}~
+
+      # Shared library (like windows): with a static lib, each of
+      # the ~150 test binaries links the whole section-split
+      # library and the job ran 30-60 min; one shared LTO link
+      # plus thin test links keeps it in single-digit minutes.
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON -DBUILD_SHARED_LIBS=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: ccache stats
+        if: always()
+        run: ccache -s
+
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-linux-arm64~${{ github.ref_name }}~${{ github.sha }}
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j"$(nproc)"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ytdlp-cpp-linux-arm64
+          path: build/ytdlp-cpp
+
   # Sanitizers: ASan+UBSan run the full ctest suite (incl. the
   # fuzz-style parser tests); TSan is limited to the tests that
   # actually spawn threads / exercise concurrent download paths,

@@ -53,6 +53,51 @@ jobs:
           name: linux
           path: ytdlp-cpp-*-linux-x86_64.tar.gz
 
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libcurl4-openssl-dev ffmpeg ccache
+
+      # Reuse the CI linux ccache (same flags) so the LTO release
+      # build does not recompile the world from cold.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-linux-arm64-main-${{ github.sha }}
+          restore-keys: ccache-linux-arm64-main-
+
+      # Build only the shipped exe: with a static library, linking
+      # all ~150 test binaries against it in parallel thrashes the
+      # runner (the v0.1.3 attempt was still linking after 2 h).
+      # The full suite already ran in CI on this same commit
+      # (shared-library build); here we just smoke the packaged
+      # binary below.
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DYTDLP_CPP_LTO=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build -j"$(nproc)" --target ytdlp-cpp
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/ytdlp-cpp README.md LICENSE dist/
+          strip dist/ytdlp-cpp
+          ./dist/ytdlp-cpp --version
+          ls -la dist
+          tar -czf "ytdlp-cpp-${GITHUB_REF_NAME}-linux-arm64.tar.gz" -C dist .
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-arm64
+          path: ytdlp-cpp-*-linux-arm64.tar.gz
+
   windows:
     runs-on: windows-latest
     env:
@@ -241,7 +286,7 @@ jobs:
           path: ytdlp-cpp-*-windows-x86_64.zip
 
   publish:
-    needs: [linux, windows]
+    needs: [linux, linux-arm64, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
