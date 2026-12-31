@@ -61,7 +61,10 @@ install_termux() {
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT INT TERM
     git clone --depth 1 "https://github.com/$REPO.git" "$tmp/src"
-    cmake -S "$tmp/src" -B "$tmp/build" -DCMAKE_BUILD_TYPE=Release
+    # -w: the ported extractor files emit a wall of harmless
+    # unused-parameter/function warnings; keep install output readable.
+    cmake -S "$tmp/src" -B "$tmp/build" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_FLAGS=-w
     cmake --build "$tmp/build" -j"$(nproc 2>/dev/null || echo 4)" --target "$BIN"
     dest="${INSTALL_DIR:-$PREFIX/bin}"
     mkdir -p "$dest"
