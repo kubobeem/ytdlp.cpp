@@ -5,6 +5,31 @@ English | [日本語](README.ja.md)
 A C++17 port of yt-dlp. The extractors, downloaders and utilities from the
 Python version, brought over as-is, usable as a standalone CLI.
 
+## Install
+
+Linux (x86_64 / arm64) and Termux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kubobeem/ytdlp.cpp/main/install.sh | sh
+```
+
+On Linux this downloads the latest release tarball, verifies its
+sha256, and installs into `~/.local/bin`. On Termux the release
+binaries do not run (glibc vs bionic), so the script installs the
+build dependencies with `pkg` and builds from source instead.
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/kubobeem/ytdlp.cpp/main/install.ps1 | iex
+```
+
+This downloads the latest release zip, verifies its sha256, unpacks
+it into `%LOCALAPPDATA%\ytdlp-cpp`, and adds that to your user PATH.
+
+Manual downloads are on the
+[releases page](https://github.com/kubobeem/ytdlp.cpp/releases).
+
 ## Build
 
 ```sh
