@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -65,6 +66,39 @@ struct DownloadRetrySleepSpec {
 // Seconds to sleep before retry attempt `attempt` (1-based:
 // the first retry).  Mirrors upstream retry_sleep_functions.
 double retry_sleep_seconds(const DownloadRetrySleepSpec& spec, int attempt);
+
+// Pure --throttled-rate decision: true when the average speed
+// over `secs` is below `rate` bytes/s.  rate<=0 / secs<=0 never
+// trigger (no measurable transfer).  Testable without sleeping.
+bool throttled_rate_exceeded(std::int64_t bytes, double secs,
+                             long long rate);
+
+// Pure .part resume decision (upstream HttpFD continuedl
+// semantics).  The CLI direct path has no append/Range resume
+// entry point yet, so cli_run uses this to warn explicitly
+// instead of silently ignoring an existing .part; the library
+// downloaders perform the actual resume.
+enum class PartResumeDecision {
+    kNoPart,           // absent / not a regular file / empty
+    kResume,           // continuedl and 0 < size < expected (or unknown)
+    kRestart,          // --no-continue, or size exceeds expected
+    kAlreadyComplete,  // size == expected (>0)
+};
+PartResumeDecision part_resume_decision(
+    bool continuedl, bool part_is_regular, std::int64_t part_size,
+    std::optional<std::int64_t> expected_size);
+
+// --sleep-requests pacing for external-downloader launches.
+// The tool's own requests (redirects/retries inside curl etc.)
+// cannot be throttled from here; what can be honoured is the
+// spacing between successive external launches.  reserve() is
+// pure given `now_sec`: it records the reserved start slot and
+// returns how long the caller must sleep before launching.
+struct ExternalRequestPacer {
+    std::mutex mu;
+    double last_start = -1;  // reserved start of previous launch
+    double reserve(double interval_sec, double now_sec);
+};
 
 struct DownloadWireOptions {
     // Value options (nullopt = not given on the CLI).
@@ -100,6 +134,10 @@ struct DownloadWireOptions {
     // the one piece of mutable run state).
     std::shared_ptr<std::atomic<long long>> downloads_claimed =
         std::make_shared<std::atomic<long long>>(0);
+    // Shared across CliOptions copies so merge parts and
+    // playlist entries space external launches together.
+    std::shared_ptr<ExternalRequestPacer> external_pacer =
+        std::make_shared<ExternalRequestPacer>();
 };
 
 // Long-option table for this family.  Returns true when `name`
@@ -132,6 +170,18 @@ std::string download_wire_cli_error(const DownloadWireOptions& opts);
 // max_downloads, external_downloader[_args]).
 void apply_download_wire_params(const DownloadWireOptions& opts,
                                 Value& params);
+
+// Params for one external-downloader invocation: the explicit
+// retry/rate wire values (retries, fragment/file-access/
+// extractor retries, ratelimit, throttledratelimit,
+// retry_sleep_functions, concurrent fragments, ...) plus
+// sleep_interval_requests when given.  Without this the CLI
+// built a fresh params object for the external tool and
+// explicit -R/-r/--retry-sleep silently never reached it.
+// Only explicit values are included (defaults stay unset, so
+// no new retry/rate behaviour is imposed by default).
+Value external_retry_rate_params(const DownloadWireOptions& opts,
+                                 double sleep_interval_requests);
 
 // Bucket 1 consumers on the CLI's own download paths: wrap the
 // injected deps with rate pacing (--limit-rate), retry loops

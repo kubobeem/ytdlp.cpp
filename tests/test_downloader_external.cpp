@@ -935,6 +935,138 @@ int main() {
         CHECK_THROWS(fd2.ffmpeg_args("/tmp/out.mp4", file_info, ffpp));
     }
     {
+        // RtmpFD / RTMP via ffmpeg: argv generation for
+        // rtmp/rtmpe/rtmp_ffmpeg, all upstream rtmp fields, and
+        // the fail-closed refusals.  Fake runner only; no
+        // network, no real ffmpeg.
+        FakeRunner fake;
+        PpYdl ydl;
+        FFmpegPostProcessor ffpp(&ydl, fake.as_runner());
+        RtmpFD fd(YdlHooks(), Value::object({}), nullptr, fake.as_runner());
+        CHECK_EQ(fd.fd_name(), "rtmp");
+        CHECK(fd.supports(base_info("rtmpe://example.com/live", "rtmpe")));
+        CHECK(fd.supports(base_info("rtmp://example.com/live", "rtmp_ffmpeg")));
+        CHECK(!fd.supports(base_info("https://example.com/v.mp4", "https")));
+
+        Value info = base_info("rtmpe://example.com/live", "rtmpe");
+        info.set("ext", Value("flv"));
+        info.set("player_url", Value("https://example.com/player.swf"));
+        info.set("page_url", Value("https://example.com/watch"));
+        info.set("app", Value("live"));
+        info.set("play_path", Value("mp4:stream"));
+        info.set("tc_url", Value("rtmpe://example.com/live"));
+        info.set("flash_version", Value("WIN 32,0,0,465"));
+        info.set("rtmp_live", Value(true));
+        info.set("rtmp_real_time", Value(true));
+        info.set("rtmp_protocol", Value(2));  // rtmpe, agrees
+        auto args = fd.ffmpeg_args("/tmp/out.flv", info, ffpp);
+        CHECK(has_pair(args, "-rtmp_swfverify",
+                       "https://example.com/player.swf"));
+        CHECK(has_pair(args, "-rtmp_pageurl",
+                       "https://example.com/watch"));
+        CHECK(has_pair(args, "-rtmp_app", "live"));
+        CHECK(has_pair(args, "-rtmp_playpath", "mp4:stream"));
+        CHECK(has_pair(args, "-rtmp_tcurl", "rtmpe://example.com/live"));
+        CHECK(has_pair(args, "-rtmp_flashver", "WIN 32,0,0,465"));
+        CHECK(has_pair(args, "-rtmp_live", "live"));
+        CHECK(has_arg(args, "-re"));  // rtmp_real_time
+        CHECK(has_pair(args, "-protocol_whitelist",
+                       "rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,tcp,tls"));
+        CHECK(has_pair(args, "-i", "rtmpe://example.com/live"));
+        CHECK(has_pair(args, "-f", "flv"));
+
+        // rtmp_ffmpeg protocol and a missing protocol field
+        // (derived from the scheme) build the same command.
+        Value ff = base_info("rtmps://example.com/vod", "rtmp_ffmpeg");
+        ff.set("play_path", Value("mp4:movie"));
+        auto args_ff = fd.ffmpeg_args("/tmp/out.flv", ff, ffpp);
+        CHECK(has_pair(args_ff, "-rtmp_playpath", "mp4:movie"));
+        CHECK(has_pair(args_ff, "-f", "flv"));
+        Value bare = Value::object(
+            {{"url", Value("rtmpt://example.com/vod")},
+             {"ext", Value("flv")}});
+        auto args_bare = fd.ffmpeg_args("/tmp/out.flv", bare, ffpp);
+        CHECK(has_pair(args_bare, "-i", "rtmpt://example.com/vod"));
+        CHECK(has_pair(args_bare, "-f", "flv"));
+
+        // max_filesize still caps the ffmpeg output (-fs).
+        RtmpFD capped(YdlHooks(),
+                      Value::object({{"max_filesize", Value(1000)}}),
+                      nullptr, fake.as_runner());
+        auto args_cap = capped.ffmpeg_args("/tmp/out.flv", info, ffpp);
+        CHECK(has_pair(args_cap, "-fs", "1001"));
+
+        // Fail-closed: credentials and unhonourable settings
+        // are explicit errors, never argv or silent drops.
+        Value bad = info;
+        bad.set("url", Value("rtmp://user:secret@example.com/live"));
+        CHECK_THROWS(fd.ffmpeg_args("/tmp/out.flv", bad, ffpp));
+        bad = info;
+        bad.set("tc_url", Value("rtmpe://user:secret@example.com/live"));
+        CHECK_THROWS(fd.ffmpeg_args("/tmp/out.flv", bad, ffpp));
+        bad = info;
+        bad.set("rtmp_conn", Value("S:ticket-value"));
+        CHECK_THROWS(fd.ffmpeg_args("/tmp/out.flv", bad, ffpp));
+        bad = info;
+        bad.set("rtmp_conn", Value::array({Value("S:ticket-value")}));
+        CHECK_THROWS(fd.ffmpeg_args("/tmp/out.flv", bad, ffpp));
+        bad = info;
+        bad.set("rtmp_protocol", Value(0));  // rtmp != rtmpe URL
+        CHECK_THROWS(fd.ffmpeg_args("/tmp/out.flv", bad, ffpp));
+        bad = info;
+        bad.set("rtmp_protocol", Value(9));
+        CHECK_THROWS(fd.ffmpeg_args("/tmp/out.flv", bad, ffpp));
+        bad = base_info("https://example.com/v.mp4", "rtmp");
+        CHECK_THROWS(fd.ffmpeg_args("/tmp/out.flv", bad, ffpp));
+        bad = base_info("rtmp://example.com/live", "https");
+        CHECK_THROWS(fd.ffmpeg_args("/tmp/out.flv", bad, ffpp));
+        RtmpFD proxied(
+            YdlHooks(),
+            Value::object(
+                {{"proxy", Value("http://127.0.0.1:8080")}}),
+            nullptr, fake.as_runner());
+        CHECK_THROWS(proxied.ffmpeg_args("/tmp/out.flv", info, ffpp));
+
+        // real_download through the fake runner: file lands,
+        // debug log redacts RTMP option values.
+        std::string dir = tmpdir("rtmp_real");
+        std::string debug;
+        YdlHooks hooks;
+        hooks.write_debug = [&](const std::string& s, bool) {
+            debug += s + "\n";
+        };
+        FakeRunner fake2;
+        RtmpFD fd2(hooks, Value::object({}), nullptr, fake2.as_runner());
+        Value dl = base_info("rtmp://example.com/live", "rtmp");
+        dl.set("ext", Value("flv"));
+        dl.set("play_path", Value("mp4:stream?token=tok-rtmp"));
+        dl.set("tc_url", Value("rtmp://example.com/live?auth=tok-tc"));
+        CHECK(fd2.real_download(dir + "/v.flv", dl));
+        CHECK_EQ(read_file(dir + "/v.flv"), "fake-output");
+        CHECK(debug.find("tok-rtmp") == std::string::npos);
+        CHECK(debug.find("tok-tc") == std::string::npos);
+
+        // Resume: a non-empty .part with continuedl on is an
+        // explicit refusal (ffmpeg cannot resume RTMP) and the
+        // tool never runs; continuedl=false restarts.
+        write_file(dir + "/w.flv.part", "partial-bytes");
+        std::string error;
+        YdlHooks hooks3;
+        hooks3.report_error = [&](const std::string& s) { error = s; };
+        FakeRunner fake3;
+        RtmpFD fd3(hooks3, Value::object({}), nullptr, fake3.as_runner());
+        CHECK(!fd3.real_download(dir + "/w.flv", dl));
+        CHECK(error.find("cannot be resumed") != std::string::npos);
+        CHECK(fake3.calls.empty());
+        CHECK_EQ(read_file(dir + "/w.flv.part"), "partial-bytes");
+        FakeRunner fake4;
+        RtmpFD fd4(YdlHooks(),
+                   Value::object({{"continuedl", Value(false)}}),
+                   nullptr, fake4.as_runner());
+        CHECK(fd4.real_download(dir + "/w.flv", dl));
+        CHECK_EQ(read_file(dir + "/w.flv"), "fake-output");
+    }
+    {
         // FFmpegFD with cookies: -cookies argv exposure is warned
         // about (ffmpeg has no cookie-file channel).
         FakeRunner fake;

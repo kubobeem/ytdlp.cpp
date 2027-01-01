@@ -6,9 +6,26 @@
 //   "http" (HttpFD), "hls" (HlsFD), "ffmpeg" (FFmpegFD), "dash"
 //   (DashSegmentsFD), "f4m" (F4mFD), "ism" (IsmFD), "mhtml"
 //   (MhtmlFD), external exe names ("curl", "axel", "wget",
-//   "aria2c", "httpie"), and the
-//   unported names ("rtmp", "niconico_live", "fc2_live",
+//   "aria2c", "httpie"), "rtmp" (RtmpFD, ffmpeg-delegated),
+//   and the unported names ("niconico_live", "fc2_live",
+//   (MhtmlFD), "niconico_live" (NiconicoLiveFD), external exe
+//   names ("curl", "axel", "wget", "aria2c", "httpie"), and the
+//   unported names ("rtmp", "fc2_live",
 //   "websocket_frag", "youtube_live_chat", "bunnycdn", "soopvod").
+//   "aria2c", "httpie"), and the
+//   "fc2_live" (FC2LiveFD: heartbeat + ffmpeg; needs an injected
+//   WebSocket, fails closed without one), and the unported names
+//   ("rtmp", "niconico_live", "websocket_frag",
+//   "youtube_live_chat", "bunnycdn", "soopvod").
+//   "aria2c", "httpie"), "youtube_live_chat"
+//   (YoutubeLiveChatFD, both live and replay protocols), and the
+//   unported names ("rtmp", "niconico_live", "fc2_live",
+//   "websocket_frag", "bunnycdn", "soopvod").
+//   "bunnycdn" (BunnyCdnFD), and the unported names ("rtmp",
+//   "niconico_live", "fc2_live", "websocket_frag",
+//   "youtube_live_chat", "soopvod").
+//   "soopvod" (SoopVodFD), and the unported names ("rtmp",
+//   "youtube_live_chat", "bunnycdn").
 // get_suitable_downloader_name returns "" for Python's None.
 //
 // Availability probes (ffmpeg -bsfs, curl -V, check_executable) run
@@ -26,7 +43,9 @@
 namespace ytdlp {
 
 // PROTOCOL_MAP (protocol -> downloader name), incl. entries whose
-// downloader is not ported yet (make_downloader returns nullptr).
+// downloader is not ported yet (make_downloader returns nullptr);
+// rtmp/rtmpe map to RtmpFD (ffmpeg-delegated, see
+// downloader_external.hpp).
 const std::map<std::string, std::string>& protocol_map();
 
 std::string shorten_protocol_name(const std::string& proto, bool simplify = false);
@@ -46,8 +65,17 @@ std::string get_suitable_downloader_name(const Value& info, const Value& params,
 // Factory: build the downloader for a name from
 // get_suitable_downloader_name / protocol_map /
 // get_external_downloader_name.  Returns nullptr for unported
-// downloaders (rtmp, niconico_live, fc2_live,
+// downloaders (niconico_live, fc2_live, websocket_frag,
+// youtube_live_chat, bunnycdn, soopvod).  `jar` mirrors
+// ydl.cookiejar.
+// downloaders (rtmp, fc2_live,
+// downloaders (rtmp, niconico_live,
 // websocket_frag, youtube_live_chat, bunnycdn, soopvod) and for
+// downloaders (rtmp, niconico_live, fc2_live,
+// youtube_live_chat, bunnycdn, soopvod) and for
+// websocket_frag, bunnycdn, soopvod) and for
+// websocket_frag, youtube_live_chat, soopvod) and for
+// websocket_frag, youtube_live_chat, bunnycdn) and for
 // names not yet wired up (dash/f4m/ism until their modules land
 // land -- see README).  `jar` mirrors ydl.cookiejar.
 std::unique_ptr<FileDownloader> make_downloader(const std::string& name, YdlHooks hooks,

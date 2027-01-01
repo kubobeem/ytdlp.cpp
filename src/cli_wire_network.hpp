@@ -42,9 +42,12 @@ struct NetworkCliOptions {
     std::map<std::string, std::string> headers;
     std::string referer;  // --referer URL
     // --xff / --geo-bypass family, upstream dest value:
-    // "default" | "never" | IPv4 CIDR.  Country codes are rejected
-    // at parse time (no geo IP database is ported).
+    // "default" | "never" | IPv4 CIDR | two-letter country code
+    // (resolved through the ported GeoUtils country-block table
+    // in cli_wire_network.cpp; unknown codes yield no XFF and a
+    // CLI warning, like upstream's random_ipv4 returning None).
     std::string geo_bypass;
+    bool enable_file_urls = false;  // --enable-file-urls
     bool prefer_insecure = false;        // --prefer-insecure/-unsecure
     bool legacy_server_connect = false;  // --legacy-server-connect
     bool no_check_certificate = false;   // --no-check-certificates
@@ -85,10 +88,16 @@ void apply_network_to_http_options(const NetworkCliOptions& opts,
 // source_address; youtubedl_extract reads prefer_insecure).
 void apply_network_params(const NetworkCliOptions& opts, Value& params);
 
-// X-Forwarded-For value for a geo_bypass CIDR ("" for
-// default/never/unset).  Deterministic: network address + 1
-// (the network address itself for a /32).  Upstream picks a
-// random address in the block; any address in it is equivalent.
+// X-Forwarded-For value for a geo_bypass CIDR or country code
+// ("" for default/never/unset/unknown country).  Deterministic:
+// network address + 1 (the network address itself for a /32).
+// Upstream picks a random address in the block; any address in
+// it is equivalent for geo purposes.  The value is always a
+// plain dotted quad, so it can never carry CR/LF into a header.
 std::string geo_bypass_xff(const std::string& geo_bypass);
+
+// True when `code` is a two-letter country code present in the
+// GeoUtils country-block table (case-insensitive).
+bool geo_bypass_country_known(const std::string& code);
 
 }  // namespace ytdlp

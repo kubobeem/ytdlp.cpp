@@ -36,6 +36,7 @@
 #include "update.hpp"
 #include "process_runner.hpp"
 #include "utils_networking.hpp"
+#include "utils_str.hpp"
 #include "test_common.hpp"
 
 using namespace ytdlp;
@@ -237,6 +238,51 @@ int main() {
         auto r = parse_cli_args({"-F", "https://example.com/v"});
         CHECK(r.options && r.options->list_formats);
         CHECK_EQ(r.options->urls.size(), 1u);
+    }
+    {
+        // --check-formats family + list-formats table toggles:
+        // one shared dest each, last occurrence wins (upstream
+        // store_const/store_true/store_false).
+        auto mode = [](std::vector<std::string> a) {
+            a.push_back("https://a.example/");
+            auto r = parse_cli_args(a);
+            return r.options ? r.options->check_formats
+                             : CheckFormatsMode::Unset;
+        };
+        CHECK(mode({}) == CheckFormatsMode::Unset);
+        CHECK(mode({"--check-formats"}) == CheckFormatsMode::Selected);
+        CHECK(mode({"--check-all-formats"}) == CheckFormatsMode::All);
+        CHECK(mode({"--no-check-formats"}) == CheckFormatsMode::None);
+        CHECK(mode({"--check-all-formats", "--check-formats"}) ==
+              CheckFormatsMode::Selected);
+        CHECK(mode({"--check-formats", "--no-check-formats"}) ==
+              CheckFormatsMode::None);
+        CHECK(mode({"--no-check-formats", "--check-all-formats"}) ==
+              CheckFormatsMode::All);
+        auto tbl = [](std::vector<std::string> a) {
+            a.push_back("https://a.example/");
+            auto r = parse_cli_args(a);
+            return r.options && r.options->listformats_table;
+        };
+        CHECK(tbl({}));
+        CHECK(tbl({"--list-formats-as-table"}));
+        CHECK(!tbl({"--list-formats-old"}));
+        CHECK(!tbl({"--no-list-formats-as-table"}));
+        CHECK(tbl({"--list-formats-old", "--list-formats-as-table"}));
+        CHECK(!tbl({"--list-formats-as-table", "--list-formats-old"}));
+        // Flags reject =value; unique prefixes resolve.
+        CHECK(!parse_cli_args({"--check-formats=x", "u"}).options);
+        CHECK(!parse_cli_args({"--list-formats-old=x", "u"}).options);
+        CHECK(mode({"--check-f"}) == CheckFormatsMode::Selected);
+        CHECK(mode({"--check-a"}) == CheckFormatsMode::All);
+        CHECK(mode({"--no-check-f"}) == CheckFormatsMode::None);
+        CHECK(!parse_cli_args({"--check-", "u"}).options);
+        // --compat-options list-formats forces the old layout
+        // even with --list-formats-as-table (upstream __init__).
+        auto rc1 = parse_cli_args({"--compat-options", "list-formats",
+                                   "--list-formats-as-table", "u"});
+        CHECK(rc1.options && rc1.options->listformats_table &&
+              !effective_listformats_table(*rc1.options));
     }
     {
         auto r = parse_cli_args({"-jF", "--format=best[height<=720]",
@@ -591,8 +637,13 @@ int main() {
               ro8.error == "option --help does not take a value");
         CHECK(!parse_cli_args({"--simulate=true", "u"}).options);
         // Unique long-option prefixes resolve like optparse.
+        // --list-forma is ambiguous upstream as well now that
+        // --list-formats-as-table/--list-formats-old exist.
         auto ro9 = parse_cli_args({"--list-forma", "https://a.example/"});
-        CHECK(ro9.options && ro9.options->list_formats);
+        CHECK(!ro9.options &&
+              ro9.error.rfind("ambiguous option: --list-forma (", 0) == 0);
+        auto ro9b = parse_cli_args({"--list-formats", "https://a.example/"});
+        CHECK(ro9b.options && ro9b.options->list_formats);
         auto ro10 = parse_cli_args({"--write-", "https://a.example/"});
         CHECK(!ro10.options &&
               ro10.error.rfind("ambiguous option: --write- (", 0) == 0);
@@ -4882,6 +4933,1039 @@ int main() {
         CHECK_EQ(rc, 0);
         CHECK(out.str().find("[Exec] Executing command: true ") !=
               std::string::npos);
+    }
+    // ---- -S/--format-sort family ----
+    {
+        // Parse: comma-split/strip/drop-empty, later -S prepends
+        // (upstream append=-1), reset clears, force toggles.
+        auto r = parse_cli_args({"-S", "res:720, fps", "--format-sort",
+                                 "+size", "https://a.example/"});
+        CHECK(r.options);
+        CHECK_EQ(r.options->format_sort.size(), 3u);
+        CHECK_EQ(r.options->format_sort[0], "+size");
+        CHECK_EQ(r.options->format_sort[1], "res:720");
+        CHECK_EQ(r.options->format_sort[2], "fps");
+        CHECK(!r.options->format_sort_force);
+        auto r2 = parse_cli_args({"-Sres", "--format-sort-reset", "-S",
+                                  "abr", "--S-force",
+                                  "--no-format-sort-force",
+                                  "--format-sort-force",
+                                  "https://a.example/"});
+        CHECK(r2.options);
+        CHECK_EQ(r2.options->format_sort.size(), 1u);
+        CHECK_EQ(r2.options->format_sort[0], "abr");
+        CHECK(r2.options->format_sort_force);
+        auto r3 = parse_cli_args({"--format-sort=", "--format-sort",
+                                  " , ", "https://a.example/"});
+        CHECK(r3.options && r3.options->format_sort.empty());
+        // Abbreviation + flag=value rejection (optparse).
+        auto r4 = parse_cli_args({"--format-sort-r", "https://a.example/"});
+        CHECK(r4.options && r4.options->format_sort.empty());
+        CHECK(!parse_cli_args({"--format-sort-force=yes",
+                               "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"--S-force=yes",
+                               "https://a.example/"}).options);
+        CHECK(!parse_cli_args({"-S"}).options);
+        // Invalid items: upstream validate_options regex.
+        for (const char* bad : {"foo bar", "+", "-res", "+ res",
+                                "res!", "9lives!"}) {
+            auto rb = parse_cli_args({"-S", bad, "https://a.example/"});
+            CHECK(!rb.options);
+            CHECK(rb.error.find("invalid format sorting") !=
+                  std::string::npos);
+        }
+        for (const char* good : {"res:", "res~", "codec:vp9:opus",
+                                 "_x9", "RES:720"}) {
+            CHECK(parse_cli_args({"-S", good, "https://a.example/"})
+                      .options);
+        }
+    }
+    {
+        // Consumption: sort_info_formats orders worst->best and
+        // presorted selection follows it (upstream pools).
+        auto info_with = []() {
+            Value info = Value::object({});
+            info.set("id", Value("x"));
+            std::vector<Value> fs = sample_formats();
+            info.set("formats", Value(Value::Array(fs)));
+            return info;
+        };
+        auto ids_of = [](const Value& info) {
+            std::string ids;
+            for (const Value& f : info.find("formats")->as_array()) {
+                if (!ids.empty()) ids += ",";
+                ids += f.get_string("format_id");
+            }
+            return ids;
+        };
+        // Inactive: no reorder.
+        {
+            Value info = info_with();
+            CliOptions o;
+            CHECK_EQ(sort_info_formats(info, o), "");
+            CHECK_EQ(ids_of(info), "18,22,137,140,248");
+            CHECK(!format_sort_active(o));
+        }
+        // -S +res: smallest resolution is "best" (last); best is
+        // muxed-only upstream, so 18 (360p muxed) wins over 22.
+        {
+            Value info = info_with();
+            CliOptions o;
+            std::string err;
+            CHECK(apply_format_sort_value(o, "+res", &err));
+            CHECK(format_sort_active(o));
+            CHECK_EQ(sort_info_formats(info, o), "");
+            auto formats = info_formats(info);
+            auto best = select_format(formats, "best", &err, true);
+            CHECK(best && best->get_string("format_id") == "18");
+            // 137/248 tie on reversed res; the tie-break depends
+            // on FormatSorter's shared-settings history in this
+            // process (upstream class-attribute leak), so either
+            // 1080p video-only format may be last.
+            auto bv = select_format(formats, "bestvideo", &err, true);
+            CHECK(bv && (bv->get_string("format_id") == "248" ||
+                         bv->get_string("format_id") == "137"));
+            auto ba = select_format(formats, "bestaudio", &err, true);
+            CHECK(ba && ba->get_string("format_id") == "140");
+            // Table lists in sorted order (last row = best last).
+            std::string table =
+                format_format_table(info, true, &formats, true);
+            CHECK(table.rfind("\n140 ") != std::string::npos ||
+                  table.find("140 ") != std::string::npos);
+        }
+        // -S vcodec:avc prefers avc over vp9 at equal res for bv.
+        {
+            Value info = info_with();
+            CliOptions o;
+            std::string err;
+            CHECK(apply_format_sort_value(o, "vcodec:avc", &err));
+            CHECK_EQ(sort_info_formats(info, o), "");
+            auto formats = info_formats(info);
+            auto bv = select_format(formats, "bestvideo", &err, true);
+            CHECK(bv && bv->get_string("format_id") == "137");
+        }
+        // Force alone activates sorting (priority fields dropped).
+        {
+            Value info = info_with();
+            CliOptions o;
+            o.format_sort_force = true;
+            CHECK(format_sort_active(o));
+            CHECK_EQ(sort_info_formats(info, o), "");
+        }
+        // Invalid extractor sort field: explicit error, not a
+        // silently kept order (only when sorting is active).
+        {
+            Value info = info_with();
+            info.set("_format_sort_fields",
+                     Value(Value::Array{Value("bad field!")}));
+            CliOptions o;
+            std::string err;
+            CHECK(apply_format_sort_value(o, "res", &err));
+            CHECK(sort_info_formats(info, o).find(
+                      "Invalid format sort string") !=
+                  std::string::npos);
+        }
+        // Compat format-sort appends ytdl_default.
+        {
+            CliOptions o;
+            o.general_params.set(
+                "compat_opts",
+                Value(Value::Array{Value("format-sort")}));
+            auto eff = effective_format_sort(o);
+            CHECK_EQ(eff.size(), 16u);
+            CHECK_EQ(eff[0], "hasaud");
+            CHECK(format_sort_active(o));
+        }
+    }
+    {
+        // End-to-end via --load-info-json: -F order and -g
+        // selection follow -S; invalid -S is a usage error.
+        namespace fs = std::filesystem;
+        fs::path dir = fs::temp_directory_path() / "ytdlp_fsort_test";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir);
+        Value info = Value::object({});
+        info.set("id", Value("x"));
+        info.set("title", Value("t"));
+        std::vector<Value> fs_ = sample_formats();
+        info.set("formats", Value(Value::Array(fs_)));
+        fs::path jf = dir / "info.json";
+        { std::ofstream fp(jf); fp << info.dump(); }
+        std::ostringstream out, err;
+        int rc = run_cli({"--ignore-config", "--load-info-json",
+                          jf.string(), "-g", "-f", "best", "-S",
+                          "+res"},
+                         fixture_deps(), out, err);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(out.str(),
+                 "https://cdn.example.com/18.mp4\n");
+        std::ostringstream out2, err2;
+        rc = run_cli({"--ignore-config", "--load-info-json",
+                      jf.string(), "-S", "foo bar"},
+                     fixture_deps(), out2, err2);
+        CHECK(rc != 0);
+        fs::remove_all(dir, ec);
+    }
+    // ---- multistreams / all-formats / prefer-free-formats ----
+    {
+        auto r = parse_cli_args({"--video-multistreams",
+                                 "--audio-multistreams",
+                                 "--prefer-free-formats", "u"});
+        CHECK(r.options && r.options->allow_multiple_video_streams &&
+              *r.options->allow_multiple_video_streams);
+        CHECK(r.options && r.options->allow_multiple_audio_streams &&
+              *r.options->allow_multiple_audio_streams);
+        CHECK(r.options && r.options->prefer_free_formats);
+        // Last one wins, per dest (upstream store_true/false).
+        r = parse_cli_args({"--video-multistreams",
+                            "--no-video-multistreams",
+                            "--prefer-free-formats",
+                            "--no-prefer-free-formats", "u"});
+        CHECK(r.options && r.options->allow_multiple_video_streams &&
+              !*r.options->allow_multiple_video_streams);
+        CHECK(r.options && !r.options->prefer_free_formats);
+        CHECK(r.options &&
+              !effective_allow_multiple_video_streams(*r.options));
+        // --all-formats is store_const dest=format: order vs -f.
+        r = parse_cli_args({"--all-formats", "u"});
+        CHECK(r.options && r.options->format_spec == "all");
+        r = parse_cli_args({"--all-formats", "-f", "best", "u"});
+        CHECK(r.options && r.options->format_spec == "best");
+        r = parse_cli_args({"-f", "best", "--all-formats", "u"});
+        CHECK(r.options && r.options->format_spec == "all");
+        // Flags take no value.
+        CHECK(!parse_cli_args({"--video-multistreams=yes", "u"})
+                   .options);
+        CHECK(!parse_cli_args({"--all-formats=all", "u"}).options);
+        CHECK(!parse_cli_args({"--prefer-free-formats=1", "u"})
+                   .options);
+        // --compat-options multistreams enables both unless an
+        // explicit --no-*multistreams was given.
+        r = parse_cli_args({"--compat-options", "multistreams", "u"});
+        CHECK(r.options &&
+              effective_allow_multiple_video_streams(*r.options));
+        CHECK(r.options &&
+              effective_allow_multiple_audio_streams(*r.options));
+        r = parse_cli_args({"--compat-options", "multistreams",
+                            "--no-audio-multistreams", "u"});
+        CHECK(r.options &&
+              effective_allow_multiple_video_streams(*r.options));
+        CHECK(r.options &&
+              !effective_allow_multiple_audio_streams(*r.options));
+    }
+    {
+        // Oracle: upstream _merge pruning (yt-dlp 2026.12.12).
+        auto ids = [](const std::vector<Value>& v) {
+            std::vector<std::string> out;
+            for (const auto& f : v)
+                out.push_back(f.get_string("format_id"));
+            return out;
+        };
+        auto fmts = sample_formats();  // 18,22,137,140,248
+        auto by_id = [&](const char* id) {
+            for (const auto& f : fmts)
+                if (f.get_string("format_id") == id) return f;
+            return fmts[0];
+        };
+        Value a251 = fmt("251", "webm", 0, "none", "opus", 128);
+        CHECK(ids(prune_merge_formats(
+                  {by_id("137"), by_id("248"), by_id("140")},
+                  false, false)) ==
+              std::vector<std::string>({"137", "140"}));
+        CHECK(ids(prune_merge_formats(
+                  {by_id("137"), by_id("248"), by_id("140")},
+                  true, false)) ==
+              std::vector<std::string>({"137", "248", "140"}));
+        CHECK(ids(prune_merge_formats(
+                  {by_id("137"), by_id("140"), a251}, false, false)) ==
+              std::vector<std::string>({"137", "140"}));
+        CHECK(ids(prune_merge_formats(
+                  {by_id("137"), by_id("140"), a251}, false, true)) ==
+              std::vector<std::string>({"137", "140", "251"}));
+        // Missing codecs (generic/html5 formats): a missing
+        // acodec must not prune the real audio part, and the
+        // merged container stays mp4, not mkv.
+        {
+            Value gv = fmt("gv", "mp4", 720, "", "", 1000);
+            Value ga = fmt("ga", "m4a", 0, "none", "", 128);
+            CHECK(ids(prune_merge_formats({gv, ga}, false, false)) ==
+                  std::vector<std::string>({"gv", "ga"}));
+            CHECK_EQ(merged_output_ext({gv, ga}, false), "mp4");
+        }
+        // Merged output ext (upstream get_compatible_ext).
+        CHECK_EQ(merged_output_ext({by_id("248"), a251}, true),
+                 "webm");
+        CHECK_EQ(merged_output_ext({by_id("248"), a251}, false),
+                 "webm");
+        CHECK_EQ(merged_output_ext({by_id("137"), by_id("140")},
+                                   false),
+                 "mp4");
+        CHECK_EQ(merged_output_ext({by_id("137"), by_id("140")},
+                                   true),
+                 "mkv");
+        CHECK_EQ(merged_output_ext(
+                     {by_id("137"), by_id("140"), a251}, false),
+                 "mkv");
+        // nth-best and starred selectors.
+        CHECK_EQ(select_format(fmts, "bv.2")->get_string("format_id"),
+                 "248");
+        CHECK_EQ(select_format(fmts, "ba.1")->get_string("format_id"),
+                 "140");
+        CHECK(!select_format(fmts, "bv.3"));
+        // all / mergeall.
+        std::string err;
+        auto all = select_all_formats(fmts, "all", &err);
+        CHECK_EQ(all.size(), fmts.size());
+        auto all_mp4 = select_all_formats(fmts, "all[ext=mp4]", &err);
+        CHECK(ids(all_mp4) ==
+              std::vector<std::string>({"137", "22", "18"}));
+        auto mall = select_mergeall_formats(fmts, "mergeall", false,
+                                            false, &err);
+        CHECK_EQ(mall.size(), size_t(2));
+        auto mall_v = select_mergeall_formats(fmts, "mergeall", true,
+                                              false, &err);
+        CHECK(mall_v.size() >= 3u);
+    }
+    {
+        // prefer-free tie-break at identical quality (oracle:
+        // FormatSorter order vs order_free).
+        Value mp4v = fmt("mp4v", "mp4", 720, "avc1", "none", 1000);
+        Value webmv = fmt("webmv", "webm", 720, "avc1", "none", 1000);
+        CHECK_EQ(select_format({webmv, mp4v}, "bv", nullptr, false, false)
+                     ->get_string("format_id"),
+                 "mp4v");
+        CHECK_EQ(select_format({mp4v, webmv}, "bv", nullptr, false, true)
+                     ->get_string("format_id"),
+                 "webmv");
+        Value m4aa = fmt("m4aa", "m4a", 0, "none", "mp4a", 128);
+        Value opusa = fmt("opusa", "opus", 0, "none", "mp4a", 128);
+        CHECK_EQ(select_format({opusa, m4aa}, "ba", nullptr, false, false)
+                     ->get_string("format_id"),
+                 "m4aa");
+        CHECK_EQ(select_format({m4aa, opusa}, "ba", nullptr, false, true)
+                     ->get_string("format_id"),
+                 "opusa");
+    }
+    {
+        // End-to-end via --load-info-json: all-formats downloads
+        // every format; multistreams keeps duplicate streams in
+        // the simulated selection; prefer-free changes the
+        // merged container.
+        fs::path dir = tmp / "multistreams";
+        fs::create_directories(dir);
+        std::string infofn = (dir / "in.info.json").string();
+        {
+            std::ofstream fp(infofn);
+            fp << R"({"id":"ms1","title":"MS","extractor":"generic",)"
+                  R"("webpage_url":"https://example.com/watch?v=ms1",)"
+                  R"("formats":[)"
+                  R"({"format_id":"18","ext":"mp4","height":360,)"
+                  R"("vcodec":"avc1","acodec":"mp4a","tbr":500,)"
+                  R"("url":"https://cdn.example.com/18.mp4"},)"
+                  R"({"format_id":"137","ext":"mp4","height":1080,)"
+                  R"("vcodec":"avc1","acodec":"none","tbr":4000,)"
+                  R"("url":"https://cdn.example.com/137.mp4"},)"
+                  R"({"format_id":"248","ext":"webm","height":1080,)"
+                  R"("vcodec":"vp9","acodec":"none","tbr":2500,)"
+                  R"("url":"https://cdn.example.com/248.webm"},)"
+                  R"({"format_id":"140","ext":"m4a","vcodec":"none",)"
+                  R"("acodec":"mp4a","tbr":128,)"
+                  R"("url":"https://cdn.example.com/140.m4a"},)"
+                  R"({"format_id":"251","ext":"webm","vcodec":"none",)"
+                  R"("acodec":"opus","tbr":128,)"
+                  R"("url":"https://cdn.example.com/251.webm"}]})";
+        }
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"--load-info-json", infofn,
+                              "--all-formats", "-g"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            size_t lines = 0;
+            for (char c : out.str()) lines += c == '\n';
+            CHECK_EQ(lines, size_t(5));
+        }
+        {
+            std::string tmpl =
+                (dir / "all" / "%(format_id)s.%(ext)s").string();
+            std::ostringstream out, err;
+            int rc = run_cli({"--load-info-json", infofn,
+                              "--all-formats", "-o", tmpl},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            size_t n = 0;
+            for (const auto& e :
+                 fs::directory_iterator(dir / "all")) {
+                (void)e;
+                ++n;
+            }
+            CHECK_EQ(n, size_t(5));
+            CHECK(fs::exists(dir / "all" / "137.mp4"));
+            CHECK(fs::exists(dir / "all" / "251.webm"));
+        }
+        auto simulate_sel = [&](std::vector<std::string> args) {
+            std::vector<std::string> full{"--load-info-json", infofn,
+                                          "--simulate"};
+            full.insert(full.end(), args.begin(), args.end());
+            std::ostringstream out, err;
+            int rc = run_cli(full, fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            return out.str();
+        };
+        std::string plain = simulate_sel({"-f", "137+248+140"});
+        CHECK(plain.find("137") != std::string::npos);
+        CHECK(plain.find("248") == std::string::npos);
+        std::string multi = simulate_sel(
+            {"-f", "137+248+140", "--video-multistreams"});
+        CHECK(multi.find("248") != std::string::npos);
+        std::string amulti = simulate_sel(
+            {"-f", "137+140+251", "--audio-multistreams"});
+        CHECK(amulti.find("251") != std::string::npos);
+        std::string ano = simulate_sel({"-f", "137+140+251"});
+        CHECK(ano.find("251") == std::string::npos);
+        {
+            std::ostringstream out, err;
+            int rc = run_cli({"--load-info-json", infofn, "-f",
+                              "137+140", "--get-filename", "-o",
+                              "%(id)s.%(ext)s"},
+                             fixture_deps(), out, err);
+            CHECK_EQ(rc, 0);
+            CHECK(out.str().find("ms1.mp4") != std::string::npos);
+            std::ostringstream out2, err2;
+            rc = run_cli({"--load-info-json", infofn, "-f", "137+140",
+                          "--prefer-free-formats", "--get-filename",
+                          "-o", "%(id)s.%(ext)s"},
+                         fixture_deps(), out2, err2);
+            CHECK_EQ(rc, 0);
+            CHECK(out2.str().find("ms1.mkv") != std::string::npos);
+        }
+    }
+    {
+        // ---- --check-formats family + -F table layouts ----
+        // Fixture info via --load-info-json; probe_url is the
+        // reachability oracle (no network): cdn .../bad* fails.
+        fs::path dir = tmp / "check-formats";
+        fs::create_directories(dir);
+        std::string infofn = (dir / "in.info.json").string();
+        {
+            std::ofstream fp(infofn);
+            fp << R"({"id":"vid1","title":"Check Title",)"
+                  R"("extractor":"generic","_type":"video",)"
+                  R"("webpage_url":"https://example.com/watch?v=vid1",)"
+                  R"("thumbnails":[)"
+                  R"({"id":"t0","url":"https://cdn.example.com/bad.jpg",)"
+                  R"("width":120,"height":90},)"
+                  R"({"id":"t1","url":"https://cdn.example.com/ok.jpg",)"
+                  R"("width":640,"height":360}],)"
+                  R"("formats":[)"
+                  R"({"format_id":"18","ext":"mp4","height":360,)"
+                  R"("width":640,"vcodec":"avc1.42001E","acodec":"mp4a.40.2",)"
+                  R"("tbr":500,"filesize":1048576,)"
+                  R"("url":"https://cdn.example.com/18.mp4"},)"
+                  R"({"format_id":"22","ext":"mp4","height":720,)"
+                  R"("width":1280,"vcodec":"avc1.64001F","acodec":"mp4a.40.2",)"
+                  R"("tbr":1500,"format_note":"hd",)"
+                  R"("url":"https://cdn.example.com/bad22.mp4"},)"
+                  R"({"format_id":"137","ext":"mp4","height":1080,)"
+                  R"("width":1920,"vcodec":"avc1.640028","acodec":"none",)"
+                  R"("tbr":4000,"has_drm":true,)"
+                  R"("url":"https://cdn.example.com/bad137.mp4"},)"
+                  R"({"format_id":"140","ext":"m4a","vcodec":"none",)"
+                  R"("acodec":"mp4a.40.2","abr":128,"asr":44100,)"
+                  R"("url":"https://cdn.example.com/140.m4a"}]})";
+        }
+        std::vector<std::string> probed;
+        auto deps_with_probe = [&]() {
+            CliDeps deps = fixture_deps();
+            deps.probe_url =
+                [&probed](const std::string& url,
+                          const std::map<std::string, std::string>& h) {
+                    probed.push_back(url);
+                    auto range = h.find("Range");
+                    CHECK(range != h.end() &&
+                          range->second == "bytes=0-10240");
+                    return url.find("bad") == std::string::npos;
+                };
+            return deps;
+        };
+        auto run = [&](std::vector<std::string> args) {
+            probed.clear();
+            std::ostringstream out, err;
+            args.insert(args.begin(),
+                        {"--load-info-json", infofn});
+            int rc = run_cli(args, deps_with_probe(), out, err);
+            return std::tuple<int, std::string, std::string>(
+                rc, out.str(), err.str());
+        };
+        // Table layout (default): upstream columns + delim line;
+        // the DRM format is removed before listing (upstream
+        // process_info_dict) and only reappears, DRM-flagged,
+        // under --allow-unplayable-formats. Old layout: 4 cols.
+        {
+            auto [rc, out, err] = run({"-F"});
+            CHECK_EQ(rc, 0);
+            CHECK(out.find("[info] Available formats for vid1:") !=
+                  std::string::npos);
+            CHECK(out.find("RESOLUTION") != std::string::npos);
+            CHECK(out.find("MORE INFO") != std::string::npos);
+            CHECK(out.find("\n137 ") == std::string::npos);
+            CHECK(probed.empty());  // -F alone never probes
+            auto [rcu, outu, erru] =
+                run({"-F", "--allow-unplayable-formats"});
+            CHECK_EQ(rcu, 0);
+            CHECK(outu.find("DRM") != std::string::npos);
+            CHECK(outu.find("\n137 ") != std::string::npos);
+            auto [rc2, out2, err2] = run({"-F", "--list-formats-old"});
+            CHECK_EQ(rc2, 0);
+            CHECK(out2.find("format code") != std::string::npos);
+            CHECK(out2.find("extension") != std::string::npos);
+            CHECK(out2.find("MORE INFO") == std::string::npos);
+            CHECK(out2.find("audio only") != std::string::npos);
+            auto [rc3, out3, err3] =
+                run({"-F", "--compat-options", "list-formats"});
+            CHECK_EQ(rc3, 0);
+            CHECK(out3.find("format code") != std::string::npos);
+        }
+        // --check-all-formats: bad formats + bad thumbnail are
+        // dropped before listing; every format probed once.
+        {
+            auto [rc, out, err] = run({"-F", "--check-all-formats"});
+            CHECK_EQ(rc, 0);
+            // DRM format removed before checking: not probed.
+            CHECK(out.find("Testing format 137") == std::string::npos);
+            CHECK(out.find("Unable to download format 22") !=
+                  std::string::npos);
+            // Table rows: 18 and 140 survive, 22/137 gone. (The
+            // Testing lines mention the ids, so check row shape.)
+            CHECK(out.find("\n18 ") != std::string::npos);
+            CHECK(out.find("\n22 ") == std::string::npos);
+            CHECK(out.find("\n137 ") == std::string::npos);
+            CHECK_EQ(probed.size(), size_t(5));  // 3 formats + 2 thumbs
+            auto [rc2, out2, err2] =
+                run({"--check-all-formats", "--list-thumbnails"});
+            CHECK_EQ(rc2, 0);
+            CHECK(out2.find("ok.jpg") != std::string::npos);
+            CHECK(out2.find("bad.jpg") == std::string::npos);
+            // -j dumps only the checked formats.
+            auto [rc3, out3, err3] = run({"-j", "--check-all-formats"});
+            CHECK_EQ(rc3, 0);
+            Value info = parse_json(out3);
+            CHECK(info.is_object());
+            const Value* fmts = info.find("formats");
+            CHECK(fmts && fmts->is_array() &&
+                  fmts->as_array().size() == 2);
+        }
+        // --check-formats (selected): best (137 DRM/bad, then 22
+        // bad) falls through to a working format; -g prints it.
+        {
+            auto [rc, out, err] =
+                run({"--check-formats", "-f", "best", "-g"});
+            CHECK_EQ(rc, 0);
+            CHECK(out.find("https://cdn.example.com/18.mp4") !=
+                  std::string::npos);
+            CHECK(err.find("WARNING: Unable to download format") !=
+                  std::string::npos);
+            // Explicit id that fails: explicit error, no download.
+            auto [rc2, out2, err2] =
+                run({"--check-formats", "-f", "22", "-g"});
+            CHECK_EQ(rc2, 1);
+            // Fallback chain re-selects after a failed probe.
+            auto [rc3, out3, err3] =
+                run({"--check-formats", "-f", "22/18", "-g"});
+            CHECK_EQ(rc3, 0);
+            CHECK(out3.find("18.mp4") != std::string::npos);
+        }
+        // Default (unset): the DRM format is removed before
+        // selection (upstream), so bestvideo falls back to the
+        // best muxed format and nothing is probed. Under
+        // --allow-unplayable-formats the DRM format is probed
+        // (has_drm), fails, and selection falls through.
+        {
+            auto [rc, out, err] = run({"-f", "bestvideo", "-g"});
+            CHECK_EQ(rc, 0);
+            CHECK(probed.empty());
+            CHECK(out.find("bad137") == std::string::npos);
+            auto [rc2, out2, err2] = run(
+                {"--allow-unplayable-formats", "-f", "bestvideo",
+                 "-g"});
+            CHECK_EQ(rc2, 0);
+            CHECK_EQ(probed.size(), size_t(1));
+            CHECK(probed[0].find("bad137") != std::string::npos);
+            CHECK(out2.find("bad137") == std::string::npos);
+        }
+        // --no-check-formats: nothing is probed; the DRM format
+        // still needs --allow-unplayable-formats to be picked.
+        {
+            auto [rc, out, err] = run({"--no-check-formats",
+                                       "--allow-unplayable-formats",
+                                       "-f", "bestvideo", "-g"});
+            CHECK_EQ(rc, 0);
+            CHECK(probed.empty());
+            CHECK(out.find("bad137") != std::string::npos);
+        }
+        // Table renderer directly: preference < -1000 hidden,
+        // empty info, old-layout note fields.
+        {
+            Value info = parse_json(
+                R"({"id":"x","formats":[)"
+                R"({"format_id":"sb","ext":"mhtml","preference":-2000,)"
+                R"("url":"https://cdn.example.com/sb"},)"
+                R"({"format_id":"18","ext":"mp4","height":360,)"
+                R"("vcodec":"avc1","acodec":"mp4a","tbr":500,)"
+                R"("url":"https://cdn.example.com/18.mp4"}]})");
+            std::string table = format_format_table(info, true);
+            CHECK(table.find("sb") == std::string::npos);
+            CHECK(table.find("18") != std::string::npos);
+            std::string old = format_format_table(info, false);
+            CHECK(old.find("500k") != std::string::npos);
+            Value empty = parse_json(R"({"id":"y"})");
+            CHECK(format_format_table(empty, true)
+                      .find("y has no formats") != std::string::npos);
+        }
+    }
+    {
+        // ---- merge-output-format / allow-unplayable / dynamic-mpd
+        // (wave2/04; oracle: yt-dlp 2026.12.12 parseOpts +
+        // validate_options + get_compatible_ext + _parse_mpd) ----
+        auto r = parse_cli_args({"https://example.com/v"});
+        CHECK(r.options && !r.options->merge_output_format &&
+              !r.options->allow_unplayable_formats &&
+              r.options->dynamic_mpd);
+        r = parse_cli_args({"--merge-output-format", "mp4/mkv",
+                            "--allow-unplayable-formats",
+                            "--ignore-dynamic-mpd",
+                            "https://example.com/v"});
+        CHECK(r.options && r.options->merge_output_format &&
+              *r.options->merge_output_format == "mp4/mkv" &&
+              r.options->allow_unplayable_formats &&
+              !r.options->dynamic_mpd);
+        // Aliases + last-one-wins on every dest.
+        r = parse_cli_args({"--merge-output-format", "mkv",
+                            "--merge-output-format=webm",
+                            "--allow-unplayable-formats",
+                            "--no-allow-unplayable-formats",
+                            "--ignore-dynamic-mpd",
+                            "--no-ignore-dynamic-mpd",
+                            "https://example.com/v"});
+        CHECK(r.options && *r.options->merge_output_format == "webm" &&
+              !r.options->allow_unplayable_formats &&
+              r.options->dynamic_mpd);
+        r = parse_cli_args({"--allow-dynamic-mpd",
+                            "--no-allow-dynamic-mpd",
+                            "--no-allow-unplayable-formats",
+                            "--allow-unplayable-formats",
+                            "https://example.com/v"});
+        CHECK(r.options && !r.options->dynamic_mpd &&
+              r.options->allow_unplayable_formats);
+        // Unique-prefix abbreviations resolve like optparse.
+        r = parse_cli_args({"--merge-out", "mp4", "--allow-unplayable",
+                            "--ignore-dynamic",
+                            "https://example.com/v"});
+        CHECK(r.options && *r.options->merge_output_format == "mp4" &&
+              r.options->allow_unplayable_formats &&
+              !r.options->dynamic_mpd);
+        // Flag=value and missing value are parse errors.
+        CHECK(!parse_cli_args({"--allow-unplayable-formats=x", "u"})
+                   .options);
+        CHECK(!parse_cli_args({"--ignore-dynamic-mpd=x", "u"}).options);
+        CHECK(!parse_cli_args({"--merge-output-format"}).options);
+        // validate_options oracle: supported containers and
+        // "/"-lists pass; upstream re.match prefix semantics let
+        // "mp4junk"/"mp4/"/"mp4//mkv" through too, while
+        // "MP4"/""/"/mp4" are invalid.
+        for (const char* v : {"avi", "flv", "mkv", "mov", "mp4",
+                              "webm", "mp4/mkv", "mkv/mp4", "mp4junk",
+                              "mp4/", "mp4//mkv"})
+            CHECK(valid_merge_output_format(v));
+        for (const char* v : {"MP4", "", "/mp4", "ts", "m4a"})
+            CHECK(!valid_merge_output_format(v));
+        CHECK(!parse_cli_args({"--merge-output-format", "MP4", "u"})
+                   .options);
+        CHECK(!parse_cli_args({"--merge-output-format=", "u"}).options);
+        // Conflicts: upstream report_conflict disables + warns.
+        r = parse_cli_args({"--allow-unplayable-formats",
+                            "--embed-metadata", "--embed-chapters",
+                            "--embed-info-json", "--embed-subs",
+                            "--embed-thumbnail", "-x",
+                            "--remux-video", "mp4",
+                            "--sponsorblock-remove", "all",
+                            "--fixup", "force", "--xattrs",
+                            "https://example.com/v"});
+        CHECK(r.options && !r.options->add_metadata &&
+              r.options->add_chapters && !*r.options->add_chapters &&
+              r.options->embed_info_json &&
+              !*r.options->embed_info_json &&
+              !r.options->embed_subs &&
+              !r.options->embed_thumbnail &&
+              !r.options->extract_audio &&
+              r.options->remux_video.empty() &&
+              r.options->sponsorblock_remove.empty() &&
+              r.options->post_wire.fixup == "never" &&
+              r.options->post_wire.xattrs &&
+              !*r.options->post_wire.xattrs);
+        CHECK_EQ(r.options->unplayable_conflict_warnings.size(),
+                 size_t(10));
+        if (!r.options->unplayable_conflict_warnings.empty())
+            CHECK(r.options->unplayable_conflict_warnings[0].find(
+                      "--embed-metadata is ignored since "
+                      "--allow-unplayable-formats was given") !=
+                  std::string::npos);
+        // No conflict resolution without the flag.
+        r = parse_cli_args({"--embed-metadata", "-x",
+                            "--remux-video", "mp4", "u"});
+        CHECK(r.options && r.options->add_metadata &&
+              r.options->extract_audio &&
+              r.options->remux_video == "mp4" &&
+              r.options->unplayable_conflict_warnings.empty());
+
+        // cli_merge_output_ext oracle (get_compatible_ext).
+        auto merge_ext = [](const std::optional<std::string>& pref,
+                            const Value& v, const Value& a,
+                            bool embed_thumb = false,
+                            bool with_thumbs = false) {
+            CliOptions o;
+            o.merge_output_format = pref;
+            o.embed_thumbnail = embed_thumb;
+            Value info = Value::object({});
+            if (with_thumbs)
+                info.set("thumbnails",
+                         Value(Value::Array({Value::object({})})));
+            return cli_merge_output_ext(o, info, {v, a});
+        };
+        Value v_mp4 = fmt("137", "mp4", 1080, "avc1", "none");
+        Value a_m4a = fmt("140", "m4a", 0, "none", "mp4a");
+        Value v_webm = fmt("248", "webm", 1080, "vp9", "none");
+        Value a_webm = fmt("251", "webm", 0, "none", "opus");
+        CHECK_EQ(merge_ext(std::nullopt, v_mp4, a_m4a), "mp4");
+        // No codec info (Generic direct media): role inferred
+        // from ext, mp4+m4a still merges to mp4.
+        CHECK_EQ(merge_ext(std::nullopt,
+                           fmt("v", "mp4", 720, "", ""),
+                           fmt("a", "m4a", 0, "", "")),
+                 "mp4");
+        CHECK_EQ(merge_ext(std::nullopt, v_webm, a_webm), "webm");
+        CHECK_EQ(merge_ext(std::nullopt, v_mp4, a_webm), "mkv");
+        CHECK_EQ(merge_ext(std::string("mkv"), v_mp4, a_m4a), "mkv");
+        CHECK_EQ(merge_ext(std::string("mp4/mkv"), v_mp4, a_m4a),
+                 "mp4");
+        CHECK_EQ(merge_ext(std::string("webm/mkv"), v_mp4, a_m4a),
+                 "mkv");
+        CHECK_EQ(merge_ext(std::string("webm/mkv"), v_webm, a_webm),
+                 "webm");
+        CHECK_EQ(merge_ext(std::string("mp4"), v_webm, a_webm), "mp4");
+        CHECK_EQ(merge_ext(std::string("avi"), v_mp4, a_m4a), "avi");
+        CHECK_EQ(merge_ext(std::string("mov"), v_webm, a_webm), "mov");
+        // Junk preference entries are dropped, never an ext.
+        CHECK_EQ(merge_ext(std::string("mp4junk"), v_mp4, a_m4a),
+                 "mp4");
+        CHECK_EQ(merge_ext(std::string("mp4/.."), v_webm, a_webm),
+                 "mp4");
+        // webm + embed-thumbnail + thumbnails -> mkv, only when
+        // merge_output_format is unset.
+        CHECK_EQ(merge_ext(std::nullopt, v_webm, a_webm, true, true),
+                 "mkv");
+        CHECK_EQ(merge_ext(std::nullopt, v_webm, a_webm, true, false),
+                 "webm");
+        CHECK_EQ(merge_ext(std::string("webm"), v_webm, a_webm, true,
+                           true),
+                 "webm");
+
+        // End-to-end via --load-info-json: filename ext, DRM
+        // filtering/listing, unmerged parts.
+        fs::path dir = tmp / "merge-mpd";
+        fs::create_directories(dir);
+        std::string infofn = (dir / "in.info.json").string();
+        {
+            std::ofstream fp(infofn);
+            fp << R"({"id":"mm1","title":"Merge Title","ext":"mp4",)"
+                  R"("formats":[)"
+                  R"({"format_id":"137","ext":"mp4","height":1080,)"
+                  R"("vcodec":"avc1","acodec":"none",)"
+                  R"("url":"https://cdn.example.com/137.mp4"},)"
+                  R"({"format_id":"140","ext":"m4a","vcodec":"none",)"
+                  R"("acodec":"mp4a",)"
+                  R"("url":"https://cdn.example.com/140.m4a"},)"
+                  R"({"format_id":"248","ext":"webm","height":1080,)"
+                  R"("vcodec":"vp9","acodec":"none",)"
+                  R"("url":"https://cdn.example.com/248.webm"},)"
+                  R"({"format_id":"251","ext":"webm","vcodec":"none",)"
+                  R"("acodec":"opus",)"
+                  R"("url":"https://cdn.example.com/251.webm"},)"
+                  R"({"format_id":"999","ext":"mp4","height":2160,)"
+                  R"("vcodec":"avc1","acodec":"mp4a","has_drm":true,)"
+                  R"("url":"https://cdn.example.com/999.mp4"}]})";
+        }
+        std::string tmpl = (dir / "out.%(ext)s").string();
+        auto run = [&](std::vector<std::string> args,
+                       std::ostringstream& out,
+                       std::ostringstream& err) {
+            args.push_back("--load-info-json");
+            args.push_back(infofn);
+            args.push_back("-o");
+            args.push_back(tmpl);
+            return run_cli(args, fixture_deps(), out, err);
+        };
+        {
+            std::ostringstream out, err;
+            CHECK_EQ(run({"-f", "137+140", "--merge-output-format",
+                          "mkv", "--get-filename"},
+                         out, err),
+                     0);
+            CHECK(out.str().find("out.mkv") != std::string::npos);
+        }
+        {
+            std::ostringstream out, err;
+            CHECK_EQ(run({"-f", "248+251", "--get-filename"}, out,
+                         err),
+                     0);
+            CHECK(out.str().find("out.webm") != std::string::npos);
+        }
+        {
+            std::ostringstream out, err;
+            CHECK_EQ(run({"-f", "248+251", "--merge-output-format",
+                          "mp4", "--get-filename"},
+                         out, err),
+                     0);
+            CHECK(out.str().find("out.mp4") != std::string::npos);
+        }
+        {
+            // DRM format hidden from -F and unselectable by
+            // default; visible/selectable with the flag.
+            std::ostringstream out, err;
+            CHECK_EQ(run({"-F"}, out, err), 0);
+            CHECK(out.str().find("999") == std::string::npos);
+            std::ostringstream out2, err2;
+            CHECK_EQ(run({"-F", "--allow-unplayable-formats"}, out2,
+                         err2),
+                     0);
+            CHECK(out2.str().find("999") != std::string::npos);
+            CHECK(err2.str().find("UNPLAYABLE") !=
+                  std::string::npos);
+            std::ostringstream out3, err3;
+            CHECK_EQ(run({"-f", "999", "--get-url"}, out3, err3), 1);
+            // With --allow-unplayable-formats the DRM format is
+            // selectable, but the default check mode still
+            // probes has_drm candidates (wave2-03) and this
+            // fixture has no working probe for it; opting out
+            // of checking selects it.
+            std::ostringstream out4, err4;
+            CHECK(run({"-f", "999", "--get-url",
+                       "--allow-unplayable-formats"},
+                      out4, err4) != 0);
+            std::ostringstream out5, err5;
+            CHECK_EQ(run({"-f", "999", "--get-url",
+                          "--allow-unplayable-formats",
+                          "--no-check-formats"},
+                         out5, err5),
+                     0);
+            CHECK(out5.str().find("999.mp4") != std::string::npos);
+        }
+        {
+            // Unplayable merge: parts kept separate, no mux.
+            std::ostringstream out, err;
+            CHECK_EQ(run({"-f", "137+140",
+                          "--allow-unplayable-formats"},
+                         out, err),
+                     0);
+            CHECK(fs::exists(dir / "out.f137.mp4"));
+            CHECK(fs::exists(dir / "out.f140.m4a"));
+            CHECK(!fs::exists(dir / "out.mp4"));
+            CHECK(err.str().find("won't be merged") !=
+                  std::string::npos);
+        }
+        {
+            // Conflict warnings reach stderr.
+            std::ostringstream out, err;
+            CHECK_EQ(run({"--allow-unplayable-formats",
+                          "--embed-metadata", "--remux-video", "mp4",
+                          "--simulate"},
+                         out, err),
+                     0);
+            CHECK(err.str().find(
+                      "--embed-metadata is ignored since "
+                      "--allow-unplayable-formats") !=
+                  std::string::npos);
+            CHECK(err.str().find("--remux-video is ignored") !=
+                  std::string::npos);
+        }
+        // Dynamic MPD through the extractor params: listed by
+        // default, no formats with --ignore-dynamic-mpd, back
+        // with --allow-dynamic-mpd (last wins).
+        {
+            CliDeps deps = fixture_deps();
+            deps.fetch = [](const FetchRequest& req)
+                -> std::optional<FetchResult> {
+                if (req.url == "https://example.com/dyn.mpd")
+                    return FetchResult{
+                        "<?xml version=\"1.0\"?>\n"
+                        "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" "
+                        "type=\"dynamic\"><Period>"
+                        "<AdaptationSet mimeType=\"video/mp4\">"
+                        "<Representation id=\"v1\" "
+                        "bandwidth=\"1000000\" width=\"640\" "
+                        "height=\"360\" codecs=\"avc1.4d401e\">"
+                        "<BaseURL>https://cdn.example.com/live.mp4"
+                        "</BaseURL></Representation>"
+                        "</AdaptationSet></Period></MPD>",
+                        req.url};
+                return std::nullopt;
+            };
+            std::ostringstream out, err;
+            CHECK_EQ(run_cli({"-F", "https://example.com/dyn.mpd"},
+                             deps, out, err),
+                     0);
+            CHECK(out.str().find("v1") != std::string::npos);
+            std::ostringstream out2, err2;
+            CHECK_EQ(run_cli({"-F", "--ignore-dynamic-mpd",
+                              "https://example.com/dyn.mpd"},
+                             deps, out2, err2),
+                     1);
+            std::ostringstream out3, err3;
+            CHECK_EQ(run_cli({"-F", "--ignore-dynamic-mpd",
+                              "--allow-dynamic-mpd",
+                              "https://example.com/dyn.mpd"},
+                             deps, out3, err3),
+                     0);
+        }
+    }
+    {
+        // --test / --encoding / --bidi-workaround (wave2-05):
+        // parse shapes mirror upstream optparse.
+        auto p1 = parse_cli_args({"--test", "--encoding", "ascii",
+                                  "--bidi-workaround",
+                                  "https://example.com/v"});
+        CHECK(p1.options.has_value());
+        CHECK(p1.options->test);
+        CHECK(p1.options->encoding.value_or("") == "ascii");
+        CHECK(p1.options->bidi_workaround);
+        auto p2 = parse_cli_args({"--encoding=", "--encoding",
+                                  "utf-8", "https://example.com/v"});
+        CHECK(p2.options.has_value());
+        CHECK(p2.options->encoding.value_or("") == "utf-8");
+        auto p3 = parse_cli_args({"--encoding=",
+                                  "https://example.com/v"});
+        CHECK(p3.options.has_value());
+        CHECK(p3.options->encoding.has_value() &&
+              p3.options->encoding->empty());
+        CHECK(!parse_cli_args({"--test=x"}).options.has_value());
+        CHECK(!parse_cli_args({"--bidi-workaround=x"})
+                   .options.has_value());
+        CHECK(!parse_cli_args({"--encoding"}).options.has_value());
+        // Unique-prefix abbreviation, like optparse.
+        auto p4 = parse_cli_args({"--te", "--enc", "ascii",
+                                  "--bidi", "https://example.com/v"});
+        CHECK(p4.options.has_value() && p4.options->test &&
+              p4.options->bidi_workaround);
+    }
+    {
+        // --encoding converts stdout messages, dropping
+        // unrepresentable chars (upstream write_string
+        // encode(enc, 'ignore')); --get-title is a message.
+        CliDeps deps = fixture_deps();
+        std::ostringstream out, err;
+        int rc = run_cli({"--encoding", "ascii", "--get-title",
+                          "https://example.com/video.mp4"},
+                         deps, out, err);
+        CHECK_EQ(rc, 0);
+        CHECK(out.str().find_first_of("\xC3\xE7") ==
+              std::string::npos);
+        // Unknown encoding: explicit error, not a silent no-op.
+        std::ostringstream out2, err2;
+        rc = run_cli({"--encoding", "bogus-enc-xyz",
+                      "https://example.com/video.mp4"},
+                     deps, out2, err2);
+        CHECK_EQ(rc, 1);
+        CHECK(err2.str().find("unknown encoding: bogus-enc-xyz") !=
+              std::string::npos);
+        // ...but --version stays parser-layer, like upstream.
+        std::ostringstream out3, err3;
+        rc = run_cli({"--encoding", "bogus-enc-xyz", "--version"},
+                     deps, out3, err3);
+        CHECK_EQ(rc, 0);
+        CHECK(!out3.str().empty());
+    }
+    {
+        // --bidi-workaround without bidiv/fribidi: upstream
+        // warning once, run still succeeds.  (When a tool is
+        // installed the warning is absent; either way rc==0.)
+        CliDeps deps = fixture_deps();
+        std::ostringstream out, err;
+        int rc = run_cli({"--bidi-workaround", "--simulate",
+                          "https://example.com/video.mp4"},
+                         deps, out, err);
+        CHECK_EQ(rc, 0);
+        if (!bidi_workaround_available())
+            CHECK(err.str().find(
+                      "Could not find fribidi executable, "
+                      "ignoring --bidi-workaround") !=
+                  std::string::npos);
+    }
+    {
+        // --test HTTP: Range bytes=0-10240 is requested and a
+        // Range-ignoring body is truncated to 10241 bytes,
+        // succeeding (not simulate: a file is written).
+        namespace fs = std::filesystem;
+        fs::path dir = tmp / "test-mode";
+        fs::create_directories(dir);
+        CliDeps deps = fixture_deps();
+        std::map<std::string, std::string> seen_headers;
+        deps.download_file = [&](const std::string&,
+                                 const std::map<std::string,
+                                                std::string>& h,
+                                 const std::string& path,
+                                 const std::function<void(
+                                     std::int64_t, std::int64_t)>&) {
+            seen_headers = h;
+            std::ofstream fp(path, std::ios::binary);
+            fp << std::string(20000, 'x');
+            fp.close();
+            return std::optional<std::int64_t>(20000);
+        };
+        std::ostringstream out, err;
+        int rc = run_cli({"--test", "-o",
+                          (dir / "%(id)s.%(ext)s").string(),
+                          "https://example.com/video.mp4"},
+                         deps, out, err);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(seen_headers["Range"], std::string("bytes=0-10240"));
+        bool found = false;
+        for (auto& e : fs::directory_iterator(dir)) {
+            found = true;
+            CHECK_EQ(fs::file_size(e.path()),
+                     std::uintmax_t(10241));
+        }
+        CHECK(found);
+    }
+    {
+        // --test HLS: only the first segment is fetched/written.
+        namespace fs = std::filesystem;
+        fs::path dir = tmp / "test-hls";
+        fs::create_directories(dir);
+        CliDeps deps = fixture_deps();
+        std::vector<std::string> fetched;
+        auto orig = deps.get_bytes;
+        deps.get_bytes = [&](const std::string& url,
+                             const std::map<std::string,
+                                            std::string>& h) {
+            fetched.push_back(url);
+            return orig(url, h);
+        };
+        std::ostringstream out, err;
+        int rc = run_cli({"--test", "-o",
+                          (dir / "%(id)s.%(ext)s").string(),
+                          "https://example.com/stream.m3u8"},
+                         deps, out, err);
+        CHECK_EQ(rc, 0);
+        CHECK(std::find(fetched.begin(), fetched.end(),
+                        "https://example.com/seg1.ts") !=
+              fetched.end());
+        CHECK(std::find(fetched.begin(), fetched.end(),
+                        "https://example.com/seg2.ts") ==
+              fetched.end());
+        for (auto& e : fs::directory_iterator(dir))
+            CHECK_EQ(read_file(e.path().string()),
+                     std::string("SEG1"));
     }
     return test_finish("cli");
 }

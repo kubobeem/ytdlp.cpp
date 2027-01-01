@@ -224,7 +224,12 @@ running binary is not done.
 - Some formats that need a PO token are dropped
 - Login is cookie-based only (`--cookies` / `--cookies-from-browser`).
   Username/password, netrc and OAuth login are not supported; log in
-  in your browser and pass its cookies instead
+  in your browser and pass its cookies instead. YouTube
+  login-required keywords (`:ytfav`, `:ytsubs`, `:ythistory`,
+  `:ytnotif`) check for YouTube account cookies and error with the
+  upstream hint when absent, and `--mark-watched` sends the
+  videostats requests when cookies are passed (it warns instead of
+  silently doing nothing when they are not)
 - Subtitle/thumbnail embedding and conversion need ffmpeg;
   json3/srv subtitle formats cannot be embedded (use
   `--sub-format vtt` or `--convert-subs srt`)
@@ -286,10 +291,7 @@ move with the network.
 
 ## Known divergences (params-only options)
 
-The following options are parsed and recorded in params but their
-consumer side is not yet implemented, so they currently have no
-effect: --remote-components,
---legacy-server-connect. --add-metadata / --add-chapters /
+--add-metadata / --add-chapters /
 --embed-info-json, --split-chapters, --remux-video,
 --recode-video and --concat-playlist run as postprocessors
 after download (split-chapters and SponsorBlock removal honor
@@ -298,13 +300,30 @@ after download (split-chapters and SponsorBlock removal honor
 --js-runtimes selects the external
 sig/n solver runtime (deno > node > quickjs, sandboxed; bun is
 not used because it has no sandbox options and the solver runs
-untrusted player code), and --no-js-runtimes disables it; EJS
-remote components are never fetched. --xff/--geo-bypass* are
-parsed, validated and recorded as geo_bypass/geo_bypass_country/
-geo_bypass_ip_block params, but X-Forwarded-For injection
-(_initialize_geo_bypass) is not yet ported, and
---enable-file-urls reaches external downloaders via params
-while the native HTTP fetch remains http/https only.
+untrusted player code), and --no-js-runtimes disables it.
+--remote-components is consumed by the YouTube challenge solver:
+unsupported values warn and drop (upstream
+_clean_remote_components), and ejs:github allows fetching the
+minified EJS solver scripts from the yt-dlp/ejs GitHub release
+when the built-in interpreter and generated harness leave
+challenges unsolved; fetched/cached scripts run only after
+version and pinned SHA3-512 hash verification (cache section
+challenge-solver, as upstream), and verification or download
+failures warn explicitly. ejs:npm is rejected with an explicit
+error: the solver runs sandboxed without network/npm access and
+the npm packages have no pinned integrity hashes in this build.
+--xff with a CIDR block or
+country code injects X-Forwarded-For into native requests and
+params http_headers (an explicit --add-headers X-Forwarded-For
+wins, upstream-style; the fake address is deterministic,
+network+1, where upstream picks a random address in the block).
+Extractor _GEO_COUNTRIES auto-selection is not ported, so
+--geo-bypass alone fakes no address and --no-geo-bypass only
+suppresses the --xff value it replaces. --enable-file-urls
+enables file:///absolute/path (and file://localhost/...) in the
+native fetch/download paths as well as external downloaders;
+http(s) redirects to file:// and file:// segments in manifests
+stay rejected.
 SponsorBlock is wired: --sponsorblock-mark
 / --sponsorblock-remove fetch segments from --sponsorblock-api
 (8 MiB reply cap, fail-closed on fetch/parse errors; an HTTP 404
@@ -316,14 +335,18 @@ download; mark chapters are embedded when --add-chapters (or
 are skipped for the section files. --sleep-requests throttling is applied by the
 HTTP session to fetch, get_bytes, download_file/download_stream
 (each chunk/hedge attempt), retries, and internal redirect
-hops; requests made outside the session (external downloader
-tools and their redirect probe, the update check) are not
+hops. Successive external-downloader launches are also spaced
+by the interval, but requests made inside the external tool
+(its own redirects/retries) and the update check are not
 covered. --download-sections cuts ranges with ffmpeg stream
 copy after downloading the full file (upstream fetches only the
 section), so cuts snap to keyframes and spend full bandwidth.
 The CLI download path has no .part resume: --continue skips an
-existing destination and --no-continue re-downloads it; partial
-resume exists only in the library downloaders (continuedl).
+existing destination and --no-continue re-downloads it; an
+existing "<dest>.part" produces an explicit warning and a
+re-download from scratch (the .part is left untouched).
+Partial resume exists only in the library downloaders
+(continuedl).
 
 TLS fingerprint impersonation is not supported in this build
 (curl_cffi/curl-impersonate is not linked): --list-impersonate-targets
@@ -335,15 +358,28 @@ Retry/rate options (-R/--retries, --fragment-retries,
 -r/--limit-rate, --throttled-rate, -N/--concurrent-fragments)
 are parsed with upstream numeric validation and recorded in
 downloader/extractor params (defaults included), so the
-library downloaders honour them. The CLI's own direct
-download path does not consume them yet. Constant
---retry-sleep values are evaluated by the library
-downloaders; varying linear=/exp= expressions and the
-extractor retry-sleep type are recorded as a spec in params
-but not yet evaluated. Retry counts (including "infinite")
-are capped at 2147483647 in params, rates at INT64_MAX, and
+library downloaders honour them. Explicit values are also
+consumed by the CLI's own direct download paths: file
+downloads retry whole-transfer (--retries/--retry-sleep http),
+fragment/segment fetches retry (--fragment-retries), the
+extraction fetcher retries (--extractor-retries), transfers
+are paced by -r/--limit-rate, and --throttled-rate fails a
+file, fragment or streamed transfer whose average speed is
+below the rate (streamed bytes already sunk cannot be
+retried). Explicit values likewise reach external downloaders
+as params (curl --retry/--limit-rate, aria2c limit, fragment
+retries, retry-sleep). Defaults are not imposed on the CLI
+direct paths. Constant --retry-sleep values are evaluated by
+the library downloaders and linear=/exp= expressions by the
+CLI wrap; in params, varying expressions are recorded as a
+spec. Retry counts (including "infinite") are capped at
+2147483647 in params but clamped to 20 (file-access 100) on
+the CLI direct/external paths, rates at INT64_MAX, and
 --retry-sleep numbers at 86400 seconds (an explicit error
 above that), where upstream accepts arbitrary magnitudes.
+--file-access-retries only reaches the library downloaders
+(the CLI's own file writes are not retried), and
+--retry-sleep file_access:... is an explicit error.
 
 --downloader/--downloader-args (and --hls-prefer-native/
 --hls-prefer-ffmpeg) are wired into the CLI media download
@@ -354,6 +390,19 @@ downloader that cannot handle m3u8/dash still falls through to
 native, as upstream); external tools only fetch http/https
 (ffmpeg also m3u8/rtmp/dash), so ftp: formats fail explicitly;
 subtitle/thumbnail sidecars are still fetched natively.
+
+RTMP/RTMPE formats are downloaded by delegating to ffmpeg
+(upstream uses rtmpdump), so ffmpeg must be installed. The
+delegation keeps the max-filesize cap and shared download
+budget, but refuses explicitly instead of silently dropping
+what it cannot honour: resuming a partial `.part` file
+(delete it or use `--no-continue` to restart), `rtmp_conn`
+connect entries and URL userinfo (they may carry auth
+tickets/credentials and ffmpeg only takes them in argv,
+visible to other local users), a configured `--proxy`
+(ffmpeg does not proxy RTMP), and an `rtmp_protocol` that
+disagrees with the URL scheme. `rtmp_real_time` maps to
+ffmpeg's `-re`.
 
 --user-agent/--referer/--add-headers are wired to every request
 (request headers win; --user-agent/--referer win over a same-name
@@ -387,3 +436,13 @@ rejected with an explicit error (certificate verification is
 always on; unsafe legacy TLS renegotiation cannot be enabled),
 and --extractor-descriptions prints extractor keys only (no
 description text is ported yet).
+
+Format sorting (-S/--format-sort, --format-sort-reset,
+--format-sort-force/--S-force, --no-format-sort-force) is wired:
+when a user sort order or force is given, formats are ordered
+with the upstream FormatSorter semantics (including the
+extractor's _format_sort_fields) before listing, JSON output
+and selection. Without -S/force the CLI keeps its own score
+ranking for listing/selection instead of the upstream default
+sort order, so extractor sort fields alone do not reorder the
+CLI paths (the library YoutubeDL path always sorts upstream).

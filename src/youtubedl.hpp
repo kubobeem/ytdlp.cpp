@@ -31,6 +31,7 @@
 
 #include "cookies.hpp"
 #include "downloader_common.hpp"
+#include "downloader_http.hpp"  // UrlOpener (Request-carrying opener)
 #include "extractor_index.hpp"
 #include "infodict.hpp"
 #include "postprocessor.hpp"
@@ -272,6 +273,13 @@ public:
 
     // Injection points (all optional; defaults noted in the .cpp).
     void set_urlopener(UrlOpenerFn fn) { urlopener_fn_ = std::move(fn); }
+    // Full-Request opener for downloader traffic that carries a
+    // body (soopvod cookie refresh POST, request_data formats).
+    // UrlOpenerFn has no body channel; without this opener such
+    // requests fail explicitly instead of silently dropping the
+    // body. When set, it takes precedence for all downloader
+    // requests.
+    void set_request_opener(UrlOpener fn) { request_opener_fn_ = std::move(fn); }
     void set_downloader_factory(DownloaderFactory fn) { downloader_factory_ = std::move(fn); }
     void set_input_fn(std::function<std::string()> fn) { input_fn_ = std::move(fn); }
     void set_match_filter_fn(MatchFilterFn fn) { match_filter_fn_ = std::move(fn); }
@@ -439,6 +447,7 @@ protected:
     std::vector<Cookie> header_cookies_;
     std::shared_ptr<YoutubeDLCookieJar> cookiejar_;
     UrlOpenerFn urlopener_fn_;
+    UrlOpener request_opener_fn_;
     DownloaderFactory downloader_factory_;
     std::function<std::string()> input_fn_;
     MatchFilterFn match_filter_fn_;
@@ -463,6 +472,7 @@ protected:
 
     YdlSinks sinks_;
     bool allow_colors_error_ = false;
+    bool bidi_warned_ = false;  // --bidi-workaround missing-tool warning sent
     std::set<std::string> printed_messages_;
     std::vector<ProgressHook> progress_hooks_;
     std::vector<VoidHook> post_hooks_;

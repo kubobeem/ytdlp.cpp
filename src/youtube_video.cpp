@@ -6,6 +6,7 @@
 #include <cmath>
 #include <regex>
 
+#include "extractor_net.hpp"
 #include "utils_parse.hpp"
 #include "utils_misc.hpp"
 #include "utils_url.hpp"
@@ -869,7 +870,6 @@ std::optional<Value> YoutubeFormatProcessor::process_format_stream(
     const Value& fmt_stream, const std::string& proto, bool missing_pot,
     const std::string& client_name, std::optional<double> duration,
     bool super_resolution) {
-  (void)proto;  // only used in upstream warning text
   auto itag = str_or_none(field_or_null(fmt_stream, "itag"));
   const Value& track = field_or_null(fmt_stream, "audioTrack");
   std::optional<std::string> quality = str_field(fmt_stream, "quality");
@@ -900,7 +900,12 @@ std::optional<Value> YoutubeFormatProcessor::process_format_stream(
       float_or_none(field_or_null(fmt_stream, "approxDurationMs"), 1000);
   bool is_damaged = format_duration && duration &&
                     *format_duration < std::floor(*duration / 2);
-  if (missing_pot && !missing_pot_allowed) return std::nullopt;
+  if (missing_pot && !missing_pot_allowed) {
+    // Upstream _report_pot_format_skipped, then skip.
+    emit_pot_report(
+        youtube_report_pot_format_skipped(video_id, client_name, proto));
+    return std::nullopt;
+  }
   std::string name = fmt_stream.get_string("qualityLabel");
   if (name.empty())
     name = replace_all(quality.value_or(""), "audio_quality_", "");
@@ -1204,6 +1209,35 @@ YoutubeChallenges youtube_collect_challenges(
   return out;
 }
 
+void YoutubeFormatProcessor::emit_pot_report(
+    const YoutubePotReport& report) {
+  if (!pot_report) return;
+  // Upstream only_once: one emission per distinct message.
+  if (!pot_reports_sent.insert(report.message).second) return;
+  pot_report(report);
+}
+namespace {
+// GVS PO token for one client: cached token first (bypasses
+// the fetch_pot gate, as a configured token does upstream),
+// then the external provider callback, gated by the
+// _fetch_po_token fetch_pot policy. No callback = no
+// provider wired, token absent.
+std::optional<std::string> gvs_pot_for(
+    YoutubeFormatProcessor& proc, const std::string& client_name,
+    bool required_arg, const YoutubeFormatCallbacks& callbacks) {
+  auto cached = proc.gvs_pots.find(client_name);
+  if (cached != proc.gvs_pots.end()) return cached->second;
+  if (!callbacks.fetch_pot) return std::nullopt;
+  if (!youtube_fetch_po_token_policy(proc.fetch_pot_arg, required_arg)
+           .allowed())
+    return std::nullopt;
+  auto pot = callbacks.fetch_pot(required_arg);
+  if (pot && !pot->empty()) proc.gvs_pots[client_name] = *pot;
+  if (pot && pot->empty()) pot = std::nullopt;
+  return pot;
+}
+}  // namespace
+
 bool YoutubeFormatProcessor::needs_live_processing() const {
   return live_status == "post_live" ||
          (live_status == "is_live" && live_from_start);
@@ -1235,15 +1269,9 @@ std::vector<Value> YoutubeFormatProcessor::process_https_formats(
                                  policy.not_required_with_player_token,
                                  policy.not_required_for_premium,
                                  is_premium_subscriber, player_token_provided);
-    std::optional<std::string> pot;
-    auto cached = gvs_pots.find(client_name);
-    if (cached != gvs_pots.end()) {
-      pot = cached->second;
-    } else if (callbacks.fetch_pot) {
-      pot = callbacks.fetch_pot(require_pot || policy.recommended);
-      if (pot && !pot->empty()) gvs_pots[client_name] = *pot;
-    }
-    if (pot && pot->empty()) pot = std::nullopt;
+    std::optional<std::string> pot = gvs_pot_for(
+        *this, client_name, require_pot || policy.recommended,
+        callbacks);
 
     std::optional<std::string> fmt_url = str_field(fmt_stream, "url");
     std::optional<std::string> encrypted_sig;
@@ -1376,18 +1404,18 @@ std::optional<std::string> YoutubeFormatProcessor::transform_manifest_url(
       policy.required, policy.not_required_with_player_token,
       policy.not_required_for_premium, is_premium_subscriber,
       player_token_provided);
-  std::optional<std::string> pot;
-  auto cached = gvs_pots.find(client_name);
-  if (cached != gvs_pots.end()) {
-    pot = cached->second;
-  } else if (callbacks.fetch_pot) {
-    pot = callbacks.fetch_pot(require_pot || policy.recommended);
-    if (pot && !pot->empty()) gvs_pots[client_name] = *pot;
-  }
-  if (pot && pot->empty()) pot = std::nullopt;
+  std::optional<std::string> pot = gvs_pot_for(
+      *this, client_name, require_pot || policy.recommended,
+      callbacks);
   if (pot) path = rstrip_slash(path) + "/pot/" + *pot;
   missing_pot_out = require_pot && !pot;
-  if (missing_pot_out && !missing_pot_allowed) return std::nullopt;
+  if (missing_pot_out && !missing_pot_allowed) {
+    // Upstream _report_pot_format_skipped, then the manifest
+    // is skipped entirely (elif branch).
+    emit_pot_report(
+        youtube_report_pot_format_skipped(video_id, client_name, proto));
+    return std::nullopt;
+  }
   if (!solved_n && n_challenge) return std::nullopt;
   return url_with_path(manifest_url, path + suffix);
 }
@@ -1527,6 +1555,12 @@ YoutubeSubsResult youtube_extract_subtitles(
     const std::vector<Value>& player_responses, Value automatic_captions,
     std::vector<Value>& formats, const YoutubeSubsOptions& options) {
   YoutubeSubsResult out;
+  std::set<std::string> pot_reports_sent;
+  auto emit_pot_report = [&](const YoutubePotReport& report) {
+    if (!options.pot_report) return;
+    if (!pot_reports_sent.insert(report.message).second) return;
+    options.pot_report(report);
+  };
   out.automatic_captions = automatic_captions.is_object()
                                ? automatic_captions
                                : Value::object({});
@@ -1645,8 +1679,13 @@ YoutubeSubsResult youtube_extract_subtitles(
                           options.is_premium_subscriber));
         if (!already_fetched_pot) {
           already_fetched_pot = true;
-          if (options.fetch_subs_pot) {
-            if (auto pot = options.fetch_subs_pot(client_name);
+          bool required_arg = requires_pot || policy.recommended;
+          if (options.fetch_subs_pot &&
+              youtube_fetch_po_token_policy(options.fetch_pot_arg,
+                                            required_arg)
+                  .allowed()) {
+            if (auto pot =
+                    options.fetch_subs_pot(client_name, required_arg);
                 pot && !pot->empty())
               pot_params = {{"pot", {*pot}},
                             {"potc", {"1"}},
@@ -1655,6 +1694,8 @@ YoutubeSubsResult youtube_extract_subtitles(
         }
         if (pot_params.empty() && requires_pot) {
           out.skipped_clients.insert(client_name);
+          emit_pot_report(youtube_report_pot_subtitles_skipped(
+              options.video_id, client_name, options.subs_wanted));
           break;
         }
         std::optional<std::string> orig_lang;
@@ -1716,6 +1757,11 @@ YoutubeSubsResult youtube_extract_subtitles(
       out.need_caps_langs.erase(kv.first);
     if (out.need_subs_langs.empty() && out.need_caps_langs.empty()) break;
   }
+  if (!out.skipped_clients.empty() &&
+      (!out.need_subs_langs.empty() || !out.need_caps_langs.empty()))
+    emit_pot_report(youtube_report_pot_subtitles_missing_languages(
+        options.video_id, out.need_subs_langs, out.need_caps_langs,
+        options.subs_wanted));
   return out;
 }
 std::string youtube_generate_comment_continuation(
@@ -2440,20 +2486,41 @@ std::string youtube_feed_entry(const Value& feed_data,
   return values->as_array()[0].as_string();
 }
 
+namespace {
+// PO_TOKEN_GUIDE_URL (upstream _video.py).
+const char* kPoTokenGuideUrl =
+    "https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide";
+}  // namespace
 std::string youtube_pot_format_skipped_message(
     const std::string& video_id, const std::string& client_name,
     const std::string& proto) {
+  // Exact upstream text, including the two spaces before the
+  // guide URL; XXX is upstream's placeholder, not a token.
   return video_id + ": " + client_name + " client " + proto +
          " formats require a GVS PO Token which was not provided. "
-         "They will be skipped as they may yield HTTP Error 403.";
+         "They will be skipped as they may yield HTTP Error 403. "
+         "You can manually pass a GVS PO Token for this client with "
+         "--extractor-args \"youtube:po_token=" +
+         client_name +
+         ".gvs+XXX\". "
+         "For more information, refer to  " +
+         kPoTokenGuideUrl;
 }
 
 std::string youtube_pot_subtitles_skipped_message(
     const std::string& video_id, const std::string& client_name) {
+  // Exact upstream text, including the stray space before the
+  // full stop after the quoted extractor-arg.
   return video_id + ": Some " + client_name +
          " client subtitles require a PO Token which was not "
          "provided. They will be discarded since they are not "
-         "downloadable as-is.";
+         "downloadable as-is. "
+         "You can manually pass a Subtitles PO Token for this "
+         "client with --extractor-args \"youtube:po_token=" +
+         client_name +
+         ".subs+XXX\" . "
+         "For more information, refer to  " +
+         kPoTokenGuideUrl;
 }
 
 std::string youtube_append_client(
@@ -2595,6 +2662,48 @@ bool youtube_pot_subtitles_skipped_is_warning(
     const std::string& client_name, bool subs_wanted) {
   return subs_wanted && !is_default_pot_client(client_name);
 }
+YoutubePotReport youtube_report_pot_format_skipped(
+    const std::string& video_id, const std::string& client_name,
+    const std::string& proto) {
+  return {youtube_pot_format_skipped_is_warning(client_name), true,
+          youtube_pot_format_skipped_message(video_id, client_name,
+                                             proto)};
+}
+YoutubePotReport youtube_report_pot_subtitles_skipped(
+    const std::string& video_id, const std::string& client_name,
+    bool subs_wanted,
+    const std::optional<std::string>& custom_message) {
+  return {youtube_pot_subtitles_skipped_is_warning(client_name,
+                                                   subs_wanted),
+          true,
+          custom_message.value_or(
+              youtube_pot_subtitles_skipped_message(video_id,
+                                                    client_name))};
+}
+YoutubePotReport youtube_report_pot_subtitles_missing_languages(
+    const std::string& video_id,
+    const std::set<std::string>& need_subs_langs,
+    const std::set<std::string>& need_caps_langs, bool subs_wanted) {
+  std::string msg = video_id +
+      ": There are missing subtitles languages because a PO "
+      "token was not provided.";
+  if (!need_subs_langs.empty()) {
+    msg += " Subtitles for these languages are missing: ";
+    bool first = true;
+    for (const auto& lang : need_subs_langs) {
+      if (!first) msg += ", ";
+      first = false;
+      msg += lang;
+    }
+    msg += ".";
+  }
+  if (!need_caps_langs.empty())
+    msg += " Automatic captions for " +
+           std::to_string(need_caps_langs.size()) +
+           " languages are missing.";
+  // Upstream client_name=True: never a default client.
+  return {subs_wanted, true, msg};
+}
 
 std::vector<Value> youtube_prepare_live_from_start_formats(
     const std::vector<Value>& formats, bool is_live) {
@@ -2627,4 +2736,691 @@ std::pair<std::string, std::string> youtube_player_data_cache_id(
   parts.insert(parts.end(), cache_keys.begin(), cache_keys.end());
   return {"youtube-" + name, join_nonempty(parts)};
 }
+
+// ---- Player JS / player-data cache ----
+namespace {
+// Length-prefixed memory key: None, "" and "0" cache keys stay
+// distinct, and no component can forge another tuple.
+std::string player_memory_key(
+    const std::string& section, const std::string& player_key,
+    const std::vector<std::optional<std::string>>& cache_keys) {
+  std::string out;
+  auto add = [&out](const std::optional<std::string>& v) {
+    if (!v) {
+      out += "N;";
+      return;
+    }
+    out += "S" + std::to_string(v->size()) + ":" + *v + ";";
+  };
+  add(section);
+  add(player_key);
+  for (const auto& k : cache_keys) add(k);
+  return out;
+}
+// Upstream repr(player_url) in the ExtractorError, with control
+// characters escaped so a page-controlled URL cannot forge log
+// lines.
+std::string player_url_repr(const std::string& url) {
+  std::string out = "'";
+  for (char c : url) {
+    unsigned char u = static_cast<unsigned char>(c);
+    if (c == '\'') out += "\\'";
+    else if (c == '\\') out += "\\\\";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if (u < 0x20 || u == 0x7f) {
+      const char* hex = "0123456789abcdef";
+      out += "\\x";
+      out += hex[u >> 4];
+      out += hex[u & 0xf];
+    } else out += c;
+  }
+  return out + "'";
+}
+std::optional<std::string> player_url_error(
+    const std::string& player_url) {
+  if (player_url.empty()) return std::string("No player URL available");
+  if (!youtube_extract_player_info(player_url))
+    return "Cannot identify player " + player_url_repr(player_url);
+  return std::nullopt;
+}
+// int_or_none over a Value (bool counts, float truncates, a
+// string must parse in full after stripping whitespace).
+std::optional<long long> int_or_none_value(const Value& v) {
+  if (v.is_bool()) return v.as_bool() ? 1 : 0;
+  if (v.is_number()) {
+    double d = v.as_number();
+    if (!std::isfinite(d)) return std::nullopt;
+    return static_cast<long long>(d);
+  }
+  if (v.is_string()) {
+    const std::string& s = v.as_string();
+    size_t b = s.find_first_not_of(" \t\n\r\f\v");
+    size_t e = s.find_last_not_of(" \t\n\r\f\v");
+    if (b == std::string::npos) return std::nullopt;
+    std::string t = s.substr(b, e - b + 1);
+    try {
+      size_t pos = 0;
+      long long n = std::stoll(t, &pos);
+      if (pos == t.size()) return n;
+    } catch (...) {
+    }
+  }
+  return std::nullopt;
+}
+std::string url_path_of(const std::string& url) {
+  std::string path = url;
+  size_t scheme = path.find("://");
+  if (scheme != std::string::npos) {
+    size_t slash = path.find('/', scheme + 3);
+    path = slash == std::string::npos ? "" : path.substr(slash);
+  }
+  size_t q = path.find_first_of("?#");
+  if (q != std::string::npos) path = path.substr(0, q);
+  return path;
+}
+bool config_contains(const Value& params, const std::string& key,
+                     const std::string& value) {
+  for (const auto& v : configuration_arg(params, key, "youtube"))
+    if (v == value) return true;
+  return false;
+}
+}  // namespace
+
+YoutubePlayerLoadResult YoutubePlayerCache::load_player(
+    const std::string& video_id, const std::string& player_url,
+    bool fatal, const Downloader& download) {
+  YoutubePlayerLoadResult result;
+  if (auto err = player_url_error(player_url)) {
+    result.error = err;
+    return result;
+  }
+  result.cache_key = youtube_player_js_cache_key(player_url);
+  result.note = "Downloading player " + result.cache_key;
+  result.errnote = "Download of " + result.cache_key + " failed";
+  auto it = code_cache_.find(result.cache_key);
+  if (it != code_cache_.end()) {
+    result.code = it->second;
+    result.from_cache = true;
+    return result;
+  }
+  if (!download) {
+    result.error = "no player downloader configured for " +
+                   result.cache_key;
+    return result;
+  }
+  auto code = download(player_url, video_id, fatal, result.note,
+                       result.errnote);
+  if (code && !code->empty()) {
+    code_cache_[result.cache_key] = *code;
+    result.code = code;
+  } else if (fatal) {
+    result.error = result.errnote;
+  }
+  return result;
+}
+
+YoutubePlayerDataResult YoutubePlayerCache::load_player_data(
+    const std::string& name, const std::string& player_url,
+    const std::vector<std::optional<std::string>>& cache_keys,
+    bool use_disk_cache) {
+  YoutubePlayerDataResult result;
+  if (auto err = player_url_error(player_url)) {
+    result.error = err;
+    return result;
+  }
+  auto [section, key] =
+      youtube_player_data_cache_id(name, player_url, cache_keys);
+  result.section = section;
+  result.key = key;
+  std::string mem_key = player_memory_key(
+      section, youtube_player_js_cache_key(player_url), cache_keys);
+  auto it = player_cache_.find(mem_key);
+  if (it != player_cache_.end()) {
+    result.data = it->second.deep_copy();
+    result.from_memory = true;
+    return result;
+  }
+  if (!use_disk_cache) return result;
+  if (!disk_cache_) {
+    result.error =
+        "disk player-data cache requested but not configured (" +
+        section + "." + key + ")";
+    return result;
+  }
+  std::optional<std::string> raw;
+  try {
+    raw = disk_cache_->load(section, key, "json",
+                            std::string("2025.07.21"));
+  } catch (const std::exception& e) {
+    result.error = e.what();
+    return result;
+  }
+  if (!raw) return result;
+  try {
+    result.data = parse_json_capped(*raw);
+  } catch (const std::exception& e) {
+    result.error = std::string("corrupt player-data cache entry ") +
+                   section + "." + key + ": " + e.what();
+    return result;
+  }
+  result.from_disk = true;
+  if (result.data->truthy())
+    player_cache_[mem_key] = result.data->deep_copy();
+  return result;
+}
+
+YoutubePlayerDataStoreResult YoutubePlayerCache::store_player_data(
+    const Value& data, const std::string& name,
+    const std::string& player_url,
+    const std::vector<std::optional<std::string>>& cache_keys,
+    bool use_disk_cache) {
+  YoutubePlayerDataStoreResult result;
+  if (auto err = player_url_error(player_url)) {
+    result.error = err;
+    return result;
+  }
+  auto [section, key] =
+      youtube_player_data_cache_id(name, player_url, cache_keys);
+  result.section = section;
+  result.key = key;
+  std::string mem_key = player_memory_key(
+      section, youtube_player_js_cache_key(player_url), cache_keys);
+  if (player_cache_.count(mem_key)) return result;
+  player_cache_[mem_key] = data.deep_copy();
+  result.stored_memory = true;
+  if (!use_disk_cache) return result;
+  if (!disk_cache_) {
+    result.error =
+        "disk player-data cache requested but not configured (" +
+        section + "." + key + ")";
+    return result;
+  }
+  if (!disk_cache_->enabled()) return result;
+  try {
+    disk_cache_->store(section, key, data.dump());
+    result.stored_disk = true;
+  } catch (const std::exception& e) {
+    result.error = e.what();
+  }
+  return result;
+}
+
+YoutubeStsResult YoutubePlayerCache::extract_signature_timestamp(
+    const std::string& video_id,
+    const std::optional<std::string>& player_url, const Value& ytcfg,
+    bool fatal, const std::string& version_config,
+    const Downloader& download) {
+  YoutubeStsResult result;
+  auto [sts_override, hash_override] =
+      youtube_get_player_js_version(version_config);
+  (void)hash_override;
+  if (!version_config.empty() && version_config != "actual" &&
+      !sts_override)
+    result.warnings.push_back(
+        "Invalid player JS version \"" + version_config +
+        "\" specified. It should be \"actual\" or in the format of "
+        "STS@HASH");
+  if (sts_override) {
+    if (auto n = int_or_none_value(Value(*sts_override))) {
+      result.sts = n;
+      return result;
+    }
+  }
+  if (const Value* sts = ytcfg.find("STS")) {
+    if (auto n = int_or_none_value(*sts); n && *n != 0) {
+      result.sts = n;
+      return result;
+    }
+  }
+  if (!player_url || player_url->empty()) {
+    const std::string msg =
+        "Cannot extract signature timestamp without player url";
+    if (fatal) result.error = msg;
+    else result.warnings.push_back(msg);
+    return result;
+  }
+  auto cached = load_player_data("sts", *player_url, {});
+  if (cached.data && cached.data->truthy()) {
+    // A poisoned entry of the wrong type is ignored and the
+    // player code below re-derives the value.
+    if (auto n = int_or_none_value(*cached.data); n && *n != 0) {
+      result.sts = n;
+      result.from_cache = true;
+      return result;
+    }
+  }
+  auto loaded = load_player(video_id, *player_url, fatal, download);
+  if (loaded.error && fatal) {
+    result.error = loaded.error;
+    return result;
+  }
+  if (!loaded.code) return result;
+  static const std::regex re(
+      R"((?:signatureTimestamp|sts)\s*:\s*([0-9]{5,8}))");
+  std::smatch m;
+  if (!std::regex_search(*loaded.code, m, re)) {
+    if (fatal)
+      result.error =
+          "Unable to extract JS player signature timestamp";
+    return result;
+  }
+  long long sts = std::stoll(m[1].str());
+  result.sts = sts;
+  std::string suffix = std::to_string(sts).substr(5);
+  if (!suffix.empty() && suffix != "001")
+    result.warnings.push_back(
+        "Unknown STS suffix \"" + suffix + "\" detected (" +
+        std::to_string(sts) + ")\n        player = " +
+        url_path_of(*player_url));
+  store_player_data(Value(sts), "sts", *player_url, {});
+  return result;
+}
+
+// ---- _extract_player_response ----
+YoutubePlayerResponseRequest youtube_build_player_response_request(
+    const std::string& client, const std::string& video_id,
+    const Value& webpage_ytcfg, const Value& player_ytcfg,
+    const std::optional<std::string>& player_url,
+    const std::optional<Value>& initial_pr,
+    const std::optional<std::string>& visitor_data,
+    const std::optional<std::string>& data_sync_id,
+    const YoutubePlayerResponseOptions& options,
+    YoutubePlayerCache* player_cache,
+    const YoutubePlayerCache::Downloader& download) {
+  YoutubePlayerResponseRequest request;
+  request.client = client;
+  request.video_id = video_id;
+  Value initial = initial_pr.value_or(Value::object({}));
+  auto parsed_sync = youtube_parse_data_sync_id(data_sync_id);
+  YoutubeApiHeaderOptions header_options;
+  header_options.params = options.params;
+  header_options.ytcfg = player_ytcfg;
+  header_options.default_client = client;
+  header_options.visitor_data = visitor_data;
+  header_options.session_index =
+      youtube_extract_session_index({webpage_ytcfg, player_ytcfg});
+  header_options.delegated_session_id =
+      parsed_sync.first && !parsed_sync.first->empty()
+          ? parsed_sync.first
+          : youtube_extract_delegated_session_id(
+                {webpage_ytcfg, initial, player_ytcfg});
+  header_options.user_session_id =
+      parsed_sync.second && !parsed_sync.second->empty()
+          ? parsed_sync.second
+          : youtube_extract_user_session_id(
+                {webpage_ytcfg, initial, player_ytcfg});
+  header_options.sid_cookies = options.sid_cookies;
+  header_options.timestamp = options.timestamp;
+  request.headers = youtube_generate_api_headers(header_options);
+
+  Value query = Value::object({{"videoId", Value(video_id)}});
+  Value clients = youtube_innertube_clients();
+  std::string split_first =
+      youtube_split_innertube_client(client).first;
+  std::string default_pp;
+  if (const Value* entry = clients.find(split_first)) {
+    if (const Value* pp = entry->find("PLAYER_PARAMS");
+        pp && pp->is_string())
+      default_pp = pp->as_string();
+  }
+  auto player_params = configuration_arg(
+      options.params, "player_params", "youtube",
+      std::vector<std::string>{default_pp}, true);
+  if (!player_params.empty() && !player_params[0].empty())
+    query.set("params", Value(player_params[0]));
+  if (options.po_token && !options.po_token->empty())
+    query.set("serviceIntegrityDimensions",
+              Value::object({{"poToken", Value(*options.po_token)}}));
+
+  std::optional<long long> sts = options.sts;
+  if (player_url && !player_url->empty() && !sts) {
+    if (player_cache) {
+      auto version = configuration_arg(
+          options.params, "player_js_version", "youtube",
+          std::vector<std::string>{"actual"}, true);
+      std::string version_config =
+          version.empty() || version[0].empty() ? "actual"
+                                                : version[0];
+      auto resolved = player_cache->extract_signature_timestamp(
+          video_id, player_url, player_ytcfg, false, version_config,
+          download);
+      sts = resolved.sts;
+      request.warnings.insert(request.warnings.end(),
+                              resolved.warnings.begin(),
+                              resolved.warnings.end());
+      if (resolved.error)
+        request.warnings.push_back(*resolved.error);
+    } else {
+      request.warnings.push_back(
+          "signatureTimestamp not resolved for player response: "
+          "no sts or player cache supplied");
+    }
+  }
+  request.sts = sts;
+
+  auto ad_config = configuration_arg(
+      options.params, "use_ad_playback_context", "youtube",
+      std::vector<std::string>{"false"});
+  bool supports_ad = false;
+  if (const Value* entry = clients.find(client)) {
+    if (const Value* v = entry->find("SUPPORTS_AD_PLAYBACK_CONTEXT");
+        v && v->is_bool())
+      supports_ad = v->as_bool();
+  }
+  request.use_ad_playback_context =
+      !ad_config.empty() && ad_config[0] != "false" && supports_ad;
+
+  std::optional<std::string> encrypted_context;
+  if (youtube_split_innertube_client(client).variant ==
+      std::optional<std::string>("embedded"))
+    encrypted_context = dig_str(
+        player_ytcfg,
+        {"WEB_PLAYER_CONTEXT_CONFIGS",
+         "WEB_PLAYER_CONTEXT_CONFIG_ID_EMBEDDED_PLAYER",
+         "encryptedHostFlags"});
+  Value context = youtube_generate_player_context(
+      sts, request.use_ad_playback_context, encrypted_context);
+  for (const auto& [k, v] : context.as_object()) query.set(k, v);
+  request.query = query;
+
+  std::string note_client = client;
+  std::replace(note_client.begin(), note_client.end(), '_', ' ');
+  size_t b = note_client.find_first_not_of(' ');
+  size_t e = note_client.find_last_not_of(' ');
+  note_client =
+      b == std::string::npos ? "" : note_client.substr(b, e - b + 1);
+  request.note =
+      "Downloading " + note_client + " player API JSON";
+  return request;
+}
+
+// ---- _extract_player_responses ----
+YoutubePlayerClientPlan youtube_plan_player_client(
+    const Value& params, const std::string& client,
+    const std::string& webpage_client, const Value& webpage_ytcfg,
+    const std::optional<Value>& fetched_ytcfg,
+    const std::set<std::string>& skipped_webpage_data,
+    const std::string& variant_config,
+    const std::string& version_config) {
+  YoutubePlayerClientPlan plan;
+  auto split = youtube_split_innertube_client(client);
+  plan.client = split.first;
+  plan.base_client = split.base;
+  plan.variant = split.variant;
+  bool skip_configs = config_contains(params, "player_skip", "configs");
+  if (plan.client == webpage_client) {
+    plan.player_ytcfg = webpage_ytcfg.deep_copy();
+  } else if (skip_configs) {
+    plan.player_ytcfg = Value::object({});
+  } else if (fetched_ytcfg) {
+    plan.player_ytcfg = fetched_ytcfg->deep_copy();
+  } else {
+    plan.error = "no fetched ytcfg supplied for client " + plan.client;
+    return plan;
+  }
+  Value default_ytcfg = youtube_get_default_ytcfg(plan.client);
+  const Value* require = default_ytcfg.find("REQUIRE_JS_PLAYER");
+  plan.require_js_player = require && require->truthy();
+  if (config_contains(params, "player_skip", "js"))
+    plan.require_js_player = false;
+  if (plan.require_js_player) {
+    std::string forced_suffix;
+    if (const Value* forced = default_ytcfg.find("FORCE_STS_SUFFIX");
+        forced && forced->is_string() && forced->truthy())
+      forced_suffix = forced->as_string();
+    if (!forced_suffix.empty()) {
+      auto raw_url = youtube_extract_player_url(
+          {plan.player_ytcfg, webpage_ytcfg}, true);
+      auto player_id =
+          raw_url ? youtube_extract_player_info(*raw_url)
+                  : std::nullopt;
+      std::string variant =
+          forced_suffix == "001" ? "tcl" : "tv";
+      if (!player_id) {
+        plan.error = raw_url
+                         ? "Cannot identify player " +
+                               player_url_repr(*raw_url)
+                         : "No player URL available";
+        return plan;
+      }
+      plan.player_url = youtube_construct_player_url(
+          player_id, variant, std::nullopt, variant_config,
+          version_config);
+      if (!plan.player_url) {
+        plan.error =
+            "cannot construct forced-STS player URL for client " +
+            plan.client;
+        return plan;
+      }
+    } else {
+      plan.player_url = youtube_extract_player_url(
+          {plan.player_ytcfg, webpage_ytcfg}, false, variant_config,
+          version_config);
+    }
+  }
+  if (const Value* discard =
+          default_ytcfg.find("DISCARD_FETCHED_CONFIG");
+      discard && discard->truthy())
+    plan.player_ytcfg = Value::object({});
+  plan.use_initial_pr =
+      plan.client == webpage_client &&
+      !skipped_webpage_data.count("player_response");
+  return plan;
+}
+
+namespace {
+// _invalid_player_response: only a truthy videoId that differs
+// from the requested one invalidates the response.
+std::optional<std::string> invalid_player_response_id(
+    const Value& pr, const std::string& video_id) {
+  const Value* id = dig(pr, {"videoDetails", "videoId"});
+  if (!id || !id->truthy()) return std::nullopt;
+  if (id->is_string() && id->as_string() == video_id)
+    return std::nullopt;
+  return id->is_string() ? id->as_string() : id->dump();
+}
+bool pr_is_live(const Value& pr) {
+  const Value* a = dig(pr, {"videoDetails", "isLive"});
+  if (a && a->is_bool() && a->as_bool()) return true;
+  const Value* b = dig(pr, {"microformat", "playerMicroformatRenderer",
+                            "liveBroadcastDetails", "isLiveNow"});
+  return b && b->is_bool() && b->as_bool();
+}
+}  // namespace
+
+YoutubePlayerResponsesState::YoutubePlayerResponsesState(
+    const std::vector<std::string>& clients,
+    const std::string& video_id,
+    const std::optional<Value>& initial_pr,
+    const std::set<std::string>& excluded_clients)
+    : video_id_(video_id), excluded_clients_(excluded_clients) {
+  stack_.assign(clients.rbegin(), clients.rend());
+  all_clients_.insert(clients.begin(), clients.end());
+  if (initial_pr && initial_pr->truthy() &&
+      !invalid_player_response_id(*initial_pr, video_id_)) {
+    Value stripped = initial_pr->deep_copy();
+    if (stripped.is_object())
+      stripped.set("streamingData", Value());
+    prs_.push_back(std::move(stripped));
+  }
+}
+
+std::optional<std::string>
+YoutubePlayerResponsesState::next_client() {
+  if (stack_.empty()) return std::nullopt;
+  std::string client = stack_.back();
+  stack_.pop_back();
+  return client;
+}
+
+void YoutubePlayerResponsesState::note_player_url(
+    const std::string& client, const std::string& player_url) {
+  player_url_map_.emplace(client, player_url);
+}
+
+std::optional<std::string> YoutubePlayerResponsesState::append_client(
+    const std::vector<std::string>& candidates) {
+  for (const std::string& candidate : candidates) {
+    std::string actual =
+        youtube_split_innertube_client(candidate).first;
+    if (!youtube_is_innertube_client(actual)) continue;
+    if (excluded_clients_.count(actual)) continue;
+    if (all_clients_.count(actual)) continue;
+    stack_.push_back(candidate);
+    all_clients_.insert(actual);
+    return candidate;
+  }
+  return std::nullopt;
+}
+
+YoutubePlayerResponsesState::Record
+YoutubePlayerResponsesState::record_response(
+    const std::string& client, const std::optional<Value>& pr,
+    bool is_premium_subscriber, bool player_token_provided,
+    const std::optional<Value>& innertube_context, double now) {
+  if (!pr || !pr->truthy()) return Record::Empty;
+  if (auto pr_id = invalid_player_response_id(*pr, video_id_)) {
+    skipped_clients_.emplace_back(client, *pr_id);
+    return Record::Invalid;
+  }
+  Value annotated = pr->deep_copy();
+  if (!annotated.is_object()) annotated = Value::object({});
+  const Value* sd = annotated.find("streamingData");
+  Value streaming = sd && sd->is_object() ? sd->deep_copy()
+                                           : Value::object({});
+  streaming.set("__yt_dlp_client", Value(client));
+  streaming.set("__yt_dlp_player_token_provided",
+                Value(player_token_provided));
+  streaming.set("__yt_dlp_innertube_context",
+                innertube_context ? innertube_context->deep_copy()
+                                  : Value());
+  streaming.set("__yt_dlp_is_premium_subscriber",
+                Value(is_premium_subscriber));
+  streaming.set("__yt_dlp_available_at_timestamp",
+                Value(youtube_available_at_timestamp(*pr, now)));
+  for (const char* key : {"formats", "adaptiveFormats"}) {
+    const Value* arr = streaming.find(key);
+    if (!arr || !arr->is_array()) continue;
+    Value formats = arr->deep_copy();
+    for (Value& f : formats.as_array()) {
+      if (!f.is_object()) continue;
+      f.set("__yt_dlp_client", Value(client));
+      f.set("__yt_dlp_is_premium_subscriber",
+            Value(is_premium_subscriber));
+      f.set("__yt_dlp_player_token_provided",
+            Value(player_token_provided));
+    }
+    streaming.set(key, formats);
+  }
+  annotated.set("streamingData", streaming);
+  prs_.push_back(std::move(annotated));
+  return Record::Valid;
+}
+
+YoutubePlayerFollowups YoutubePlayerResponsesState::apply_followups(
+    const std::string& client, const std::string& base_client,
+    const std::optional<std::string>& variant,
+    const std::optional<Value>& pr,
+    const std::optional<std::string>& webpage,
+    bool is_authenticated, bool jsc_enabled, bool require_auth,
+    const std::string& login_hint) {
+  YoutubePlayerFollowups out;
+  auto append = [&](const std::vector<std::string>& candidates) {
+    if (auto added = append_client(candidates))
+      out.appended.push_back(*added);
+  };
+  auto warn_once = [&](const std::string& msg) {
+    if (warned_.insert(msg).second) out.warnings.push_back(msg);
+  };
+  Value empty = Value::object({});
+  const Value& response = pr ? *pr : empty;
+
+  bool live = false;
+  for (const Value& accepted : prs_) live = live || pr_is_live(accepted);
+  if (live) {
+    if (!is_authenticated) append({"android"});
+    else if (jsc_enabled) append({"mweb"});
+  }
+  if ((client == "android_vr" || client == "visionos") &&
+      (youtube_is_unplayable(response) ||
+       youtube_is_error_response(response)) &&
+      webpage && webpage->find("made for kids") != std::string::npos) {
+    append({"ios_producer"});
+    if (jsc_enabled) append({"web_embedded"});
+  }
+  if (youtube_is_gated_community(response) && !require_auth) {
+    if (jsc_enabled) append({"web_embedded"});
+    warn_once(video_id_ +
+              ": One or more player clients are being asked to sign "
+              "in; some (or all) formats may be missing without "
+              "authentication. " +
+              login_hint);
+  }
+  bool agegated = youtube_is_agegated(response);
+  if (agegated && variant != std::optional<std::string>("web_embedded"))
+    append({"web_embedded." + base_client});
+  if (agegated && !is_authenticated)
+    warn_once(video_id_ +
+              ": This video is age-restricted; some (or all) formats "
+              "may be missing without authentication. " +
+              login_hint);
+  bool embedding_disabled =
+      variant == std::optional<std::string>("web_embedded") &&
+      youtube_is_unplayable(response);
+  if (is_authenticated && (agegated || embedding_disabled)) {
+    warn_once(video_id_ +
+              ": This video is age-restricted and YouTube is "
+              "requiring account age-verification; some (or all) "
+              "formats may be missing");
+    append({"web_creator"});
+  }
+  auto status = dig_str(response, {"playabilityStatus", "status"});
+  if (status != std::optional<std::string>("OK") &&
+      status != std::optional<std::string>("LIVE_STREAM_OFFLINE") &&
+      status != std::optional<std::string>("AGE_CHECK_REQUIRED") &&
+      status != std::optional<std::string>("AGE_VERIFICATION_REQUIRED"))
+    out.debug.push_back(video_id_ + ": " + client +
+                        " player response playability status: " +
+                        status.value_or("None"));
+  return out;
+}
+
+YoutubePlayerResponsesFinish YoutubePlayerResponsesState::finish() {
+  YoutubePlayerResponsesFinish out;
+  out.player_url_map = player_url_map_;
+  if (!finished_) {
+    finished_ = true;
+    prs_.insert(prs_.end(), deprioritized_prs_.begin(),
+                deprioritized_prs_.end());
+  }
+  out.player_responses = prs_;
+  if (!skipped_clients_.empty()) {
+    std::string clients;
+    std::set<std::string> ids;
+    for (const auto& [client, pr_id] : skipped_clients_) {
+      if (!clients.empty()) clients += "/";
+      clients += client;
+      ids.insert(pr_id);
+    }
+    std::string id_list;
+    for (const std::string& id : ids) {
+      if (!id_list.empty()) id_list += "/";
+      id_list += id;
+    }
+    out.warnings.push_back(
+        "Skipping player responses from " + clients +
+        " clients (got player responses for video \"" + id_list +
+        "\" instead of \"" + video_id_ + "\")");
+    if (prs_.empty())
+      out.error =
+          "All player responses are invalid. Your IP is likely "
+          "being blocked by Youtube";
+  } else if (prs_.empty()) {
+    out.error = "Failed to extract any player response";
+  }
+  return out;
+}
+
 }  // namespace ytdlp

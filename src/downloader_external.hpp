@@ -1,4 +1,5 @@
-// External downloaders: curl / axel / wget / aria2c / httpie / ffmpeg.
+// External downloaders: curl / axel / wget / aria2c / httpie / ffmpeg,
+// plus RtmpFD (yt_dlp/downloader/rtmp.py) delegated to ffmpeg.
 // Port of yt_dlp/downloader/external.py (593 lines).
 //
 // Execution is injected through ProcessRunner (tests use a fake; no
@@ -452,6 +453,40 @@ public:
     // for tests.  Needs an FFmpegPostProcessor for executable/version.
     std::vector<std::string> ffmpeg_args(const std::string& tmpfilename, const Value& info_dict,
                                          FFmpegPostProcessor& ffpp) const;
+};
+
+// rtmp / rtmpe (upstream RtmpFD, rtmpdump).  Delegated to ffmpeg
+// instead of rtmpdump: FFmpegFD already carries the RTMP input
+// options, the protocol whitelist, the max_filesize watchdog /
+// -fs cap and the shared download budget, while rtmpdump would
+// need a second external-tool path with an unbounded resume
+// loop and no size cap.  Divergences, all explicit errors rather
+// than silent drops (see ffmpeg_args):
+//  - no .part resume (ffmpeg cannot resume RTMP): an existing
+//    non-empty .part with continuedl on is refused; delete it or
+//    use --no-continue to restart from scratch;
+//  - rtmp_conn is refused: connect-object entries routinely
+//    carry auth tickets and ffmpeg only takes them in argv
+//    (visible via ps / /proc/<pid>/cmdline);
+//  - URL userinfo in url / tc_url / player_url / page_url is
+//    refused for the same reason;
+//  - a configured proxy is refused: ffmpeg's HTTP_PROXY env does
+//    not apply to the RTMP protocol, so honouring it silently
+//    would connect directly;
+//  - rtmp_protocol must agree with the URL scheme (ffmpeg
+//    derives the variant from the scheme; it cannot override);
+//  - rtmp_real_time maps to ffmpeg -re (native frame rate).
+// get_basename() stays "ffmpeg" so --downloader-args ffmpeg:...
+// and the error messages name the tool that actually runs.
+class RtmpFD : public FFmpegFD {
+public:
+    using FFmpegFD::FFmpegFD;
+    std::string fd_name() const override { return "rtmp"; }
+    std::vector<std::string> supported_protocols() const override {
+        return {"rtmp", "rtmpe", "rtmp_ffmpeg"};
+    }
+    bool real_download(const std::string& filename,
+                       const Value& info_dict) override;
 };
 
 // ffmpeg -cookies scoping. Older releases ignore the "secure"

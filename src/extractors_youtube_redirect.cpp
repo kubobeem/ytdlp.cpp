@@ -1,7 +1,8 @@
 // YouTube redirect extractors. See extractors_youtube_redirect.hpp.
 // All classes only rewrite the URL into a YoutubeTab url_result; no
-// fetching. Login-required flags (_LOGIN_REQUIRED) have no core API
-// yet and are not represented (deviation, same as other groups).
+// fetching. initialize() auth runs first (youtube_base):
+// _LOGIN_REQUIRED is true for Favourites/Subscriptions/History
+// (feeds base), false for WatchLater/Recommended, as upstream.
 #include "extractors_youtube_redirect.hpp"
 
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include "utils_errors.hpp"
 #include "utils_parse.hpp"  // url_or_none
 #include "utils_url.hpp"    // parse_qs, url_quote
+#include "youtube_base.hpp"
 
 namespace ytdlp {
 namespace {
@@ -21,13 +23,16 @@ namespace {
 const char* kPlaylistIdRe =
     R"((?:(?:PL|LL|EC|UU|FL|RD|UL|TL|PU|OLAK5uy_)[0-9A-Za-z-_]{10,}|RDMM|WL|LL|LM))";
 
-#define IE_CLASS(name, key, valid)                                    \
+#define IE_CLASS(name, key, valid) IE_CLASS_LOGIN(name, key, valid, false)
+#define IE_CLASS_LOGIN(name, key, valid, login_required)              \
     class name : public InfoExtractor {                               \
     public:                                                           \
         std::string ie_key() const override { return key; }           \
         std::string valid_url() const override { return valid; }      \
         Value real_extract(const std::string& url,                    \
-                           ExtractContext&) override {
+                           ExtractContext& ctx) override {            \
+            youtube_initialize_auth_ctx(ctx.cookie_jar, ctx.params,   \
+                                        login_required, ctx.warn);
 #define IE_END } };
 
 IE_CLASS(YoutubeYtBeIE, "YoutubeYtBe",
@@ -57,8 +62,8 @@ IE_CLASS(YoutubeYtUserIE, "YoutubeYtUser", R"(ytuser:(?P<id>.+))")
                       "YoutubeTab", user_id);
 IE_END
 
-IE_CLASS(YoutubeFavouritesIE, "YoutubeFavourites",
-         R"(:ytfav(?:ou?rite)?s?)")
+IE_CLASS_LOGIN(YoutubeFavouritesIE, "YoutubeFavourites",
+         R"(:ytfav(?:ou?rite)?s?)", true)
     (void)url;
     return url_result("https://www.youtube.com/playlist?list=LL",
                       "YoutubeTab");
@@ -78,14 +83,14 @@ IE_CLASS(YoutubeRecommendedIE, "YoutubeRecommended",
                       "YoutubeTab");
 IE_END
 
-IE_CLASS(YoutubeSubscriptionsIE, "YoutubeSubscriptions",
-         R"(:ytsub(?:scription)?s?)")
+IE_CLASS_LOGIN(YoutubeSubscriptionsIE, "YoutubeSubscriptions",
+         R"(:ytsub(?:scription)?s?)", true)
     (void)url;
     return url_result("https://www.youtube.com/feed/subscriptions",
                       "YoutubeTab");
 IE_END
 
-IE_CLASS(YoutubeHistoryIE, "YoutubeHistory", R"(:ythis(?:tory)?)")
+IE_CLASS_LOGIN(YoutubeHistoryIE, "YoutubeHistory", R"(:ythis(?:tory)?)", true)
     (void)url;
     return url_result("https://www.youtube.com/feed/history",
                       "YoutubeTab");
@@ -128,6 +133,7 @@ IE_CLASS(YoutubeConsentRedirectIE, "YoutubeConsentRedirect",
 IE_END
 
 #undef IE_CLASS
+#undef IE_CLASS_LOGIN
 #undef IE_END
 }  // namespace
 

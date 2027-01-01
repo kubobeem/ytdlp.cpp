@@ -23,6 +23,8 @@
 #include "process_runner.hpp"  // run_process (ffmpeg execution)
 #include "utils_networking.hpp"  // strip_sensitive_headers_cross_origin
 #include "subtitle_convert.hpp"  // pure vtt/srt/ttml conversion
+#include "downloader_youtube_live_chat.hpp"  // live_chat protocol FD
+#include "extractor_net.hpp"  // FetchRequest (POST-capable deps.fetch)
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -588,6 +590,83 @@ bool download_sidecar(const Value& info, const Value& entry,
     return true;
 }
 
+// youtube_live_chat[_replay] subtitle entries are not a plain file
+// at entry['url'] (that is the watch page): they need the
+// YoutubeLiveChatFD acquisition loop (continuation paging), like
+// upstream's dl() dispatch. Fetching the URL directly used to save
+// the watch-page HTML as the .json subtitle. The FD gets the
+// remaining sidecar budget as max_filesize and a UrlOpener over
+// deps.fetch (the only CLI transport that carries a POST body).
+bool download_live_chat_sidecar(const Value& info, const Value& entry,
+                                const std::string& path,
+                                const CliOptions& opts,
+                                const CliDeps& deps,
+                                SidecarBudget& budget,
+                                std::ostream& out, std::ostream& err) {
+    if (!deps.fetch || unsafe_existing_output(path)) return false;
+    if (budget.limit && budget.remaining() < 0) return false;
+    Value sub = entry.deep_copy();
+    if (fstr(sub, "video_id").empty())
+        sub.set("video_id", Value(fstr(info, "id")));
+    Value headers = Value::object({});
+    for (const auto& [k, v] : sidecar_headers(info, entry))
+        headers.set(k, Value(v));
+    sub.set("http_headers", headers);
+    Value params = Value::object({});
+    if (budget.limit)
+        params.set("max_filesize", Value((double)budget.remaining()));
+    params.set("fragment_retries", Value(opts.fragment_retries));
+    // Inner HttpFD layer: 5xx/transport retries (fragment_retries
+    // above covers HTTPError escaping the fragment download).
+    params.set("retries", Value(opts.retries));
+    params.set("skip_download", Value(opts.skip_download));
+    YdlHooks hooks;
+    hooks.to_screen = [&out](const std::string& m) { out << m << "\n"; };
+    hooks.report_warning = [&err](const std::string& m) {
+        err << "WARNING: " << m << "\n";
+    };
+    hooks.report_error = [&err](const std::string& m) {
+        err << "ERROR: " << m << "\n";
+    };
+    UrlOpener urlopen = [&deps](const Request& req) {
+        FetchRequest fetch_req;
+        fetch_req.url = req.url();
+        if (req.data())
+            fetch_req.data =
+                std::string(req.data()->begin(), req.data()->end());
+        for (const auto& [k, v] : req.headers().items())
+            fetch_req.headers[k] = v;
+        auto res = deps.fetch(fetch_req);
+        if (!res || res->failed)
+            throw DownloadError("failed to fetch " + req.url());
+        return std::make_shared<Response>(
+            std::vector<uint8_t>(res->content.begin(),
+                                 res->content.end()),
+            res->final_url.empty() ? req.url() : res->final_url,
+            std::vector<std::pair<std::string, std::string>>{}, 200);
+    };
+    bool ok = false;
+    try {
+        YoutubeLiveChatFD fd(hooks, params, urlopen);
+        ok = fd.real_download(path, sub);
+    } catch (const std::exception& e) {
+        err << "ERROR: " << e.what() << "\n";
+        ok = false;
+    }
+    if (!ok) {
+        remove_quiet(path);
+        remove_quiet(path + ".part");
+        return false;
+    }
+    std::int64_t bytes = file_size_or_zero(path);
+    if (budget.limit && bytes > budget.remaining()) {
+        remove_quiet(path);
+        return false;
+    }
+    budget.used += bytes;
+    return true;
+}
+
 // ---- ffmpeg runner -------------------------------------------------
 // A local path handed to ffmpeg must not be reinterpreted as a
 // protocol or an option (same rule as cli.cpp), and ffmpeg
@@ -1067,7 +1146,16 @@ int write_subtitles(const Value& info, const std::string& media_path,
                         std::chrono::duration<double>(
                             opts.sleep_interval_subtitles));
                 }
-                ok = download_sidecar(info, *entry, path, deps, budget);
+                std::string entry_protocol = fstr(*entry, "protocol");
+                if (entry_protocol == "youtube_live_chat" ||
+                    entry_protocol == "youtube_live_chat_replay") {
+                    ok = download_live_chat_sidecar(info, *entry, path,
+                                                    opts, deps, budget,
+                                                    out, err);
+                } else {
+                    ok = download_sidecar(info, *entry, path, deps,
+                                          budget);
+                }
             }
             if (!ok) {
                 err << "ERROR: unable to download video subtitles for '"

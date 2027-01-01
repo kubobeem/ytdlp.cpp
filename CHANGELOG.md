@@ -8,6 +8,19 @@ becomes the GitHub Release notes when its tag is pushed, so add a
 
 ### Added
 
+- RTMP/RTMPE downloads, delegated to ffmpeg (upstream uses
+  rtmpdump): the `rtmp`/`rtmpe`/`rtmp_ffmpeg` protocols now
+  download instead of failing as unported, with explicit
+  errors for resume, `rtmp_conn`, URL userinfo, proxy and
+  scheme-mismatched `rtmp_protocol` (see README divergences).
+- `websocket_frag` downloader (upstream `WebSocketFragmentFD`):
+  ws/wss media fragments are streamed into ffmpeg's stdin over a
+  libcurl CONNECT_ONLY tunnel with an in-tree RFC 6455 client
+  (distro libcurl is usually built without the WebSocket
+  protocol). Bounded handshake/message/total receive
+  (max-filesize enforced while streaming), ping/pong and
+  fragmented-message handling, explicit errors when libcurl or
+  ffmpeg is missing.
 - More yt-dlp CLI options are parsed and wired (date ranges
   including relative expressions like `today-2weeks`, batch files,
   `--list-extractors`, get-* fields, playlist reverse/random,

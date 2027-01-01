@@ -4,12 +4,18 @@
 #include <algorithm>
 #include <cctype>
 
+#include "downloader_bunnycdn.hpp"
 #include "downloader_dash.hpp"
 #include "downloader_external.hpp"
 #include "downloader_f4m.hpp"
+#include "downloader_fc2.hpp"
 #include "downloader_hls.hpp"
 #include "downloader_ism.hpp"
 #include "downloader_mhtml.hpp"
+#include "downloader_niconico.hpp"
+#include "downloader_websocket.hpp"
+#include "downloader_youtube_live_chat.hpp"
+#include "downloader_soop.hpp"
 #include "downloader_http.hpp"
 #include "utils_url.hpp"
 
@@ -260,13 +266,43 @@ std::unique_ptr<FileDownloader> make_downloader(const std::string& name, YdlHook
     if (name == "aria2c") return external(std::make_unique<Aria2cFD>(hooks, params, std::move(urlopen), runner, jar));
     if (name == "httpie") return external(std::make_unique<HttpieFD>(hooks, params, std::move(urlopen), runner, jar));
     if (name == "ffmpeg") return external(std::make_unique<FFmpegFD>(hooks, params, std::move(urlopen), runner, jar));
+    if (name == "rtmp") {
+        // RtmpFD delegates to ffmpeg; an exe_path here names
+        // that ffmpeg binary, not rtmpdump.
+        Value p = params;
+        if (!exe_path.empty() && !p.find("ffmpeg_location"))
+            p.set("ffmpeg_location", Value(exe_path));
+        return std::make_unique<RtmpFD>(hooks, p, std::move(urlopen), runner, jar);
+    }
     if (name == "hls") return std::make_unique<HlsFD>(hooks, params, std::move(urlopen), runner, jar);
     if (name == "dash") return std::make_unique<DashSegmentsFD>(hooks, params, std::move(urlopen), runner, jar);
     if (name == "f4m") return std::make_unique<F4mFD>(hooks, params, std::move(urlopen));
     if (name == "ism") return std::make_unique<IsmFD>(hooks, params, std::move(urlopen));
     if (name == "mhtml") return std::make_unique<MhtmlFD>(hooks, params, std::move(urlopen));
-    // rtmp / niconico_live / fc2_live / websocket_frag /
+    // niconico_live / fc2_live / websocket_frag /
+    if (name == "niconico_live")
+        return std::make_unique<NiconicoLiveFD>(hooks, params, std::move(urlopen), runner, jar);
+    // rtmp / fc2_live / websocket_frag /
+    // fc2_live: heartbeat + FFmpegFD delegation.  The live control
+    // socket cannot ride in the info dict, so a registry-built
+    // downloader has none and fails closed with an explicit error
+    // until a WebSocket transport exists to inject one (see
+    // downloader_fc2.hpp); it never downloads heartbeat-less.
+    if (name == "fc2_live") return std::make_unique<FC2LiveFD>(hooks, params, std::move(urlopen), runner, jar);
+    // rtmp / niconico_live / websocket_frag /
+    if (name == "websocket_frag")
+        return std::make_unique<WebSocketFragmentFD>(hooks, params, std::move(urlopen), runner, jar);
+    // rtmp / niconico_live / fc2_live /
     // youtube_live_chat / bunnycdn / soopvod: not ported.
+    if (name == "youtube_live_chat")
+        return std::make_unique<YoutubeLiveChatFD>(hooks, params, std::move(urlopen));
+    // rtmp / niconico_live / fc2_live / websocket_frag /
+    // bunnycdn / soopvod: not ported.
+    if (name == "bunnycdn") return std::make_unique<BunnyCdnFD>(hooks, params, std::move(urlopen), runner, jar);
+    // youtube_live_chat / soopvod: not ported.
+    if (name == "soopvod")
+        return std::make_unique<SoopVodFD>(hooks, params, std::move(urlopen), runner, jar);
+    // youtube_live_chat / bunnycdn: not ported.
     return nullptr;
 }
 

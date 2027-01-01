@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "test_common.hpp"
+#include "utils_str.hpp"
 #include "utils_errors.hpp"
 #include "youtubedl.hpp"
 
@@ -771,6 +772,62 @@ int main() {
         CHECK(!saves(params_with({{"Cookiefile", Value("/tmp/x.txt")}})));
         CHECK(!saves(params_with(
             {{"cookiefile", Value(std::string("/tmp/x\0.txt", 11))}})));
+    }
+
+    {
+        // params['encoding'] / params['bidi_workaround']
+        // (wave2-05): write_string converts with 'ignore'
+        // semantics; unknown encoding throws (LookupError);
+        // bidi without bidiv/fribidi warns once, identity out.
+        std::string captured, captured_err;
+        YdlSinks sinks;
+        sinks.out = [&captured](const std::string& m) {
+            captured += m;
+        };
+        sinks.error = [&captured_err](const std::string& m) {
+            captured_err += m;
+        };
+        sinks.screen = sinks.error;
+        Value params = Value::object({});
+        params.set("encoding", Value("latin-1"));
+        YoutubeDL ydl(params, sinks);
+        ydl.to_stdout("a\xC3\xA9\xE7\x8C\xAB\xE2\x82\xAC");
+        CHECK_EQ(captured, std::string("a\xE9\n"));
+        Value bad = Value::object({});
+        bad.set("encoding", Value("bogus-enc-xyz"));
+        YoutubeDL ydl_bad(bad, sinks);
+        CHECK_THROWS(ydl_bad.to_stdout("x"));
+        Value bp = Value::object({});
+        bp.set("bidi_workaround", Value(true));
+        YoutubeDL ydl_bidi(bp, sinks);
+        captured.clear(); captured_err.clear();
+        ydl_bidi.to_stdout("hello");
+        ydl_bidi.to_stdout("world");
+        if (!bidi_workaround_available()) {
+            CHECK_EQ(captured, std::string("hello\nworld\n"));
+            size_t warns = 0, pos = 0;
+            while ((pos = captured_err.find(
+                        "Could not find fribidi", pos)) !=
+                   std::string::npos) { ++warns; ++pos; }
+            CHECK_EQ(warns, size_t(1));
+        }
+        // encode_output_text oracle values (upstream
+        // write_string on "a\u00e9\u732b\u20ac\n").
+        std::string msg = "a\xC3\xA9\xE7\x8C\xAB\xE2\x82\xAC\n";
+        CHECK_EQ(encode_output_text(msg, "ascii"),
+                 std::string("a\n"));
+        CHECK_EQ(encode_output_text(msg, "cp1252"),
+                 std::string("a\xE9\x80\n"));
+        CHECK_EQ(encode_output_text(msg, "utf-16le"),
+                 std::string("a\0\xE9\0+s\xAC \n\0", 10));
+        CHECK_EQ(encode_output_text(msg, ""), msg);
+        CHECK(output_encoding_known("utf-8"));
+        CHECK(!output_encoding_known("bogus-enc-xyz"));
+        CHECK_THROWS(encode_output_text(msg, "bogus-enc-xyz"));
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__ANDROID__)
+        CHECK_EQ(encode_output_text(msg, "shift_jis"),
+                 std::string("a\x94L\n"));
+#endif
     }
 
     return test_finish("youtubedl");

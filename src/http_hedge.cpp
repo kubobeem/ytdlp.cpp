@@ -1613,6 +1613,12 @@ std::optional<std::int64_t> HttpSession::download_file(
                 std::filesystem::symlink_status(path, ec)))
             return std::nullopt;
     }
+    if (is_file_url(url)) {
+        if (!impl_->opts.enable_file_urls) return std::nullopt;
+        return http_detail::file_url_download(
+            url, headers, path, nullptr, progress, max_bytes,
+            max_bytes_exceeded);
+    }
     FetchRequest req;
     req.url = url;
     req.headers = headers;
@@ -1641,6 +1647,12 @@ std::optional<std::int64_t> HttpSession::download_stream(
     const DownloadSink& sink, const DownloadProgress& progress,
     std::int64_t expected_size, std::int64_t max_bytes,
     bool* max_bytes_exceeded) {
+    if (is_file_url(url)) {
+        if (!impl_->opts.enable_file_urls) return std::nullopt;
+        return http_detail::file_url_download(
+            url, headers, "", sink, progress, max_bytes,
+            max_bytes_exceeded);
+    }
     FetchRequest req;
     req.url = url;
     req.headers = headers;

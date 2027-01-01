@@ -5,10 +5,14 @@
 #include <openssl/evp.h>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <regex>
 #include <openssl/evp.h>
 #include "utils_date.hpp"
+#include "utils_errors.hpp"
 #include "utils_parse.hpp"
 #include "utils_networking.hpp"
 #include "utils_url.hpp"
@@ -1004,14 +1008,21 @@ bool youtube_pot_fetch_required_arg(bool effective_required,
                                     const YoutubePoTokenPolicy& policy) {
   return effective_required || policy.recommended;
 }
-bool youtube_fetch_pot_allowed(const std::string& fetch_pot_arg,
-                               bool required_arg) {
+YoutubeFetchPotPolicy youtube_fetch_po_token_policy(
+    const std::string& fetch_pot_arg, bool required_arg) {
   std::string mode = fetch_pot_arg;
   if (mode != "never" && mode != "auto" && mode != "always")
     mode = "auto";
-  if (mode == "never") return false;
-  if (mode == "auto" && !required_arg) return false;
-  return true;
+  if (mode == "never")
+    return {mode, YoutubeFetchPotDecision::SkipNever};
+  if (mode == "auto" && !required_arg)
+    return {mode, YoutubeFetchPotDecision::SkipNotRequired};
+  return {mode, YoutubeFetchPotDecision::Fetch};
+}
+bool youtube_fetch_pot_allowed(const std::string& fetch_pot_arg,
+                               bool required_arg) {
+  return youtube_fetch_po_token_policy(fetch_pot_arg, required_arg)
+      .allowed();
 }
 Value youtube_po_token_policy_value(const YoutubePoTokenPolicy& policy) {
   return Value::object({
@@ -1275,19 +1286,11 @@ bool youtube_should_set_consent(bool has_auth_cookies,
 
 std::string youtube_pref_cookie_value(const std::string& existing,
                                       const std::string& lang) {
+  // dict(parse_qsl(existing)) then update + urlencode: values
+  // are percent/plus-decoded and re-encoded, blank values are
+  // dropped, a repeated key keeps its first position with the
+  // last value (Python dict assignment).
   std::vector<std::pair<std::string, std::string>> pairs;
-  size_t start = 0;
-  while (start < existing.size()) {
-    size_t amp = existing.find('&', start);
-    std::string part = existing.substr(
-        start, amp == std::string::npos ? std::string::npos
-                                        : amp - start);
-    size_t eq = part.find('=');
-    if (eq != std::string::npos)
-      pairs.emplace_back(part.substr(0, eq), part.substr(eq + 1));
-    if (amp == std::string::npos) break;
-    start = amp + 1;
-  }
   auto set = [&](const std::string& key, const std::string& value) {
     for (auto& pair : pairs) {
       if (pair.first == key) {
@@ -1297,12 +1300,26 @@ std::string youtube_pref_cookie_value(const std::string& existing,
     }
     pairs.emplace_back(key, value);
   };
+  size_t start = 0;
+  while (start < existing.size()) {
+    size_t amp = existing.find('&', start);
+    std::string part = existing.substr(
+        start, amp == std::string::npos ? std::string::npos
+                                        : amp - start);
+    size_t eq = part.find('=');
+    if (eq != std::string::npos && eq + 1 < part.size())
+      set(url_unquote_plus(part.substr(0, eq)),
+          url_unquote_plus(part.substr(eq + 1)));
+    if (amp == std::string::npos) break;
+    start = amp + 1;
+  }
   set("hl", lang.empty() ? "en" : lang);
   set("tz", "UTC");
   std::string out;
   for (const auto& pair : pairs) {
     if (!out.empty()) out += "&";
-    out += pair.first + "=" + pair.second;
+    out += url_quote_plus(pair.first) + "=" +
+           url_quote_plus(pair.second);
   }
   return out;
 }
@@ -1440,5 +1457,352 @@ bool youtube_download_should_retry(
   // (default 403/429): those statuses break out immediately.
   return std::find(statuses.begin(), statuses.end(), http_status) ==
          statuses.end();
+}
+
+// ---- YouTube authentication (see youtube_base.hpp) ----
+namespace {
+const char* kCookieHowtoWikiUrl =
+    "https://github.com/yt-dlp/yt-dlp/wiki/Extractors"
+    "#exporting-youtube-cookies";
+bool param_present(const Value& params, const char* key) {
+  const Value* v = params.find(key);
+  return v && !v->is_null();
+}
+Cookie youtube_domain_cookie(const std::string& name,
+                             const std::string& value, bool secure) {
+  // _set_cookie('.youtube.com', ...): a domain cookie for
+  // youtube.com and its subdomains, never any other origin;
+  // the jar's matching enforces that on every send.
+  Cookie c;
+  c.name = name;
+  c.value = value;
+  c.domain = ".youtube.com";
+  c.domain_specified = true;
+  c.domain_initial_dot = true;
+  c.path = "/";
+  c.path_specified = true;
+  c.secure = secure;
+  c.host_only = false;
+  return c;
+}
+// Python str(float): shortest round-trip, always with a '.'
+// (or exponent/inf/nan spelling).
+std::string python_float_str(double v) {
+  if (std::isnan(v)) return "nan";
+  if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
+  char buf[64];
+  auto res = std::to_chars(buf, buf + sizeof(buf), v);
+  std::string out(buf, res.ptr);
+  if (out.find_first_of(".eE") == std::string::npos) out += ".0";
+  return out;
+}
+bool youtube_https_origin(const std::string& url) {
+  size_t scheme_end = url.find("://");
+  if (scheme_end == std::string::npos) return false;
+  if (lower(url.substr(0, scheme_end)) != "https") return false;
+  std::string rest = url.substr(scheme_end + 3);
+  size_t auth_end = rest.find_first_of("/?#");
+  std::string authority = rest.substr(0, auth_end);
+  size_t at = authority.rfind('@');
+  if (at != std::string::npos) authority = authority.substr(at + 1);
+  size_t colon = authority.rfind(':');
+  if (colon != std::string::npos) authority = authority.substr(0, colon);
+  std::string host = lower(authority);
+  if (!host.empty() && host.back() == '.') host.pop_back();
+  const std::string suffix = ".youtube.com";
+  return host == "youtube.com" ||
+         (host.size() > suffix.size() &&
+          host.compare(host.size() - suffix.size(), suffix.size(),
+                       suffix) == 0);
+}
+}  // namespace
+
+std::string youtube_login_hint_for_method(
+    const std::optional<std::string>& method,
+    const std::string& netrc_machine) {
+  const std::string cookies_hint =
+      "See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ"
+      "#how-do-i-pass-cookies-to-yt-dlp  for how to manually "
+      "pass cookies";
+  const std::string password_hint =
+      "--username and --password, --netrc-cmd, or --netrc (" +
+      netrc_machine + ") to provide account credentials";
+  if (!method) return "";
+  if (*method == "any")
+    return "Use --cookies, --cookies-from-browser, " +
+           password_hint + ". " + cookies_hint;
+  if (*method == "password") return "Use " + password_hint;
+  if (*method == "cookies")
+    return "Use --cookies-from-browser or --cookies for the "
+           "authentication. " +
+           cookies_hint;
+  if (*method == "session_cookies")
+    return "Use --cookies for the authentication "
+           "(--cookies-from-browser might not work). " +
+           cookies_hint;
+  throw std::invalid_argument("unknown login hint method: " +
+                              *method);
+}
+
+std::string youtube_login_hint() {
+  return youtube_login_hint(youtube_login_hint_for_method("cookies"));
+}
+
+YoutubePerformLoginDecision youtube_perform_login_decision(
+    const std::optional<std::string>& username) {
+  if (!username || username->empty()) return {};
+  if (username->rfind("oauth", 0) == 0)
+    return {YoutubePerformLoginAction::kOAuthError,
+            "Login with OAuth is no longer supported. " +
+                youtube_login_hint()};
+  return {YoutubePerformLoginAction::kPasswordWarning,
+          "Login with password is not supported for YouTube. " +
+              youtube_login_hint()};
+}
+
+std::map<std::string, std::string> youtube_cookies(
+    const YoutubeDLCookieJar& jar, long long now_seconds) {
+  std::map<std::string, std::string> out;
+  for (const Cookie& c : jar.get_cookies_for_url(
+           "https://www.youtube.com", now_seconds))
+    out[c.name] = c.value.value_or("");
+  return out;
+}
+
+bool youtube_is_authenticated(
+    const std::map<std::string, std::string>& cookies) {
+  return youtube_has_auth_cookie_values(cookies);
+}
+
+bool youtube_is_authenticated(const YoutubeDLCookieJar& jar,
+                              long long now_seconds) {
+  return youtube_is_authenticated(youtube_cookies(jar, now_seconds));
+}
+
+std::optional<std::string> youtube_check_login_required(
+    bool login_required_flag, bool authenticated) {
+  if (!youtube_login_required(login_required_flag, authenticated))
+    return std::nullopt;
+  // raise_login_required(..., method=None) appends no hint of
+  // its own; the message already carries _youtube_login_hint.
+  return "Login details are needed to download this content. " +
+         youtube_login_hint();
+}
+
+std::optional<std::string> youtube_cookie_rotation_warning(
+    bool passed_auth_cookies, bool has_auth_cookies_now) {
+  if (!passed_auth_cookies || has_auth_cookies_now)
+    return std::nullopt;
+  return "The provided YouTube account cookies are no longer "
+         "valid. They have likely been rotated in the browser "
+         "as a security measure. For tips on how to effectively "
+         "export YouTube cookies, refer to  " +
+         std::string(kCookieHowtoWikiUrl) + " .";
+}
+
+YoutubeAuthInit youtube_initialize_auth(YoutubeDLCookieJar& jar,
+                                        const Value& params,
+                                        bool login_required_flag,
+                                        long long now_seconds) {
+  YoutubeAuthInit init;
+  // initialize(): _perform_login only with a truthy username.
+  // The password param is never read.
+  std::optional<std::string> username;
+  if (const Value* u = params.find("username");
+      u && u->is_string())
+    username = u->as_string();
+  auto decision = youtube_perform_login_decision(username);
+  if (decision.action == YoutubePerformLoginAction::kOAuthError) {
+    init.error = decision.message;
+    return init;
+  }
+  if (decision.action ==
+      YoutubePerformLoginAction::kPasswordWarning)
+    init.warnings.push_back(decision.message);
+  else if (param_present(params, "username"))
+    // Present but empty/non-string: upstream's gate skips
+    // _perform_login for '' and would crash on a non-string;
+    // warn explicitly instead of silently ignoring it. (An
+    // empty username with cookies is the mark_watched gate's
+    // business, not a login attempt, so only non-strings and
+    // non-empty values reach here -- empty is skipped.)
+    if (const Value* u = params.find("username");
+        u && !u->is_string())
+      init.warnings.push_back(
+          youtube_perform_login_decision("user").message);
+  if (!username || username->empty()) {
+    const Value* usenetrc = params.find("usenetrc");
+    if ((usenetrc && usenetrc->truthy()) ||
+        param_present(params, "netrc_location") ||
+        param_present(params, "netrc_cmd"))
+      // Deviation: upstream reads the netrc entry and then
+      // _perform_login warns/errors as above; netrc reading is
+      // not ported, so say so instead of silently doing
+      // nothing. (The CLI already explicit-errors these.)
+      init.warnings.push_back(
+          "Login with netrc is not supported for YouTube. " +
+          youtube_login_hint());
+  }
+  // _preferred_lang (evaluated by _initialize_pref).
+  std::string lang;
+  auto langs = configuration_arg(params, "lang", "youtube",
+                                 std::nullopt, true);
+  if (!langs.empty() && !langs[0].empty()) {
+    lang = langs[0];
+    if (!youtube_supported_lang_code(lang)) {
+      init.error =
+          "Unsupported language code: " + lang +
+          ". Supported language codes (case-sensitive): "
+          "af, az, id, ms, bs, ca, cs, da, de, et, en-IN, "
+          "en-GB, en, es, es-419, es-US, eu, fil, fr, fr-CA, "
+          "gl, hr, zu, is, it, sw, lv, lt, hu, nl, no, uz, "
+          "pl, pt-PT, pt, ro, sq, sk, sl, sr-Latn, fi, sv, "
+          "vi, tr, be, bg, ky, kk, mk, mn, ru, sr, uk, el, "
+          "hy, iw, ur, ar, fa, ne, mr, hi, as, bn, pa, gu, "
+          "or, ta, te, kn, ml, si, th, lo, my, ka, am, km, "
+          "zh-CN, zh-TW, zh-HK, ja, ko.";
+      return init;
+    }
+    if (lang != "en")
+      init.warnings.push_back(
+          "Preferring \"" + lang +
+          "\" translated fields. Note that some metadata "
+          "extraction may fail or be incorrect.");
+  }
+  auto cookies = youtube_cookies(jar, now_seconds);
+  bool has_auth = youtube_is_authenticated(cookies);
+  // _initialize_pref, then _initialize_consent.
+  auto pref = cookies.find("PREF");
+  jar.set_cookie(youtube_domain_cookie(
+      "PREF",
+      youtube_pref_cookie_value(
+          pref == cookies.end() ? "" : pref->second, lang),
+      /*secure=*/false));
+  auto socs = cookies.find("SOCS");
+  if (youtube_should_set_consent(
+          has_auth, socs == cookies.end() ? "" : socs->second))
+    jar.set_cookie(
+        youtube_domain_cookie("SOCS", "CAI", /*secure=*/true));
+  // _initialize_cookie_auth + _check_login_required.
+  auto cookie_auth = youtube_initialize_cookie_auth(has_auth);
+  init.passed_auth_cookies = cookie_auth.passed_auth_cookies;
+  init.debug = cookie_auth.debug;
+  init.authenticated = has_auth;
+  init.error =
+      youtube_check_login_required(login_required_flag, has_auth);
+  return init;
+}
+
+YoutubeAuthInit youtube_initialize_auth_ctx(
+    std::shared_ptr<YoutubeDLCookieJar>& jar, const Value& params,
+    bool login_required_flag,
+    const std::function<void(const std::string&)>& warn) {
+  if (!jar) jar = std::make_shared<YoutubeDLCookieJar>();
+  YoutubeAuthInit init =
+      youtube_initialize_auth(*jar, params, login_required_flag);
+  if (warn)
+    for (const std::string& w : init.warnings) warn(w);
+  if (init.error) throw ExtractorError(*init.error, true);
+  return init;
+}
+
+bool youtube_mark_watched_gate(const Value& params) {
+  const Value* mw = params.find("mark_watched");
+  if (!mw || !mw->truthy()) return false;
+  return param_present(params, "username") ||
+         param_present(params, "cookiefile") ||
+         param_present(params, "cookiesfrombrowser");
+}
+
+std::optional<std::string> youtube_mark_watched_skip_warning(
+    const Value& params) {
+  const Value* mw = params.find("mark_watched");
+  if (!mw || !mw->truthy() || youtube_mark_watched_gate(params))
+    return std::nullopt;
+  return "Not marking watched: no YouTube account cookies or "
+         "login were provided. " +
+         youtube_login_hint();
+}
+
+std::string youtube_generate_cpn(const unsigned char bytes[16]) {
+  static const char* kAlphabet =
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+      "0123456789-_";
+  std::string out;
+  for (int i = 0; i < 16; ++i) out += kAlphabet[bytes[i] & 63];
+  return out;
+}
+
+std::vector<YoutubeMarkWatchedStep> youtube_mark_watched_plan(
+    const std::vector<Value>& player_responses,
+    const std::string& cpn) {
+  std::vector<YoutubeMarkWatchedStep> steps;
+  const char* keys[2] = {"videostatsPlaybackUrl",
+                         "videostatsWatchtimeUrl"};
+  for (int is_full = 0; is_full < 2; ++is_full) {
+    std::string label = is_full ? "fully " : "";
+    YoutubeMarkWatchedStep step;
+    step.note = "Marking " + label + "watched";
+    // get_first(player_responses, ('playbackTracking', key,
+    // 'baseUrl'), expected_type=url_or_none)
+    std::optional<std::string> base_url;
+    for (const Value& pr : player_responses) {
+      const Value* tracking = pr.find("playbackTracking");
+      const Value* entry =
+          tracking ? tracking->find(keys[is_full]) : nullptr;
+      const Value* url = entry ? entry->find("baseUrl") : nullptr;
+      if (url && url->is_string()) {
+        if (auto valid = url_or_none(url->as_string())) {
+          base_url = valid;
+          break;
+        }
+      }
+    }
+    if (!base_url || !youtube_https_origin(*base_url)) {
+      step.warning = "Unable to mark " + label + "watched";
+      steps.push_back(std::move(step));
+      return steps;
+    }
+    QueryParams qs = parse_qs(*base_url);
+    std::string len_str = "1.5";
+    if (const auto* len = qs.get("len");
+        len && !len->empty())
+      len_str = len->front();
+    // float(len) - 1; upstream raises ValueError on a
+    // non-numeric len, here it is the same explicit warning as
+    // a missing URL (marking watched is non-fatal upstream).
+    char* end = nullptr;
+    double video_length = std::strtod(len_str.c_str(), &end);
+    bool len_ok = end != len_str.c_str();
+    if (len_ok) {
+      while (*end == ' ' || *end == '\t') ++end;
+      len_ok = *end == '\0';
+    }
+    if (!len_ok) {
+      step.warning = "Unable to mark " + label + "watched";
+      steps.push_back(std::move(step));
+      return steps;
+    }
+    std::string cmt = python_float_str(video_length - 1);
+    qs.set("ver", {"2"});
+    qs.set("cpn", {cpn});
+    qs.set("cmt", {cmt});
+    qs.set("el", {"detailpage"});
+    if (is_full) {
+      qs.set("st", {"0"});
+      qs.set("et", {cmt});
+    }
+    std::string url = *base_url;
+    std::string fragment;
+    if (size_t hash = url.find('#'); hash != std::string::npos) {
+      fragment = url.substr(hash);
+      url.erase(hash);
+    }
+    if (size_t q = url.find('?'); q != std::string::npos)
+      url.erase(q);
+    step.url = url + "?" + urlencode_query(qs) + fragment;
+    steps.push_back(std::move(step));
+  }
+  return steps;
 }
 }  // namespace ytdlp

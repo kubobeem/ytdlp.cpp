@@ -3,6 +3,7 @@
 #include "cli.hpp"
 #include "cli_internal.hpp"
 #include "cache.hpp"
+#include "remote_components.hpp"
 #include "pp_exec.hpp"    // --exec validation/expansion/shell runner
 #include "cli_wire_auth.hpp"
 #include "cli_wire_download.hpp"
@@ -10,6 +11,7 @@
 #include "utils_networking.hpp"  // resolve_proxies
 #include "pp_modify_chapters.hpp"
 #include "pp_sponsorblock.hpp"
+#include "downloader_soop.hpp"  // soopvod cookie refresh
 
 #include <algorithm>
 #include <array>
@@ -78,6 +80,7 @@
 #include "utils_date.hpp"
 #include "utils_errors.hpp"
 #include "utils_networking.hpp"  // strip_sensitive_headers_cross_origin
+#include "utils_str.hpp"  // --encoding / --bidi-workaround helpers
 #include "utils_misc.hpp"   // replace_extension, expand_path
 #include "utils_url.hpp"    // iri_to_uri (link files)
 #include <regex>
@@ -378,7 +381,8 @@ std::optional<std::int64_t> download_hls(
     std::string* error,
     const std::optional<std::int64_t>& max_filesize = std::nullopt,
     int concurrent_fragments = 1,
-    const Value& info = Value::object({})) {
+    const Value& info = Value::object({}),
+    bool allow_unplayable_formats = false, bool test = false) {
     auto fail = [&](const std::string& msg) -> std::optional<std::int64_t> {
         if (error) *error = msg;
         return std::nullopt;
@@ -415,11 +419,18 @@ std::optional<std::int64_t> download_hls(
         pl = parse_hls_playlist(*text, media_url);
     }
     if (pl.segments.empty()) return fail("HLS playlist has no segments");
+    // --test: only the first fragment (upstream HlsFD
+    // fragments[:1]); the init segment is still fetched.
+    if (test) pl.segments.resize(1);
     if (!pl.ended)
         return fail("live HLS streams are not supported yet");
     if (!pl.key_method.empty() && pl.key_method != "NONE" &&
-        pl.key_method != "AES-128")
+        pl.key_method != "AES-128" && !allow_unplayable_formats)
         return fail("unsupported HLS encryption: " + pl.key_method);
+    // --allow-unplayable-formats: upstream HlsFD.can_download
+    // returns true and the encrypted segments are downloaded
+    // raw (only AES-128 is ever decrypted); same here. The key
+    // URI of an unsupported method is never fetched.
     std::optional<std::string> key;
     if (pl.key_method == "AES-128") {
         if (!pl.key_url) return fail("HLS AES-128 key URI missing");
@@ -545,6 +556,109 @@ std::map<std::string, std::string> merge_headers(const Value& info,
     return out;
 }
 
+// ---- --check-formats / --check-all-formats / --no-check-formats ----
+// Upstream YoutubeDL._check_formats test-downloads each format
+// (dl(test=True), first _TEST_FILE_SIZE=10241 bytes, discarded).
+// The CLI probe is the same shape through CliDeps::probe_url:
+// one bounded request with exactly the headers/cookies a
+// download of that format would send (merge_headers + session
+// jar), so checking never widens the credential boundary, and
+// the discarded prefix is not charged to --max-filesize (the
+// upstream test params likewise drop max_filesize). Only
+// http(s) URLs are probed: a format this CLI cannot download
+// anyway (rtmp, ftp, file without --enable-file-urls, no URL)
+// counts as not working, data: counts as working without any
+// request, and file: is never read by the probe.
+bool format_needs_testing(const Value& f) {
+    const Value* drm = f.find("has_drm");
+    if (drm && drm->truthy()) return true;
+    const Value* nt = f.find("__needs_testing");
+    return nt && nt->truthy();
+}
+
+std::string format_probe_url(const Value& fmt) {
+    const Value* fragments = fmt.find("fragments");
+    if (fragments && fragments->is_array() &&
+        !fragments->as_array().empty()) {
+        const Value& frag = fragments->as_array()[0];
+        std::string furl = fstr(frag, "url");
+        if (!furl.empty()) return furl;
+        std::string path = fstr(frag, "path");
+        if (!path.empty()) return resolve_url(fstr(fmt, "url"), path);
+    }
+    std::string protocol = format_protocol(fmt);
+    if ((protocol == "http_dash_segments" ||
+         protocol == "http_dash_segments_generator" ||
+         protocol == "f4m" || protocol == "ism") &&
+        !fstr(fmt, "manifest_url").empty())
+        return fstr(fmt, "manifest_url");
+    return fstr(fmt, "url");
+}
+
+bool probe_format(const Value& info, const Value& fmt,
+                  const CliOptions& opts, const CliDeps& deps) {
+    if (const Value* working = fmt.find("__working");
+        working && !working->is_null())
+        return working->truthy();  // upstream cache, no request
+    std::string url = format_probe_url(fmt);
+    std::string low = lower(url);
+    if (starts_with(low, "data:")) return true;
+    if (starts_with(low, "file:"))
+        return opts.enable_file_urls;  // never read by the probe
+    if (!starts_with(low, "http://") && !starts_with(low, "https://"))
+        return false;
+    auto headers = merge_headers(info, fmt);
+    bool has_range = false;
+    for (const auto& [k, v] : headers) {
+        (void)v;
+        if (lower(k) == "range") has_range = true;
+    }
+    if (!has_range) headers["Range"] = "bytes=0-10240";
+    try {
+        if (deps.probe_url) return deps.probe_url(url, headers);
+        if (deps.get_bytes_capped)
+            return deps.get_bytes_capped(url, headers, 10241)
+                .has_value();
+        if (deps.get_bytes) return deps.get_bytes(url, headers).has_value();
+    } catch (...) {
+        return false;  // a throwing probe is a failed format
+    }
+    return false;
+}
+
+// Probe one format with upstream's screen messages. warning=true
+// reports failures as WARNING (selection path), false as [info]
+// (--check-all-formats in process_video_result). Results are
+// cached in *cache by format_id+url (upstream __working), so a
+// format picked by several selector passes is probed once.
+bool check_one_format(const Value& info, const Value& fmt,
+                      const CliOptions& opts, const CliDeps& deps,
+                      std::ostream& screen, std::ostream& err,
+                      bool warning,
+                      std::map<std::string, bool>* cache) {
+    std::string key = fstr(fmt, "format_id") + "\n" + fstr(fmt, "url");
+    if (cache) {
+        if (auto it = cache->find(key); it != cache->end())
+            return it->second;
+    }
+    bool preset = false;
+    if (const Value* w = fmt.find("__working"); w && !w->is_null())
+        preset = true;
+    if (!preset)
+        screen << "[info] Testing format "
+               << sanitize_log_text(fstr(fmt, "format_id")) << "\n";
+    bool ok = probe_format(info, fmt, opts, deps);
+    if (cache) (*cache)[key] = ok;
+    if (!ok && !preset) {
+        std::string msg = "Unable to download format " +
+                          sanitize_log_text(fstr(fmt, "format_id")) +
+                          ". Skipping...";
+        if (warning) err << "WARNING: " << msg << "\n";
+        else screen << "[info] " << msg << "\n";
+    }
+    return ok;
+}
+
 // Resolve url_result chains; returns final info + extractor key used.
 struct Resolved {
     Value info;
@@ -607,7 +721,8 @@ bool is_playlist(const Value& info) {
 // boundary; upstream would hand some to site IEs, e.g. wistia:),
 // and spaces/backslashes/controls inside an http(s) URL.
 std::optional<std::string> normalize_url(const std::string& in,
-                                         std::string* error) {
+                                         std::string* error,
+                                         bool enable_file_urls = false) {
     std::string url = trim(in);
     if (url.empty()) {
         *error = "empty URL";
@@ -698,8 +813,25 @@ std::optional<std::string> normalize_url(const std::string& in,
         return std::nullopt;
     }
     std::string scheme = lower(url.substr(0, scheme_end));
+    if (scheme == "file") {
+        // --enable-file-urls only, and only the local forms
+        // file_url_to_path accepts (file:///abs,
+        // file://localhost/abs); never rewritten to http.
+        if (!enable_file_urls) {
+            *error = "file:// URLs are disabled by default for "
+                     "security reasons. Use --enable-file-urls "
+                     "to enable at your own risk: " + in;
+            return std::nullopt;
+        }
+        std::string canon = "file://" + url.substr(scheme_end + 3);
+        if (!file_url_to_path(canon)) {
+            *error = "invalid file URL (expected "
+                     "file:///absolute/path): " + in;
+            return std::nullopt;
+        }
+        return canon;
+    }
     if (scheme != "http" && scheme != "https") {
-        // Includes file:/// -- rejected, never rewritten.
         *error = "unsupported URL scheme '" + scheme + "': " + in;
         return std::nullopt;
     }
@@ -815,7 +947,12 @@ std::optional<std::int64_t> download_external_format(
             hdrs.set(k, Value(v));
         dl_info.set("http_headers", hdrs);
     }
-    Value params = Value::object({});
+    // Explicit retry/rate/sleep values must reach the external
+    // tool (curl --retry/--limit-rate, aria2c limit, fragment
+    // retries, ...); building a fresh params object here used
+    // to drop them silently on this path.
+    Value params = external_retry_rate_params(
+        opts.download_wire, opts.sleep_interval_requests);
     {
         Value ext = Value::object({});
         for (const auto& [k, v] : opts.external_downloader)
@@ -834,15 +971,31 @@ std::optional<std::int64_t> download_external_format(
                    Value(static_cast<long long>(*max_filesize)));
     if (opts.hls_prefer_native)
         params.set("hls_prefer_native", Value(*opts.hls_prefer_native));
+    // ExternalFD/HlsFD/F4mFD can_download gate (upstream
+    // params['allow_unplayable_formats']).
+    params.set("allow_unplayable_formats",
+               Value(opts.allow_unplayable_formats));
     if (opts.socket_timeout)
         params.set("socket_timeout", Value(*opts.socket_timeout));
     params.set("continuedl", Value(opts.continue_dl));
     params.set("overwrites", Value(true));
+    if (opts.test) params.set("test", Value(true));
     if (deps.progress_with_newline)
         params.set("progress_with_newline", Value(true));
     if (*basename == "ffmpeg" &&
         spec.find_first_of("/\\") != std::string::npos)
         params.set("ffmpeg_location", Value(spec));
+    else if (*basename == "ffmpeg" &&
+             !opts.post_wire.ffmpeg_location.empty())
+        params.set("ffmpeg_location",
+                   Value(opts.post_wire.ffmpeg_location));
+    // --proxy must reach the external downloader params:
+    // ffmpeg takes it via HTTP_PROXY env (never argv), and
+    // the RTMP path refuses a proxy explicitly instead of
+    // connecting directly.  Unspecified stays unset (direct).
+    if (opts.proxy && !opts.proxy->empty())
+        params.set("proxy", Value(*opts.proxy));
+    if (opts.verbose) params.set("verbose", Value(true));
 
     std::string captured_error;
     YdlHooks hooks;
@@ -913,6 +1066,21 @@ std::optional<std::int64_t> download_external_format(
         std::error_code ec;
         std::filesystem::remove(path, ec);
     }
+    // --sleep-requests: space successive external launches by
+    // the interval (the tool's own internal requests cannot be
+    // throttled from here; see README).  First launch: no wait.
+    if (opts.sleep_interval_requests > 0 &&
+        opts.download_wire.external_pacer) {
+        double now = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now()
+                             .time_since_epoch())
+                         .count();
+        double delay = opts.download_wire.external_pacer->reserve(
+            opts.sleep_interval_requests, now);
+        if (delay > 0)
+            std::this_thread::sleep_for(
+                std::chrono::duration<double>(delay));
+    }
     bool ok = false;
     try {
         ok = fd->download(path, dl_info).first;
@@ -967,6 +1135,7 @@ std::optional<std::int64_t> download_format_to(
                   opts.concurrent_fragment_downloads);
     std::string protocol = format_protocol(fmt);
     bool is_hls = protocol == "m3u8" || protocol == "m3u8_native";
+    bool is_soop = protocol == "soopvod";
     auto headers = merge_headers(info, fmt);
     std::string url = fstr(fmt, "url");
     std::string dl_error;
@@ -995,13 +1164,35 @@ std::optional<std::int64_t> download_format_to(
                 static_cast<std::int64_t>(exact_size), *min_filesize);
         return std::nullopt;
     }
-    if (external_applies(opts, protocol)) {
+    // RTMP has no native CLI path: the library RtmpFD delegates
+    // to ffmpeg, so route rtmp/rtmpe/rtmp_ffmpeg there by
+    // default (and for an explicit rtmp:native, which names
+    // that same downloader).  A downloader named specifically
+    // for rtmp is honoured (and errors explicitly when it
+    // cannot handle RTMP); a *default* downloader that cannot
+    // handle RTMP falls through to the ffmpeg delegation, as
+    // upstream falls through to its native RtmpFD.
+    bool is_rtmp = protocol == "rtmp" || protocol == "rtmpe" ||
+                   protocol == "rtmp_ffmpeg";
+    if (external_applies(opts, protocol) || is_rtmp) {
         bool fallthrough = false;
         std::string ext_error;
+        ExternalSelection sel = external_selection(opts, protocol);
+        if (is_rtmp && (!sel.spec || lower(*sel.spec) == "native")) {
+            sel.spec = "ffmpeg";
+            sel.specific = true;
+        }
         auto ext_bytes = download_external_format(
-            info, fmt, path, deps, opts,
-            external_selection(opts, protocol), err, &ext_error,
+            info, fmt, path, deps, opts, sel, err, &ext_error,
             &fallthrough, max_filesize);
+        if (fallthrough && is_rtmp) {
+            fallthrough = false;
+            sel.spec = "ffmpeg";
+            sel.specific = true;
+            ext_bytes = download_external_format(
+                info, fmt, path, deps, opts, sel, err, &ext_error,
+                &fallthrough, max_filesize);
+        }
         if (!fallthrough) {
             if (ext_bytes && min_filesize &&
                 *ext_bytes < *min_filesize) {
@@ -1018,10 +1209,72 @@ std::optional<std::int64_t> download_format_to(
         // Default downloader cannot handle this protocol:
         // native path below (upstream semantics).
     }
-    if (is_hls) {
-        bytes = download_hls(url, headers, path, deps, err, &dl_error,
-                             max_filesize, concurrent_fragments,
-                             info);
+    if (is_hls || is_soop) {
+        // soopvod is HLS plus the CloudFront cookie-refresh side
+        // thread (downloader/soop.py). The refresh POST goes
+        // through deps.fetch so its Set-Cookie lands in the same
+        // session jar the segment fetches read; without the
+        // extractor-supplied refresh params, a fetcher, or the
+        // jar, fail explicitly instead of downloading a playlist
+        // whose cookies expire mid-download.
+        std::unique_ptr<SoopCookieRefresher> refresher;
+        if (is_soop) {
+            Value merged = info;
+            if (fmt.is_object())
+                for (const auto& [k, v] : fmt.as_object()) merged.set(k, v);
+            std::string perr;
+            auto rp = soop_refresh_params(merged, &perr);
+            std::string referer = fstr(merged, "webpage_url");
+            if (!rp) {
+                dl_error = perr;
+            } else if (referer.rfind("http://", 0) != 0 &&
+                       referer.rfind("https://", 0) != 0) {
+                dl_error = "soopvod format is missing a valid "
+                           "'webpage_url' (needed as the cookie-refresh "
+                           "Referer); refusing to download without "
+                           "CloudFront cookie refresh";
+            } else if (!deps.fetch || !deps.cookie_jar) {
+                dl_error = "soopvod download needs the HTTP session "
+                           "(fetcher + cookie jar) for CloudFront cookie "
+                           "refresh, which is not wired here";
+            } else {
+                err << "[soop_vod] Downloading Soop subscription VOD HLS\n";
+                auto jar = deps.cookie_jar;
+                auto fetch = deps.fetch;
+                auto err_mu = std::make_shared<std::mutex>();
+                refresher = std::make_unique<SoopCookieRefresher>(
+                    *rp,
+                    [jar, m3u8_url = rp->m3u8_url] {
+                        return soop_cloudfront_expiration(jar, m3u8_url);
+                    },
+                    [fetch, params = *rp, referer] {
+                        Request req =
+                            soop_cloudfront_auth_request(params, referer);
+                        FetchRequest fr;
+                        fr.url = req.url();
+                        if (req.data())
+                            fr.data = std::string(req.data()->begin(),
+                                                  req.data()->end());
+                        for (const auto& [k, v] : req.headers().items())
+                            fr.headers[k] = v;
+                        auto res = fetch(fr);
+                        if (!res || res->failed)
+                            throw std::runtime_error(
+                                "private_auth.php request failed");
+                    },
+                    [&err, err_mu](const std::string& msg) {
+                        std::lock_guard<std::mutex> lock(*err_mu);
+                        err << sanitize_log_text(msg) << "\n" << std::flush;
+                    });
+                refresher->start();
+            }
+        }
+        if (dl_error.empty())
+            bytes = download_hls(url, headers, path, deps, err, &dl_error,
+                                 max_filesize, concurrent_fragments,
+                                 info, opts.allow_unplayable_formats,
+                                 opts.test);
+        if (refresher) refresher->stop();
     } else if (fragments && fragments->is_array() &&
                !fragments->as_array().empty()) {
         std::unique_ptr<std::FILE, decltype(&std::fclose)> fp(
@@ -1030,6 +1283,9 @@ std::optional<std::int64_t> download_format_to(
         std::int64_t total = 0;
         ProgressReporter reporter{deps, err, info, path};
         size_t n = fragments->as_array().size();
+        // --test: first fragment only (upstream dash/f4m/ism/
+        // mhtml fragment truncation).
+        if (opts.test && n > 1) n = 1;
         // -N window fetch, in-order write (sequential under
         // --max-filesize, as in download_hls).
         std::vector<std::string> frag_urls;
@@ -1130,6 +1386,23 @@ std::optional<std::int64_t> download_format_to(
         };
         std::int64_t expected = expected_filesize(fmt);
         bool exceeded = false;
+        // --test (upstream HttpFD): stop at _TEST_FILE_SIZE
+        // (10241) bytes and succeed with the truncated file.
+        // A Range request bounds the transfer on compliant
+        // servers (upstream chunk_size=_TEST_FILE_SIZE does
+        // the same); the post-truncate below covers servers
+        // that ignore Range.  An explicit Range header from
+        // the format is left alone.
+        constexpr std::int64_t kTestFileSize = 10241;
+        if (opts.test) {
+            bool has_range = false;
+            for (const auto& [k, v] : headers)
+                if (lower(k) == "range") has_range = true;
+            if (!has_range)
+                headers["Range"] =
+                    "bytes=0-" + std::to_string(kTestFileSize - 1);
+            expected = -1;
+        }
         if (max_filesize && deps.download_file_capped) {
             bytes = deps.download_file_capped(
                 url, headers, path, progress,
@@ -1140,6 +1413,18 @@ std::optional<std::int64_t> download_format_to(
                               url, headers, path, progress,
                               expected > 0 ? expected : -1)
                         : deps.download_file(url, headers, path, progress);
+        }
+        if (bytes && opts.test && *bytes > kTestFileSize) {
+            std::error_code tec;
+            std::filesystem::resize_file(
+                path, static_cast<std::uintmax_t>(kTestFileSize),
+                tec);
+            if (tec) {
+                dl_error = "failed writing to " + path;
+                bytes = std::nullopt;
+            } else {
+                bytes = kTestFileSize;
+            }
         }
         reporter.finish_line();
         if (!bytes && exceeded && max_filesize)
@@ -1261,24 +1546,40 @@ bool has_image_sequence_pattern(const std::string& path) {
     return false;
 }
 
-// Mux video+audio files with ffmpeg (-c copy, re-encode audio as a
-// fallback). False when ffmpeg is missing or muxing fails.
-bool mux_with_ffmpeg(const std::string& video_path,
-                     const std::string& audio_path,
-                     const std::string& out_path,
-                     const std::optional<std::int64_t>& limit = std::nullopt) {
+// See merge_stream_present in cli_output.cpp: explicit codec
+// wins, a missing codec is inferred from the container so a
+// generic video part is not mapped as if it had audio.
+bool mux_stream_present(const Value& f, bool audio) {
+    std::string codec = lower(fstr(f, audio ? "acodec" : "vcodec"));
+    if (codec == "none") return false;
+    if (!codec.empty()) return true;
+    return audio ? !has_video(f) : has_video(f);
+}
+
+// Mux merge parts with ffmpeg (-c copy, re-encode audio as a
+// fallback). Each part contributes its video stream (when it
+// has one) and its audio stream (when it has one), so
+// --video/--audio-multistreams merges keep every selected
+// stream. False when ffmpeg is missing or muxing fails.
+bool mux_with_ffmpeg(
+    const std::vector<std::pair<std::string, Value>>& parts,
+    const std::string& out_path,
+    const std::optional<std::int64_t>& limit = std::nullopt) {
+    if (parts.empty() || parts.size() > 64) return false;
     // ffmpeg -y truncates whatever out_path names, following a
     // pre-planted symlink; write to a temp sibling and rename.
     // Inputs are local files only: -protocol_whitelist file stops
     // a crafted container/playlist from making ffmpeg fetch
     // http:/concat:/etc. references embedded in metadata.
-    if (looks_like_ffmpeg_playlist(video_path) ||
-        looks_like_ffmpeg_playlist(audio_path) ||
-        unsafe_existing_file(video_path) ||
-        unsafe_existing_file(audio_path) ||
-        has_image_sequence_pattern(video_path) ||
-        has_image_sequence_pattern(audio_path))
-        return false;
+    for (const auto& [part_path, fmt] : parts) {
+        if (looks_like_ffmpeg_playlist(part_path) ||
+            unsafe_existing_file(part_path) ||
+            has_image_sequence_pattern(part_path))
+            return false;
+        if (!mux_stream_present(fmt, false) &&
+            !mux_stream_present(fmt, true))
+            return false;
+    }
     // The output extension selects the muxer: .m3u8/.mpd would
     // spawn segment files at predictable names.
     {
@@ -1293,16 +1594,30 @@ bool mux_with_ffmpeg(const std::string& video_path,
     std::string tmp_path = tmp.path;
     if (tmp_path.empty()) return false;
     for (int attempt = 0; attempt < 2; ++attempt) {
-        std::vector<std::string> args = {
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-protocol_whitelist", "file",
-            "-i", ffmpeg_local_path(video_path),
-            "-protocol_whitelist", "file",
-            "-i", ffmpeg_local_path(audio_path),
-            "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "copy",
-            "-c:a", attempt == 0 ? "copy" : "aac",
-            ffmpeg_local_path(tmp_path)};
+        std::vector<std::string> args = {"ffmpeg", "-y", "-loglevel",
+                                         "error"};
+        for (const auto& [part_path, fmt] : parts) {
+            (void)fmt;
+            args.push_back("-protocol_whitelist");
+            args.push_back("file");
+            args.push_back("-i");
+            args.push_back(ffmpeg_local_path(part_path));
+        }
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (mux_stream_present(parts[i].second, false)) {
+                args.push_back("-map");
+                args.push_back(std::to_string(i) + ":v:0");
+            }
+            if (mux_stream_present(parts[i].second, true)) {
+                args.push_back("-map");
+                args.push_back(std::to_string(i) + ":a:0");
+            }
+        }
+        args.push_back("-c:v");
+        args.push_back("copy");
+        args.push_back("-c:a");
+        args.push_back(attempt == 0 ? "copy" : "aac");
+        args.push_back(ffmpeg_local_path(tmp_path));
         add_ffmpeg_size_cap(args, limit);
         int rc = run_ffmpeg(args);
         if (rc < 0) break;  // ffmpeg not started: retrying cannot help
@@ -2572,6 +2887,90 @@ int apply_sponsorblock_modify_chapters(const Value& info_in,
     }
 }
 
+}  // namespace cli_detail
+
+std::string cli_merge_output_ext(const CliOptions& opts,
+                                 const Value& info,
+                                 const std::vector<Value>& selected) {
+    // Upstream _merge: video/audio format lists by codec !=
+    // 'none' (a missing codec counts, like f.get('vcodec')).
+    std::vector<std::optional<std::string>> vcodecs, acodecs;
+    std::vector<std::string> vexts, aexts;
+    auto codec = [](const Value& f, const char* key)
+        -> std::optional<std::string> {
+        const Value* v = f.find(key);
+        if (!v || v->is_null()) return std::nullopt;
+        return v->is_string() ? std::optional<std::string>(v->as_string())
+                              : std::optional<std::string>(v->dump());
+    };
+    for (const auto& f : selected) {
+        auto vc = codec(f, "vcodec"), ac = codec(f, "acodec");
+        bool is_video = vc != std::optional<std::string>("none");
+        bool is_audio = ac != std::optional<std::string>("none");
+        if (!vc && !ac) {
+            // No codec info at all (Generic direct-media
+            // formats): upstream counts the format as both
+            // streams and lands on mkv, but the CLI selected
+            // this pair as video+audio parts, so infer the
+            // role from the extension instead -- an mp4+m4a
+            // pair merges to mp4, as it did before this option
+            // existed. Explicit codec fields keep upstream
+            // semantics above.
+            std::string ext = lower(fstr(f, "ext"));
+            is_audio = ext == "m4a" || ext == "mp3" ||
+                       ext == "opus" || ext == "ogg" ||
+                       ext == "wav" || ext == "flac" ||
+                       ext == "aac" || ext == "weba";
+            is_video = !is_audio;
+        }
+        if (is_video) {
+            vcodecs.push_back(vc);
+            vexts.push_back(lower(fstr(f, "ext")));
+        }
+        if (is_audio) {
+            acodecs.push_back(ac);
+            aexts.push_back(lower(fstr(f, "ext")));
+        }
+    }
+    std::vector<std::string> preferences;
+    if (!opts.merge_output_format && opts.prefer_free_formats)
+        // --prefer-free-formats (upstream _merge): prefer webm,
+        // then mkv, when no explicit merge-output-format given.
+        preferences = {"webm", "mkv"};
+    if (opts.merge_output_format) {
+        size_t pos = 0;
+        while (pos <= opts.merge_output_format->size()) {
+            size_t slash = opts.merge_output_format->find('/', pos);
+            std::string entry = opts.merge_output_format->substr(
+                pos, slash == std::string::npos ? std::string::npos
+                                                : slash - pos);
+            // Only supported containers may become the output
+            // extension / ffmpeg muxer. Upstream's prefix
+            // validation lets junk through ("mp4junk" -> ext
+            // "mp4junk", "mp4/" -> ext ""); dropping those
+            // entries is a deliberate safety divergence, every
+            // valid value behaves identically.
+            if (entry == "avi" || entry == "flv" || entry == "mkv" ||
+                entry == "mov" || entry == "mp4" || entry == "webm")
+                preferences.push_back(entry);
+            if (slash == std::string::npos) break;
+            pos = slash + 1;
+        }
+    }
+    std::string ext =
+        get_compatible_ext(vcodecs, acodecs, vexts, aexts, preferences);
+    if (ext.empty()) ext = "mkv";
+    // Upstream process_info: with merge_output_format unset, a
+    // webm merge that must embed a thumbnail becomes mkv.
+    if (!opts.merge_output_format && ext == "webm" &&
+        opts.embed_thumbnail) {
+        const Value* thumbs = info.find("thumbnails");
+        if (thumbs && thumbs->truthy()) ext = "mkv";
+    }
+    return ext;
+}
+
+namespace cli_detail {
 int process_video(const Value& info_in, const std::string& extractor,
                   const CliOptions& opts, const CliDeps& deps,
                   std::ostream& out, std::ostream& err,
@@ -2581,6 +2980,18 @@ int process_video(const Value& info_in, const std::string& extractor,
     // Mutable copy: SponsorBlock fetch (after_filter) attaches
     // sponsorblock_chapters to info before download/PP stages.
     Value info = info_in;
+    // -S/--format-sort(-force): order formats with FormatSorter
+    // before any listing/printing/selection, like upstream
+    // process_ie_result. Inactive (no user sort, no force) the
+    // extractor order and CLI score ranking are unchanged.
+    const bool format_presorted = format_sort_active(opts);
+    if (format_presorted) {
+        std::string sort_error = sort_info_formats(info, opts, &err);
+        if (!sort_error.empty()) {
+            err << "ERROR: " << sanitize_log_text(sort_error) << "\n";
+            return 1;
+        }
+    }
     // Screen (info) output: suppressed under --quiet, redirected
     // to stderr under --quiet --verbose (upstream screen stream).
     // Data output (JSON/get-*/tables) always stays on `out`.
@@ -2665,6 +3076,78 @@ int process_video(const Value& info_in, const std::string& extractor,
             return 1;
         }
     }
+    // --check-all-formats (check_formats is True upstream):
+    // probe every format and thumbnail up front and drop the
+    // undownloadable ones, so listings, -j dumps and selection
+    // below only ever see working formats. Probing runs
+    // best-first like upstream's reversed LazyList. The other
+    // modes probe lazily during selection (see select_checked).
+    std::map<std::string, bool> check_cache;
+    std::optional<std::vector<Value>> checked_all;
+    if (opts.check_formats == CheckFormatsMode::All) {
+        std::ostream& cscreen =
+            screen_suppressed ? suppressed_sink : screen;
+        if (const Value* thumbs = info.find("thumbnails");
+            thumbs && thumbs->is_array() &&
+            !thumbs->as_array().empty()) {
+            std::vector<Value> kept;
+            for (auto it = thumbs->as_array().rbegin();
+                 it != thumbs->as_array().rend(); ++it) {
+                Value thumb = *it;
+                std::string tid = fstr(thumb, "id");
+                cscreen << "[info] Testing thumbnail "
+                        << sanitize_log_text(tid) << "\n";
+                Value probe_fmt = Value::object({});
+                probe_fmt.set("format_id", Value(tid));
+                probe_fmt.set("url", Value(fstr(thumb, "url")));
+                if (probe_format(info, probe_fmt, opts, deps))
+                    kept.push_back(thumb);
+                else
+                    cscreen << "[info] Unable to connect to thumbnail "
+                            << sanitize_log_text(tid) << ". Skipping...\n";
+            }
+            std::reverse(kept.begin(), kept.end());
+            info.set("thumbnails", Value(Value::Array(std::move(kept))));
+        }
+        std::vector<Value> all = info_formats(info);
+        std::vector<Value> kept;
+        for (auto it = all.rbegin(); it != all.rend(); ++it) {
+            Value f = *it;
+            // DRM formats are removed before checking upstream
+            // (unless --allow-unplayable-formats): never probe
+            // a format selection cannot pick anyway.
+            if (!opts.allow_unplayable_formats) {
+                const Value* hd = f.find("has_drm");
+                if (hd && hd->truthy() &&
+                    !(hd->is_string() && hd->as_string() == "maybe"))
+                    continue;
+            }
+            bool ok = check_one_format(info, f, opts, deps, cscreen,
+                                       err, false, &check_cache);
+            f.set("__working", Value(ok));
+            if (ok) {
+                f.erase("__needs_testing");
+                kept.push_back(f);
+            }
+        }
+        std::reverse(kept.begin(), kept.end());
+        checked_all = kept;
+        // Reflect the survivors in the info dict itself so -j /
+        // --print-json / metafiles dump the checked list, like
+        // upstream's LazyList formats. Only when the extractor
+        // actually gave a formats list (a synthesized single
+        // format must not turn into a circular formats entry).
+        if (const Value* orig = info.find("formats");
+            orig && orig->is_array()) {
+            std::vector<Value> dumped;
+            for (const auto& f : kept) {
+                Value d = f;
+                d.erase("__working");
+                dumped.push_back(d);
+            }
+            info.set("formats", Value(Value::Array(std::move(dumped))));
+        }
+    }
     if (opts.dump_single_json && !opts.dump_json && !opts.print_json &&
         !opts.no_simulate) {
         *counted = true;
@@ -2717,76 +3200,299 @@ int process_video(const Value& info_in, const std::string& extractor,
             return 0;
         }
     }
+    // --check-all-formats survivors when probed (their order
+    // preserves the presorted order when -S is active).
+    auto formats = checked_all ? *checked_all : info_formats(info);
+    // Upstream process_info_dict: DRM formats (has_drm truthy
+    // and not 'maybe') are removed before listing/selection
+    // unless --allow-unplayable-formats was given. The summary
+    // ("best: ..."), the -F table and selection all see the
+    // same filtered list; --check-formats probing therefore
+    // only sees DRM formats under --allow-unplayable-formats
+    // (or has_drm='maybe').
+    bool drm_removed_all = false;
+    if (!opts.allow_unplayable_formats) {
+        std::vector<Value> kept;
+        for (const auto& f : formats) {
+            const Value* hd = f.find("has_drm");
+            bool drm = hd && hd->truthy() &&
+                       !(hd->is_string() && hd->as_string() == "maybe");
+            if (!drm) kept.push_back(f);
+        }
+        drm_removed_all = !formats.empty() && kept.empty();
+        formats = kept;
+    }
     if (!opts.get_url && !opts.get_filename && !opts.get_format &&
-        !screen_suppressed)
-        screen << format_info_summary(info, extractor);
-    auto formats = info_formats(info);
+        !screen_suppressed) {
+        // Summary sees the same checked/DRM-filtered list as
+        // selection (score-ranked unless presorted).
+        Value summary_info = info.deep_copy();
+        summary_info.set("formats", Value(Value::Array(formats)));
+        screen << format_info_summary(
+            summary_info, extractor,
+            format_presorted ? &formats : nullptr);
+    }
     if (opts.list_formats) {
-        out << format_format_table(info);
+        out << format_format_table(
+            info, effective_listformats_table(opts), &formats,
+            format_presorted);
         if (formats.empty()) {
-            err << "ERROR: no downloadable formats found\n";
+            err << "ERROR: "
+                << (drm_removed_all
+                        ? "This video is DRM protected"
+                        : "no downloadable formats found")
+                << "\n";
             return 1;
         }
         if (!opts.no_simulate) return 0;  // list_only simulate
     }
-    // Format selection, including "video+audio" merge specs.
-    std::vector<Value> selected;
+    // Format selection, including "video+audio" merge specs,
+    // comma-separated multiple downloads, "all" (--all-formats)
+    // and "mergeall". Each group is one output file: a merge
+    // group has >1 parts, pruned by the multistreams flags.
+    const bool allow_multi_video =
+        effective_allow_multiple_video_streams(opts);
+    const bool allow_multi_audio =
+        effective_allow_multiple_audio_streams(opts);
+    const bool prefer_free = opts.prefer_free_formats;
+    std::vector<std::vector<Value>> selected_groups;
+    // Selection with format checking. --check-formats
+    // ('selected') probes each candidate the selector picks and
+    // falls through to the next one on failure, like upstream's
+    // lazy _check_formats inside build_format_selector; the
+    // default (Unset) does the same only for has_drm /
+    // __needs_testing formats; --no-check-formats and
+    // --check-all-formats (already probed above) never probe
+    // here. A format that fails is removed from the pool, so
+    // fallback chains (a/b) and merge parts re-select cleanly.
+    auto select_checked =
+        [&](const std::string& sel_spec,
+            std::string* sel_err) -> std::optional<Value> {
+        std::vector<Value> pool = formats;
+        while (true) {
+            auto picked = select_format(pool, sel_spec, sel_err,
+                                        format_presorted, prefer_free);
+            if (!picked) return std::nullopt;
+            bool must_check =
+                opts.check_formats == CheckFormatsMode::Selected ||
+                (opts.check_formats == CheckFormatsMode::Unset &&
+                 format_needs_testing(*picked));
+            if (!must_check) return picked;
+            std::ostream& cscreen =
+                screen_suppressed ? suppressed_sink : screen;
+            if (check_one_format(info, *picked, opts, deps, cscreen,
+                                 err, true, &check_cache)) {
+                picked->set("__working", Value(true));
+                picked->erase("__needs_testing");
+                return picked;
+            }
+            std::string pid = fstr(*picked, "format_id");
+            std::string purl = fstr(*picked, "url");
+            std::vector<Value> rest;
+            for (const auto& f : pool)
+                if (!(fstr(f, "format_id") == pid &&
+                      fstr(f, "url") == purl))
+                    rest.push_back(f);
+            if (rest.size() == pool.size()) return std::nullopt;
+            pool = std::move(rest);
+            if (pool.empty()) {
+                if (sel_err)
+                    *sel_err = "format '" + sel_spec +
+                               "' is not available (see -F)";
+                return std::nullopt;
+            }
+        }
+    };
+    // all/mergeall yield a whole list at once: probe-filter it
+    // with the same must-check rule (selected: every format,
+    // unset: only has_drm/__needs_testing; check-all already
+    // probed, no-check never probes).
+    auto filter_checked = [&](std::vector<Value> list) {
+        std::vector<Value> kept;
+        for (auto& f : list) {
+            bool must_check =
+                opts.check_formats == CheckFormatsMode::Selected ||
+                (opts.check_formats == CheckFormatsMode::Unset &&
+                 format_needs_testing(f));
+            if (!must_check) {
+                kept.push_back(f);
+                continue;
+            }
+            std::ostream& cscreen =
+                screen_suppressed ? suppressed_sink : screen;
+            if (check_one_format(info, f, opts, deps, cscreen, err,
+                                 true, &check_cache)) {
+                f.set("__working", Value(true));
+                f.erase("__needs_testing");
+                kept.push_back(f);
+            }
+        }
+        return kept;
+    };
     std::string spec = trim(opts.format_spec);
-    size_t plus = spec.find('+');
     std::string sel_error;
-    if (plus != std::string::npos) {
-        auto v = select_format(formats, spec.substr(0, plus), &sel_error);
-        auto a = v ? select_format(formats, spec.substr(plus + 1), &sel_error)
-                   : std::nullopt;
-        if (!v || !a) {
-            err << "ERROR: " << sel_error << "\n";
-            return 1;
+    auto split_top = [](const std::string& text, char delim) {
+        std::vector<std::string> parts;
+        int depth = 0;
+        size_t begin = 0;
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '[') ++depth;
+            else if (text[i] == ']') depth = std::max(0, depth - 1);
+            else if (text[i] == delim && depth == 0) {
+                parts.push_back(trim(text.substr(begin, i - begin)));
+                begin = i + 1;
+            }
         }
-        selected = {*v, *a};
-    } else {
-        auto format = select_format(formats, spec, &sel_error);
+        parts.push_back(trim(text.substr(begin)));
+        return parts;
+    };
+    auto base_name = [](const std::string& part) {
+        return lower(trim(part.substr(0, part.find('['))));
+    };
+    if (spec.empty()) {
+        auto format = select_checked(spec, &sel_error);
         if (!format) {
-            err << "ERROR: " << sel_error << "\n";
+            err << "ERROR: "
+                << (drm_removed_all ? std::string(
+                                          "This video is DRM protected")
+                                    : sel_error)
+                << "\n";
             return 1;
         }
-        selected = {*format};
-        std::string b = lower(spec);
-        if (b.empty() && opts.extract_audio) {
+        std::vector<Value> selected{*format};
+        if (opts.extract_audio) {
             // -x with no -f: yt-dlp's default format becomes
             // bestaudio/best, so take the audio-only format
             // directly (251 opus on YouTube) instead of going
             // through the bestvideo+bestaudio merge path below
             // and discarding the video part.
             std::string audio_err;
-            if (auto audio = select_format(formats, "bestaudio", &audio_err);
+            if (auto audio = select_checked("bestaudio", &audio_err);
                 audio && has_audio(*audio))
                 selected = {*audio};
-        } else if (b.empty()) {
-            // No -f given: yt-dlp's default is bestvideo+bestaudio.
-            // When a video-only format beats the best muxed one
-            // (YouTube: 2160p video-only vs 360p muxed), merge it
-            // with best audio instead of settling for low-res muxed.
-            // Explicit "-f best" keeps the single-file muxed choice.
+        } else {
+            // No -f given: yt-dlp's default is
+            // bestvideo*+bestaudio/best, or
+            // bestvideo+bestaudio/best when
+            // --audio-multistreams is on. When a video-only
+            // format beats the best muxed one (YouTube: 2160p
+            // video-only vs 360p muxed), merge it with best
+            // audio instead of settling for low-res muxed.
             std::string verr, aerr;
-            auto video = select_format(formats, "bestvideo", &verr);
-            auto audio = select_format(formats, "bestaudio", &aerr);
+            auto video = select_checked("bestvideo", &verr);
+            auto audio = select_checked("bestaudio", &aerr);
             if (video && audio && !has_audio(*video) &&
                 !has_video(*audio) &&
-                fnum(*video, "height") > fnum(*format, "height"))
+                (allow_multi_audio ||
+                 fnum(*video, "height") > fnum(*format, "height")))
                 selected = {*video, *audio};
         }
         // Plain "best" landing on a video-only format (no muxed
-        // format exists, e.g. niconico): pair it with best audio and
-        // merge, like yt-dlp's bestvideo+bestaudio default.
+        // format exists, e.g. niconico): pair it with best audio
+        // and merge, like yt-dlp's bestvideo+bestaudio default.
         if (selected.size() == 1 && !opts.extract_audio &&
-            (b.empty() || b == "best" || b == "b") &&
             has_video(*format) && !has_audio(*format)) {
             std::string audio_err;
-            if (auto audio = select_format(formats, "bestaudio", &audio_err);
+            if (auto audio = select_checked("bestaudio", &audio_err);
                 audio && !has_video(*audio))
                 selected.push_back(*audio);
         }
+        selected_groups.push_back(std::move(selected));
+    } else {
+        for (const std::string& part : split_top(spec, ',')) {
+            if (part.empty()) {
+                err << "ERROR: invalid format specification: "
+                    << spec << "\n";
+                return 1;
+            }
+            if (base_name(part) == "all") {
+                auto all = filter_checked(select_all_formats(
+                    formats, part, &sel_error, prefer_free,
+                    format_presorted));
+                if (all.empty()) {
+                    err << "ERROR: "
+                        << (sel_error.empty()
+                                ? "no working format matches '" + part +
+                                      "' (see -F)"
+                                : sel_error)
+                        << "\n";
+                    return 1;
+                }
+                for (auto& f : all)
+                    selected_groups.push_back({std::move(f)});
+                continue;
+            }
+            if (base_name(part) == "mergeall") {
+                auto merged = filter_checked(select_mergeall_formats(
+                    formats, part, allow_multi_video, allow_multi_audio,
+                    &sel_error, prefer_free, format_presorted));
+                if (merged.empty()) {
+                    err << "ERROR: "
+                        << (sel_error.empty()
+                                ? "no working format matches '" + part +
+                                      "' (see -F)"
+                                : sel_error)
+                        << "\n";
+                    return 1;
+                }
+                selected_groups.push_back(std::move(merged));
+                continue;
+            }
+            auto merge_parts = split_top(part, '+');
+            if (merge_parts.size() > 64) {
+                err << "ERROR: too many formats to merge (max 64): "
+                    << part << "\n";
+                return 1;
+            }
+            std::vector<Value> group;
+            for (const std::string& sub : merge_parts) {
+                if (sub.empty() || base_name(sub) == "all" ||
+                    base_name(sub) == "mergeall") {
+                    err << "ERROR: invalid format specification: "
+                        << spec << "\n";
+                    return 1;
+                }
+                auto got = select_checked(sub, &sel_error);
+                if (!got) {
+                    err << "ERROR: " << sel_error << "\n";
+                    return 1;
+                }
+                // Iterative pairwise _merge pruning, like
+                // upstream ((a+b)+c): duplicate streams are
+                // dropped unless the matching multistreams
+                // flag allows them.
+                group.push_back(*got);
+                if (group.size() > 1)
+                    group = prune_merge_formats(
+                        group, allow_multi_video, allow_multi_audio);
+            }
+            if (group.empty()) {
+                err << "ERROR: no format matches '" << part
+                    << "' (see -F)\n";
+                return 1;
+            }
+            // Plain "best" landing on a video-only format: pair
+            // with best audio (existing CLI behaviour).
+            std::string b = lower(part);
+            if (group.size() == 1 && !opts.extract_audio &&
+                (b == "best" || b == "b") && has_video(group[0]) &&
+                !has_audio(group[0])) {
+                std::string audio_err;
+                if (auto audio = select_checked("bestaudio", &audio_err);
+                    audio && !has_video(*audio))
+                    group.push_back(*audio);
+            }
+            selected_groups.push_back(std::move(group));
+        }
     }
+    if (selected_groups.empty()) {
+        err << "ERROR: no downloadable formats found\n";
+        return 1;
+    }
+    // Flat view for get-url/get-format/exec: every selected part.
+    std::vector<Value> selected;
+    for (const auto& g : selected_groups)
+        selected.insert(selected.end(), g.begin(), g.end());
     *counted = true;
     if (int prc = emit_print_templates(
             opts, info,
@@ -2804,37 +3510,47 @@ int process_video(const Value& info_in, const std::string& extractor,
             for (const auto& f : selected)
                 out << fstr(f, "format") << "\n";
         if (opts.get_filename) {
-            Value fmt = selected[0];
-            if (selected.size() > 1) {
-                std::string vext = lower(fstr(fmt, "ext"));
-                fmt.set("ext",
-                        Value(vext == "webm" ? "mkv" : "mp4"));
+            for (const auto& group : selected_groups) {
+                // deep_copy: Value copies share the object, and
+                // setting the merged ext must not pollute the
+                // selected part itself.
+                Value fmt = group[0].deep_copy();
+                if (group.size() > 1)
+                    fmt.set("ext", Value(cli_merge_output_ext(
+                                       opts, info, group)));
+                out << ((opts.files.autonumber_start ||
+                         opts.files.autonumber_size ||
+                         opts.files.outtmpl_na_placeholder)
+                            ? cli_files_output_path(
+                                  opts.files,
+                                  cli_files_effective_template(
+                                      opts.files, opts.output_template),
+                                  info, fmt)
+                            : output_path_for(opts.output_template,
+                                              info, fmt, &opts))
+                    << "\n";
             }
-            out << ((opts.files.autonumber_start ||
-                     opts.files.autonumber_size ||
-                     opts.files.outtmpl_na_placeholder)
-                        ? cli_files_output_path(
-                              opts.files,
-                              cli_files_effective_template(
-                                  opts.files, opts.output_template),
-                              info, fmt)
-                        : output_path_for(opts.output_template, info,
-                                          fmt, &opts))
-                << "\n";
         }
         if (!opts.no_simulate) return 0;
     }
     if (opts.simulate || print_implies_simulate(opts)) {
         if (!screen_suppressed) {
             screen << "  Selected format:";
-            for (size_t i = 0; i < selected.size(); ++i)
-                screen << (i ? " + " : " ")
-                       << sanitize_log_text(fstr(selected[i], "format_id"))
-                       << " "
-                       << sanitize_log_text(fstr(selected[i], "ext"))
-                       << " ("
-                       << sanitize_log_text(format_protocol(selected[i]))
-                       << ")";
+            for (size_t gi = 0; gi < selected_groups.size(); ++gi) {
+                const auto& group = selected_groups[gi];
+                for (size_t i = 0; i < group.size(); ++i)
+                    screen << (gi == 0 && i == 0 ? " "
+                               : i ? " + "
+                                   : ", ")
+                           << sanitize_log_text(
+                                  fstr(group[i], "format_id"))
+                           << " "
+                           << sanitize_log_text(fstr(group[i], "ext"))
+                           << " ("
+                           << sanitize_log_text(
+                                  format_protocol(group[i]))
+                           << ")";
+            }
             screen << "\n";
             if (sidecars_requested(opts) || metafiles_requested(opts))
                 screen << "  Sidecars: subtitles/thumbnail/metafiles "
@@ -2842,20 +3558,58 @@ int process_video(const Value& info_in, const std::string& extractor,
         }
         return 0;
     }
+    // One output file per selected group; --all-formats /
+    // comma specs therefore download each format in turn,
+    // like upstream process_info per selected format.
+    auto download_group = [&](std::vector<Value> selected) -> int {
     // --max-downloads is enforced by the limits state (rc 101,
     // --break-per-input reset, 0 = unlimited); the download_wire
     // counter mirrors the same cap for params/library use and
     // must not double-enforce it here.
-    if (opts.extract_audio && selected.size() > 1)
-        selected = {selected[1]};  // audio part only
+    if (opts.extract_audio && selected.size() > 1) {
+        // Keep every audio-bearing part (multiple under
+        // --audio-multistreams); video-only parts are dropped
+        // instead of merged-then-discarded.
+        std::vector<Value> audio_parts;
+        for (const auto& f : selected)
+            if (mux_stream_present(f, true)) audio_parts.push_back(f);
+        if (!audio_parts.empty()) selected = std::move(audio_parts);
+    }
     // Output path (ext adjusted for HLS concatenation / merging).
-    Value fmt = selected[0];
+    // deep_copy: the merged ext/format_id set below must not
+    // pollute selected[0] (Value copies share the object; the
+    // unplayable-parts naming reads each part's own format_id).
+    Value fmt = selected[0].deep_copy();
     bool merging = selected.size() > 1;
     std::string protocol = format_protocol(fmt);
-    bool is_hls = protocol == "m3u8" || protocol == "m3u8_native";
+    bool is_hls = protocol == "m3u8" || protocol == "m3u8_native" ||
+                  protocol == "soopvod";
     if (merging) {
-        std::string vext = lower(fstr(fmt, "ext"));
-        fmt.set("ext", Value(vext == "webm" ? "mkv" : "mp4"));
+        std::string merge_ext =
+            cli_merge_output_ext(opts, info, selected);
+        if (!opts.merge_output_format && merge_ext == "mkv" &&
+            opts.embed_thumbnail) {
+            CliOptions no_embed = opts;
+            no_embed.embed_thumbnail = false;
+            if (cli_merge_output_ext(no_embed, info, selected) ==
+                "webm")
+                err << "WARNING: webm doesn't support embedding a "
+                       "thumbnail, mkv will be used\n";
+        }
+        fmt.set("ext", Value(merge_ext));
+        // Upstream merged dict: format_id is the parts joined
+        // with '+', so %(format_id)s reflects the merge.
+        std::string joined_id, joined_format;
+        for (const auto& f : selected) {
+            if (!joined_id.empty()) joined_id += "+";
+            joined_id += fstr(f, "format_id");
+            if (!joined_format.empty()) joined_format += "+";
+            joined_format += fstr(f, "format");
+        }
+        if (!joined_id.empty())
+            fmt.set("format_id", Value(joined_id));
+        if (!joined_format.empty())
+            fmt.set("format", Value(joined_format));
     } else if (is_hls) {
         // Concatenated TS unless the playlist carries an fMP4 init;
         // we cannot know before fetching, so name it .ts (playable
@@ -2954,6 +3708,11 @@ int process_video(const Value& info_in, const std::string& extractor,
             for (const auto& [k, v] : selected[0].as_object())
                 merged.set(k, v);
         merged.set("ext", Value(fstr(fmt, "ext")));
+        if (selected.size() > 1) {
+            merged.set("format_id", Value(fstr(fmt, "format_id")));
+            merged.set("requested_formats",
+                       Value(Value::Array(selected)));
+        }
         std::string media_ext = fstr(fmt, "ext");
         sidecar_rc |= write_info_json_file(
             merged, path, media_ext, opts, "video", out, err);
@@ -3057,6 +3816,32 @@ int process_video(const Value& info_in, const std::string& extractor,
         }
         return finish(path);
     }
+    // Existing "<dest>.part": the CLI direct path downloads to
+    // a claimed temp sibling and has no append/Range resume, so
+    // it cannot honour continuedl for that file.  Say so
+    // explicitly (pure decision in cli_wire_download) instead
+    // of silently re-downloading; the .part is left untouched.
+    // Library/external continuedl resume is unaffected.
+    if (opts.continue_dl) {
+        std::error_code pec;
+        auto pst = std::filesystem::symlink_status(path + ".part", pec);
+        bool regular = !pec && std::filesystem::is_regular_file(pst);
+        std::int64_t part_size = 0;
+        if (regular) {
+            auto sz = std::filesystem::file_size(path + ".part", pec);
+            if (!pec) part_size = static_cast<std::int64_t>(sz);
+        }
+        double exact = fnum(fmt, "filesize");
+        std::optional<std::int64_t> expected;
+        if (exact > 0 && exact < 9.0e18)
+            expected = static_cast<std::int64_t>(exact);
+        if (part_resume_decision(true, regular, part_size, expected) !=
+            PartResumeDecision::kNoPart)
+            err << "WARNING: " << sanitize_log_text(path + ".part")
+                << " exists but the CLI download path cannot resume"
+                   " .part files; re-downloading from scratch"
+                   " (.part left untouched)\n";
+    }
     // --paths temp: intermediary files are downloaded there
     // and renamed over the destination (same filesystem; a
     // cross-device rename fails explicitly below instead of
@@ -3093,7 +3878,8 @@ int process_video(const Value& info_in, const std::string& extractor,
                 std::int64_t min_actual = -1;
                 std::string converted =
                     external_applies(opts,
-                                     format_protocol(selected[0]))
+                                     format_protocol(selected[0])) ||
+                            opts.test
                         ? std::string()
                         : download_and_convert_audio(
                               info, selected[0], path, want, deps, err,
@@ -3177,100 +3963,229 @@ int process_video(const Value& info_in, const std::string& extractor,
         }
         return finish(path);
     }
-    // Merge: download both parts, mux with ffmpeg.
+    // Merge: download every part, mux with ffmpeg. Under
+    // --allow-unplayable-formats upstream refuses to merge
+    // (data corruption) and keeps both parts as separate
+    // f<format_id> files; warn before downloading, like it does.
+    if (opts.allow_unplayable_formats)
+        err << "WARNING: You have requested merging of multiple "
+               "formats while also allowing unplayable formats to "
+               "be downloaded. The formats won't be merged to "
+               "prevent data corruption.\n";
     auto part_ext = [](const Value& f) {
         std::string p = format_protocol(f);
-        if (p == "m3u8" || p == "m3u8_native") return std::string("ts");
+        if (p == "m3u8" || p == "m3u8_native" || p == "soopvod")
+            return std::string("ts");
         std::string e = sanitize_ext(fstr(f, "ext"));
         return e.empty() ? std::string("bin") : e;
     };
     // Unpredictable temp names (created O_EXCL): the old fixed
     // "<path>.part-video.<ext>" could be pre-planted as a symlink
     // and the download truncated its target.
-    std::string video_part = make_temp_sibling(temp_base(
-        path + ".part-video." + part_ext(selected[0])));
-    std::string audio_part = make_temp_sibling(temp_base(
-        path + ".part-audio." + part_ext(selected[1])));
-    if (video_part.empty() || audio_part.empty()) {
-        if (!video_part.empty()) std::filesystem::remove(video_part, ec);
-        if (!audio_part.empty()) std::filesystem::remove(audio_part, ec);
-        err << "ERROR: cannot create temporary file next to " << path
-            << "\n";
-        return 1;
+    std::vector<std::string> part_paths;
+    for (size_t i = 0; i < selected.size(); ++i) {
+        std::string kind = has_video(selected[i]) && !has_audio(selected[i])
+                               ? "video"
+                           : has_audio(selected[i]) &&
+                                     !has_video(selected[i])
+                               ? "audio"
+                               : "part";
+        part_paths.push_back(make_temp_sibling(temp_base(
+            path + ".part-" + kind + std::to_string(i) + "." +
+            part_ext(selected[i]))));
     }
-    std::string dl_error, dl_error2;
-    std::optional<std::int64_t> vbytes, abytes;
+    auto remove_parts = [&]() {
+        for (const auto& pp : part_paths)
+            if (!pp.empty()) remove_partial_output(pp);
+    };
+    for (const auto& pp : part_paths) {
+        if (pp.empty()) {
+            remove_parts();
+            err << "ERROR: cannot create temporary file next to "
+                << path << "\n";
+            return 1;
+        }
+    }
+    std::vector<std::optional<std::int64_t>> part_bytes(
+        selected.size());
+    std::vector<std::string> part_errors(selected.size());
     if (media_budget) {
         // Under a size limit the parts download one after the
         // other against the remaining budget: in parallel each
-        // could spend the whole limit before either finished.
-        vbytes = download_format_to(info, selected[0], video_part, deps,
-                                    err, &dl_error, media_budget, opts);
-        if (vbytes) {
-            std::optional<std::int64_t> rest = std::max<std::int64_t>(
-                0, *media_budget - *vbytes);
-            abytes = download_format_to(info, selected[1], audio_part,
-                                        deps, err, &dl_error2, rest, opts);
-            if (dl_error.empty()) dl_error = dl_error2;
+        // could spend the whole limit before the others finished.
+        std::int64_t spent = 0;
+        for (size_t i = 0; i < selected.size(); ++i) {
+            std::optional<std::int64_t> rest =
+                std::max<std::int64_t>(0, *media_budget - spent);
+            part_bytes[i] = download_format_to(
+                info, selected[i], part_paths[i], deps, err,
+                &part_errors[i], rest, opts);
+            if (!part_bytes[i]) break;
+            spent += *part_bytes[i];
         }
     } else {
-        std::ostringstream err_v, err_a;
-        std::thread tv([&] {
-            vbytes = download_format_to(info, selected[0], video_part, deps,
-                                        err_v, &dl_error, media_budget, opts,
-                                        effective_concurrent(
-                                            (opts.concurrent_fragment_downloads + 1) / 2));
-        });
-        std::thread ta([&] {
-            abytes = download_format_to(info, selected[1], audio_part, deps,
-                                        err_a, &dl_error2, media_budget, opts,
-                                        effective_concurrent(
-                                            (opts.concurrent_fragment_downloads + 1) / 2));
-        });
-        tv.join();
-        ta.join();
-        err << err_v.str() << err_a.str();
-        if (dl_error.empty()) dl_error = dl_error2;
+        // Parallel part downloads, capped worker count; each
+        // thread writes only its own slot/error stream.
+        size_t workers = std::min<size_t>(selected.size(), 4);
+        std::vector<std::ostringstream> part_errs(selected.size());
+        std::atomic<size_t> next{0};
+        auto work = [&]() {
+            for (size_t i = next.fetch_add(1); i < selected.size();
+                 i = next.fetch_add(1)) {
+                part_bytes[i] = download_format_to(
+                    info, selected[i], part_paths[i], deps,
+                    part_errs[i], &part_errors[i], media_budget, opts,
+                    effective_concurrent(
+                        (opts.concurrent_fragment_downloads +
+                         static_cast<long long>(workers) - 1) /
+                        static_cast<long long>(workers)));
+            }
+        };
+        std::vector<std::thread> threads;
+        for (size_t w = 0; w < workers; ++w) threads.emplace_back(work);
+        for (auto& t : threads) t.join();
+        for (auto& pe : part_errs) err << pe.str();
     }
-    if (!vbytes || !abytes) {
-        remove_partial_output(video_part);
-        remove_partial_output(audio_part);
-        err << "ERROR: " << dl_error << "\n";
-        return 1;
+    for (size_t i = 0; i < selected.size(); ++i) {
+        if (!part_bytes[i]) {
+            remove_parts();
+            err << "ERROR: " << part_errors[i] << "\n";
+            return 1;
+        }
     }
     if (!output_path_contained(effective_output_template(opts), path)) {
-        remove_partial_output(video_part);
-        remove_partial_output(audio_part);
+        remove_parts();
         err << "ERROR: output path escapes the template directory: "
             << path << "\n";
         return 1;
     }
+    if (opts.allow_unplayable_formats) {
+        // Keep both parts, upstream naming: correct_ext to the
+        // part's own ext, then prepend f<format_id> before it
+        // ("title.f137.mp4" / "title.f140.m4a"). format_id is
+        // extractor-controlled, so it is token-sanitized before
+        // it can reach a path component.
+        auto part_final = [&](const Value& f) {
+            std::string pext = part_ext(f);
+            std::string stem = path;
+            std::string cur = lower(std::filesystem::path(path)
+                                        .extension()
+                                        .string());
+            if (!cur.empty() && cur[0] == '.') cur = cur.substr(1);
+            if (cur == lower(fstr(fmt, "ext")) || cur == pext)
+                stem = path.substr(0, path.size() - cur.size() - 1);
+            std::string fid;
+            for (unsigned char c : fstr(f, "format_id"))
+                fid += (std::isalnum(c) || c == '-' || c == '_' ||
+                        c == '.')
+                           ? static_cast<char>(c)
+                           : '_';
+            if (fid.empty()) fid = "format";
+            return stem + ".f" + fid + "." + pext;
+        };
+        std::vector<std::string> finals;
+        bool moved = true;
+        for (size_t i = 0; i < selected.size() && moved; ++i) {
+            std::string fin = part_final(selected[i]);
+            // Duplicate format_ids (multistreams) must not
+            // overwrite an earlier part.
+            if (std::find(finals.begin(), finals.end(), fin) !=
+                finals.end()) {
+                std::string pext = part_ext(selected[i]);
+                fin = fin.substr(0, fin.size() - pext.size() - 1) +
+                      "." + std::to_string(i) + "." + pext;
+            }
+            moved = output_path_contained(
+                        effective_output_template(opts), fin) &&
+                    rename_replace(part_paths[i], fin);
+            if (moved) {
+                part_paths[i].clear();
+                finals.push_back(fin);
+            }
+        }
+        if (!moved) {
+            remove_parts();
+            err << "ERROR: could not move unmerged format parts "
+                   "into place\n";
+            return 1;
+        }
+        if (!screen_suppressed) {
+            screen << "[download] 100% in ";
+            for (size_t i = 0; i < finals.size(); ++i)
+                screen << (i ? " and " : "")
+                       << sanitize_log_text(finals[i]);
+            screen << "\n";
+        }
+        return finish(finals[0]);
+    }
     if (!screen_suppressed)
         err << "[Merger] Merging formats into \""
             << sanitize_log_text(path) << "\"\n";
-    if (mux_with_ffmpeg(video_part, audio_part, path, media_budget)) {
-        remove_partial_output(video_part);
-        remove_partial_output(audio_part);
+    std::vector<std::pair<std::string, Value>> mux_parts;
+    for (size_t i = 0; i < selected.size(); ++i)
+        mux_parts.push_back({part_paths[i], selected[i]});
+    if (mux_with_ffmpeg(mux_parts, path, media_budget)) {
+        remove_parts();
         auto size = std::filesystem::file_size(fpath, ec);
         if (!screen_suppressed)
             screen << "[download] 100% of "
                    << human_bytes(static_cast<double>(size)) << " in "
                    << sanitize_log_text(path) << "\n";
+        if (opts.extract_audio) {
+            std::string want = lower(opts.audio_format);
+            if (!want.empty() && want != "best" &&
+                want != lower(fstr(fmt, "ext"))) {
+                std::string converted = convert_audio_with_ffmpeg(
+                    path, want, media_budget, audio_quality);
+                if (converted.empty()) {
+                    err << "ERROR: audio conversion failed (is ffmpeg "
+                           "installed?)\n";
+                    return 1;
+                }
+                remove_partial_output(fpath.string());
+                if (!screen_suppressed)
+                    screen << "[ExtractAudio] "
+                           << sanitize_log_text(converted) << "\n";
+                return finish(converted);
+            }
+        }
         return finish(path);
     }
-    // No ffmpeg / mux failed: keep the video part rather than lose it.
+    // No ffmpeg / mux failed: keep the first video-bearing part
+    // (else the first part) rather than lose everything. The
+    // dropped streams are named in the warning, never silent.
+    size_t keep = 0;
+    for (size_t i = 0; i < selected.size(); ++i)
+        if (has_video(selected[i])) { keep = i; break; }
     err << "WARNING: ffmpeg muxing failed (is ffmpeg installed?); "
-           "keeping video-only file\n";
-    std::filesystem::remove(audio_part, ec);
-    if (!rename_replace(video_part, path)) {
-        err << "ERROR: could not move " << video_part << " to " << path
+           "keeping only format "
+        << sanitize_log_text(fstr(selected[keep], "format_id"))
+        << " and dropping";
+    for (size_t i = 0; i < selected.size(); ++i)
+        if (i != keep)
+            err << " "
+                << sanitize_log_text(fstr(selected[i], "format_id"));
+    err << "\n";
+    std::string keep_path = part_paths[keep];
+    part_paths[keep].clear();
+    remove_parts();
+    if (!rename_replace(keep_path, path)) {
+        remove_partial_output(keep_path);
+        err << "ERROR: could not move " << keep_path << " to " << path
             << "\n";
         return 1;
     }
     if (!screen_suppressed)
-        screen << "[download] 100% (video only) in "
+        screen << "[download] 100% (unmerged) in "
                << sanitize_log_text(path) << "\n";
     return finish(path);
+
+    };
+    for (const auto& group : selected_groups) {
+        int rc = download_group(group);
+        if (rc != 0) return rc;
+    }
+    return 0;
 }
 
 // Resolve a --date/--dateafter/--datebefore value to YYYYMMDD.
@@ -3839,6 +4754,11 @@ CliDeps make_default_cli_deps(
     http_opts.sleep_interval_requests = sleep_interval_requests;
     http_opts.user_agent = user_agent;
     http_opts.default_headers = default_headers;
+    // Geo-bypass XFF injection + --enable-file-urls reach the
+    // shared session here, so extraction, get_bytes and native
+    // downloads all consume them (previously `network` was
+    // dropped and --xff/--enable-file-urls were params-only).
+    apply_network_to_http_options(network, http_opts);
     if (socket_timeout && std::isfinite(*socket_timeout) &&
         *socket_timeout > 0) {
         // Whole-second backend: round up, never down to 0
@@ -3944,12 +4864,94 @@ CliDeps make_default_cli_deps(
                   std::int64_t max_bytes) {
             return session->get_bytes(url, headers, max_bytes);
         };
+    deps.probe_url =
+        [session](const std::string& url,
+                  const std::map<std::string, std::string>& headers) {
+            return session->probe(url, headers);
+        };
     return deps;
 }
 
 namespace cli_detail {
 int run_cli_inner(CliOptions opts, const CliDeps& deps,
                   std::ostream& out, std::ostream& err);
+
+// --encoding / --bidi-workaround display filter for the CLI's
+// stdout/stderr: each line (or CR progress segment, or flushed
+// partial) is bidi-transformed first, then encoded, mirroring
+// upstream to_stdout/to_screen/to_stderr order
+// (_bidi_workaround(message) then write_string(encoding=...)).
+// Media bytes never pass through here (downloads write files),
+// matching upstream where only messages are encoded.
+class CliDisplayBuf : public std::streambuf {
+  public:
+    CliDisplayBuf(std::ostream& sink, std::string encoding,
+                  bool bidi)
+        : sink_(sink), encoding_(std::move(encoding)),
+          bidi_(bidi) {}
+    ~CliDisplayBuf() override { flush_partial(); }
+    void flush_partial() {
+        if (!line_.empty()) emit(0);
+        sink_.flush();
+    }
+  protected:
+    int overflow(int c) override {
+        if (c == EOF) return EOF;
+        char ch = static_cast<char>(c);
+        if (ch == '\n' || ch == '\r') emit(ch);
+        else line_ += ch;
+        return c;
+    }
+    std::streamsize xsputn(const char* s,
+                           std::streamsize n) override {
+        for (std::streamsize i = 0; i < n; ++i) {
+            char ch = s[i];
+            if (ch == '\n' || ch == '\r') emit(ch);
+            else line_ += ch;
+        }
+        return n;
+    }
+    int sync() override {
+        flush_partial();
+        return 0;
+    }
+  private:
+    void emit(char delim) {
+        std::string seg = std::move(line_);
+        line_.clear();
+        if (bidi_) {
+            if (auto t = bidi_workaround_transform(seg))
+                seg = *t;
+        }
+        if (delim) seg += delim;
+        std::string bytes = encoding_.empty()
+                                ? seg
+                                : encode_output_text(seg, encoding_);
+        // utf-16/utf-32 encode adds a BOM per call; a stream
+        // gets exactly one, at the very start.
+        if (emitted_ && bytes.size() >= 3 &&
+            static_cast<unsigned char>(bytes[0]) == 0xEF &&
+            static_cast<unsigned char>(bytes[1]) == 0xBB &&
+            static_cast<unsigned char>(bytes[2]) == 0xBF)
+            bytes.erase(0, 3);  // utf-8-sig BOM, once per stream
+        else if (emitted_ && bytes.size() >= 2 &&
+            static_cast<unsigned char>(bytes[0]) == 0xFF &&
+            static_cast<unsigned char>(bytes[1]) == 0xFE) {
+            size_t bom = bytes.size() >= 4 &&
+                                 bytes[2] == '\0' && bytes[3] == '\0'
+                             ? 4 : 2;
+            bytes.erase(0, bom);
+        }
+        emitted_ = true;
+        sink_.write(bytes.data(),
+                    static_cast<std::streamsize>(bytes.size()));
+    }
+    std::ostream& sink_;
+    std::string encoding_;
+    bool bidi_;
+    bool emitted_ = false;
+    std::string line_;
+};
 #if defined(_WIN32)
 struct CliJob {
     CliOptions* opts;
@@ -4002,6 +5004,55 @@ int run_cli(const std::vector<std::string>& args, CliParseResult parsed,
         else out << cli_version_text() << "\n";
         return 0;
     }
+    // --encoding / --bidi-workaround display layer.  Upstream
+    // applies both inside YoutubeDL's message output, so
+    // --help/--version (answered by the parser layer) stay
+    // unconverted and unwarned; everything below goes through
+    // the filter.  An unknown encoding is an explicit error
+    // here instead of upstream's LookupError traceback on the
+    // first message (and, unlike upstream, also fires on a
+    // no-URL run: fail-closed over silently ignoring it).
+    std::ostream* outp = &out;
+    std::ostream* errp = &err;
+    std::unique_ptr<CliDisplayBuf> out_buf, err_buf;
+    std::unique_ptr<std::ostream> out_wrap, err_wrap;
+    if (!opts.help && !opts.version) {
+        if (opts.encoding && !opts.encoding->empty() &&
+            !output_encoding_known(*opts.encoding)) {
+            err << "ERROR: unknown encoding: " << *opts.encoding
+                << "\n";
+            return 1;
+        }
+        bool bidi = false;
+        if (opts.bidi_workaround) {
+            bidi = bidi_workaround_available();
+            if (!bidi && !opts.no_warnings) {
+                // Upstream YoutubeDL.__init__ warning text.
+                std::string warn =
+                    "WARNING: Could not find fribidi executable, "
+                    "ignoring --bidi-workaround. Make sure that  "
+                    "fribidi  is an executable file in one of the "
+                    "directories in your $PATH.\n";
+                err << (opts.encoding && !opts.encoding->empty()
+                            ? encode_output_text(warn,
+                                                 *opts.encoding)
+                            : warn);
+            }
+        }
+        std::string enc = opts.encoding.value_or("");
+        if (!enc.empty() || bidi) {
+            out_buf = std::make_unique<CliDisplayBuf>(out, enc,
+                                                      bidi);
+            err_buf = std::make_unique<CliDisplayBuf>(err, enc,
+                                                      bidi);
+            out_wrap = std::make_unique<std::ostream>(
+                out_buf.get());
+            err_wrap = std::make_unique<std::ostream>(
+                err_buf.get());
+            outp = out_wrap.get();
+            errp = err_wrap.get();
+        }
+    }
 #if defined(__unix__) || defined(__APPLE__)
     // libstdc++ std::regex matching is recursive (roughly one stack
     // frame per character a greedy quantifier consumes) and
@@ -4037,7 +5088,7 @@ int run_cli(const std::vector<std::string>& args, CliParseResult parsed,
             std::ostream* out;
             std::ostream* err;
             int rc = 1;
-        } job{&opts, &deps, &out, &err, 1};
+        } job{&opts, &deps, outp, errp, 1};
         auto entry = [](void* p) -> void* {
             in_worker = true;
             auto* job = static_cast<Job*>(p);
@@ -4074,7 +5125,7 @@ int run_cli(const std::vector<std::string>& args, CliParseResult parsed,
                 }
             }
         }
-        err << "ERROR: cannot create a worker thread with a large "
+        *errp << "ERROR: cannot create a worker thread with a large "
                "enough stack; set YTDLP_CPP_NO_BIG_STACK=1 to run "
                "on the default stack at the risk of crashing on "
                "large pages\n";
@@ -4086,7 +5137,7 @@ int run_cli(const std::vector<std::string>& args, CliParseResult parsed,
     // with recursive std::regex). dwStackSize is a reservation;
     // pages commit on touch. YTDLP_CPP_NO_BIG_STACK opts out.
     if (!cli_in_worker && !std::getenv("YTDLP_CPP_NO_BIG_STACK")) {
-        CliJob job{&opts, &deps, &out, &err, 1};
+        CliJob job{&opts, &deps, outp, errp, 1};
         // One attempt at the full 512 MiB, no halved-stack retry
         // (see the POSIX branch above).
         {
@@ -4100,14 +5151,14 @@ int run_cli(const std::vector<std::string>& args, CliParseResult parsed,
                 return job.rc;
             }
         }
-        err << "ERROR: cannot create a worker thread with a large "
+        *errp << "ERROR: cannot create a worker thread with a large "
                "enough stack; set YTDLP_CPP_NO_BIG_STACK=1 to run "
                "on the default stack at the risk of crashing on "
                "large pages\n";
         return 1;
     }
 #endif
-    return run_cli_inner(std::move(opts), deps, out, err);
+    return run_cli_inner(std::move(opts), deps, *outp, *errp);
 }
 
 namespace cli_detail {
@@ -4344,6 +5395,26 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
         err << "ERROR: " << net_err << "\n";
         return 2;
     }
+    // --remote-components: clean like upstream
+    // YoutubeDL._clean_remote_components (unsupported values warn
+    // and drop; params below then carry the cleaned allow-list).
+    // ejs:github has a real consumer (the YouTube challenge
+    // solver fallback, hash-verified); ejs:npm cannot be honoured
+    // without weakening the solver sandbox, so it is an explicit
+    // error before any fetch, like --legacy-server-connect above.
+    {
+        CleanedRemoteComponents cleaned =
+            clean_remote_components(opts.remote_components);
+        if (!cleaned.warning.empty() && !opts.no_warnings)
+            err << "WARNING: " << cleaned.warning << "\n";
+        opts.remote_components = cleaned.kept;
+        if (std::string rc_err =
+                remote_components_unsupported_error(opts.remote_components);
+            !rc_err.empty()) {
+            err << "ERROR: " << rc_err << "\n";
+            return 2;
+        }
+    }
     if (opts.update_self) return run_self_update(deps, out, err);
     if (opts.urls.empty() && opts.load_info_filename.empty()) {
         // --rm-cache-dir alone is a complete run upstream
@@ -4373,9 +5444,23 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
              << " no_warnings=" << (opts.no_warnings ? "true" : "false")
              << " verbose=true\n";
     }
+    if (opts.geo_bypass.size() == 2 &&
+        !geo_bypass_country_known(opts.geo_bypass))
+        ferr << "WARNING: unknown --xff country code \""
+            << opts.geo_bypass
+            << "\": no X-Forwarded-For will be faked\n";
     if (!opts.external_downloader_args_warning.empty())
         ferr << "WARNING: " << opts.external_downloader_args_warning
              << "\n";
+    for (const auto& w : opts.unplayable_conflict_warnings)
+        ferr << "WARNING: " << w << "\n";
+    if (opts.allow_unplayable_formats)
+        // Upstream YoutubeDL.__init__ banner (plain-text form).
+        ferr << "WARNING: You have asked for UNPLAYABLE formats "
+                "to be listed/downloaded. This is a developer "
+                "option intended for debugging. If you experience "
+                "any issues while using this option, DO NOT open "
+                "a bug report\n";
     maybe_warn_outdated(opts, deps2, ferr);
     if (opts.write_annotations)
         ferr << "WARNING: --write-annotations is deprecated and "
@@ -4649,6 +5734,34 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
             apply_general_params(opts, params);
             cli_files_apply_params(opts.files, params);
             selection_params(opts.selection, params);
+            // -S/--format-sort(-force) reach the library layer
+            // under their upstream ydl_opts names (always set,
+            // like upstream: [] / false are the defaults). The
+            // effective list includes the compat-options
+            // format-sort ytdl_default extension.
+            {
+                std::vector<Value> vs;
+                for (const std::string& f : effective_format_sort(opts))
+                    vs.emplace_back(f);
+                params.set("format_sort",
+                           Value(Value::Array(std::move(vs))));
+                params.set("format_sort_force",
+                           Value(opts.format_sort_force));
+            }
+            // Format-selection dests (upstream ydl_opts):
+            // extractors and the library selector/sorter read
+            // these; the CLI consumer resolves the same values
+            // via effective_allow_multiple_*_streams().
+            params.set("allow_multiple_video_streams",
+                       Value(effective_allow_multiple_video_streams(
+                           opts)));
+            params.set("allow_multiple_audio_streams",
+                       Value(effective_allow_multiple_audio_streams(
+                           opts)));
+            params.set("prefer_free_formats",
+                       Value(opts.prefer_free_formats));
+            if (!opts.format_spec.empty())
+                params.set("format", Value(opts.format_spec));
             // Network / geo params (upstream dest names). The
             // native HTTP layer consumes proxy/source_address
             // via HttpOptions (make_default_cli_deps); params
@@ -4668,11 +5781,13 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
                 // Upstream geo transform: geo_bypass becomes a
                 // bool, a 2-letter value moves to
                 // geo_bypass_country, a CIDR to
-                // geo_bypass_ip_block. X-Forwarded-For
-                // injection itself is extractor machinery
-                // (_initialize_geo_bypass, not yet ported), so
-                // these params are recorded faithfully but do
-                // not yet fake the header; see README.
+                // geo_bypass_ip_block. The X-Forwarded-For
+                // header itself is injected via
+                // cli_http_headers (params http_headers) and
+                // the session default headers
+                // (apply_network_to_http_options); extractor
+                // _GEO_COUNTRIES auto-selection is not ported,
+                // so --geo-bypass alone fakes no address.
                 std::string low = lower(opts.geo_bypass);
                 params.set("geo_bypass", Value(low != "never"));
                 if (low != "default" && low != "never") {
@@ -4691,6 +5806,28 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
             // given, so an explicit "" stays distinct from the
             // upstream default None -> "fixup_error".
             params.set("noplaylist", Value(opts.noplaylist));
+            // Format checking / listing dests (upstream ydl_opts
+            // check_formats/listformats/listformats_table) for
+            // extractors and the library YoutubeDL consumers.
+            // check_formats keeps its tri-state shape: 'selected'
+            // string, True, False, absent = upstream None.
+            switch (opts.check_formats) {
+                case CheckFormatsMode::Selected:
+                    params.set("check_formats", Value("selected"));
+                    break;
+                case CheckFormatsMode::All:
+                    params.set("check_formats", Value(true));
+                    break;
+                case CheckFormatsMode::None:
+                    params.set("check_formats", Value(false));
+                    break;
+                case CheckFormatsMode::Unset:
+                    break;
+            }
+            if (opts.list_formats)
+                params.set("listformats", Value(true));
+            params.set("listformats_table",
+                       Value(effective_listformats_table(opts)));
             params.set("force_generic_extractor",
                        Value(opts.force_generic_extractor));
             if (opts.default_search)
@@ -4713,8 +5850,10 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
                            Value(static_cast<long long>(*opts.max_filesize)));
             // Retry/rate options reach the library downloaders
             // and extractors as params (upstream ydl_opts keys,
-            // defaults included). The CLI's own direct download
-            // path does not consume them yet (README).
+            // defaults included). Explicit values also reach
+            // the CLI direct paths via wrap_download_wire_deps
+            // and external tools via external_retry_rate_params
+            // (README for the remaining scope).
             {
                 Value rr = retry_rate_params(opts);
                 for (const auto& kv : rr.as_object())
@@ -4749,9 +5888,31 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
                        Value(opts.clean_infojson.value_or(true)));
             params.set("allow_playlist_files",
                        Value(opts.allow_playlist_files.value_or(true)));
+            // Format/extractor dests (upstream ydl_opts):
+            // extractors read dynamic_mpd (MPD parsing) and
+            // allow_unplayable_formats (DRM gates); the library
+            // format merger reads merge_output_format. Defaults
+            // are sent explicitly so a config/params layer below
+            // cannot resurrect the opposite value.
+            params.set("allow_unplayable_formats",
+                       Value(opts.allow_unplayable_formats));
+            params.set("dynamic_mpd", Value(opts.dynamic_mpd));
+            if (opts.merge_output_format)
+                params.set("merge_output_format",
+                           Value(*opts.merge_output_format));
             if (opts.simulate) params.set("simulate", Value(true));
             if (opts.skip_download)
                 params.set("skip_download", Value(true));
+            // --test/--encoding/--bidi-workaround under their
+            // upstream ydl_opts keys: library downloaders read
+            // params['test'], YoutubeDL output reads the other
+            // two.  encoding is set even when empty (upstream
+            // passes opts.encoding through verbatim).
+            if (opts.test) params.set("test", Value(true));
+            if (opts.encoding)
+                params.set("encoding", Value(*opts.encoding));
+            if (opts.bidi_workaround)
+                params.set("bidi_workaround", Value(true));
             return params;
     };
 
@@ -4827,6 +5988,8 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
                     [&ferr](const std::string& msg) {
                         ferr << msg << "\n";
                     });
+                attach_cookie_jar(ctx, deps2.cookie_jar);
+                ctx.cookie_jar = deps2.cookie_jar;
                 std::string extractor = fstr(info, "extractor");
                 rc |= process_info(info, extractor,
                                    fstr(info, "webpage_url"), opts,
@@ -4865,7 +6028,8 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
         }
         first_url = false;
         std::string url_error;
-        auto url = normalize_url(raw_url, &url_error);
+        auto url = normalize_url(raw_url, &url_error,
+                                 opts.enable_file_urls);
         if (!url) {
             ferr << "ERROR: " << url_error << "\n";
             if (!general_ignore_errors(opts)) rc = 1;
@@ -5025,6 +6189,8 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
                     ferr << "WARNING: " << msg << "\n";
                 },
                 [&ferr](const std::string& msg) { ferr << msg << "\n"; });
+            attach_cookie_jar(ctx, deps2.cookie_jar);
+            ctx.cookie_jar = deps2.cookie_jar;
             std::string extractor;
             Value info;
             if (opts.force_generic_extractor) {

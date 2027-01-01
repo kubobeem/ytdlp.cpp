@@ -233,6 +233,139 @@ int main() {
         CHECK(!deps.download_file("https://x/y", {}, "p", nullptr));
     }
 
+    // Pure decisions (no real sleep): throttled-rate, .part
+    // resume, external launch pacing.
+    CHECK(throttled_rate_exceeded(10, 1.0, 100));
+    CHECK(!throttled_rate_exceeded(1000, 1.0, 100));
+    CHECK(!throttled_rate_exceeded(10, 0, 100));
+    CHECK(!throttled_rate_exceeded(10, 1.0, 0));
+    CHECK(part_resume_decision(true, false, 10, 100) ==
+          PartResumeDecision::kNoPart);
+    CHECK(part_resume_decision(true, true, 0, 100) ==
+          PartResumeDecision::kNoPart);
+    CHECK(part_resume_decision(true, true, 10, 100) ==
+          PartResumeDecision::kResume);
+    CHECK(part_resume_decision(true, true, 10, std::nullopt) ==
+          PartResumeDecision::kResume);
+    CHECK(part_resume_decision(false, true, 10, 100) ==
+          PartResumeDecision::kRestart);
+    CHECK(part_resume_decision(true, true, 100, 100) ==
+          PartResumeDecision::kAlreadyComplete);
+    CHECK(part_resume_decision(true, true, 101, 100) ==
+          PartResumeDecision::kRestart);
+    {
+        ExternalRequestPacer pacer;
+        CHECK_NEAR(pacer.reserve(2.0, 100.0), 0, 1e-9);
+        CHECK_NEAR(pacer.reserve(2.0, 100.5), 1.5, 1e-9);
+        CHECK_NEAR(pacer.reserve(2.0, 200.0), 0, 1e-9);
+        CHECK_NEAR(pacer.reserve(0, 200.0), 0, 1e-9);
+    }
+    // Infinite/huge explicit retries clamp to the wire budget
+    // (20 / file-access 100) instead of dropping the wrap.
+    CHECK(parse_ok({"--retries", "infinite", "--fragment-retries",
+                    "999", "--file-access-retries", "999",
+                    "--extractor-retries", "21", "u"},
+                   &o));
+    CHECK_EQ(o.download_wire.retries.value_or(-1), 20LL);
+    CHECK_EQ(o.download_wire.fragment_retries.value_or(-1), 20LL);
+    CHECK_EQ(o.download_wire.file_access_retries.value_or(-1), 100LL);
+    CHECK_EQ(o.download_wire.extractor_retries.value_or(-1), 20LL);
+    // External-downloader params carry explicit retry/rate/
+    // sleep values (previously dropped on that path).
+    {
+        CliOptions w;
+        CHECK(parse_ok({"--retries", "3", "--limit-rate", "100K",
+                        "--throttled-rate", "10K",
+                        "--fragment-retries", "5",
+                        "--retry-sleep", "2", "--sleep-requests",
+                        "1.5", "--downloader", "curl", "u"},
+                       &w));
+        Value ep = external_retry_rate_params(
+            w.download_wire, w.sleep_interval_requests);
+        CHECK(ep.find("retries") &&
+              ep.find("retries")->as_number() == 3);
+        CHECK(ep.find("ratelimit") &&
+              ep.find("ratelimit")->as_number() == 100 * 1024);
+        CHECK(ep.find("throttledratelimit") &&
+              ep.find("throttledratelimit")->as_number() == 10 * 1024);
+        CHECK(ep.find("fragment_retries") &&
+              ep.find("fragment_retries")->as_number() == 5);
+        CHECK(ep.find("retry_sleep_functions") != nullptr);
+        CHECK(ep.find("sleep_interval_requests") &&
+              ep.find("sleep_interval_requests")->as_number() == 1.5);
+        // No explicit values: no retry/rate keys imposed.
+        CliOptions plain;
+        CHECK(parse_ok({"u"}, &plain));
+        Value pp = external_retry_rate_params(
+            plain.download_wire, plain.sleep_interval_requests);
+        CHECK(pp.find("retries") == nullptr);
+        CHECK(pp.find("ratelimit") == nullptr);
+    }
+    // Throttled-rate on get_bytes/stream (huge rate: fails
+    // deterministically without sleeping).
+    {
+        CliOptions w;
+        CHECK(parse_ok({"--throttled-rate", "1G", "u"}, &w));
+        CliDeps deps;
+        deps.get_bytes =
+            [](const std::string&,
+               const std::map<std::string, std::string>&) {
+                return std::optional<std::string>("SEG");
+            };
+        deps.download_stream =
+            [](const std::string&,
+               const std::map<std::string, std::string>&,
+               const std::function<bool(const char*, size_t)>& sink,
+               const std::function<void(std::int64_t, std::int64_t)>&,
+               std::int64_t) {
+                sink("abc", 3);
+                return std::optional<std::int64_t>(3);
+            };
+        wrap_download_wire_deps(w.download_wire, deps);
+        CHECK(!deps.get_bytes("https://x/s", {}));
+        CHECK(!deps.download_stream(
+            "https://x/s", {},
+            [](const char*, size_t) { return true; }, nullptr, -1));
+    }
+    // Throttled get_bytes spends fragment retries, then a fast
+    // retry succeeds; exhausted budget fails after 1+retries.
+    {
+        CliOptions w;
+        CHECK(parse_ok({"--throttled-rate", "1K",
+                        "--fragment-retries", "2", "u"}, &w));
+        int calls = 0;
+        CliDeps deps;
+        deps.get_bytes =
+            [&calls](const std::string&,
+                     const std::map<std::string, std::string>&) {
+                ++calls;
+                if (calls == 1) {
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(50));
+                    return std::optional<std::string>("SEG");
+                }
+                return std::optional<std::string>(
+                    std::string(1 << 20, 'x'));
+            };
+        wrap_download_wire_deps(w.download_wire, deps);
+        auto got = deps.get_bytes("https://x/s", {});
+        CHECK(got && got->size() == (1u << 20));
+        CHECK_EQ(calls, 2);
+        CliDeps deps2;
+        int calls2 = 0;
+        deps2.get_bytes =
+            [&calls2](const std::string&,
+                      const std::map<std::string, std::string>&) {
+                ++calls2;
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(20));
+                return std::optional<std::string>("SEG");
+            };
+        wrap_download_wire_deps(w.download_wire, deps2);
+        CHECK(!deps2.get_bytes("https://x/s", {}));
+        CHECK_EQ(calls2, 3);
+    }
+
     // max-downloads claim counter.
     {
         CliOptions w;
@@ -287,6 +420,26 @@ int main() {
                          fixture(), out, err);
         CHECK(rc != 0);
         CHECK(err.str().find("min-filesize") != std::string::npos);
+    }
+    {
+        // Existing .part: explicit warning, download proceeds,
+        // .part left untouched.
+        std::string tmpl = (dir / "%(id)s.%(ext)s").string();
+        {
+            std::ofstream part(dir / "video.mp4.part",
+                               std::ios::binary);
+            part << "PARTIAL";
+        }
+        std::ostringstream out, err;
+        int rc = run_cli({"-o", tmpl,
+                          "https://example.com/video.mp4"},
+                         fixture(), out, err);
+        CHECK_EQ(rc, 0);
+        CHECK(err.str().find(".part") != std::string::npos);
+        CHECK(err.str().find("cannot resume") != std::string::npos);
+        CHECK(fs::exists(dir / "video.mp4.part"));
+        CHECK_EQ(fs::file_size(dir / "video.mp4.part"),
+                 static_cast<std::uintmax_t>(7));
     }
     fs::remove_all(dir, ec);
     return test_finish("cli_wire_download");

@@ -56,11 +56,13 @@
 #endif
 
 #include "cli_sidecars.hpp"
+#include "format_sorter.hpp"
 #include "extractor_base.hpp"
 #include "process_runner.hpp"
 #include "http_fetcher.hpp"
 #include "utils_misc.hpp"
 #include "utils_errors.hpp"
+#include "utils_url.hpp"  // get_compatible_ext
 
 
 namespace ytdlp {
@@ -634,6 +636,36 @@ double format_score(const Value& f) {
     return score;
 }
 
+// Container-extension rank (higher = preferred), upstream
+// FormatSorter vext/aext orders; prefer_free_formats swaps in
+// the order_free lists. Used only as a tie-break at equal
+// score, matching "prefer free containers over non-free ones
+// of the same quality".
+int ext_rank(const Value& f, bool prefer_free) {
+    auto rank_in = [](const std::string& ext,
+                      std::initializer_list<const char*> order) {
+        int n = static_cast<int>(order.size());
+        int i = 0;
+        for (const char* e : order) {
+            if (ext == e) return n - i;
+            ++i;
+        }
+        return 0;
+    };
+    std::string ext = lower(fstr(f, "ext"));
+    int v = 0, a = 0;
+    if (has_video(f))
+        v = prefer_free ? rank_in(ext, {"webm", "mp4", "mov", "flv"})
+                        : rank_in(ext, {"mp4", "mov", "webm", "flv"});
+    if (has_audio(f)) {
+        std::string ae = ext == "weba" ? "webm" : ext;
+        a = prefer_free
+                ? rank_in(ae, {"ogg", "opus", "webm", "mp3", "m4a", "aac"})
+                : rank_in(ae, {"m4a", "aac", "mp3", "ogg", "opus", "webm"});
+    }
+    return v * 10 + a;
+}
+
 bool passes_filters(const Value& f,
                     const std::vector<std::string>& filters) {
     for (const std::string& cond : filters) {
@@ -675,9 +707,98 @@ bool passes_filters(const Value& f,
 
 }  // namespace cli_detail
 
+std::vector<std::string> effective_format_sort(const CliOptions& opts) {
+    std::vector<std::string> out = opts.format_sort;
+    // --compat-options format-sort: upstream appends
+    // FormatSorter.ytdl_default to the user sort list.
+    bool compat = false;
+    if (opts.general_params.is_object()) {
+        if (const Value* v = opts.general_params.find("compat_opts");
+            v && v->is_array())
+            for (const Value& e : v->as_array())
+                if (e.is_string() && e.as_string() == "format-sort")
+                    compat = true;
+    }
+    if (compat) {
+        static const char* kYtdlDefault[] = {
+            "hasaud", "lang",    "quality", "tbr",   "filesize",
+            "vbr",    "height",  "width",   "proto", "vext",
+            "abr",    "aext",    "fps",     "fs_approx", "source",
+            "id"};
+        for (const char* f : kYtdlDefault) out.emplace_back(f);
+    }
+    return out;
+}
+
+bool format_sort_active(const CliOptions& opts) {
+    return opts.format_sort_force || !effective_format_sort(opts).empty();
+}
+
+std::string sort_info_formats(Value& info, const CliOptions& opts,
+                              std::ostream* log) {
+    if (!format_sort_active(opts)) return "";
+    Value* formats = info.find("formats");
+    if (!formats || !formats->is_array()) return "";
+    // Fail-closed budget: sorting is O(n log n) in the format
+    // count; an extractor/load-info-json list beyond this is
+    // refused explicitly instead of silently keeping its order
+    // (or burning unbounded CPU on a crafted info dict).
+    constexpr size_t kMaxFormats = 100000;
+    if (formats->as_array().size() > kMaxFormats)
+        return "too many formats to sort (" +
+               std::to_string(formats->as_array().size()) + " > " +
+               std::to_string(kMaxFormats) + ")";
+    Value params = Value::object({});
+    {
+        std::vector<Value> vs;
+        for (const std::string& f : effective_format_sort(opts))
+            vs.emplace_back(f);
+        params.set("format_sort", Value(Value::Array(std::move(vs))));
+    }
+    params.set("format_sort_force", Value(opts.format_sort_force));
+    {
+        // prefer_free_formats (--(no-)prefer-free-formats) must
+        // reach FormatSorter so -S ext & co. see the
+        // free-container order exactly like the library path;
+        // a general_params copy is honoured as well.
+        bool prefer_free = opts.prefer_free_formats;
+        if (opts.general_params.is_object()) {
+            if (const Value* v =
+                    opts.general_params.find("prefer_free_formats");
+                v && v->is_bool())
+                prefer_free = prefer_free || v->as_bool();
+        }
+        params.set("prefer_free_formats", Value(prefer_free));
+    }
+    params.set("verbose", Value(opts.verbose));
+    std::vector<std::string> fields;
+    if (const Value* fsf = info.find("_format_sort_fields");
+        fsf && fsf->is_array())
+        for (const Value& f : fsf->as_array())
+            if (f.is_string()) fields.push_back(f.as_string());
+    FormatSorterHooks hooks;
+    if (log) {
+        hooks.deprecated_feature = [log, &opts](const std::string& m) {
+            if (!opts.no_warnings || opts.verbose)
+                *log << "WARNING: " << sanitize_log_text(m) << "\n";
+        };
+        hooks.write_debug = [log](const std::string& m) {
+            *log << "[debug] " << sanitize_log_text(m) << "\n";
+        };
+    }
+    try {
+        FormatSorter sorter(params, fields, hooks);
+        sorter.sort_formats(*formats);
+    } catch (const std::exception& ex) {
+        return ex.what();
+    }
+    return "";
+}
+
 std::optional<Value> select_format(const std::vector<Value>& formats,
                                    const std::string& spec_in,
-                                   std::string* error) {
+                                   std::string* error, bool presorted,
+                                   bool prefer_free_formats) {
     auto fail = [&](const std::string& msg) -> std::optional<Value> {
         if (error) *error = msg;
         return std::nullopt;
@@ -696,7 +817,8 @@ std::optional<Value> select_format(const std::vector<Value>& formats,
             size_t slash = spec.find('/', pos);
             std::string part = spec.substr(pos, slash - pos);
             std::string err;
-            auto got = select_format(formats, part, &err);
+            auto got = select_format(formats, part, &err, presorted,
+                                     prefer_free_formats);
             if (got) return got;
             last_err = err;
             if (slash == std::string::npos) break;
@@ -726,48 +848,166 @@ std::optional<Value> select_format(const std::vector<Value>& formats,
         return fail("no format matches '" + spec_in + "' (see -F)");
 
     std::string b = lower(base);
-    if (!b.empty() && b.back() == '*') b.pop_back();
+    // best/worst family, optionally starred (bv* = best with a
+    // video stream, muxed allowed) and/or nth (.2 = second
+    // best), upstream selector syntax.
+    long long nth = 1;
+    {
+        size_t dot = b.rfind('.');
+        if (dot != std::string::npos && dot + 1 < b.size()) {
+            std::string num = b.substr(dot + 1);
+            std::string head = b.substr(0, dot);
+            bool digits = !num.empty() && num[0] != '0' &&
+                num.find_first_not_of("0123456789") ==
+                    std::string::npos;
+            static const char* kBw[] = {
+                "best", "worst", "b", "w", "bestvideo", "bestaudio",
+                "bv", "ba", "bestvideo*", "bestaudio*", "bv*", "ba*",
+                "best*", "b*", "worst*", "w*"};
+            bool is_bw = false;
+            for (const char* k : kBw) is_bw = is_bw || head == k;
+            if (digits && is_bw) {
+                try {
+                    nth = std::stoll(num);
+                } catch (...) {
+                    return fail("format '" + spec_in +
+                                "' is not available (see -F)");
+                }
+                b = head;
+            }
+        }
+    }
+    bool starred = !b.empty() && b.back() == '*';
+    if (starred) b.pop_back();
+    auto pick_nth = [&](std::vector<Value> v, bool descending,
+                        bool audio) -> std::optional<Value> {
+        if (v.empty() || nth < 1 ||
+            nth > static_cast<long long>(v.size()))
+            return std::nullopt;
+        std::stable_sort(v.begin(), v.end(),
+                         [&](const Value& x, const Value& y) {
+                             double sx = audio ? audio_score(x)
+                                               : format_score(x);
+                             double sy = audio ? audio_score(y)
+                                               : format_score(y);
+                             if (sx != sy)
+                                 return descending ? sx > sy : sx < sy;
+                             int rx = ext_rank(x, prefer_free_formats);
+                             int ry = ext_rank(y, prefer_free_formats);
+                             return descending ? rx > ry : rx < ry;
+                         });
+        return v[static_cast<size_t>(nth - 1)];
+    };
     auto best_of = [&](const std::vector<Value>& v) {
-        return *std::max_element(v.begin(), v.end(), [](const Value& x,
-                                                         const Value& y) {
-            return format_score(x) < format_score(y);
-        });
+        return pick_nth(v, true, false);
     };
-    auto worst_of = [&](const std::vector<Value>& v) {
-        return *std::min_element(v.begin(), v.end(), [](const Value& x,
-                                                         const Value& y) {
-            return format_score(x) < format_score(y);
-        });
-    };
-    if (b == "best" || b == "b") return best_of(pool);
+    if (presorted) {
+        // `pool` preserves FormatSorter order (worst first, best
+        // last); upstream selector pools (YoutubeDL.py
+        // build_format_selector): best/worst are muxed-only with
+        // an incomplete-formats fallback, bestvideo/bestaudio
+        // are video-/audio-only (starred allows muxed, best*
+        // any stream), and every atom picks from the reversed
+        // (best-first) match list except worst. nth (.2) counts
+        // from the best end, except worst where it counts from
+        // the worst end. prefer_free_formats is already encoded
+        // in the sorted order, so no tie-break is applied here.
+        auto nth_from_best = [&](const std::vector<Value>& v)
+            -> std::optional<Value> {
+            if (v.empty() || nth < 1 ||
+                nth > static_cast<long long>(v.size()))
+                return std::nullopt;
+            return v[v.size() - static_cast<size_t>(nth)];
+        };
+        auto muxed_or_pool = [&]() {
+            std::vector<Value> muxed;
+            for (const auto& f : pool)
+                if (has_video(f) && has_audio(f)) muxed.push_back(f);
+            return muxed.empty() ? pool : muxed;
+        };
+        if (b == "best" || b == "b") {
+            std::vector<Value> v;
+            if (starred) {
+                for (const auto& f : pool)
+                    if (has_video(f) || has_audio(f)) v.push_back(f);
+            } else {
+                v = muxed_or_pool();
+            }
+            if (auto got = nth_from_best(v)) return got;
+            return fail("format '" + spec_in +
+                        "' is not available (see -F)");
+        }
+        if (b == "worst" || b == "w") {
+            std::vector<Value> v = muxed_or_pool();
+            if (nth < 1 || nth > static_cast<long long>(v.size()))
+                return fail("format '" + spec_in +
+                            "' is not available (see -F)");
+            return v[static_cast<size_t>(nth - 1)];
+        }
+        if (b == "bestvideo" || b == "bv") {
+            std::vector<Value> v;
+            for (const auto& f : pool)
+                if (has_video(f) && (starred || !has_audio(f)))
+                    v.push_back(f);
+            if (auto got = nth_from_best(v)) return got;
+            return fail("no video format matches '" + spec_in + "'");
+        }
+        if (b == "bestaudio" || b == "ba") {
+            std::vector<Value> v;
+            for (const auto& f : pool)
+                if (has_audio(f) && (starred || !has_video(f)))
+                    v.push_back(f);
+            if (auto got = nth_from_best(v)) return got;
+            return fail("no audio format matches '" + spec_in + "'");
+        }
+        // Exact format_id: last match in sorted order (upstream
+        // reverses the match list for id selectors too).
+        for (auto it = pool.rbegin(); it != pool.rend(); ++it)
+            if (fstr(*it, "format_id") == base) return *it;
+        for (auto it = pool.rbegin(); it != pool.rend(); ++it)
+            if (lower(fstr(*it, "ext")) == b) return *it;
+        return fail("format '" + spec_in + "' is not available (see -F)");
+    }
+    if (b == "best" || b == "b") {
+        std::vector<Value> v = pool;
+        if (starred) {
+            v.clear();
+            for (const auto& f : pool)
+                if (has_video(f) || has_audio(f)) v.push_back(f);
+        }
+        if (auto got = best_of(v)) return got;
+        return fail("format '" + spec_in + "' is not available (see -F)");
+    }
     if (b == "worst" || b == "w") {
         std::vector<Value> muxed;
         for (const auto& f : pool)
             if (has_video(f) && has_audio(f)) muxed.push_back(f);
-        return worst_of(muxed.empty() ? pool : muxed);
+        if (auto got = pick_nth(muxed.empty() ? pool : muxed, false,
+                                false))
+            return got;
+        return fail("format '" + spec_in + "' is not available (see -F)");
     }
     if (b == "bestvideo" || b == "bv") {
         std::vector<Value> v;
         for (const auto& f : pool)
-            if (has_video(f) && !has_audio(f)) v.push_back(f);
-        if (v.empty())
+            if (has_video(f) && (starred || !has_audio(f)))
+                v.push_back(f);
+        if (v.empty() && !starred)
             for (const auto& f : pool)
                 if (has_video(f)) v.push_back(f);
-        if (v.empty()) return fail("no video format matches '" + spec_in + "'");
-        return best_of(v);
+        if (auto got = best_of(v)) return got;
+        return fail("no video format matches '" + spec_in + "'");
     }
     if (b == "bestaudio" || b == "ba") {
         std::vector<Value> v;
         for (const auto& f : pool)
-            if (has_audio(f) && !has_video(f)) v.push_back(f);
-        if (v.empty())
+            if (has_audio(f) && (starred || !has_video(f)))
+                v.push_back(f);
+        if (v.empty() && !starred)
             for (const auto& f : pool)
                 if (has_audio(f)) v.push_back(f);
-        if (v.empty()) return fail("no audio format matches '" + spec_in + "'");
-        return *std::max_element(v.begin(), v.end(),
-                                 [](const Value& x, const Value& y) {
-                                     return audio_score(x) < audio_score(y);
-                                 });
+        if (auto got = pick_nth(v, true, true)) return got;
+        return fail("no audio format matches '" + spec_in + "'");
     }
     // Exact format_id.
     for (const auto& f : pool)
@@ -776,14 +1016,228 @@ std::optional<Value> select_format(const std::vector<Value>& formats,
     std::vector<Value> by_ext;
     for (const auto& f : pool)
         if (lower(fstr(f, "ext")) == b) by_ext.push_back(f);
-    if (!by_ext.empty()) return best_of(by_ext);
+    if (!by_ext.empty()) {
+        if (auto got = best_of(by_ext)) return got;
+    }
     return fail("format '" + spec_in + "' is not available (see -F)");
+}
+
+
+namespace {
+bool compat_multistreams(const CliOptions& o) {
+    if (!o.general_params.is_object()) return false;
+    const Value* compat = o.general_params.find("compat_opts");
+    if (!compat || !compat->is_array()) return false;
+    for (const auto& e : compat->as_array())
+        if (e.is_string() && e.as_string() == "multistreams")
+            return true;
+    return false;
+}
+
+// Split "all[filter][filter]" / "mergeall[...]" into the base
+// name and filter list; false when the shape is not that.
+bool split_all_spec(const std::string& spec_in, const char* want,
+                    std::vector<std::string>* filters) {
+    std::string spec = trim(spec_in);
+    size_t bracket = spec.find('[');
+    std::string base = lower(trim(spec.substr(0, bracket)));
+    if (base != want) return false;
+    filters->clear();
+    size_t pos = bracket;
+    while (pos != std::string::npos && pos < spec.size() &&
+           spec[pos] == '[') {
+        size_t close = spec.find(']', pos);
+        if (close == std::string::npos) return false;
+        filters->push_back(spec.substr(pos + 1, close - pos - 1));
+        pos = close + 1;
+    }
+    return pos == std::string::npos || pos >= spec.size();
+}
+
+std::vector<Value> sorted_best_first(std::vector<Value> v,
+                                     bool prefer_free) {
+    // format_score carries a muxed > video-only > audio-only
+    // bonus for "best" picking; upstream sort order has no
+    // such bonus (a 1080p video-only format sorts above a
+    // 720p muxed one), so strip it for ordering.
+    auto sort_score = [](const Value& f) {
+        bool vid = has_video(f), aud = has_audio(f);
+        double bonus = (vid && aud) ? 3e12 : vid ? 2e12 : aud ? 1e12 : 0;
+        return format_score(f) - bonus;
+    };
+    std::stable_sort(v.begin(), v.end(),
+                     [&](const Value& x, const Value& y) {
+                         double sx = sort_score(x);
+                         double sy = sort_score(y);
+                         if (sx != sy) return sx > sy;
+                         return ext_rank(x, prefer_free) >
+                                ext_rank(y, prefer_free);
+                     });
+    return v;
+}
+}  // namespace
+
+bool effective_allow_multiple_video_streams(const CliOptions& o) {
+    if (o.allow_multiple_video_streams)
+        return *o.allow_multiple_video_streams;
+    return compat_multistreams(o);
+}
+bool effective_allow_multiple_audio_streams(const CliOptions& o) {
+    if (o.allow_multiple_audio_streams)
+        return *o.allow_multiple_audio_streams;
+    return compat_multistreams(o);
+}
+
+namespace {
+// Stream presence for merge decisions. An explicit codec is
+// authoritative ('none' = absent, anything else = present).
+// A missing codec is None upstream and counts as present
+// there, but CLI formats from generic/html5 extraction often
+// omit codecs entirely; counting a missing acodec as an audio
+// stream would prune the real audio part of bv+ba. Infer
+// from the container instead: audio containers carry audio,
+// everything else carries video.
+bool merge_stream_present(const Value& f, bool audio) {
+    std::string codec =
+        lower(fstr(f, audio ? "acodec" : "vcodec"));
+    if (codec == "none") return false;
+    if (!codec.empty()) return true;
+    return audio ? !has_video(f) : has_video(f);
+}
+}  // namespace
+
+std::vector<Value> prune_merge_formats(
+    const std::vector<Value>& formats, bool allow_multiple_video,
+    bool allow_multiple_audio) {
+    std::vector<Value> out = formats;
+    if (allow_multiple_video && allow_multiple_audio) return out;
+    std::map<std::string, bool> get_no_more{{"video", false},
+                                            {"audio", false}};
+    // Mirror upstream _merge, including its enumerate/pop skip:
+    // popping element i advances past the element that shifts
+    // into i, so that element is never examined.
+    for (size_t i = 0; i < out.size(); ++i) {
+        const Value& fmt = out[i];
+        // A missing codec is None upstream, not 'none': only an
+        // explicit 'none' on both sides drops the format here.
+        if (lower(fstr(fmt, "acodec")) == "none" &&
+            lower(fstr(fmt, "vcodec")) == "none") {
+            out.erase(out.begin() + static_cast<long>(i));
+            continue;
+        }
+        for (const char* aud_vid : {"audio", "video"}) {
+            bool allow = std::string(aud_vid) == "audio"
+                             ? allow_multiple_audio
+                             : allow_multiple_video;
+            if (!allow &&
+                merge_stream_present(fmt, aud_vid[0] == 'a')) {
+                if (get_no_more[aud_vid]) {
+                    out.erase(out.begin() + static_cast<long>(i));
+                    break;
+                }
+                get_no_more[aud_vid] = true;
+            }
+        }
+    }
+    return out;
+}
+
+std::string merged_output_ext(const std::vector<Value>& parts,
+                              bool prefer_free_formats) {
+    std::vector<std::optional<std::string>> vcodecs, acodecs;
+    std::vector<std::string> vexts, aexts;
+    for (const auto& f : parts) {
+        if (merge_stream_present(f, false)) {
+            std::string c = fstr(f, "vcodec");
+            vcodecs.push_back(c.empty()
+                                  ? std::nullopt
+                                  : std::optional<std::string>(c));
+            vexts.push_back(lower(fstr(f, "ext")));
+        }
+        if (merge_stream_present(f, true)) {
+            std::string c = fstr(f, "acodec");
+            acodecs.push_back(c.empty()
+                                  ? std::nullopt
+                                  : std::optional<std::string>(c));
+            aexts.push_back(lower(fstr(f, "ext")));
+        }
+    }
+    std::vector<std::string> prefs =
+        prefer_free_formats ? std::vector<std::string>{"webm", "mkv"}
+                            : std::vector<std::string>{};
+    std::string ext =
+        get_compatible_ext(vcodecs, acodecs, vexts, aexts, prefs);
+    return ext.empty() ? std::string("mkv") : ext;
+}
+
+std::vector<Value> select_all_formats(
+    const std::vector<Value>& formats, const std::string& spec,
+    std::string* error, bool prefer_free_formats, bool presorted) {
+    std::vector<std::string> filters;
+    if (!split_all_spec(spec, "all", &filters)) {
+        if (error) *error = "malformed format spec: " + spec;
+        return {};
+    }
+    std::vector<Value> pool;
+    for (const auto& f : formats)
+        if (passes_filters(f, filters)) pool.push_back(f);
+    if (pool.empty()) {
+        if (error)
+            *error = "no format matches '" + spec + "' (see -F)";
+        return {};
+    }
+    if (presorted) {
+        // Already FormatSorter worst->best; upstream yields the
+        // reversed sorted list (prefer_free is in that order).
+        std::reverse(pool.begin(), pool.end());
+        return pool;
+    }
+    return sorted_best_first(std::move(pool), prefer_free_formats);
+}
+
+std::vector<Value> select_mergeall_formats(
+    const std::vector<Value>& formats, const std::string& spec,
+    bool allow_multiple_video, bool allow_multiple_audio,
+    std::string* error, bool prefer_free_formats, bool presorted) {
+    std::vector<std::string> filters;
+    if (!split_all_spec(spec, "mergeall", &filters)) {
+        if (error) *error = "malformed format spec: " + spec;
+        return {};
+    }
+    std::vector<Value> pool;
+    for (const auto& f : formats) {
+        if (!passes_filters(f, filters)) continue;
+        // Upstream mergeall drops formats with neither stream.
+        if (lower(fstr(f, "vcodec")) == "none" &&
+            lower(fstr(f, "acodec")) == "none")
+            continue;
+        pool.push_back(f);
+    }
+    if (pool.empty()) {
+        if (error)
+            *error = "no format matches '" + spec + "' (see -F)";
+        return {};
+    }
+    if (presorted)
+        std::reverse(pool.begin(), pool.end());
+    else
+        pool = sorted_best_first(std::move(pool), prefer_free_formats);
+    // Iterative pairwise _merge, best first, like upstream
+    // folding the reversed sorted list.
+    std::vector<Value> merged{pool.front()};
+    for (size_t i = 1; i < pool.size(); ++i) {
+        merged.push_back(pool[i]);
+        merged = prune_merge_formats(merged, allow_multiple_video,
+                                     allow_multiple_audio);
+    }
+    return merged;
 }
 
 // ---------------- display ----------------
 
 std::string format_info_summary(const Value& info,
-                                const std::string& extractor) {
+                                const std::string& extractor,
+                                const std::vector<Value>* presorted) {
     std::string out;
     std::string id = sanitize_log_text(fstr(info, "id"));
     std::string title = sanitize_log_text(fstr(info, "title"));
@@ -810,10 +1264,11 @@ std::string format_info_summary(const Value& info,
     if (fnum(info, "view_count") > 0)
         line("Views", std::to_string(static_cast<long long>(fnum(info, "view_count"))));
     line("Webpage", fstr(info, "webpage_url"));
-    auto formats = info_formats(info);
+    auto formats = presorted ? *presorted : info_formats(info);
     if (!formats.empty()) {
         std::string err;
-        auto best = select_format(formats, "best", &err);
+        auto best = select_format(formats, "best", &err,
+                                  presorted != nullptr);
         std::string desc = std::to_string(formats.size()) + " available";
         if (best) {
             desc += ", best: " +
@@ -830,59 +1285,266 @@ std::string format_info_summary(const Value& info,
     return out;
 }
 
-std::string format_format_table(const Value& info) {
-    auto formats = info_formats(info);
-    std::string out = "Available formats for " +
-                      sanitize_log_text(fstr(info, "id")) + ":\n";
-    if (formats.empty()) return out + "  (none)\n";
-    struct Row { std::vector<std::string> cells; };
-    std::vector<Row> rows;
-    rows.push_back({{"ID", "EXT", "RESOLUTION", "FPS", "FILESIZE", "TBR",
-                     "PROTO", "VCODEC", "ACODEC", "MORE INFO"}});
-    // yt-dlp lists worst -> best.
-    std::sort(formats.begin(), formats.end(),
-              [](const Value& x, const Value& y) {
-                  return format_score(x) < format_score(y);
-              });
-    for (const auto& f : formats) {
-        std::string res;
-        if (fnum(f, "width") > 0 && fnum(f, "height") > 0)
-            res = std::to_string(static_cast<long long>(fnum(f, "width"))) + "x" +
-                  std::to_string(static_cast<long long>(fnum(f, "height")));
-        else if (fnum(f, "height") > 0)
-            res = std::to_string(static_cast<long long>(fnum(f, "height"))) + "p";
-        else if (!has_video(f))
-            res = "audio only";
-        std::string fps = fnum(f, "fps") > 0
-                              ? std::to_string(static_cast<long long>(fnum(f, "fps")))
-                              : "";
-        std::string size = human_bytes(fnum(f, "filesize"));
-        if (size.empty() && fnum(f, "filesize_approx") > 0)
-            size = "~" + human_bytes(fnum(f, "filesize_approx"));
-        std::string tbr = fnum(f, "tbr") > 0
-                              ? std::to_string(static_cast<long long>(std::min(fnum(f, "tbr"), 9.0e18))) + "k"
-                              : "";
-        rows.push_back({{sanitize_log_text(fstr(f, "format_id")),
-                         sanitize_log_text(fstr(f, "ext")), res, fps, size,
-                         tbr, sanitize_log_text(format_protocol(f)),
-                         sanitize_log_text(fstr(f, "vcodec")),
-                         sanitize_log_text(fstr(f, "acodec")),
-                         sanitize_log_text(fstr(f, "format_note"))}});
+namespace {
+
+// Upstream _format_note, for the old (--list-formats-old) layout.
+std::string format_note_old(const Value& f) {
+    std::string res;
+    auto add_comma = [&res](const std::string& s) {
+        if (s.empty()) return;
+        if (!res.empty()) res += ", ";
+        res += s;
+    };
+    std::string ext = lower(fstr(f, "ext"));
+    if (ext == "f4f" || ext == "f4m") res += "(unsupported)";
+    if (!fstr(f, "language").empty()) {
+        if (!res.empty()) res += " ";
+        res += "[" + fstr(f, "language") + "]";
     }
-    size_t cols = rows[0].cells.size();
-    std::vector<size_t> width(cols, 0);
-    for (const auto& r : rows)
-        for (size_t c = 0; c < cols; ++c)
-            width[c] = std::max(width[c], r.cells[c].size());
-    for (const auto& r : rows) {
-        for (size_t c = 0; c < cols; ++c) {
-            if (c) out += "  ";
-            out += r.cells[c];
-            if (c + 1 < cols)
-                out += std::string(width[c] - r.cells[c].size(), ' ');
+    if (!fstr(f, "format_note").empty()) {
+        if (!res.empty()) res += " ";
+        res += fstr(f, "format_note");
+    }
+    char buf[64];
+    if (fnum(f, "tbr") > 0) {
+        std::snprintf(buf, sizeof(buf), "%4dk",
+                      static_cast<int>(std::min(fnum(f, "tbr"), 9.0e8)));
+        add_comma(buf);
+    }
+    if (!fstr(f, "container").empty())
+        add_comma(fstr(f, "container") + " container");
+    std::string vcodec = fstr(f, "vcodec");
+    if (!vcodec.empty() && lower(vcodec) != "none") {
+        std::string s = vcodec;
+        if (fnum(f, "vbr") > 0) s += "@";
+        add_comma(s);
+    } else if (fnum(f, "vbr") > 0 && fnum(f, "abr") > 0) {
+        add_comma("video@");
+    }
+    if (fnum(f, "vbr") > 0) {
+        std::snprintf(buf, sizeof(buf), "%4dk",
+                      static_cast<int>(std::min(fnum(f, "vbr"), 9.0e8)));
+        res += buf;
+    }
+    if (fnum(f, "fps") > 0) {
+        std::snprintf(buf, sizeof(buf), "%dfps",
+                      static_cast<int>(std::min(fnum(f, "fps"), 9.0e8)));
+        add_comma(buf);
+    }
+    std::string acodec = fstr(f, "acodec");
+    if (!acodec.empty()) {
+        add_comma(lower(acodec) == "none" ? "video only" : acodec);
+    } else if (fnum(f, "abr") > 0) {
+        add_comma("audio");
+    }
+    if (fnum(f, "abr") > 0) {
+        std::snprintf(buf, sizeof(buf), "@%3dk",
+                      static_cast<int>(std::min(fnum(f, "abr"), 9.0e8)));
+        res += buf;
+    }
+    if (fnum(f, "asr") > 0) {
+        std::snprintf(buf, sizeof(buf), " (%5dHz)",
+                      static_cast<int>(std::min(fnum(f, "asr"), 9.0e8)));
+        res += buf;
+    }
+    std::string size = human_bytes(fnum(f, "filesize"));
+    if (!size.empty()) add_comma(size);
+    else if (fnum(f, "filesize_approx") > 0)
+        add_comma("~" + human_bytes(fnum(f, "filesize_approx")));
+    return res;
+}
+
+std::string resolution_cell(const Value& f, bool table) {
+    if (fnum(f, "width") > 0 && fnum(f, "height") > 0)
+        return std::to_string(static_cast<long long>(
+                   std::min(fnum(f, "width"), 9.0e18))) +
+               "x" +
+               std::to_string(static_cast<long long>(
+                   std::min(fnum(f, "height"), 9.0e18)));
+    if (fnum(f, "height") > 0)
+        return std::to_string(static_cast<long long>(
+                   std::min(fnum(f, "height"), 9.0e18))) +
+               "p";
+    if (fnum(f, "width") > 0)
+        return std::to_string(static_cast<long long>(
+                   std::min(fnum(f, "width"), 9.0e18))) +
+               "x?";
+    // Upstream format_resolution: audio-only / unknown (the
+    // oracle render shows "audio only" in both layouts).
+    (void)table;
+    if (!has_video(f) && has_audio(f)) return "audio only";
+    return "unknown";
+}
+
+std::string codec_cell(const Value& f, const char* field) {
+    std::string codec = fstr(f, field);
+    if (codec.empty()) return "unknown";
+    if (lower(codec) != "none") {
+        // simplified_codec: first 4 dot components.
+        std::string out;
+        int parts = 0;
+        for (size_t i = 0; i < codec.size() && parts < 4; ++i) {
+            if (codec[i] == '.') ++parts;
+            if (parts < 4) out += codec[i];
         }
-        out += "\n";
+        while (!out.empty() && out.back() == '.') out.pop_back();
+        return out;
     }
+    bool is_v = std::string(field) == "vcodec";
+    std::string other = lower(fstr(f, is_v ? "acodec" : "vcodec"));
+    if (is_v && other == "none") return "images";
+    if (!is_v && other == "none") return "";
+    return is_v ? "audio only" : "video only";
+}
+
+std::string num_suffix_cell(double v, const char* suffix) {
+    if (!(v > 0) || !std::isfinite(v)) return "";
+    return std::to_string(static_cast<long long>(
+               std::llround(std::min(v, 9.0e18)))) +
+           suffix;
+}
+
+}  // namespace
+
+std::string format_format_table(const Value& info, bool as_table,
+                                const std::vector<Value>* formats_in,
+                                bool presorted) {
+    std::vector<Value> formats =
+        formats_in ? *formats_in : info_formats(info);
+    std::string id = sanitize_log_text(fstr(info, "id"));
+    if (formats.empty()) return id + " has no formats\n";
+    // yt-dlp lists worst -> best; preference < -1000 rows are
+    // hidden in both layouts (storyboards etc.). A presorted
+    // list is already in FormatSorter worst->best order and
+    // must not be re-ranked by CLI score.
+    if (!presorted)
+        std::stable_sort(formats.begin(), formats.end(),
+                         [](const Value& x, const Value& y) {
+                             return format_score(x) < format_score(y);
+                         });
+    std::vector<std::vector<std::string>> rows;
+    std::vector<std::string> header;
+    if (!as_table) {
+        header = {"format code", "extension", "resolution", "note"};
+        for (const auto& f : formats) {
+            if (fnum(f, "preference") < -1000) continue;
+            rows.push_back({sanitize_log_text(fstr(f, "format_id")),
+                            sanitize_log_text(fstr(f, "ext")),
+                            resolution_cell(f, false),
+                            sanitize_log_text(format_note_old(f))});
+        }
+    } else {
+        const std::string delim = "\u2502";  // │
+        header = {"ID",     "EXT",  "RESOLUTION", "FPS", "HDR", "CH",
+                  delim,    "FILESIZE", "TBR",    "PROTO", delim,
+                  "VCODEC", "VBR",  "ACODEC",     "ABR", "ASR",
+                  "MORE INFO"};
+        for (const auto& f : formats) {
+            const Value* pref = f.find("preference");
+            if (pref && pref->is_number() && pref->as_number() < -1000)
+                continue;
+            std::string size = human_bytes(fnum(f, "filesize"));
+            if (size.empty() && fnum(f, "filesize_approx") > 0)
+                size = "\u2248" + human_bytes(fnum(f, "filesize_approx"));
+            if (size.empty() && fnum(f, "tbr") > 0 &&
+                fnum(info, "duration") > 0) {
+                double approx = fnum(f, "tbr") * 1000.0 / 8.0 *
+                                fnum(info, "duration");
+                if (std::isfinite(approx) && approx > 0)
+                    size = "~" + human_bytes(approx);
+            }
+            std::string hdr = fstr(f, "dynamic_range");
+            if (hdr == "SDR") hdr.clear();
+            else if (hdr.rfind("HDR", 0) == 0) hdr = hdr.substr(3);
+            std::string asr;
+            if (fnum(f, "asr") >= 1000)
+                asr = num_suffix_cell(fnum(f, "asr") / 1000.0, "k");
+            else if (fnum(f, "asr") > 0)
+                asr = num_suffix_cell(fnum(f, "asr"), "");
+            std::string more;
+            auto add_more = [&more](const std::string& s) {
+                if (s.empty()) return;
+                if (!more.empty()) more += " ";
+                more += s;
+            };
+            if (!fstr(f, "language").empty())
+                add_more("[" + fstr(f, "language") + "]");
+            std::string ext = lower(fstr(f, "ext"));
+            if (ext == "f4f" || ext == "f4m") add_more("UNSUPPORTED");
+            const Value* drm = f.find("has_drm");
+            if (drm && drm->is_string() && drm->as_string() == "maybe")
+                add_more("Maybe DRM");
+            else if (drm && drm->truthy())
+                add_more("DRM");
+            if (const Value* nt = f.find("__needs_testing");
+                nt && nt->truthy())
+                add_more("Untested");
+            add_more(fstr(f, "format_note"));
+            if (!fstr(f, "container").empty() &&
+                lower(fstr(f, "container")) != ext)
+                add_more(fstr(f, "container"));
+            rows.push_back(
+                {sanitize_log_text(fstr(f, "format_id")),
+                 sanitize_log_text(fstr(f, "ext")),
+                 resolution_cell(f, true),
+                 num_suffix_cell(fnum(f, "fps"), ""),
+                 sanitize_log_text(hdr),
+                 num_suffix_cell(fnum(f, "audio_channels"), ""),
+                 delim, size, num_suffix_cell(fnum(f, "tbr"), "k"),
+                 sanitize_log_text(format_protocol(f)), delim,
+                 sanitize_log_text(codec_cell(f, "vcodec")),
+                 num_suffix_cell(fnum(f, "vbr"), "k"),
+                 sanitize_log_text(codec_cell(f, "acodec")),
+                 num_suffix_cell(fnum(f, "abr"), "k"), asr,
+                 sanitize_log_text(more)});
+        }
+    }
+    if (rows.empty()) return id + " has no formats\n";
+    // Hide columns that are empty in every row (upstream
+    // render_table hide_empty for the table layout; the old
+    // layout always shows its 4 columns). Delimiter columns
+    // survive only when a neighbour does.
+    std::vector<size_t> cols;
+    for (size_t c = 0; c < header.size(); ++c) {
+        bool any = !as_table;
+        for (const auto& r : rows) any = any || !r[c].empty();
+        if (any) cols.push_back(c);
+    }
+    std::string out = "[info] Available formats for " + id + ":\n";
+    std::vector<size_t> width(header.size(), 0);
+    for (size_t c : cols) {
+        width[c] = header[c].size();
+        for (const auto& r : rows)
+            width[c] = std::max(width[c], r[c].size());
+    }
+    auto emit = [&](const std::vector<std::string>& cells) {
+        std::string line;
+        for (size_t i = 0; i < cols.size(); ++i) {
+            size_t c = cols[i];
+            if (i) line += " ";
+            line += cells[c];
+            if (i + 1 < cols.size())
+                line += std::string(width[c] - cells[c].size(), ' ');
+        }
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+        out += line + "\n";
+    };
+    emit(header);
+    if (as_table) {
+        // Upstream render_table delim line of ─ under the header.
+        std::string line;
+        for (size_t i = 0; i < cols.size(); ++i) {
+            if (i) line += " ";
+            // width is in bytes; the │ delimiter column is one
+            // visible cell wide despite its 3-byte encoding.
+            size_t cells = header[cols[i]] == "\u2502"
+                               ? 1
+                               : width[cols[i]];
+            for (size_t k = 0; k < cells; ++k) line += "\u2500";
+        }
+        out += line + "\n";
+    }
+    for (const auto& r : rows) emit(r);
     return out;
 }
 

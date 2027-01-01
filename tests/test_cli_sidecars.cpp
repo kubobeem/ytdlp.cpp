@@ -1300,6 +1300,90 @@ int main() {
     }
 #endif
 
+    // ---- youtube_live_chat_replay subtitle: FD loop, not a plain
+    // fetch of the watch-page URL (which used to save HTML as .json)
+    {
+        Value inf = Value::object({{"id", Value("vid1")}});
+        Value entry = Value::object({
+            {"url", Value("https://www.youtube.com/watch?v=vid1"
+                          "&bpctr=9999999999&has_verified=1")},
+            {"video_id", Value("vid1")},
+            {"ext", Value("json")},
+            {"protocol", Value("youtube_live_chat_replay")},
+        });
+        Value subs = Value::object({});
+        subs.set("live_chat", Value::array({entry}));
+        inf.set("subtitles", subs);
+        CliDeps deps;
+        std::vector<std::string> fetched_urls;
+        std::vector<std::string> posted_bodies;
+        deps.fetch = [&](const FetchRequest& req)
+            -> std::optional<FetchResult> {
+            fetched_urls.push_back(req.url);
+            if (req.data) posted_bodies.push_back(*req.data);
+            FetchResult res;
+            res.final_url = req.url;
+            if (req.url.find("watch?v=") != std::string::npos) {
+                res.content =
+                    "<script>var ytInitialData = {\"contents\":"
+                    "{\"twoColumnWatchNextResults\":{\"conversationBar\":"
+                    "{\"liveChatRenderer\":{\"continuations\":"
+                    "[{\"reloadContinuationData\":"
+                    "{\"continuation\":\"TOK0\"}}]}}}}};"
+                    "ytcfg.set({\"INNERTUBE_API_KEY\":\"TESTKEY\","
+                    "\"INNERTUBE_CONTEXT\":{\"client\":"
+                    "{\"visitorData\":\"VD1\"}}});</script>";
+            } else if (req.url.find("youtube.com/live_chat_replay?") !=
+                       std::string::npos) {
+                res.content =
+                    "{\"continuationContents\":{\"liveChatContinuation\":"
+                    "{\"actions\":[{\"replayChatItemAction\":"
+                    "{\"videoOffsetTimeMsec\":\"1000\"}}],"
+                    "\"continuations\":"
+                    "[{\"liveChatReplayContinuationData\":"
+                    "{\"continuation\":\"TOK1\"}}]}}}";
+            } else if (req.url.find("get_live_chat_replay") !=
+                       std::string::npos) {
+                res.content =
+                    "{\"continuationContents\":{\"liveChatContinuation\":"
+                    "{\"actions\":[{\"replayChatItemAction\":"
+                    "{\"videoOffsetTimeMsec\":\"2000\"}}]}}}";
+            } else {
+                return std::nullopt;
+            }
+            return res;
+        };
+        // Plain sidecar fetch must not be used for this protocol.
+        deps.download_file = [](const std::string&,
+                                const std::map<std::string, std::string>&,
+                                const std::string&,
+                                const std::function<void(std::int64_t,
+                                                         std::int64_t)>&) {
+            return std::optional<std::int64_t>(std::nullopt);
+        };
+        CliOptions opts;
+        opts.write_subs = true;
+        opts.sub_langs = {"live_chat"};
+        opts.force_overwrites = true;
+        std::ostringstream out, err;
+        SidecarFiles files;
+        int rc = write_sidecars(inf, media, opts, deps, out, err, &files);
+        CHECK_EQ(rc, 0);
+        CHECK_EQ(files.subtitles.size(), 1u);
+        CHECK_EQ(files.subtitles[0].lang, "live_chat");
+        CHECK_EQ(files.subtitles[0].ext, "json");
+        std::string content = read_file(files.subtitles[0].path);
+        CHECK(content.find("\"videoOffsetTimeMsec\": \"1000\"") !=
+              std::string::npos);
+        CHECK(content.find("\"videoOffsetTimeMsec\": \"2000\"") !=
+              std::string::npos);
+        CHECK(content.find("ytInitialData") == std::string::npos);
+        CHECK_EQ(fetched_urls.size(), 3u);
+        CHECK_EQ(posted_bodies.size(), 1u);
+        CHECK(posted_bodies[0].find("\"continuation\": \"TOK1\"") !=
+              std::string::npos);
+    }
+
     fs::remove_all(dir, ec);
     return test_finish("cli_sidecars");
 }

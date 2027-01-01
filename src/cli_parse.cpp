@@ -774,6 +774,20 @@ std::map<std::string, std::string> cli_http_headers(
         out.erase("referer");
         out["Referer"] = *opts.referer;
     }
+    // Geo-bypass XFF (--xff CIDR/country): upstream fills
+    // X-Forwarded-For only when absent (extractor setdefault /
+    // _calc_headers), so an explicit --add-headers value wins.
+    // This map is both the session default headers and the
+    // params http_headers, so native and external downloaders
+    // see the same fake IP.  --geo-bypass/--no-geo-bypass alone
+    // yield no address without extractor geo context, exactly
+    // like upstream's _initialize_geo_bypass.
+    if (!out.count("x-forwarded-for") &&
+        !out.count("X-Forwarded-For")) {
+        if (std::string xff = geo_bypass_xff(opts.geo_bypass);
+            !xff.empty())
+            out["X-Forwarded-For"] = xff;
+    }
     return out;
 }
 
@@ -837,12 +851,41 @@ std::string cli_help_text() {
         "      --tui               Interactive mode: enter a URL, pick a\n"
         "                          format with the arrow keys, download\n"
         "  -F, --list-formats      List available formats and exit\n"
+        "      --check-formats     Select only from formats that are\n"
+        "                          actually downloadable (probe each\n"
+        "                          candidate before selecting it)\n"
+        "      --check-all-formats Probe every format (and thumbnail)\n"
+        "                          and drop the undownloadable ones\n"
+        "      --no-check-formats  Do not probe formats, not even DRM /\n"
+        "                          untested ones (default probes those)\n"
+        "      --list-formats-old  List formats in the old 4-column\n"
+        "                          layout instead of a table\n"
         "  -j, --dump-json         Print the info dict as JSON and exit\n"
         "  -f, --format SPEC       Format selection: a format_id (see -F),\n"
         "                          best (default), worst, bestvideo,\n"
         "                          bestaudio, or an extension (mp4, m4a).\n"
         "                          Filters: best[height<=720], best[ext=mp4].\n"
         "                          Merge: bestvideo+bestaudio (needs ffmpeg)\n"
+        "  -S, --format-sort SORTORDER\n"
+        "                          Sort formats by the given fields, e.g.\n"
+        "                          'res:720,fps' or '+size' (repeatable;\n"
+        "                          later -S takes precedence)\n"
+        "      --format-sort-reset Disregard previous -S and reset to\n"
+        "                          the default sort order\n"
+        "      --format-sort-force, --S-force\n"
+        "                          User sort order takes precedence over\n"
+        "                          all fields (--no-format-sort-force\n"
+        "                          restores the default)\n"
+        "      --all-formats       Download all formats (same as -f all)\n"
+        "      --video-multistreams\n"
+        "                          Allow multiple video streams in one\n"
+        "                          merged file (e.g. -f bv+bv.2+ba)\n"
+        "      --audio-multistreams\n"
+        "                          Allow multiple audio streams in one\n"
+        "                          merged file (e.g. -f bv+ba+ba.2)\n"
+        "      --prefer-free-formats\n"
+        "                          Prefer free containers (webm) over\n"
+        "                          non-free ones of the same quality\n"
         "  -o, --output TEMPLATE   Output filename template, e.g.\n"
         "                          '%(title)s [%(id)s].%(ext)s' (default)\n"
         "  -s, --simulate          Do not download the video and do\n"
@@ -881,7 +924,26 @@ std::string cli_help_text() {
         "                          Limit filename length (no ext)\n"
         "      --load-info-json FILE\n"
         "                          Download from a saved info JSON\n"
+        "      --encoding ENCODING Force the specified encoding for\n"
+        "                          stdout/stderr (experimental)\n"
+        "      --bidi-workaround   Work around terminals that lack\n"
+        "                          bidirectional text support.\n"
+        "                          Requires bidiv or fribidi in PATH\n"
         "  -x, --extract-audio     Extract audio (needs ffmpeg)\n"
+        "      --merge-output-format FORMAT\n"
+        "                          Containers for merging formats,\n"
+        "                          separated by \"/\" (e.g. mp4/mkv;\n"
+        "                          avi, flv, mkv, mov, mp4, webm)\n"
+        "      --allow-unplayable-formats\n"
+        "                          List/download unplayable (DRM)\n"
+        "                          formats too (developer option;\n"
+        "                          conflicts disable embed/extract/\n"
+        "                          remux options, formats not merged)\n"
+        "      --ignore-dynamic-mpd\n"
+        "                          Do not process dynamic DASH\n"
+        "                          manifests (alias:\n"
+        "                          --no-allow-dynamic-mpd; default\n"
+        "                          --allow-dynamic-mpd)\n"
         "      --write-subs        Write subtitle file\n"
         "      --write-auto-subs   Write automatically generated subtitles\n"
         "      --all-subs          Download all subtitle languages\n"
@@ -920,9 +982,8 @@ std::string cli_help_text() {
         "                          Proxy for geo-restriction checks\n"
         "      --xff VALUE         Fake X-Forwarded-For: default,\n"
         "                          never, a country code or CIDR\n"
-        "      --enable-file-urls  Enable file:// URLs for external\n"
-        "                          downloaders (native fetch stays\n"
-        "                          http/https only)\n"
+        "      --enable-file-urls  Enable file:// URLs (native fetch\n"
+        "                          and external downloaders)\n"
         "  -q, --quiet             Quiet mode (with -v, log to stderr)\n"
         "      --no-quiet          Deactivate quiet mode\n"
         "      --no-warnings       Ignore warnings\n"
@@ -1047,8 +1108,9 @@ std::string cli_help_text() {
         "                          directory; extract to install)\n"
         "\n"
         "Direct HTTP(S) files and HLS (VOD, incl. AES-128) are downloaded\n"
-        "natively. DASH/RTMP and live streams are not supported yet and\n"
-        "fail with an explicit error. Cookies (--cookies /\n"
+        "natively; RTMP/RTMPE downloads are delegated to ffmpeg. DASH\n"
+        "and live streams are not supported yet and fail with an\n"
+        "explicit error. Cookies (--cookies /\n"
         "--cookies-from-browser) are sent on extraction, downloads and\n"
         "redirects; use them for login/age-restricted content.\n"
         "Username/password, netrc and OAuth login are not supported;\n"
@@ -1690,16 +1752,21 @@ static const LongOptInfo kLongOpts[] = {
     {"--add-metadata", false},
     {"--age-limit", true},
     {"--alias", true},
+    {"--all-formats", false},
+    {"--allow-dynamic-mpd", false},
+    {"--allow-unplayable-formats", false},
     {"--all-subs", false},
     {"--ap-list-mso", false},
     {"--ap-mso", true},
     {"--ap-password", true},
     {"--ap-username", true},
     {"--audio-format", true},
+    {"--audio-multistreams", false},
     {"--audio-quality", true},
     {"--autonumber-size", true},
     {"--autonumber-start", true},
     {"--batch-file", true},
+    {"--bidi-workaround", false},
     {"--break-match-filters", true},
     {"--break-on-existing", false},
     {"--break-on-reject", false},
@@ -1707,6 +1774,8 @@ static const LongOptInfo kLongOpts[] = {
     {"--buffer-size", true},
     {"--cache-dir", true},
     {"--call-home", false},
+    {"--check-all-formats", false},
+    {"--check-formats", false},
     {"--clean-info-json", false},
     {"--clean-infojson", false},
     {"--client-certificate", true},
@@ -1745,6 +1814,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--embed-subs", false},
     {"--embed-thumbnail", false},
     {"--enable-file-urls", false},
+    {"--encoding", true},
     {"--exec", true},
     {"--exec-before-download", true},
     {"--external-downloader", true},
@@ -1766,6 +1836,9 @@ static const LongOptInfo kLongOpts[] = {
     {"--force-write-archive", false},
     {"--force-write-download-archive", false},
     {"--format", true},
+    {"--format-sort", true},
+    {"--format-sort-force", false},
+    {"--format-sort-reset", false},
     {"--fragment-retries", true},
     {"--geo-bypass", false},
     {"--geo-bypass-country", true},
@@ -1789,6 +1862,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--id", false},
     {"--ies", true},
     {"--ignore-config", false},
+    {"--ignore-dynamic-mpd", false},
     {"--ignore-errors", false},
     {"--ignore-no-formats-error", false},
     {"--impersonate", true},
@@ -1802,6 +1876,8 @@ static const LongOptInfo kLongOpts[] = {
     {"--list-extractors", false},
     {"--tui", false},
     {"--list-formats", false},
+    {"--list-formats-as-table", false},
+    {"--list-formats-old", false},
     {"--list-impersonate-targets", false},
     {"--list-subs", false},
     {"--list-thumbnails", false},
@@ -1815,6 +1891,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--max-filesize", true},
     {"--max-sleep-interval", true},
     {"--max-views", true},
+    {"--merge-output-format", true},
     {"--metadata-from-title", true},
     {"--min-filesize", true},
     {"--min-sleep-interval", true},
@@ -1828,6 +1905,9 @@ static const LongOptInfo kLongOpts[] = {
     {"--no-abort-on-unavailable-fragments", false},
     {"--no-add-chapters", false},
     {"--no-add-metadata", false},
+    {"--no-audio-multistreams", false},
+    {"--no-allow-dynamic-mpd", false},
+    {"--no-allow-unplayable-formats", false},
     {"--no-batch-file", false},
     {"--no-break-match-filters", false},
     {"--no-break-on-existing", false},
@@ -1836,6 +1916,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--no-cache-dir", false},
     {"--no-call-home", false},
     {"--no-check-certificates", false},
+    {"--no-check-formats", false},
     {"--no-clean-info-json", false},
     {"--no-clean-infojson", false},
     {"--no-colors", false},
@@ -1858,10 +1939,12 @@ static const LongOptInfo kLongOpts[] = {
     {"--no-flat-playlist", false},
     {"--no-force-keyframes-at-cuts", false},
     {"--no-force-overwrites", false},
+    {"--no-format-sort-force", false},
     {"--no-geo-bypass", false},
     {"--no-get-comments", false},
     {"--no-hls-split-discontinuity", false},
     {"--no-hls-use-mpegts", false},
+    {"--no-ignore-dynamic-mpd", false},
     {"--no-ignore-errors", false},
     {"--no-ignore-no-formats-error", false},
     {"--no-include-ads", false},
@@ -1869,6 +1952,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--no-keep-fragments", false},
     {"--no-keep-video", false},
     {"--no-lazy-playlist", false},
+    {"--no-list-formats-as-table", false},
     {"--no-live-from-start", false},
     {"--no-mark-watched", false},
     {"--no-match-filters", false},
@@ -1882,6 +1966,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--no-post-overwrites", false},
     {"--no-prefer-avconv", false},
     {"--no-prefer-ffmpeg", false},
+    {"--no-prefer-free-formats", false},
     {"--no-progress", false},
     {"--no-quiet", false},
     {"--no-remote-components", false},
@@ -1898,6 +1983,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--no-sponsorblock", false},
     {"--no-update", false},
     {"--no-update-check", false},
+    {"--no-video-multistreams", false},
     {"--no-wait-for-video", false},
     {"--no-warnings", false},
     {"--no-windows-filenames", false},
@@ -1932,6 +2018,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--ppa", true},
     {"--prefer-avconv", false},
     {"--prefer-ffmpeg", false},
+    {"--prefer-free-formats", false},
     {"--prefer-insecure", false},
     {"--prefer-unsecure", false},
     {"--preset-alias", true},
@@ -1958,6 +2045,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--retries", true},
     {"--retry-sleep", true},
     {"--rm-cache-dir", false},
+    {"--S-force", false},
     {"--simulate", false},
     {"--skip-download", false},
     {"--skip-playlist-after-errors", true},
@@ -1981,6 +2069,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--srt-langs", true},
     {"--sub-format", true},
     {"--sub-langs", true},
+    {"--test", false},
     {"--throttled-rate", true},
     {"--trim-file-names", true},
     {"--trim-filenames", true},
@@ -1994,6 +2083,7 @@ static const LongOptInfo kLongOpts[] = {
     {"--username", true},
     {"--verbose", false},
     {"--version", false},
+    {"--video-multistreams", false},
     {"--video-password", true},
     {"--wait-for-video", true},
     {"--windows-filenames", false},
@@ -2056,6 +2146,88 @@ bool split_print_when(const std::string& v, std::string& when,
     when = "video";
     tmpl = v;
     return true;
+}
+
+namespace {
+
+// FormatSorter.regex (utils/_utils.py):
+// ' *((\+)?([a-zA-Z0-9_]+)([~:].*?)?)? *$' -- the item here is
+// already stripped and non-empty (the upstream callback strips
+// and drops empties before validate_options runs), so this is
+// an optional '+', a field name, and an optional [~:]limit tail
+// (the limit may contain spaces and further ':'/'~').
+bool valid_format_sort_item(const std::string& item) {
+    size_t i = 0;
+    if (i < item.size() && item[i] == '+') ++i;
+    size_t field_begin = i;
+    while (i < item.size() &&
+           ((item[i] >= 'a' && item[i] <= 'z') ||
+            (item[i] >= 'A' && item[i] <= 'Z') ||
+            (item[i] >= '0' && item[i] <= '9') || item[i] == '_'))
+        ++i;
+    if (i == field_begin) return false;
+    return i == item.size() || item[i] == '~' || item[i] == ':';
+}
+
+}  // namespace
+
+bool apply_format_sort_value(CliOptions& opts, const std::string& value,
+                             std::string* error) {
+    // Caps are a fail-closed budget, far above any real sort
+    // order (the default order has 20 fields): exceeding them
+    // is an explicit error, never a silently truncated order.
+    constexpr size_t kMaxItems = 1024;
+    constexpr size_t kMaxItemLen = 1024;
+    std::vector<std::string> items;
+    size_t pos = 0;
+    while (pos <= value.size()) {
+        size_t comma = value.find(',', pos);
+        std::string item =
+            trim(value.substr(pos, comma == std::string::npos
+                                       ? std::string::npos
+                                       : comma - pos));
+        if (!item.empty()) items.push_back(item);
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    for (const std::string& item : items) {
+        if (item.size() > kMaxItemLen) {
+            if (error)
+                *error = "invalid format sorting \"" + item.substr(0, 64) +
+                         "...\" given (item too long)";
+            return false;
+        }
+        if (!valid_format_sort_item(item)) {
+            if (error)
+                *error = "invalid format sorting \"" + item + "\" given";
+            return false;
+        }
+    }
+    if (opts.format_sort.size() + items.size() > kMaxItems) {
+        if (error)
+            *error = "too many --format-sort fields (max " +
+                     std::to_string(kMaxItems) + ")";
+        return false;
+    }
+    // append=-1: the new value prepends, so a later -S has
+    // precedence over earlier ones (upstream options.py).
+    items.insert(items.end(), opts.format_sort.begin(),
+                 opts.format_sort.end());
+    opts.format_sort = std::move(items);
+    return true;
+}
+
+bool valid_merge_output_format(const std::string& value) {
+    // FFmpegMergerPP.SUPPORTED_EXTS == MEDIA_EXTENSIONS.common_video.
+    // Upstream validate_regex uses re.match (prefix), so this is
+    // exactly "starts with a supported container"; the consumer
+    // (cli_merge_output_ext) drops non-supported preference
+    // entries instead of letting junk become an extension.
+    static const char* const kExts[] = {"avi", "flv", "mkv",
+                                        "mov", "mp4", "webm"};
+    for (const char* ext : kExts)
+        if (value.rfind(ext, 0) == 0) return true;
+    return false;
 }
 
 CliParseResult parse_cli_args(const std::vector<std::string>& args) {
@@ -2158,8 +2330,12 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
         // explicit values: mirroring the upstream defaults
         // would wrap every run in retry/pacing behaviour the
         // CLI paths do not otherwise have.  Infinite/huge
-        // retry counts stay params-only (retry_rate_params
-        // caps them); the wire wrap never retries unboundedly.
+        // retry counts are clamped to the wire budget caps
+        // (20, file-access 100; see cli_wire_download.cpp) so
+        // the CLI direct/external paths still honour them
+        // instead of silently dropping the wrap, while
+        // retry_rate_params keeps the full count for the
+        // library params.  The wrap never retries unboundedly.
         auto mirror_download_wire = [&](std::string_view which) {
             auto finite_ll = [](double v, double hi = 1000000)
                 -> std::optional<long long> {
@@ -2167,17 +2343,24 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                     return std::nullopt;
                 return static_cast<long long>(v);
             };
+            auto capped_ll = [](double v, long long cap) {
+                if (!(v >= 0)) return 0LL;
+                if (!std::isfinite(v) ||
+                    v > static_cast<double>(cap))
+                    return cap;
+                return static_cast<long long>(v);
+            };
             if (which == "--retries")
-                o.download_wire.retries = finite_ll(o.retries);
+                o.download_wire.retries = capped_ll(o.retries, 20);
             if (which == "--fragment-retries")
                 o.download_wire.fragment_retries =
-                    finite_ll(o.fragment_retries);
+                    capped_ll(o.fragment_retries, 20);
             if (which == "--file-access-retries")
                 o.download_wire.file_access_retries =
-                    finite_ll(o.file_access_retries);
+                    capped_ll(o.file_access_retries, 100);
             if (which == "--extractor-retries")
                 o.download_wire.extractor_retries =
-                    finite_ll(o.extractor_retries);
+                    capped_ll(o.extractor_retries, 20);
             if ((which == "--limit-rate" ||
                  which == "--rate-limit") &&
                 o.ratelimit)
@@ -2292,6 +2475,40 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             else if (name == "--no-update-check"sv) o.no_update_check = true;
             else if (name == "--tui"sv) o.tui = true;
             else if (name == "--list-formats"sv) o.list_formats = true;
+            else if (name == "--format-sort-reset"sv)
+                o.format_sort.clear();
+            else if (name == "--format-sort-force"sv ||
+                     name == "--S-force"sv)
+                o.format_sort_force = true;
+            else if (name == "--no-format-sort-force"sv)
+                o.format_sort_force = false;
+            else if (name == "--video-multistreams"sv)
+                o.allow_multiple_video_streams = true;
+            else if (name == "--no-video-multistreams"sv)
+                o.allow_multiple_video_streams = false;
+            else if (name == "--audio-multistreams"sv)
+                o.allow_multiple_audio_streams = true;
+            else if (name == "--no-audio-multistreams"sv)
+                o.allow_multiple_audio_streams = false;
+            else if (name == "--all-formats"sv)
+                // store_const dest=format: order vs -f matters,
+                // last one wins (upstream optparse).
+                o.format_spec = "all";
+            else if (name == "--prefer-free-formats"sv)
+                o.prefer_free_formats = true;
+            else if (name == "--no-prefer-free-formats"sv)
+                o.prefer_free_formats = false;
+            else if (name == "--check-formats"sv)
+                o.check_formats = CheckFormatsMode::Selected;
+            else if (name == "--check-all-formats"sv)
+                o.check_formats = CheckFormatsMode::All;
+            else if (name == "--no-check-formats"sv)
+                o.check_formats = CheckFormatsMode::None;
+            else if (name == "--list-formats-as-table"sv)
+                o.listformats_table = true;
+            else if (name == "--list-formats-old"sv ||
+                     name == "--no-list-formats-as-table"sv)
+                o.listformats_table = false;
             else if (name == "--dump-json"sv) o.dump_json = true;
             else if (name == "--simulate"sv) {
                 o.simulate = true;
@@ -2514,8 +2731,10 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                 apply_network_long_option(o.network, "--force-ipv6",
                                           std::nullopt);
             }
-            else if (name == "--enable-file-urls"sv)
+            else if (name == "--enable-file-urls"sv) {
                 o.enable_file_urls = true;
+                o.network.enable_file_urls = true;
+            }
             else if (name == "--geo-bypass"sv) {
                 o.geo_bypass = "default";
                 o.network.geo_bypass = "default";
@@ -2533,6 +2752,16 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             }
             else if (name == "--use-id"sv) { o.useid = true; o.files.useid = true; }
             else if (name == "--extract-audio"sv) o.extract_audio = true;
+            else if (name == "--allow-unplayable-formats"sv)
+                o.allow_unplayable_formats = true;
+            else if (name == "--no-allow-unplayable-formats"sv)
+                o.allow_unplayable_formats = false;
+            else if (name == "--allow-dynamic-mpd"sv ||
+                     name == "--no-ignore-dynamic-mpd"sv)
+                o.dynamic_mpd = true;
+            else if (name == "--ignore-dynamic-mpd"sv ||
+                     name == "--no-allow-dynamic-mpd"sv)
+                o.dynamic_mpd = false;
             else if (name == "--write-subs"sv || name == "--write-srt"sv)
                 o.write_subs = true;
             else if (name == "--no-write-subs"sv || name == "--no-write-srt"sv)
@@ -2567,6 +2796,23 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
             else if (name == "--skip-download"sv ||
                      name == "--no-download"sv)
                 o.skip_download = true;
+            else if (name == "--test"sv)
+                o.test = true;
+            else if (name == "--bidi-workaround"sv)
+                o.bidi_workaround = true;
+            else if (name == "--encoding"sv) {
+                // "--encoding=" is an empty value upstream
+                // (falsy -> preferred encoding), not the next
+                // arg; a missing value is an optparse error.
+                std::optional<std::string> v;
+                if (eq != std::string::npos)
+                    v = std::string(inline_val);
+                else if (i + 1 < args.size()) v = args[++i];
+                if (!v)
+                    return {std::nullopt,
+                            "option --encoding requires a value"};
+                o.encoding = *v;  // last one wins, like optparse
+            }
             else if (name == "--write-description"sv ||
                      name == "--no-write-description"sv ||
                      name == "--write-info-json"sv ||
@@ -2760,7 +3006,8 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                 if (!e.empty()) return {std::nullopt, e};
                 sync_files();
             }
-            else if (name == "--format"sv || name == "--output"sv ||
+            else if (name == "--format"sv || name == "--format-sort"sv ||
+                     name == "--output"sv ||
                      name == "--user-agent"sv || name == "--referer"sv ||
                      name == "--add-headers"sv ||
                      name == "--cookies"sv ||
@@ -2786,6 +3033,7 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                      name == "--sleep-requests"sv ||
                      name == "--sleep-subtitles"sv ||
                      name == "--audio-quality"sv ||
+                     name == "--merge-output-format"sv ||
                      name == "--remux-video"sv ||
                      name == "--recode-video"sv ||
                      name == "--concat-playlist"sv ||
@@ -2840,6 +3088,12 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                     sync_files();
                 }
                 else if (name == "--format"sv) o.format_spec = *v;
+                else if (name == "--format-sort"sv) {
+                    std::string error;
+                    if (!apply_format_sort_value(
+                            o, std::string(*v), &error))
+                        return {std::nullopt, error};
+                }
                 else if (name == "--cookies"sv) o.cookies_file = *v;
                 else if (name == "--cookies-from-browser"sv)
                     o.cookies_from_browser = *v;
@@ -3076,6 +3330,19 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                 }
                 else if (name == "--audio-quality"sv)
                     o.audio_quality = *v;
+                else if (name == "--merge-output-format"sv) {
+                    // Upstream validate_options: invalid values
+                    // are an error before any extraction, never
+                    // silently ignored. Last one wins (store).
+                    if (!valid_merge_output_format(std::string(*v)))
+                        return {std::nullopt,
+                                "invalid merge output format \"" +
+                                    std::string(*v) +
+                                    "\" given (expected e.g. "
+                                    "\"mp4/mkv\"; supported: avi, "
+                                    "flv, mkv, mov, mp4, webm)"};
+                    o.merge_output_format = std::string(*v);
+                }
                 else if (name == "--remux-video"sv) o.remux_video = *v;
                 else if (name == "--recode-video"sv) o.recode_video = *v;
                 else if (name == "--concat-playlist"sv)
@@ -3491,14 +3758,20 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
                     return {std::nullopt, wire_error};
             }
             else if (c == 'k') o.post_wire.keepvideo = true;
-            else if (c == 'f' || c == 'o' || c == 'P' || c == 'O' ||
-                     c == 'I' || c == 'a') {
+            else if (c == 'f' || c == 'S' || c == 'o' || c == 'P' ||
+                     c == 'O' || c == 'I' || c == 'a') {
                 auto v = take_value(
                     std::string_view(a).substr(j + 1));
                 if (!v)
                     return {std::nullopt,
                             std::string("option -") + c + " requires a value"};
                 if (c == 'f') o.format_spec = *v;
+                else if (c == 'S') {
+                    std::string error;
+                    if (!apply_format_sort_value(
+                            o, std::string(*v), &error))
+                        return {std::nullopt, error};
+                }
                 else if (c == 'o') {
                     std::string e = cli_file_option_apply(
                         o.files, "--output",
@@ -3628,6 +3901,68 @@ CliParseResult parse_cli_args(const std::vector<std::string>& args) {
         if (o.hls_prefer_native)
             o.download_wire.hls_prefer_native =
                 o.hls_prefer_native;
+    }
+    if (o.allow_unplayable_formats) {
+        // Upstream __init__.py report_conflict block: these
+        // options are disabled (with a warning each) because
+        // running them on unplayable data would corrupt it.
+        // Order matches upstream. The warning text is stored
+        // for run_cli to print; the disabling itself happens
+        // here so every consumer (params, PP, merge) agrees.
+        auto conflict = [&o](const char* arg) {
+            o.unplayable_conflict_warnings.push_back(
+                std::string(arg) +
+                " is ignored since --allow-unplayable-formats "
+                "was given");
+        };
+        if (o.add_metadata) {
+            conflict("--embed-metadata");
+            o.add_metadata = false;
+        }
+        if (o.add_chapters && *o.add_chapters) conflict("--embed-chapters");
+        o.add_chapters = false;
+        if (o.embed_info_json && *o.embed_info_json)
+            conflict("--embed-info-json");
+        o.embed_info_json = false;
+        if (o.embed_subs) {
+            conflict("--embed-subs");
+            o.embed_subs = false;
+        }
+        if (o.embed_thumbnail) {
+            conflict("--embed-thumbnail");
+            o.embed_thumbnail = false;
+        }
+        if (o.extract_audio) {
+            conflict("--extract-audio");
+            o.extract_audio = false;
+        }
+        if (!o.post_wire.fixup.empty() &&
+            o.post_wire.fixup != "never" &&
+            o.post_wire.fixup != "ignore") {
+            conflict("--fixup");
+            o.post_wire.fixup = "never";
+        }
+        if (!o.recode_video.empty()) {
+            conflict("--recode-video");
+            o.recode_video.clear();
+        }
+        if (!o.post_wire.remove_chapters.empty()) {
+            conflict("--remove-chapters");
+            o.post_wire.remove_chapters.clear();
+            o.post_wire.remove_chapters_set = false;
+        }
+        if (!o.remux_video.empty()) {
+            conflict("--remux-video");
+            o.remux_video.clear();
+        }
+        if (!o.sponsorblock_remove.empty()) {
+            conflict("--sponsorblock-remove");
+            o.sponsorblock_remove.clear();
+        }
+        if (o.post_wire.xattrs && *o.post_wire.xattrs) {
+            conflict("--xattrs");
+            o.post_wire.xattrs = false;
+        }
     }
     finalize_write_options(o);
     // --write-comments implies write-info-json (finalize above

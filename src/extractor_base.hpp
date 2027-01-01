@@ -14,12 +14,14 @@
 // beyond the ported parts) are left out; see README.
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "cookies.hpp"
 #include "extractor_common.hpp"
 #include "extractor_index.hpp"
 #include "extractor_manifests.hpp"
@@ -28,12 +30,31 @@
 
 namespace ytdlp {
 
+class YoutubeDLCookieJar;
+
 // Everything a real_extract needs, injected by the caller.
 struct ExtractContext {
     WebpageFetcher fetch;
     Value params = Value::object({});  // downloader params (noplaylist, ...)
+    // Session cookie jar (Python: downloader.cookiejar), shared
+    // with the fetcher when the caller wires both to the same
+    // jar (the CLI does). Null = no cookies configured; an
+    // extractor that needs auth state must treat that as an
+    // empty jar, never as authenticated.
+    std::shared_ptr<YoutubeDLCookieJar> cookie_jar;
     WarnFn2 warn;
     ScreenFn screen;
+    // Cookie name -> value lookup scoped to one URL (Python:
+    // InfoExtractor._get_cookies(url)). The jar itself stays
+    // with the HTTP layer; extractors that must derive auth
+    // headers from cookies (YouTube SAPISIDHASH) ask here for
+    // exactly the origin they are about to call. Empty when
+    // no cookies are configured. Callers must not request
+    // cookies for an origin other than the request target's
+    // own service, and must never log the values.
+    std::function<std::map<std::string, std::string>(
+        const std::string& url)>
+        cookies_for_url;
     // Manifest callbacks for _parse_jwplayer_formats etc. Defaults to the
     // m3u8 extractor (fatal=False, like Python's jwplayer path); mpd/smil
     // are wired the same way by make_context (see extractor_manifests).
@@ -141,6 +162,11 @@ struct ExtractContext {
 ExtractContext make_context(const WebpageFetcher& fetch,
                             const Value& params = Value::object({}),
                             WarnFn2 warn = nullptr, ScreenFn screen = nullptr);
+// Wire ExtractContext::cookies_for_url to a cookie jar
+// (domain/path/expiry/secure matching is the jar's, via
+// get_cookies_for_url). A null jar clears the callback.
+void attach_cookie_jar(ExtractContext& ctx,
+                       std::shared_ptr<YoutubeDLCookieJar> jar);
 
 class InfoExtractor {
 public:

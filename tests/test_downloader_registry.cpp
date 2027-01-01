@@ -211,7 +211,21 @@ int main() {
     CHECK(make_downloader("dash", YdlHooks(), no_params, nullptr, fake.as_runner()) != nullptr);
     CHECK(make_downloader("f4m", YdlHooks(), no_params, nullptr, fake.as_runner()) != nullptr);
     CHECK(make_downloader("ism", YdlHooks(), no_params, nullptr, fake.as_runner()) != nullptr);
-    CHECK(make_downloader("rtmp", YdlHooks(), no_params, nullptr, fake.as_runner()) == nullptr);
+    {
+        // rtmp/rtmpe: RtmpFD (ffmpeg-delegated), not nullptr.
+        auto rtmp_fd = make_downloader("rtmp", YdlHooks(), no_params, nullptr,
+                                       fake.as_runner());
+        CHECK(rtmp_fd != nullptr);
+        CHECK_EQ(rtmp_fd->fd_name(), "rtmp");
+        CHECK_EQ(get_suitable_downloader_name(
+                     info_proto("rtmpe://x/live", "rtmpe"), no_params, "",
+                     false, fake.as_runner()),
+                 "rtmp");
+        CHECK_EQ(get_suitable_downloader_name(info("rtmpe://x/live"),
+                                              no_params, "", false,
+                                              fake.as_runner()),
+                 "rtmp");
+    }
     CHECK(make_downloader("nope", YdlHooks(), no_params, nullptr, fake.as_runner()) == nullptr);
 
     return test_finish("downloader_registry");

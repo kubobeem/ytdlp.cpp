@@ -2,6 +2,7 @@
 // See extractors_youtube.cpp for the deviation list.
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "extractor_base.hpp"
+#include "remote_components.hpp"
 
 namespace ytdlp {
 
@@ -98,6 +100,28 @@ public:
         js_runtime_specs_ = std::move(specs);
     }
 
+    // --remote-components consumer (upstream EJS JCP): when the
+    // built-in interpreter and the generated harness leave
+    // challenges unsolved, the verified EJS solver scripts are
+    // the last resort.  `allowed` is the cleaned allow-list;
+    // fetching happens only when it contains "ejs:github" (a
+    // previously cached, hash-verified script may be used
+    // without it, as upstream).  `fetch` retrieves the release
+    // asset, `cache_dir`/`cache_enabled` mirror params["cachedir"]
+    // (nullopt dir = default root, enabled=false = --no-cache-dir),
+    // and `warn` receives explicit failure reasons (hash
+    // mismatch, download failure) instead of silent fallback.
+    struct RemoteComponents {
+        std::vector<std::string> allowed;
+        RemoteComponentFetcher fetch;
+        std::optional<std::string> cache_dir;
+        bool cache_enabled = true;
+        std::function<void(const std::string&)> warn;
+    };
+    void set_remote_components(RemoteComponents rc) {
+        remote_components_ = std::move(rc);
+    }
+
     std::optional<long long> sts() const { return sts_; }
     bool jsinterp_available() const { return !classic_code_.empty(); }
     // The generated deno harness body (setup + filtered player +
@@ -118,6 +142,7 @@ private:
     std::string deno_script_;
     bool deno_script_tried_ = false;
     std::vector<std::string> js_runtime_specs_{"deno"};
+    std::optional<RemoteComponents> remote_components_;
 };
 
 // True when a supported deno (>= 2.3, as in jsruntime) is

@@ -3836,6 +3836,16 @@ std::pair<bool, bool> YoutubeDL::dl(const std::string& name, Value info, bool su
         fd = downloader_factory_(fd_name, dl_params, hooks);
     } else {
         UrlOpener urlopen_adapter = [this](const Request& req) -> std::shared_ptr<Response> {
+            if (request_opener_fn_) return request_opener_fn_(req);
+            if (req.data() && !req.data()->empty()) {
+                // UrlOpenerFn cannot carry a body; dropping it
+                // would send an empty POST (e.g. the soopvod
+                // cookie-refresh request) that looks like it ran.
+                throw DownloadError(
+                    "request to " + req.url() +
+                    " carries a body, but only a body-less urlopener "
+                    "is wired; use set_request_opener()");
+            }
             auto res = urlopen(req.url(), req.method(), req.headers());
             if (!res) throw DownloadError("urlopen failed for " + req.url());
             if (res->status >= 400) {

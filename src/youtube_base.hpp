@@ -1,11 +1,15 @@
 // YouTube base helpers (2026-12-25): port of the pure/static parts of
 // yt_dlp/extractor/youtube/_base.py (YoutubeBaseInfoExtractor helpers
-// + client-name splitting). Network/auth/Innertube call paths
-// (_call_api, _extract_response, login, ytcfg download) are NOT here;
-// they land with YoutubeTab/Youtube. Deviation: extract_relative_time
+// + client-name splitting), plus the auth decision parts at the
+// bottom (_perform_login / _youtube_cookies / _youtube_login_hint /
+// initialize / mark_watched; no real login, no credentials).
+// Network/Innertube call paths (_call_api, _extract_response, ytcfg
+// download) are NOT here. Deviation: extract_relative_time
 // returns a unix timestamp for a caller-supplied "now" instead of a
 // datetime, so fixtures are deterministic.
 #pragma once
+#include <functional>
+#include <memory>
 #include <optional>
 #include <map>
 #include <set>
@@ -225,9 +229,33 @@ bool youtube_subs_pot_required(const YoutubePoTokenPolicy& policy,
 // effective requirement OR recommended (player/subs/GVS alike).
 bool youtube_pot_fetch_required_arg(bool effective_required,
                                     const YoutubePoTokenPolicy& policy);
-// fetch_pot extractor-arg gate (never/auto/always; anything
-// else, including empty, behaves as auto). False means the
-// fetch is skipped entirely.
+// _fetch_po_token policy gate (pure part): the fetch_pot
+// extractor-arg is normalised to never/auto/always (anything
+// else, including empty, behaves as auto; the value reaches
+// here already lowercased by _configuration_arg, matching
+// upstream, so the comparison itself is case-sensitive).
+// never always skips the external provider call; auto skips
+// it unless required_arg (effective requirement OR
+// recommended, see youtube_pot_fetch_required_arg); always
+// always calls the provider. This gate sits *after* the
+// config-token lookup upstream (fetch_po_token returns a
+// configured token before _fetch_po_token runs), so it must
+// only gate the external provider boundary, never a cached
+// or configured token.
+enum class YoutubeFetchPotDecision {
+  SkipNever,        // fetch_pot=never
+  SkipNotRequired,  // fetch_pot=auto and not required
+  Fetch,            // call the external provider
+};
+struct YoutubeFetchPotPolicy {
+  std::string normalized;  // "never" / "auto" / "always"
+  YoutubeFetchPotDecision decision;
+  bool allowed() const {
+    return decision == YoutubeFetchPotDecision::Fetch;
+  }
+};
+YoutubeFetchPotPolicy youtube_fetch_po_token_policy(
+    const std::string& fetch_pot_arg, bool required_arg);
 bool youtube_fetch_pot_allowed(const std::string& fetch_pot_arg,
                                bool required_arg);
 // Policy as a plain Value object (for embedding in a built
@@ -346,4 +374,128 @@ std::map<std::string, std::string> youtube_generate_cookie_auth_headers(
 bool youtube_download_should_retry(bool is_network_error, bool is_http_error,
                                    int http_status,
                                    const std::vector<int>& retry_on_status);
+
+// ---- YouTube authentication, pure/decision parts ----
+// Port of YoutubeBaseInfoExtractor._perform_login /
+// _youtube_cookies / _youtube_login_hint / is_authenticated /
+// _check_login_required / _real_initialize (pref+consent+cookie
+// auth) and YoutubeIE._mark_watched + InfoExtractor.mark_watched
+// gating. No real login and no credential value is ever taken:
+// the password is not an input anywhere below, and messages
+// never embed the username. Cookie scope is decided by the jar
+// for exactly https://www.youtube.com (host-only, secure and
+// domain matching in cookies_jar.cpp), so cookies scoped to any
+// other origin are invisible here, as upstream.
+class YoutubeDLCookieJar;
+
+// InfoExtractor._login_hint. method: nullopt = None (""), else
+// "any" / "password" / "cookies" / "session_cookies"; any other
+// value throws std::invalid_argument (upstream: KeyError).
+std::string youtube_login_hint_for_method(
+    const std::optional<std::string>& method,
+    const std::string& netrc_machine = "youtube");
+// _youtube_login_hint, exact text.
+std::string youtube_login_hint();
+
+// _perform_login decision, behind initialize()'s gate (login is
+// only attempted with a truthy username from params/netrc):
+// nullopt/empty username -> kNotAttempted; "oauth" prefix ->
+// kOAuthError (ExtractorError, expected=True upstream); anything
+// else -> kPasswordWarning (report_warning upstream).
+enum class YoutubePerformLoginAction {
+  kNotAttempted,
+  kOAuthError,
+  kPasswordWarning,
+};
+struct YoutubePerformLoginDecision {
+  YoutubePerformLoginAction action =
+      YoutubePerformLoginAction::kNotAttempted;
+  std::string message;  // empty for kNotAttempted
+};
+YoutubePerformLoginDecision youtube_perform_login_decision(
+    const std::optional<std::string>& username);
+
+// _youtube_cookies: name -> value for https://www.youtube.com.
+// A valueless cookie maps to "" (present, like upstream's
+// SimpleCookie membership test); duplicate names: the jar keeps
+// one entry per (name, bare domain, path), and the last one the
+// jar would send wins.
+std::map<std::string, std::string> youtube_cookies(
+    const YoutubeDLCookieJar& jar, long long now_seconds = -1);
+// is_authenticated / _has_auth_cookies over the jar or a
+// _youtube_cookies map.
+bool youtube_is_authenticated(const YoutubeDLCookieJar& jar,
+                              long long now_seconds = -1);
+bool youtube_is_authenticated(
+    const std::map<std::string, std::string>& cookies);
+// _check_login_required: the ExtractorError message when login
+// is required but absent, else nullopt.
+std::optional<std::string> youtube_check_login_required(
+    bool login_required_flag, bool authenticated);
+// _request_webpage cookie-rotation warning decision.
+std::optional<std::string> youtube_cookie_rotation_warning(
+    bool passed_auth_cookies, bool has_auth_cookies_now);
+
+// initialize() + _real_initialize() auth sequence over a jar:
+// _perform_login decision from params["username"] (OAuth ->
+// error, password -> warning; netrc params without a username
+// -> explicit not-supported warning instead of upstream's netrc
+// read, which is not ported), then _initialize_pref (PREF on
+// .youtube.com, non-secure like upstream), _initialize_consent
+// (SOCS=CAI, secure, only when unauthenticated and not already
+// consented), _initialize_cookie_auth, _check_login_required.
+// An unsupported youtube:lang= is an error, like upstream's
+// _preferred_lang. The caller surfaces warnings/debug and
+// throws ExtractorError(error, expected=true).
+struct YoutubeAuthInit {
+  bool passed_auth_cookies = false;
+  bool authenticated = false;
+  std::optional<std::string> debug;
+  std::optional<std::string> error;
+  std::vector<std::string> warnings;
+};
+YoutubeAuthInit youtube_initialize_auth(YoutubeDLCookieJar& jar,
+                                        const Value& params,
+                                        bool login_required_flag,
+                                        long long now_seconds = -1);
+// Extractor-side wrapper: a null jar becomes a fresh empty one
+// (unauthenticated), warnings go to warn (may be empty), and
+// an init error throws ExtractorError(expected=true).
+YoutubeAuthInit youtube_initialize_auth_ctx(
+    std::shared_ptr<YoutubeDLCookieJar>& jar, const Value& params,
+    bool login_required_flag,
+    const std::function<void(const std::string&)>& warn);
+
+// InfoExtractor.mark_watched gating for YouTube
+// (supports_login() is true: _NETRC_MACHINE='youtube'):
+// mark_watched param truthy AND (username param present --
+// even empty, upstream tests `is not None` -- OR cookies
+// passed: cookiefile / cookiesfrombrowser param present and
+// non-null).
+bool youtube_mark_watched_gate(const Value& params);
+// Why the gate stayed shut while mark_watched was requested
+// (explicit warning instead of upstream's silent no-op), or
+// nullopt when not requested / gate open.
+std::optional<std::string> youtube_mark_watched_skip_warning(
+    const Value& params);
+
+// YoutubeIE._mark_watched plan: the videostats requests in
+// upstream order, stopping at the first missing/invalid
+// baseUrl with its warning (earlier requests still stand).
+// cpn is injected (16 chars from the upstream alphabet; see
+// youtube_generate_cpn). Hardening deviation: a baseUrl that
+// is not https on youtube.com / *.youtube.com is treated as
+// missing, so account cookies can never be carried to another
+// origin by a crafted player response.
+struct YoutubeMarkWatchedStep {
+  std::string url;      // empty when warning is set
+  std::string note;     // "Marking [fully ]watched"
+  std::optional<std::string> warning;
+};
+std::vector<YoutubeMarkWatchedStep> youtube_mark_watched_plan(
+    const std::vector<Value>& player_responses,
+    const std::string& cpn);
+// cpn from 16 random bytes: alphabet[byte & 63], like upstream
+// random.randint(0, 256) & 63.
+std::string youtube_generate_cpn(const unsigned char bytes[16]);
 }  // namespace ytdlp

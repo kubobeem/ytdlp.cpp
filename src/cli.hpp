@@ -42,7 +42,8 @@
 //     -h, --help / --version
 //   Bare URL = info summary + download best format (like yt-dlp).
 //   Direct HTTP(S) files and HLS (VOD, incl. AES-128) download
-//   natively; DASH/RTMP/etc. fail with an explicit error.
+//   natively; RTMP/RTMPE delegate to ffmpeg; DASH/etc. fail
+//   with an explicit error.
 #pragma once
 
 #include <cstdint>
@@ -80,6 +81,13 @@ struct RetrySleepSpec {
     std::optional<double> step;
     std::string expr;  // as given, for params/diagnostics
 };
+
+// --check-formats family (upstream dest check_formats, default
+// None): Selected = 'selected' (probe candidates during format
+// selection), All = True (probe every format/thumbnail before
+// listing/selection), None = False (never probe, including the
+// implicit has_drm/__needs_testing probe Unset performs).
+enum class CheckFormatsMode { Unset, Selected, All, None };
 
 struct CliOptions {
     std::vector<std::string> urls;
@@ -216,7 +224,44 @@ struct CliOptions {
     bool help = false;
     bool version = false;
     bool no_update_check = false;  // --no-update-check
-    std::string format_spec;  // empty = best
+    std::string format_spec;  // empty = best; --all-formats sets "all"
+    // -S/--format-sort SORTORDER (repeatable, comma-separated):
+    // upstream _list_from_options_callback with append=-1, so a
+    // later -S prepends (takes precedence over) earlier ones.
+    // --format-sort-reset clears the list; --format-sort-force /
+    // --S-force and --no-format-sort-force share one dest
+    // (last wins, default false). Consumed by sort_info_formats()
+    // for CLI listing/selection and emitted as params
+    // format_sort/format_sort_force for the library layer.
+    std::vector<std::string> format_sort;
+    bool format_sort_force = false;
+    // --(no-)video-multistreams / --(no-)audio-multistreams:
+    // nullopt = not given (upstream default None, resolved
+    // against --compat-options multistreams, else false).
+    std::optional<bool> allow_multiple_video_streams;
+    std::optional<bool> allow_multiple_audio_streams;
+    bool prefer_free_formats = false;  // --(no-)prefer-free-formats
+    // --merge-output-format FORMAT (upstream dest
+    // merge_output_format, default None): "/"-separated container
+    // preferences for a merged download, ignored when no merge is
+    // required. Validated at parse time like upstream
+    // validate_options (re.match prefix semantics, see
+    // valid_merge_output_format).
+    std::optional<std::string> merge_output_format;
+    // --allow-unplayable-formats / --no-allow-unplayable-formats
+    // (upstream dest allow_unplayable_formats, default False):
+    // keep DRM/unplayable formats selectable and downloadable,
+    // do not merge them, and disable the conflicting
+    // postprocessor options (see parse_cli_args finalize).
+    bool allow_unplayable_formats = false;
+    // --allow-dynamic-mpd/--no-ignore-dynamic-mpd vs
+    // --ignore-dynamic-mpd/--no-allow-dynamic-mpd (upstream dest
+    // dynamic_mpd, default True): process dynamic DASH manifests.
+    bool dynamic_mpd = true;
+    // "X is ignored since --allow-unplayable-formats was given"
+    // lines resolved at parse time; run_cli prints them as
+    // WARNINGs (upstream report_conflict warnings).
+    std::vector<std::string> unplayable_conflict_warnings;
     std::string output_template = "%(title)s [%(id)s].%(ext)s";
     std::optional<std::string> user_agent;  // --user-agent
     std::optional<std::string> referer;     // --referer
@@ -248,6 +293,21 @@ struct CliOptions {
     std::string convert_thumbnails;      // --convert-thumbnails FMT
     bool embed_thumbnail = false;        // --embed-thumbnail
     bool skip_download = false;          // --skip-download/--no-download
+    // --test (hidden upstream): downloader test mode, NOT
+    // simulate -- HTTP downloads stop at 10241 bytes, fragment
+    // downloaders fetch only the first fragment, ffmpeg gets
+    // -fs 10241 (upstream params['test']).  Wired into params
+    // and into the CLI's direct HTTP/HLS/fragment paths.
+    bool test = false;                   // --test
+    // --encoding ENCODING: force the output encoding for
+    // stdout/stderr messages (upstream write_string with
+    // params['encoding'], unrepresentable chars dropped).
+    // nullopt = unset (UTF-8); "" = upstream falsy fallback.
+    std::optional<std::string> encoding; // --encoding
+    // --bidi-workaround: run display lines through bidiv or
+    // fribidi from PATH; when neither exists, warn once with
+    // the upstream text and print untransformed.
+    bool bidi_workaround = false;        // --bidi-workaround
     // Metafiles (yt-dlp Filesystem / Internet Shortcut options).
     // write_info_json/clean_infojson/allow_playlist_files are
     // tri-state upstream (None = unset): --write-comments implies
@@ -379,6 +439,10 @@ struct CliOptions {
     CliSelectionOptions selection;
     // Download-family options (cli_wire_download.hpp).
     DownloadWireOptions download_wire;
+    CheckFormatsMode check_formats = CheckFormatsMode::Unset;
+    // --list-formats-as-table (default) / --list-formats-old /
+    // --no-list-formats-as-table (upstream listformats_table).
+    bool listformats_table = true;
 };
 
 // Effective writesubtitles after yt-dlp's dependency resolution
@@ -461,16 +525,139 @@ std::string sanitize_filename_component(const std::string& s);
 std::vector<Value> info_formats(const Value& info);
 // Pick a format for a -f spec (empty = best). On failure returns
 // nullopt and sets *error (when given) to a human-readable reason.
+// With presorted=true, `formats` is already in FormatSorter order
+// (worst first, best last, see sort_info_formats) and selection
+// follows that order with upstream pools: best/worst pick the
+// last/first muxed format (falling back to any format when none
+// is muxed), bestvideo/bestaudio the last video-/audio-only
+// format, an extension the last format with that ext, and an
+// exact format_id the last match. Without it, the CLI's own
+// score ranking is used (the historical default).
+// prefer_free_formats swaps the container-extension tie-break to
+// the upstream free order (webm > mp4, ogg/opus/webm > m4a) in
+// the score-ranked path; in the presorted path it is already
+// encoded in the FormatSorter order (sort_info_formats).
 std::optional<Value> select_format(const std::vector<Value>& formats,
                                    const std::string& spec,
-                                   std::string* error = nullptr);
+                                   std::string* error = nullptr,
+                                   bool presorted = false,
+                                   bool prefer_free_formats = false);
+// Apply one -S/--format-sort value: comma-split, strip, drop
+// empties, validate each item against FormatSorter.regex
+// (upstream validate_options), then prepend to opts.format_sort
+// (append=-1 callback). Returns false + *error on an invalid
+// item or when the item/count caps are exceeded (fail-closed:
+// a sort order is never silently truncated).
+bool apply_format_sort_value(CliOptions& opts, const std::string& value,
+                             std::string* error);
+// Effective user sort list: opts.format_sort plus, when
+// --compat-options contains format-sort, FormatSorter.ytdl_default
+// appended (upstream __init__ compat handling).
+std::vector<std::string> effective_format_sort(const CliOptions& opts);
+// True when the CLI must order formats with FormatSorter: a
+// non-empty effective sort list or --format-sort-force (force
+// alone drops the priority fields ie_pref/hasvid from the front
+// of the default order, so it changes ordering by itself).
+bool format_sort_active(const CliOptions& opts);
+// Sort info["formats"] in place (worst first, best last) with
+// FormatSorter, honouring the effective user sort, force flag,
+// the extractor's _format_sort_fields and prefer_free_formats /
+// verbose params when present in opts.general_params. No-op
+// (returns "") when format_sort_active() is false or there is
+// no formats array. Returns an error message (and leaves the
+// order unspecified) on an invalid extractor sort field or a
+// formats list beyond the safety cap, instead of silently
+// keeping the extractor order. Deprecation warnings and, under
+// --verbose, the upstream sort-order debug lines go to *log
+// when given.
+std::string sort_info_formats(Value& info, const CliOptions& opts,
+                              std::ostream* log = nullptr);
+// Effective multistreams flags: explicit --(no-)*multistreams
+// wins; otherwise --compat-options multistreams turns both on
+// (upstream set_default_compat); otherwise false.
+bool effective_allow_multiple_video_streams(const CliOptions& o);
+bool effective_allow_multiple_audio_streams(const CliOptions& o);
+// Upstream _merge stream pruning for one merge step: when a
+// stream type may not repeat, later formats carrying it are
+// dropped (including the enumerate/pop skip quirk), as are
+// formats with neither stream. Order is preserved.
+std::vector<Value> prune_merge_formats(
+    const std::vector<Value>& formats, bool allow_multiple_video,
+    bool allow_multiple_audio);
+// Output container for merging `parts` (upstream
+// get_compatible_ext; prefer_free_formats prefers webm, then
+// mkv; multiple streams of one type force mkv).
+std::string merged_output_ext(const std::vector<Value>& parts,
+                              bool prefer_free_formats);
+// "all" / "all[filter]..." selection: every matching format,
+// best first (upstream yields the sorted list reversed;
+// presorted input is already worst->best, so it is reversed
+// as-is instead of score-ranked).
+// Empty result sets *error.
+std::vector<Value> select_all_formats(
+    const std::vector<Value>& formats, const std::string& spec,
+    std::string* error = nullptr, bool prefer_free_formats = false,
+    bool presorted = false);
+// "mergeall" / "mergeall[filter]...": every format with a
+// stream merged into one group, pruned per the multistreams
+// flags exactly like upstream's iterative _merge.
+std::vector<Value> select_mergeall_formats(
+    const std::vector<Value>& formats, const std::string& spec,
+    bool allow_multiple_video, bool allow_multiple_audio,
+    std::string* error = nullptr, bool prefer_free_formats = false,
+    bool presorted = false);
 // Protocol of a format ("https", "m3u8_native", "http_dash_segments",
 // ...), inferred from the URL when the field is absent.
 std::string format_protocol(const Value& format);
+// Upstream validate_options merge-output-format check:
+// re.match(r'(avi|flv|mkv|mov|mp4|webm)(/(...))*', value), i.e.
+// a prefix match -- any value starting with a supported
+// container passes ("mp4junk", "mp4/"), "MP4"/""/"/mp4" fail.
+bool valid_merge_output_format(const std::string& value);
+// Merged-download container for the selected formats, upstream
+// _merge -> get_compatible_ext with the --merge-output-format
+// preferences (supported entries only; junk entries upstream's
+// prefix validation lets through are dropped instead of becoming
+// a filename extension / ffmpeg muxer name). Without the option
+// this replaces the old hardcoded webm->mkv / else-mp4 rule with
+// the codec-aware upstream result, plus the webm+embed-thumbnail
+// -> mkv rule (only when merge_output_format is unset).
+std::string cli_merge_output_ext(const CliOptions& opts,
+                                 const Value& info,
+                                 const std::vector<Value>& selected);
 
 // ---- display ----
-std::string format_info_summary(const Value& info, const std::string& extractor);
-std::string format_format_table(const Value& info);
+// presorted, when given, is the FormatSorter-ordered format list
+// to display/select from instead of re-ranking by CLI score.
+std::string format_info_summary(
+    const Value& info, const std::string& extractor,
+    const std::vector<Value>* presorted = nullptr);
+// -F table. as_table=true: upstream render_formats_table columns
+// (ID/EXT/RESOLUTION/.../MORE INFO, empty columns hidden);
+// false: the pre-table 4-column layout (format code/extension/
+// resolution/note). formats, when given, replaces info["formats"]
+// (e.g. the --check-all-formats survivors); rows are listed
+// worst -> best like upstream.
+// presorted=true: `formats` is already FormatSorter worst->best
+// and rows keep that order instead of score ranking.
+std::string format_format_table(const Value& info, bool as_table = true,
+                                const std::vector<Value>* formats = nullptr,
+                                bool presorted = false);
+// Effective listformats_table: --compat-options list-formats
+// forces the old layout (upstream YoutubeDL.__init__ sets
+// listformats_table=False whenever the compat opt is present,
+// overriding --list-formats-as-table).
+inline bool effective_listformats_table(const CliOptions& o) {
+    if (!o.listformats_table) return false;
+    if (o.general_params.is_object()) {
+        if (const Value* compat = o.general_params.find("compat_opts");
+            compat && compat->is_array())
+            for (const auto& c : compat->as_array())
+                if (c.is_string() && c.as_string() == "list-formats")
+                    return false;
+    }
+    return true;
+}
 
 // ---- HLS (exposed for tests) ----
 struct HlsSegment {
@@ -574,6 +761,17 @@ struct CliDeps {
     // (/bin/sh -c, %COMSPEC% /C on Windows). Tests inject a recorder
     // so no real shell command runs.
     std::function<int(const std::string& cmd)> exec_runner;
+    // Reachability probe for --check-formats/--check-all-formats:
+    // true when the URL answers with HTTP < 400 (416 counts: the
+    // resource exists, it is just smaller than the probe Range).
+    // The transfer is aborted after a small bounded prefix
+    // (upstream _TEST_FILE_SIZE) and the bytes are discarded;
+    // headers/cookies are exactly the download's for that format,
+    // so the probe never widens the credential or budget boundary.
+    // Empty = fall back to get_bytes_capped/get_bytes (fixtures).
+    std::function<bool(const std::string& url,
+                       const std::map<std::string, std::string>& headers)>
+        probe_url;
 };
 // Real-HTTP deps (libcurl/curl via http_fetcher). cookie_jar, when
 // given, seeds the session and receives Set-Cookie updates.

@@ -242,10 +242,17 @@ SponsorBlockのカテゴリ・区間フィルタ・API URL処理は純粋な
 互換のため記録のみで、証明書検証は意図的に無効化しない。
 --extractor-descriptionsは抽出器キー一覧のみを表示し（説明文は
 未移植）、--list-impersonate-targetsは対象なしと表示する。
---sleep-requestsのスロットルはCLI fetch経路のみに効き、
-download_file/get_bytesや内部redirectには効かない。
+--sleep-requestsのスロットルはHTTP session経由のfetch/get_bytes/
+download_file/download_stream・リトライ・内部redirectに効き、
+外部downloaderの起動間隔も空ける。外部ツール内部のリクエストと
+更新確認には効かない。
 --download-sectionsは全ファイル取得後にffmpeg stream copyで
 区間を切る（本家は区間のみ取得）ため、切り口はキーフレームに
 吸着し帯域は全量かかる。CLIダウンロード経路に.part再開はなく、
 --continueは既存の宛先をスキップし、--no-continueは再取得する。
-部分再開はライブラリ側ダウンローダ（continuedl）のみ。
+既存の「<宛先>.part」は明示警告のうえ最初から再取得し、.partは
+残す。部分再開はライブラリ側ダウンローダ（continuedl）のみ。
+retry/rate系（-R/--fragment-retries/--extractor-retries/
+--retry-sleep/-r/--throttled-rate）の明示値はCLI直接DLと
+外部downloaderにも接続済み（上限20、file-accessは100。
+--file-access-retriesはライブラリ側のみ）。

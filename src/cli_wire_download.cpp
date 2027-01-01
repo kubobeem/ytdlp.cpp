@@ -288,6 +288,39 @@ double retry_sleep_seconds(const DownloadRetrySleepSpec& spec, int attempt) {
     return std::clamp(secs, 0.0, kMaxRetrySleep);
 }
 
+bool throttled_rate_exceeded(std::int64_t bytes, double secs,
+                             long long rate) {
+    return rate > 0 && secs > 0 && bytes >= 0 &&
+           static_cast<double>(bytes) / secs <
+               static_cast<double>(rate);
+}
+
+PartResumeDecision part_resume_decision(
+    bool continuedl, bool part_is_regular, std::int64_t part_size,
+    std::optional<std::int64_t> expected_size) {
+    if (!part_is_regular || part_size <= 0)
+        return PartResumeDecision::kNoPart;
+    if (!continuedl) return PartResumeDecision::kRestart;
+    if (expected_size && *expected_size > 0) {
+        if (part_size == *expected_size)
+            return PartResumeDecision::kAlreadyComplete;
+        if (part_size > *expected_size)
+            return PartResumeDecision::kRestart;
+    }
+    return PartResumeDecision::kResume;
+}
+
+double ExternalRequestPacer::reserve(double interval_sec,
+                                     double now_sec) {
+    if (!(interval_sec > 0)) return 0;
+    std::lock_guard<std::mutex> lock(mu);
+    double start = last_start < 0
+                       ? now_sec
+                       : std::max(now_sec, last_start + interval_sec);
+    last_start = start;
+    return start - now_sec;
+}
+
 bool is_download_wire_option(const std::string& name, bool* takes_value) {
     for (const auto& row : kLongOpts) {
         if (name == row.name) {
@@ -594,6 +627,16 @@ void apply_download_wire_params(const DownloadWireOptions& o, Value& p) {
     }
 }
 
+Value external_retry_rate_params(const DownloadWireOptions& opts,
+                                 double sleep_interval_requests) {
+    Value params = Value::object({});
+    apply_download_wire_params(opts, params);
+    if (sleep_interval_requests > 0)
+        params.set("sleep_interval_requests",
+                   Value(sleep_interval_requests));
+    return params;
+}
+
 bool claim_download_slot(const DownloadWireOptions& o) {
     if (!o.max_downloads) return true;
     long long prev = o.downloads_claimed->fetch_add(1);
@@ -680,17 +723,26 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
         o.retry_sleep.count("fragment") ? 1 : 0);
     const long long extr_retries = o.extractor_retries.value_or(
         o.retry_sleep.count("extractor") ? 1 : 0);
+    // Budget cap regardless of how the values arrived (the
+    // hand-written parser mirrors large/infinite counts already
+    // clamped, but a programmatic caller must not widen it).
+    auto cap_retries = [](long long v) {
+        return std::clamp(v, 0LL, kMaxRetries);
+    };
     const long long throttled = o.throttled_ratelimit.value_or(0);
+    const long long http_retries_capped = cap_retries(http_retries);
+    const long long frag_retries_capped = cap_retries(frag_retries);
+    const long long extr_retries_capped = cap_retries(extr_retries);
     if (!o.ratelimit && !o.throttled_ratelimit && !o.retries &&
         !o.fragment_retries && !o.extractor_retries &&
         o.retry_sleep.empty())
         return;
 
-    if (deps.fetch && extr_retries > 0) {
+    if (deps.fetch && extr_retries_capped > 0) {
         auto inner = deps.fetch;
-        deps.fetch = [inner, o, extr_retries](const FetchRequest& req) {
+        deps.fetch = [inner, o, extr_retries_capped](const FetchRequest& req) {
             std::optional<FetchResult> r;
-            for (long long attempt = 0; attempt <= extr_retries;
+            for (long long attempt = 0; attempt <= extr_retries_capped;
                  ++attempt) {
                 if (attempt > 0)
                     sleep_retry(o, "extractor",
@@ -701,19 +753,31 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
             return r;
         };
     }
-    if (deps.get_bytes && (frag_retries > 0 || o.ratelimit)) {
+    if (deps.get_bytes && (frag_retries_capped > 0 || o.ratelimit || throttled > 0)) {
         auto inner = deps.get_bytes;
         deps.get_bytes =
-            [inner, o, frag_retries, pacer](
+            [inner, o, frag_retries_capped, throttled, pacer](
                 const std::string& url,
                 const std::map<std::string, std::string>& headers) {
                 std::optional<std::string> r;
-                for (long long attempt = 0; attempt <= frag_retries;
+                for (long long attempt = 0; attempt <= frag_retries_capped;
                      ++attempt) {
                     if (attempt > 0)
                         sleep_retry(o, "fragment",
                                     static_cast<int>(attempt));
+                    auto t0 = std::chrono::steady_clock::now();
                     r = inner(url, headers);
+                    if (r && throttled_rate_exceeded(
+                                 static_cast<std::int64_t>(r->size()),
+                                 std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count(),
+                                 throttled)) {
+                        // Throttled: spend a fragment retry on a
+                        // fresh fetch; fail only when exhausted.
+                        r.reset();
+                        continue;
+                    }
                     if (r) break;
                 }
                 if (r) pacer->pace_payload(
@@ -721,20 +785,32 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
                 return r;
             };
     }
-    if (deps.get_bytes_capped && (frag_retries > 0 || o.ratelimit)) {
+    if (deps.get_bytes_capped && (frag_retries_capped > 0 || o.ratelimit || throttled > 0)) {
         auto inner = deps.get_bytes_capped;
         deps.get_bytes_capped =
-            [inner, o, frag_retries, pacer](
+            [inner, o, frag_retries_capped, throttled, pacer](
                 const std::string& url,
                 const std::map<std::string, std::string>& headers,
                 std::int64_t max_bytes) {
                 std::optional<std::string> r;
-                for (long long attempt = 0; attempt <= frag_retries;
+                for (long long attempt = 0; attempt <= frag_retries_capped;
                      ++attempt) {
                     if (attempt > 0)
                         sleep_retry(o, "fragment",
                                     static_cast<int>(attempt));
+                    auto t0 = std::chrono::steady_clock::now();
                     r = inner(url, headers, max_bytes);
+                    if (r && throttled_rate_exceeded(
+                                 static_cast<std::int64_t>(r->size()),
+                                 std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count(),
+                                 throttled)) {
+                        // Throttled: spend a fragment retry on a
+                        // fresh fetch; fail only when exhausted.
+                        r.reset();
+                        continue;
+                    }
                     if (r) break;
                 }
                 if (r) pacer->pace_payload(
@@ -744,9 +820,10 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
     }
     // File/stream downloads: pace via progress/sink, retry the
     // whole transfer on failure, throttled-rate check on the
-    // average speed.  A throttled result is returned as failure
-    // (upstream re-extracts; the CLI surfaces it as a download
-    // failure instead of silently accepting a throttled file).
+    // average speed.  A throttled transfer spends a retry on a
+    // fresh attempt and fails explicitly once the budget is
+    // exhausted (upstream re-extracts; the CLI does not silently
+    // accept a throttled file).
     auto wrap_progress =
         [pacer](std::function<void(std::int64_t, std::int64_t)> progress)
         -> std::function<void(std::int64_t, std::int64_t)> {
@@ -759,14 +836,14 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
     if (deps.download_file) {
         auto inner = deps.download_file;
         deps.download_file =
-            [inner, o, http_retries, throttled, pacer, wrap_progress](
+            [inner, o, http_retries_capped, throttled, pacer, wrap_progress](
                 const std::string& url,
                 const std::map<std::string, std::string>& headers,
                 const std::string& path,
                 const std::function<void(std::int64_t, std::int64_t)>&
                     progress) {
                 std::optional<std::int64_t> r;
-                for (long long attempt = 0; attempt <= http_retries;
+                for (long long attempt = 0; attempt <= http_retries_capped;
                      ++attempt) {
                     if (attempt > 0)
                         sleep_retry(o, "http",
@@ -774,14 +851,17 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
                     auto t0 = std::chrono::steady_clock::now();
                     r = inner(url, headers, path, wrap_progress(progress));
                     if (!r) continue;
-                    pacer->finish_transfer(*r);
                     double secs = std::chrono::duration<double>(
                                       std::chrono::steady_clock::now() - t0)
                                       .count();
-                    if (throttled > 0 && secs > 0 &&
-                        static_cast<double>(*r) / secs <
-                            static_cast<double>(throttled))
-                        return std::optional<std::int64_t>();
+                    if (throttled_rate_exceeded(*r, secs, throttled)) {
+                        // Throttled: spend an http retry on a
+                        // fresh transfer; fail only when the
+                        // retry budget is exhausted.
+                        r.reset();
+                        continue;
+                    }
+                    pacer->finish_transfer(*r);
                     break;
                 }
                 return r;
@@ -790,7 +870,7 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
     if (deps.download_file_sized) {
         auto inner = deps.download_file_sized;
         deps.download_file_sized =
-            [inner, o, http_retries, throttled, pacer, wrap_progress](
+            [inner, o, http_retries_capped, throttled, pacer, wrap_progress](
                 const std::string& url,
                 const std::map<std::string, std::string>& headers,
                 const std::string& path,
@@ -798,7 +878,7 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
                     progress,
                 std::int64_t expected) {
                 std::optional<std::int64_t> r;
-                for (long long attempt = 0; attempt <= http_retries;
+                for (long long attempt = 0; attempt <= http_retries_capped;
                      ++attempt) {
                     if (attempt > 0)
                         sleep_retry(o, "http",
@@ -807,14 +887,17 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
                     r = inner(url, headers, path, wrap_progress(progress),
                               expected);
                     if (!r) continue;
-                    pacer->finish_transfer(*r);
                     double secs = std::chrono::duration<double>(
                                       std::chrono::steady_clock::now() - t0)
                                       .count();
-                    if (throttled > 0 && secs > 0 &&
-                        static_cast<double>(*r) / secs <
-                            static_cast<double>(throttled))
-                        return std::optional<std::int64_t>();
+                    if (throttled_rate_exceeded(*r, secs, throttled)) {
+                        // Throttled: spend an http retry on a
+                        // fresh transfer; fail only when the
+                        // retry budget is exhausted.
+                        r.reset();
+                        continue;
+                    }
+                    pacer->finish_transfer(*r);
                     break;
                 }
                 return r;
@@ -823,7 +906,7 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
     if (deps.download_file_capped) {
         auto inner = deps.download_file_capped;
         deps.download_file_capped =
-            [inner, o, http_retries, throttled, pacer, wrap_progress](
+            [inner, o, http_retries_capped, throttled, pacer, wrap_progress](
                 const std::string& url,
                 const std::map<std::string, std::string>& headers,
                 const std::string& path,
@@ -832,7 +915,7 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
                 std::int64_t expected, std::int64_t max_bytes,
                 bool* exceeded) {
                 std::optional<std::int64_t> r;
-                for (long long attempt = 0; attempt <= http_retries;
+                for (long long attempt = 0; attempt <= http_retries_capped;
                      ++attempt) {
                     if (attempt > 0)
                         sleep_retry(o, "http",
@@ -846,14 +929,17 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
                         if (exceeded && *exceeded) break;
                         continue;
                     }
-                    pacer->finish_transfer(*r);
                     double secs = std::chrono::duration<double>(
                                       std::chrono::steady_clock::now() - t0)
                                       .count();
-                    if (throttled > 0 && secs > 0 &&
-                        static_cast<double>(*r) / secs <
-                            static_cast<double>(throttled))
-                        return std::optional<std::int64_t>();
+                    if (throttled_rate_exceeded(*r, secs, throttled)) {
+                        // Throttled: spend an http retry on a
+                        // fresh transfer; fail only when the
+                        // retry budget is exhausted.
+                        r.reset();
+                        continue;
+                    }
+                    pacer->finish_transfer(*r);
                     break;
                 }
                 return r;
@@ -862,7 +948,7 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
     if (deps.download_stream) {
         auto inner = deps.download_stream;
         deps.download_stream =
-            [inner, o, http_retries, pacer, wrap_progress](
+            [inner, o, throttled, pacer, wrap_progress](
                 const std::string& url,
                 const std::map<std::string, std::string>& headers,
                 const std::function<bool(const char*, size_t)>& sink,
@@ -871,7 +957,6 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
                 std::int64_t expected) {
                 // No whole-transfer retry: bytes may already
                 // have reached the sink (ffmpeg pipe).
-                (void)http_retries;
                 auto paced_sink = [sink, pacer](const char* data,
                                                  size_t n) {
                     bool ok = sink(data, n);
@@ -879,15 +964,26 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
                         static_cast<std::int64_t>(n));
                     return ok;
                 };
+                auto t0 = std::chrono::steady_clock::now();
                 auto r = inner(url, headers, paced_sink, progress,
                                expected);
+                // Bytes already reached the sink, so no retry;
+                // a throttled stream still fails explicitly
+                // instead of silently accepting it.
+                if (r && throttled_rate_exceeded(
+                             *r,
+                             std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count(),
+                             throttled))
+                    return std::optional<std::int64_t>();
                 return r;
             };
     }
     if (deps.download_stream_capped) {
         auto inner = deps.download_stream_capped;
         deps.download_stream_capped =
-            [inner, pacer, wrap_progress](
+            [inner, throttled, pacer, wrap_progress](
                 const std::string& url,
                 const std::map<std::string, std::string>& headers,
                 const std::function<bool(const char*, size_t)>& sink,
@@ -902,8 +998,17 @@ void wrap_download_wire_deps(const DownloadWireOptions& o, CliDeps& deps) {
                         static_cast<std::int64_t>(n));
                     return ok;
                 };
-                return inner(url, headers, paced_sink, progress,
-                             expected, max_bytes, exceeded);
+                auto t0 = std::chrono::steady_clock::now();
+                auto r = inner(url, headers, paced_sink, progress,
+                               expected, max_bytes, exceeded);
+                if (r && throttled_rate_exceeded(
+                             *r,
+                             std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - t0)
+                                 .count(),
+                             throttled))
+                    return std::optional<std::int64_t>();
+                return r;
             };
     }
 }

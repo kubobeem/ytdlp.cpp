@@ -11,6 +11,7 @@
 #include "utils_errors.hpp"
 #include "utils_url.hpp"
 #include "youtube_base.hpp"
+#include "youtube_call_api.hpp"
 #include "youtube_tab.hpp"
 namespace ytdlp {
 namespace {
@@ -19,24 +20,6 @@ const Value* dig(const Value* v, std::initializer_list<const char*> ks){
   for(auto k:ks){ if(!v) return nullptr; v=v->find(k);} return v;}
 std::string digs(const Value* v, std::initializer_list<const char*> ks){
   auto p=dig(v,ks); return p&&p->is_string()?p->as_string():"";}
-Value empty_playlist(const std::string& id,const std::string& title){
-  return playlist_result(Value::array({}),id,title,std::nullopt,false,
-                         Value::object({}));
-}
-// Pinned INNERTUBE_CLIENTS defaults for web / web_music
-// (_base.py); see header for the _download_ytcfg deviation.
-Value default_ytcfg(bool music){
-  Value client=Value::object({
-    {"clientName",Value(music?"WEB_REMIX":"WEB")},
-    {"clientVersion",Value(music?"1.20260707.12.00"
-                                 :"2.20260708.00.00")}});
-  Value context=Value::object({{"client",client}});
-  return Value::object({
-    {"INNERTUBE_HOST",
-     Value(music?"music.youtube.com":"www.youtube.com")},
-    {"INNERTUBE_CONTEXT",context},
-    {"INNERTUBE_CONTEXT_CLIENT_NAME",Value(music?67:1)}});
-}
 // YoutubeTabBaseInfoExtractor._search_results: POST
 // youtubei/v1/search, yield _extract_entries per page, merge
 // the continuation query into data for the next page
@@ -47,15 +30,16 @@ std::vector<Value> search_entries(
     ExtractContext& ctx,const std::string& query,
     const std::optional<std::string>& params,bool music,
     long long limit){
-  Value ytcfg=default_ytcfg(music);
-  std::string host=youtube_select_api_hostname(
-      ctx.params,std::nullopt,
-      music?"music.youtube.com":"www.youtube.com");
+  const std::string client=music?"web_music":"web";
+  Value ytcfg=youtube_get_default_ytcfg(client);
   Value data=youtube_search_request_data(query,params.value_or(""));
   std::optional<Value> continuation;
   std::optional<Value> prev;
   std::set<std::string> seen_tokens;
   std::vector<Value> out;
+  // Hard page cap where upstream is unbounded (fail-closed:
+  // the budget refusal surfaces as an explicit error).
+  YoutubeApiBudget budget{200};
   for(int page=1;;++page){
     if(continuation){
       std::string token=continuation->get_string("continuation");
@@ -66,38 +50,24 @@ std::vector<Value> search_entries(
       }
       for(auto&[k,v]:continuation->as_object()) data.set(k,v);
     }
-    Value body=Value::object({});
-    body.set("context",youtube_extract_context(
-        ytcfg,youtube_preferred_lang(ctx.params).value_or("en")));
-    for(auto&[k,v]:data.as_object()) body.set(k,v);
-    FetchRequest req;
-    req.url="https://"+host+"/youtubei/v1/search";
-    req.video_id="query \""+query+"\" page "+std::to_string(page);
-    req.data=body.dump();
-    req.query={{"prettyPrint","false"}};
-    auto visitor=youtube_resolve_visitor_data(
+    YoutubeExtractResponseOptions opts;
+    opts.call.ep="search";
+    opts.call.query=data;
+    opts.call.video_id="query \""+query+"\" page "+std::to_string(page);
+    opts.call.ytcfg=ytcfg;
+    opts.call.default_client=client;
+    opts.call.visitor_data=youtube_resolve_visitor_data(
         ctx.params,prev?std::vector<Value>{*prev}
                         :std::vector<Value>{});
-    req.headers=youtube_generate_api_headers(ctx.params,ytcfg,
-                                             visitor,host);
-    req.headers["Content-Type"]="application/json";
-    std::optional<FetchResult> res;
-    try{ if(ctx.fetch) res=ctx.fetch(req); }
-    catch(...){ res=std::nullopt; }
-    if(!res||res->failed)
-      throw ExtractorError("Unable to download API page");
-    Value response;
-    try{ response=parse_json(res->content); }
-    catch(...){ throw ExtractorError("Unable to download API page"); }
-    if(!response.is_object())
-      throw ExtractorError("Unable to download API page");
-    auto alerts=youtube_extract_and_report_alerts(response);
-    if(ctx.warn)
-      for(auto&w:alerts.warnings) ctx.warn(w);
-    if(alerts.error) throw ExtractorError(*alerts.error);
+    opts.call.budget=&budget;
+    // Upstream check_get_keys: first key of each content path.
+    opts.check_get_keys={{"contents"},{"onResponseReceivedCommands"},
+                         {"continuationContents"}};
+    auto response=youtube_extract_response(ctx,opts);
+    if(!response) throw ExtractorError("Unable to download API page");
     prev=response;
     auto entries=youtube_search_entries_from_response(
-        response,continuation);
+        *response,continuation);
     for(auto&e:entries){
       if(limit>=0&&(long long)out.size()>=limit) break;
       out.push_back(e);
@@ -189,8 +159,54 @@ class YoutubeNotificationsIE : public InfoExtractor {
 public:
   std::string ie_key() const override { return "YoutubeNotifications"; }
   std::string valid_url() const override { return R"(:ytnotif(?:ication)?s?)"; }
-  Value real_extract(const std::string&, ExtractContext&) override {
-    return empty_playlist("notifications","notifications");
+  // _notifications.py _real_extract + _notification_menu_entries:
+  // POST notification/get_notification_menu, follow the ctoken
+  // continuation. _LOGIN_REQUIRED upstream: without auth cookies
+  // the API answers an alert/error, which surfaces explicitly
+  // instead of an empty playlist. The ytcfg webpage download is
+  // not done (pinned default web client, like search); cookie
+  // auth headers are wired through youtube_call_api.
+  Value real_extract(const std::string&, ExtractContext& ctx) override {
+    // _LOGIN_REQUIRED = True upstream: without YouTube account
+    // cookies this is the login-required error, not an empty
+    // playlist (16); the authenticated fetch is 13's wiring.
+    youtube_initialize_auth_ctx(ctx.cookie_jar, ctx.params, true,
+                                ctx.warn);
+    Value ytcfg=youtube_get_default_ytcfg("web");
+    std::optional<Value> continuation;
+    std::optional<Value> prev;
+    std::set<std::string> seen_ctokens;
+    Value entries=Value::array({});
+    YoutubeApiBudget budget{200};
+    for(int page=1;;++page){
+      Value query=youtube_notification_menu_query(continuation);
+      std::string ctoken=query.get_string("ctoken");
+      if(!ctoken.empty()&&!seen_ctokens.insert(ctoken).second){
+        if(ctx.warn) ctx.warn(
+            "Detected YouTube feed looping - assuming end of feed.");
+        break;
+      }
+      YoutubeExtractResponseOptions opts;
+      opts.call.ep="notification/get_notification_menu";
+      opts.call.query=query;
+      opts.call.video_id="page "+std::to_string(page);
+      opts.call.ytcfg=ytcfg;
+      opts.call.visitor_data=youtube_resolve_visitor_data(
+          ctx.params,prev?std::vector<Value>{*prev}
+                          :std::vector<Value>{});
+      opts.call.budget=&budget;
+      opts.check_get_keys={{"actions"}};
+      auto response=youtube_extract_response(ctx,opts);
+      if(!response)
+        throw ExtractorError("Unable to download API page");
+      prev=response;
+      for(auto&e:youtube_extract_notification_menu(
+              *response,&continuation))
+        entries.as_array().push_back(e);
+      if(!continuation) break;
+    }
+    return playlist_result(entries,"notifications","notifications",
+                           std::nullopt,false,Value::object({}));
   }
 };
 }  // namespace

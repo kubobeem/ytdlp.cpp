@@ -5,6 +5,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "cookies.hpp"
 #include "extractor_manifests.hpp"
 #include "seeded_hash.hpp"
 #include "pp_metadataparser.hpp"  // PyRegex
@@ -215,6 +216,21 @@ ExtractContext make_context(const WebpageFetcher& fetch, const Value& params,
     return ctx;
 }
 
+void attach_cookie_jar(ExtractContext& ctx,
+                       std::shared_ptr<YoutubeDLCookieJar> jar) {
+    if (!jar) {
+        ctx.cookies_for_url = nullptr;
+        return;
+    }
+    ctx.cookies_for_url =
+        [jar](const std::string& url)
+        -> std::map<std::string, std::string> {
+        std::map<std::string, std::string> out;
+        for (const Cookie& c : jar->get_cookies_for_url(url))
+            if (c.value) out[c.name] = *c.value;
+        return out;
+    };
+}
 
 namespace {
 

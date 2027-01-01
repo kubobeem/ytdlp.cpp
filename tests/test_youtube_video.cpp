@@ -3,7 +3,11 @@
 // KeyErrors, C++ keeps original path (documented deviation).
 #include "youtube_video.hpp"
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <unistd.h>
+#include <vector>
 #include "test_common.hpp"
 using namespace ytdlp;
 static const std::string kMain =
@@ -672,6 +676,78 @@ int main() {
     CHECK_EQ(*allowed, std::string("https://x/api/manifest/dash/itag/0/"));
     CHECK(missing);
   }
+  {
+    // _fetch_po_token gate + _report_pot_format_skipped wiring:
+    // fetch_pot=never never calls the provider, required
+    // formats are skipped, and the report fires once.
+    YoutubeFormatProcessor p;
+    p.video_id = "VID";
+    p.fetch_pot_arg = "never";
+    std::vector<YoutubePotReport> reports;
+    p.pot_report = [&](const YoutubePotReport& r) {
+      reports.push_back(r);
+    };
+    int fetch_calls = 0;
+    YoutubeFormatCallbacks cb;
+    cb.fetch_pot = [&](bool) -> std::optional<std::string> {
+      ++fetch_calls;
+      return std::string("PLACEHOLDER");
+    };
+    YoutubePotPolicy policy;
+    policy.required = true;
+    auto fmts = p.process_https_formats(
+        {parse_json(R"JSON({"itag":137,"url":"https://x/v137"})JSON"),
+         parse_json(R"JSON({"itag":140,"url":"https://x/v140"})JSON"),
+         parse_json(R"JSON({"itag":18,"url":"https://x/v18"})JSON")},
+        "ios", std::nullopt, 120, policy, false, false, cb);
+    CHECK_EQ(fetch_calls, 0);
+    CHECK_EQ(fmts.size(), 1u);  // itag 18 exempt upstream
+    CHECK_EQ(reports.size(), 1u);  // only_once dedup
+    CHECK(reports[0].is_warning);
+    CHECK(reports[0].message.find("ios client https formats") !=
+          std::string::npos);
+    // auto + required calls the provider; cached token then
+    // bypasses even fetch_pot=never (config-token order).
+    p.fetch_pot_arg = "auto";
+    auto fmts2 = p.process_https_formats(
+        {parse_json(R"JSON({"itag":248,"url":"https://x/v248"})JSON")},
+        "ios", std::nullopt, 120, policy, false, false, cb);
+    CHECK_EQ(fetch_calls, 1);
+    CHECK_EQ(fmts2.size(), 1u);
+    CHECK(fmts2[0].get_string("url").find("pot=PLACEHOLDER") !=
+          std::string::npos);
+    p.fetch_pot_arg = "never";
+    auto fmts3 = p.process_https_formats(
+        {parse_json(R"JSON({"itag":251,"url":"https://x/v251"})JSON")},
+        "ios", std::nullopt, 120, policy, false, false, cb);
+    CHECK_EQ(fetch_calls, 1);
+    CHECK_EQ(fmts3.size(), 1u);
+    // Manifest missing-pot: report + skip; default client is
+    // debug-severity.
+    YoutubeFormatProcessor pm;
+    pm.video_id = "VID";
+    std::vector<YoutubePotReport> mreports;
+    pm.pot_report = [&](const YoutubePotReport& r) {
+      mreports.push_back(r);
+    };
+    bool missing = false;
+    auto skipped = pm.transform_manifest_url(
+        "https://x/api/manifest/hls_variant/itag/0/file/index.m3u8",
+        "hls", "web", std::nullopt, policy, false, false, {},
+        missing);
+    CHECK(!skipped.has_value());
+    CHECK(missing);
+    CHECK_EQ(mreports.size(), 1u);
+    CHECK(!mreports[0].is_warning);
+    // formats=missing_pot keeps the format, no report.
+    pm.missing_pot_allowed = true;
+    auto kept = pm.transform_manifest_url(
+        "https://x/api/manifest/hls_variant/itag/0/file/index.m3u8",
+        "hls", "web", std::nullopt, policy, false, false, {},
+        missing);
+    CHECK(kept.has_value());
+    CHECK_EQ(mreports.size(), 1u);
+  }
 
 
   {
@@ -790,13 +866,57 @@ int main() {
     CHECK(skipped.need_caps_langs.count("ja") == 1);
 
     // POT provided: pot/potc/c appended.
-    pot_opts.fetch_subs_pot = [](const std::string&) {
+    pot_opts.fetch_subs_pot = [](const std::string&, bool required) {
+      CHECK(required);
       return std::optional<std::string>("POT");
     };
     std::vector<Value> fmts3;
     auto with_pot = youtube_extract_subtitles({pr}, Value::object({}), fmts3, pot_opts);
     CHECK_EQ(with_pot.subtitles.find("en")->as_array()[0].get_string("url"),
              std::string("https://www.youtube.com/api/timedtext?v=1&lang=en&pot=POT&potc=1&c=WEB&fmt=json3"));
+
+    // _report_pot_subtitles_skipped wiring + missing-languages
+    // tail; fetch_pot=never gates the provider callback.
+    {
+      YoutubeSubsOptions o;
+      o.video_id = "VID";
+      o.subs_wanted = true;
+      o.fetch_pot_arg = "never";
+      o.pot_policy_by_client["ios"].required = true;
+      std::vector<YoutubePotReport> reports;
+      o.pot_report = [&](const YoutubePotReport& r) {
+        reports.push_back(r);
+      };
+      int calls = 0;
+      o.fetch_subs_pot = [&](const std::string&, bool) {
+        ++calls;
+        return std::optional<std::string>("PLACEHOLDER");
+      };
+      Value pr_ios = pr.shallow_copy();
+      Value sd = pr.find("streamingData")->shallow_copy();
+      sd.set("__yt_dlp_client", Value("ios"));
+      pr_ios.set("streamingData", sd);
+      std::vector<Value> fmts5;
+      auto res = youtube_extract_subtitles(
+          {pr_ios}, Value::object({}), fmts5, o);
+      CHECK_EQ(calls, 0);
+      CHECK(res.skipped_clients.count("ios") == 1);
+      CHECK_EQ(reports.size(), 2u);
+      CHECK(reports[0].is_warning);
+      CHECK(reports[0].message.find("ios client subtitles") !=
+            std::string::npos);
+      CHECK(reports[1].is_warning);
+      CHECK(reports[1].message.find(
+                "missing subtitles languages") != std::string::npos);
+      // subs not wanted: same skip, debug severity.
+      o.subs_wanted = false;
+      reports.clear();
+      std::vector<Value> fmts6;
+      youtube_extract_subtitles({pr_ios}, Value::object({}), fmts6, o);
+      CHECK_EQ(reports.size(), 2u);
+      CHECK(!reports[0].is_warning);
+      CHECK(!reports[1].is_warning);
+    }
 
     // ASR language absent from translationLanguages (yue case).
     auto pr_yue = parse_json(R"JSON({
@@ -1151,10 +1271,57 @@ int main() {
               .empty());
   }
   {
-    CHECK(youtube_pot_format_skipped_message("v", "web", "https")
-              .find("GVS PO Token") != std::string::npos);
-    CHECK(youtube_pot_subtitles_skipped_message("v", "web")
-              .find("subtitles") != std::string::npos);
+    // Exact upstream messages (oracle 2026.12.12, XXX only).
+    CHECK_EQ(youtube_pot_format_skipped_message("VID", "ios", "https"),
+             std::string(
+                 "VID: ios client https formats require a GVS PO "
+                 "Token which was not provided. They will be "
+                 "skipped as they may yield HTTP Error 403. You "
+                 "can manually pass a GVS PO Token for this client "
+                 "with --extractor-args "
+                 "\"youtube:po_token=ios.gvs+XXX\". For more "
+                 "information, refer to  "
+                 "https://github.com/yt-dlp/yt-dlp/wiki/"
+                 "PO-Token-Guide"));
+    CHECK_EQ(youtube_pot_subtitles_skipped_message("VID", "ios"),
+             std::string(
+                 "VID: Some ios client subtitles require a PO "
+                 "Token which was not provided. They will be "
+                 "discarded since they are not downloadable "
+                 "as-is. You can manually pass a Subtitles PO "
+                 "Token for this client with --extractor-args "
+                 "\"youtube:po_token=ios.subs+XXX\" . For more "
+                 "information, refer to  "
+                 "https://github.com/yt-dlp/yt-dlp/wiki/"
+                 "PO-Token-Guide"));
+    auto fmt_warn =
+        youtube_report_pot_format_skipped("VID", "ios", "hls");
+    CHECK(fmt_warn.is_warning && fmt_warn.only_once);
+    CHECK(!youtube_report_pot_format_skipped("VID", "web", "https")
+               .is_warning);
+    CHECK(!youtube_report_pot_format_skipped("VID", "visionos", "dash")
+               .is_warning);
+    auto subs_warn =
+        youtube_report_pot_subtitles_skipped("VID", "ios", true);
+    CHECK(subs_warn.is_warning && subs_warn.only_once);
+    CHECK(!youtube_report_pot_subtitles_skipped("VID", "ios", false)
+               .is_warning);
+    auto subs_custom = youtube_report_pot_subtitles_skipped(
+        "VID", "ios", true, std::string("CUSTOM"));
+    CHECK_EQ(subs_custom.message, std::string("CUSTOM"));
+    CHECK(subs_custom.is_warning);
+    auto missing = youtube_report_pot_subtitles_missing_languages(
+        "VID", {"en", "ja"}, {"de", "fr", "it"}, true);
+    CHECK(missing.is_warning);
+    CHECK_EQ(missing.message,
+             std::string("VID: There are missing subtitles "
+                         "languages because a PO token was not "
+                         "provided. Subtitles for these languages "
+                         "are missing: en, ja. Automatic captions "
+                         "for 3 languages are missing."));
+    CHECK(!youtube_report_pot_subtitles_missing_languages(
+               "VID", {"en"}, {}, false)
+               .is_warning);
   }
   {
     CHECK_EQ(youtube_append_client({"web", "ios"}, {"web", "ios"},
@@ -1311,6 +1478,489 @@ int main() {
         "sts", kMain, {std::string("extra"), std::nullopt});
     CHECK_EQ(id.first, std::string("youtube-sts"));
     CHECK(id.second.find("extra") != std::string::npos);
+  }
+  {
+    // ---- Player cache / _load_player / data cache (oracle
+    // 2026.12.12 fake-self run, wave2-14) ----
+    int downloads = 0;
+    auto downloader = [&downloads](
+                          const std::string&, const std::string&,
+                          bool, const std::string& note,
+                          const std::string& errnote)
+        -> std::optional<std::string> {
+      ++downloads;
+      CHECK(note.rfind("Downloading player ", 0) == 0);
+      CHECK(errnote.rfind("Download of ", 0) == 0);
+      return std::string("code signatureTimestamp: 20004");
+    };
+    YoutubePlayerCache cache;
+    auto loaded = cache.load_player("vid", kMain, true, downloader);
+    CHECK(loaded.code && !loaded.from_cache && !loaded.error);
+    CHECK_EQ(loaded.cache_key, std::string("abcdef12-main"));
+    auto again = cache.load_player("vid", kMain, true, downloader);
+    CHECK(again.from_cache);
+    CHECK_EQ(downloads, 1);
+    // Unidentifiable / empty URL: error, no download.
+    CHECK(cache.load_player("vid", "https://example.com/x", true,
+                            downloader)
+              .error.has_value());
+    CHECK(cache.load_player("vid", "", true, downloader)
+              .error.has_value());
+    CHECK_EQ(downloads, 1);
+    // No downloader on a miss is explicit, not silent.
+    YoutubePlayerCache bare;
+    CHECK(bare.load_player("vid", kMain, false, nullptr)
+              .error.has_value());
+    // Falsy download is not cached; fatal failure reports.
+    YoutubePlayerCache retry;
+    int tries = 0;
+    auto flaky = [&tries](const std::string&, const std::string&,
+                          bool, const std::string&,
+                          const std::string&)
+        -> std::optional<std::string> {
+      return ++tries == 1 ? std::optional<std::string>("")
+                          : std::optional<std::string>("code2");
+    };
+    CHECK(!retry.load_player("vid", kMain, false, flaky).code);
+    CHECK_EQ(retry.load_player("vid", kMain, false, flaky)
+                 .code.value_or(""),
+             std::string("code2"));
+    YoutubePlayerCache failing;
+    auto failed = failing.load_player(
+        "vid", kMain, true,
+        [](const std::string&, const std::string&, bool,
+           const std::string&, const std::string&)
+            -> std::optional<std::string> { return std::nullopt; });
+    CHECK(!failed.code && failed.error.has_value());
+
+    // Memory data: first write wins, falsy is a hit, keys distinct.
+    YoutubePlayerCache data_cache;
+    CHECK(!data_cache.load_player_data("sts", kMain, {}).data);
+    CHECK(data_cache.store_player_data(Value(0), "sts", kMain, {})
+              .stored_memory);
+    auto falsy = data_cache.load_player_data("sts", kMain, {});
+    CHECK(falsy.data && falsy.from_memory &&
+          falsy.data->as_number() == 0);
+    CHECK(!data_cache
+               .store_player_data(Value(9), "sts", kMain, {})
+               .stored_memory);
+    data_cache.store_player_data(Value("a"), "n", kMain,
+                                 {std::nullopt});
+    data_cache.store_player_data(Value("b"), "n", kMain,
+                                 {std::string("")});
+    data_cache.store_player_data(Value("c"), "n", kMain,
+                                 {std::string("0")});
+    CHECK_EQ(data_cache.player_cache_size(), 4u);
+    CHECK_EQ(data_cache.load_player_data("n", kMain, {std::nullopt})
+                 .data->as_string(),
+             std::string("a"));
+    // Disk requested without a Cache: explicit error both ways.
+    CHECK(data_cache
+              .load_player_data("sigfuncs", kMain,
+                                {std::string("10")}, true)
+              .error.has_value());
+    auto no_disk = data_cache.store_player_data(
+        Value::array({Value(1)}), "sigfuncs", kMain,
+        {std::string("10")}, true);
+    CHECK(no_disk.stored_memory && !no_disk.stored_disk &&
+          no_disk.error.has_value());
+    // Invalid player URL never reaches memory or disk.
+    CHECK(data_cache
+              .store_player_data(Value(1), "sts",
+                                 "https://example.com/x", {}, true)
+              .error.has_value());
+
+    // Disk round-trip in an isolated temp root, incl. traversal
+    // keys/names and min_ver handling through Cache.
+    std::string tmpl = "/tmp/yt_player_cache_XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char* dir = ::mkdtemp(buf.data());
+    CHECK(dir != nullptr);
+    if (dir) {
+      std::string root = dir;
+      Cache disk(CacheConfig{root, true});
+      YoutubePlayerCache with_disk(&disk);
+      auto stored = with_disk.store_player_data(
+          parse_json("[1,0,2]"), "sigfuncs", kMain,
+          {std::string("10")}, true);
+      CHECK(stored.stored_memory && stored.stored_disk &&
+            !stored.error);
+      CHECK_EQ(stored.section, std::string("youtube-sigfuncs"));
+      CHECK_EQ(stored.key, std::string("abcdef12-main-10"));
+      YoutubePlayerCache fresh(&disk);
+      auto from_disk = fresh.load_player_data(
+          "sigfuncs", kMain, {std::string("10")}, true);
+      CHECK(from_disk.data && from_disk.from_disk &&
+            from_disk.data->dump() == "[1,0,2]");
+      auto from_mem = fresh.load_player_data(
+          "sigfuncs", kMain, {std::string("10")}, true);
+      CHECK(from_mem.from_memory && !from_mem.from_disk);
+      // Challenge key with traversal is one quoted filename.
+      auto evil_key = with_disk.store_player_data(
+          Value("v"), "n", kMain, {std::string("../../etc/passwd")},
+          true);
+      CHECK(evil_key.stored_disk && !evil_key.error);
+      std::string fn = disk.cache_filename(evil_key.section,
+                                           evil_key.key);
+      CHECK(fn.rfind(root + "/youtube-n/", 0) == 0);
+      // Quoted key stays one filename component (dots are data,
+      // never a ".." path component).
+      CHECK(fn.find("/../") == std::string::npos);
+      CHECK(std::filesystem::path(fn).parent_path() ==
+            std::filesystem::path(root) / "youtube-n");
+      // Evil section name fails closed on disk, memory still set
+      // (upstream order), and nothing is written outside root.
+      auto evil_name = with_disk.store_player_data(
+          Value("v"), "../evil", kMain, {}, true);
+      CHECK(evil_name.stored_memory && !evil_name.stored_disk &&
+            evil_name.error.has_value());
+      YoutubePlayerCache fresh2(&disk);
+      CHECK(fresh2.load_player_data("../evil", kMain, {}, true)
+                .error.has_value());
+      // Falsy disk value: returned, not memorized.
+      disk.store("youtube-n", "abcdef12-main-abc", "\"\"");
+      YoutubePlayerCache fresh3(&disk);
+      auto falsy_disk = fresh3.load_player_data(
+          "n", kMain, {std::string("abc")}, true);
+      CHECK(falsy_disk.data && falsy_disk.from_disk &&
+            falsy_disk.data->as_string().empty());
+      CHECK_EQ(fresh3.player_cache_size(), 0u);
+      // Old-version entry is discarded by min_ver.
+      {
+        std::string old_fn =
+            disk.cache_filename("youtube-sigfuncs",
+                                "abcdef12-main-11");
+        std::filesystem::create_directories(
+            std::filesystem::path(old_fn).parent_path());
+        std::ofstream out(old_fn);
+        out << "{\"yt-dlp_version\": \"2025.01.01\", \"data\": [7]}";
+      }
+      YoutubePlayerCache fresh4(&disk);
+      CHECK(!fresh4
+                 .load_player_data("sigfuncs", kMain,
+                                   {std::string("11")}, true)
+                 .data);
+      std::filesystem::remove_all(root);
+    }
+    // Disabled disk cache: miss / no store, but no error.
+    Cache disabled(CacheConfig{std::nullopt, false});
+    YoutubePlayerCache with_disabled(&disabled);
+    auto dis = with_disabled.store_player_data(
+        Value(1), "sigfuncs", kMain, {std::string("1")}, true);
+    CHECK(dis.stored_memory && !dis.stored_disk && !dis.error);
+    YoutubePlayerCache with_disabled2(&disabled);
+    auto dis_load = with_disabled2.load_player_data(
+        "sigfuncs", kMain, {std::string("1")}, true);
+    CHECK(!dis_load.data && !dis_load.error);
+  }
+  {
+    // ---- _extract_signature_timestamp (oracle cases) ----
+    auto no_download = [](const std::string&, const std::string&,
+                          bool, const std::string&,
+                          const std::string&)
+        -> std::optional<std::string> { return std::nullopt; };
+    YoutubePlayerCache cache;
+    CHECK_EQ(cache
+                 .extract_signature_timestamp(
+                     "vid", kMain, Value::object({}), false,
+                     "20001@abcdef12", no_download)
+                 .sts.value_or(0),
+             20001LL);
+    CHECK_EQ(cache
+                 .extract_signature_timestamp(
+                     "vid", kMain,
+                     parse_json("{\"STS\":20002}"), false, "actual",
+                     no_download)
+                 .sts.value_or(0),
+             20002LL);
+    auto no_url = cache.extract_signature_timestamp(
+        "vid", std::nullopt, Value::object({}), false, "actual",
+        no_download);
+    CHECK(!no_url.sts && no_url.warnings.size() == 1);
+    CHECK(cache
+              .extract_signature_timestamp(
+                  "vid", std::nullopt, Value::object({}), true,
+                  "actual", no_download)
+              .error.has_value());
+    int downloads = 0;
+    auto code_download = [&downloads](
+                             const std::string&, const std::string&,
+                             bool, const std::string&,
+                             const std::string&)
+        -> std::optional<std::string> {
+      ++downloads;
+      return std::string("x sts: 123456789 y");
+    };
+    auto from_code = cache.extract_signature_timestamp(
+        "vid", kMain, parse_json("{\"STS\":0}"), false, "actual",
+        code_download);
+    CHECK_EQ(from_code.sts.value_or(0), 12345678LL);
+    CHECK_EQ(from_code.warnings.size(), 1u);
+    auto cached_sts = cache.extract_signature_timestamp(
+        "vid", kMain, Value::object({}), false, "actual",
+        code_download);
+    CHECK(cached_sts.from_cache);
+    CHECK_EQ(downloads, 1);
+    YoutubePlayerCache bad_code;
+    auto missing = bad_code.extract_signature_timestamp(
+        "vid", kMain, Value::object({}), true, "actual",
+        [](const std::string&, const std::string&, bool,
+           const std::string&, const std::string&)
+            -> std::optional<std::string> {
+          return std::string("no timestamp here");
+        });
+    CHECK(!missing.sts && missing.error.has_value());
+  }
+  {
+    // ---- _extract_player_response request (oracle cases) ----
+    Value ytcfg = parse_json(
+        "{\"WEB_PLAYER_CONTEXT_CONFIGS\":"
+        "{\"WEB_PLAYER_CONTEXT_CONFIG_ID_EMBEDDED_PLAYER\":"
+        "{\"encryptedHostFlags\":\"EHF\"}}}");
+    auto build = [&](const std::string& client, const Value& params,
+                     std::optional<std::string> po,
+                     std::optional<std::string> url) {
+      YoutubePlayerResponseOptions opts;
+      opts.params = params;
+      opts.po_token = po;
+      opts.sts = 12345678;
+      return youtube_build_player_response_request(
+          client, "vid123", Value::object({}), ytcfg, url,
+          std::nullopt, std::string("visitor"),
+          std::string("deleg||user"), opts);
+    };
+    auto web = build("web", Value::object({}), std::nullopt, kMain);
+    CHECK_EQ(web.endpoint, std::string("player"));
+    CHECK(web.fatal);
+    CHECK_EQ(web.note,
+             std::string("Downloading web player API JSON"));
+    CHECK_EQ(web.query.get_string("videoId"),
+             std::string("vid123"));
+    CHECK(!web.query.contains("params"));
+    CHECK(!web.query.contains("serviceIntegrityDimensions"));
+    const Value* playback = web.query.find("playbackContext");
+    CHECK(playback && !playback->contains("adPlaybackContext"));
+    CHECK(web.headers.count("X-YouTube-Client-Name") == 1);
+    CHECK_EQ(web.headers["X-Goog-Visitor-Id"],
+             std::string("visitor"));
+    CHECK_EQ(web.headers["X-Goog-PageId"], std::string("deleg"));
+
+    Value ad_params = parse_json(
+        "{\"extractor_args\":{\"youtube\":"
+        "{\"use_ad_playback_context\":[\"true\"],"
+        "\"player_params\":[\"PP\"]}}}");
+    auto mweb = build("mweb", ad_params, std::string("TOKEN"),
+                      kMain);
+    CHECK(mweb.use_ad_playback_context);
+    CHECK_EQ(mweb.query.get_string("params"), std::string("PP"));
+    const Value* dims =
+        mweb.query.find("serviceIntegrityDimensions");
+    CHECK(dims && dims->get_string("poToken") == "TOKEN");
+    // Ad context only for supporting clients, exact client key.
+    CHECK(!build("web", ad_params, std::nullopt, kMain)
+               .use_ad_playback_context);
+    CHECK(!build("unknown_client", ad_params, std::nullopt, kMain)
+               .use_ad_playback_context);
+    Value ad_false = parse_json(
+        "{\"extractor_args\":{\"youtube\":"
+        "{\"use_ad_playback_context\":[\"FALSE\"]}}}");
+    CHECK(!build("web_music", ad_false, std::nullopt, kMain)
+               .use_ad_playback_context);
+    // Embedded clients carry encryptedHostFlags; web does not.
+    auto embedded =
+        build("web_embedded", Value::object({}), std::nullopt, kMain);
+    const Value* ectx = embedded.query.find("playbackContext");
+    const Value* ecpc =
+        ectx ? ectx->find("contentPlaybackContext") : nullptr;
+    CHECK(ecpc &&
+          ecpc->get_string("encryptedHostFlags") == "EHF");
+    const Value* wctx = web.query.find("playbackContext");
+    const Value* wcpc =
+        wctx ? wctx->find("contentPlaybackContext") : nullptr;
+    CHECK(wcpc && !wcpc->contains("encryptedHostFlags"));
+    CHECK(wcpc &&
+          wcpc->get_number("signatureTimestamp") == 12345678);
+    // No player URL: no STS resolution, no warning.
+    YoutubePlayerResponseOptions no_sts;
+    auto no_url = youtube_build_player_response_request(
+        "web", "vid123", Value::object({}), ytcfg, std::nullopt,
+        std::nullopt, std::nullopt, std::nullopt, no_sts);
+    CHECK(!no_url.sts && no_url.warnings.empty());
+    // Player URL but no sts/cache: explicit warning.
+    auto unresolved = youtube_build_player_response_request(
+        "web", "vid123", Value::object({}), ytcfg, kMain,
+        std::nullopt, std::nullopt, std::nullopt, no_sts);
+    CHECK(!unresolved.sts && unresolved.warnings.size() == 1);
+    // STS resolved through the player cache (memory hit).
+    YoutubePlayerCache sts_cache;
+    sts_cache.store_player_data(Value(20004), "sts", kMain, {});
+    auto resolved = youtube_build_player_response_request(
+        "tv_samsung", "vid123", Value::object({}), ytcfg, kMain,
+        std::nullopt, std::nullopt, std::nullopt, no_sts,
+        &sts_cache, nullptr);
+    CHECK_EQ(resolved.sts.value_or(0), 20004LL);
+    CHECK_EQ(resolved.note,
+             std::string("Downloading tv samsung player API JSON"));
+  }
+  {
+    // ---- _extract_player_responses plan + loop (oracle cases) ----
+    Value webpage_ytcfg = parse_json(
+        "{\"PLAYER_JS_URL\":\"" + kMain + "\"}");
+    auto plan_web = youtube_plan_player_client(
+        Value::object({}), "web", "web", webpage_ytcfg, std::nullopt,
+        {});
+    CHECK(!plan_web.error && plan_web.require_js_player);
+    CHECK(plan_web.player_url.has_value());
+    CHECK(plan_web.use_initial_pr);
+    // Non-webpage client without fetched ytcfg: explicit error.
+    CHECK(youtube_plan_player_client(Value::object({}), "android",
+                                     "web", webpage_ytcfg,
+                                     std::nullopt, {})
+              .error.has_value());
+    // android needs no JS player.
+    auto plan_android = youtube_plan_player_client(
+        Value::object({}), "android", "web", webpage_ytcfg,
+        Value::object({}), {});
+    CHECK(!plan_android.require_js_player &&
+          !plan_android.player_url);
+    // player_skip=js,configs: nothing fetched, no player URL.
+    Value skip_params = parse_json(
+        "{\"extractor_args\":{\"youtube\":"
+        "{\"player_skip\":[\"js\",\"configs\"]}}}");
+    auto plan_skip = youtube_plan_player_client(
+        skip_params, "web", "web", webpage_ytcfg, std::nullopt, {});
+    CHECK(!plan_skip.error && !plan_skip.require_js_player &&
+          !plan_skip.player_url);
+    // tv forces the 001-suffix (tcl) variant.
+    auto plan_tv = youtube_plan_player_client(
+        Value::object({}), "tv", "web", webpage_ytcfg,
+        webpage_ytcfg, {});
+    CHECK(plan_tv.player_url &&
+          plan_tv.player_url->find("player_ias_tcl") !=
+              std::string::npos);
+    // tv_samsung discards the fetched config.
+    auto plan_samsung = youtube_plan_player_client(
+        Value::object({}), "tv_samsung", "web", webpage_ytcfg,
+        webpage_ytcfg, {});
+    CHECK(plan_samsung.player_ytcfg.as_object().empty());
+    // Skipped webpage data blocks initial-pr reuse.
+    CHECK(!youtube_plan_player_client(
+               Value::object({}), "web", "web", webpage_ytcfg,
+               std::nullopt, {"player_response"})
+               .use_initial_pr);
+
+    auto make_pr = [](const std::string& vid,
+                      const std::string& status = "OK") {
+      return parse_json(
+          "{\"videoDetails\":{\"videoId\":\"" + vid +
+          "\"},\"playabilityStatus\":{\"status\":\"" + status +
+          "\"},\"streamingData\":{\"formats\":[{\"itag\":18}]}}");
+    };
+    // Initial pr seeded stripped; client order preserved.
+    YoutubePlayerResponsesState state(
+        {"web", "android"}, "vid123", make_pr("vid123"), {});
+    CHECK_EQ(state.next_client().value_or(""), std::string("web"));
+    CHECK_EQ(state.next_client().value_or(""),
+             std::string("android"));
+    CHECK(!state.next_client());
+    auto finished = state.finish();
+    CHECK_EQ(finished.player_responses.size(), 1u);
+    CHECK(finished.player_responses[0]
+              .find("streamingData")
+              ->is_null());
+    CHECK(!finished.error);
+    // Invalid initial pr is not seeded.
+    YoutubePlayerResponsesState bad_initial(
+        {"web"}, "vid123", make_pr("other"), {});
+    CHECK(bad_initial.finish().error.has_value());
+    // Invalid then valid: skipped warning, one response.
+    YoutubePlayerResponsesState mixed({"web", "android"}, "vid123",
+                                      std::nullopt, {});
+    CHECK(mixed.record_response("web", make_pr("other"), false,
+                                false, std::nullopt, 0) ==
+          YoutubePlayerResponsesState::Record::Invalid);
+    CHECK(mixed.record_response("android", make_pr("vid123"),
+                                false, true, std::nullopt, 0) ==
+          YoutubePlayerResponsesState::Record::Valid);
+    auto mixed_done = mixed.finish();
+    CHECK_EQ(mixed_done.player_responses.size(), 1u);
+    CHECK_EQ(mixed_done.warnings.size(), 1u);
+    CHECK(!mixed_done.error);
+    const Value* sd =
+        mixed_done.player_responses[0].find("streamingData");
+    CHECK(sd && sd->get_string("__yt_dlp_client") == "android");
+    CHECK(sd && sd->get_bool("__yt_dlp_player_token_provided"));
+    // All invalid / none: upstream error texts.
+    YoutubePlayerResponsesState all_bad({"web"}, "vid123",
+                                       std::nullopt, {});
+    all_bad.record_response("web", make_pr("other"), false, false,
+                            std::nullopt, 0);
+    CHECK(all_bad.finish().error.value_or("").find(
+              "All player responses are invalid") == 0);
+    YoutubePlayerResponsesState none({"web"}, "vid123",
+                                     std::nullopt, {});
+    CHECK(none.record_response("web", std::nullopt, false, false,
+                               std::nullopt, 0) ==
+          YoutubePlayerResponsesState::Record::Empty);
+    CHECK_EQ(none.finish().error.value_or(""),
+             std::string("Failed to extract any player response"));
+    // Missing videoId is not invalid upstream.
+    YoutubePlayerResponsesState no_id({"web"}, "vid123",
+                                      std::nullopt, {});
+    CHECK(no_id.record_response(
+              "web", parse_json("{\"streamingData\":{}}"), false,
+              false, std::nullopt, 0) ==
+          YoutubePlayerResponsesState::Record::Valid);
+    // Live follow-up appends android (unauthenticated), runs next;
+    // excluded clients are not appended.
+    YoutubePlayerResponsesState live({"web"}, "vid123",
+                                     std::nullopt, {});
+    Value live_pr = parse_json(
+        "{\"videoDetails\":{\"videoId\":\"vid123\","
+        "\"isLive\":true},\"playabilityStatus\":"
+        "{\"status\":\"OK\"},\"streamingData\":{}}");
+    live.record_response("web", live_pr, false, false,
+                         std::nullopt, 0);
+    auto live_follow = live.apply_followups(
+        "web", "web", std::nullopt, live_pr, std::nullopt, false,
+        false, false, "HINT");
+    CHECK_EQ(live_follow.appended.size(), 1u);
+    CHECK_EQ(live.next_client().value_or(""),
+             std::string("android"));
+    YoutubePlayerResponsesState live_excluded(
+        {"web"}, "vid123", std::nullopt, {"android"});
+    live_excluded.record_response("web", live_pr, false, false,
+                                  std::nullopt, 0);
+    CHECK(live_excluded
+              .apply_followups("web", "web", std::nullopt, live_pr,
+                               std::nullopt, false, false, false,
+                               "HINT")
+              .appended.empty());
+    // Age-gated android_vr appends web_embedded.<base> + warning.
+    YoutubePlayerResponsesState age({"android_vr"}, "vid123",
+                                    std::nullopt, {});
+    Value age_pr = parse_json(
+        "{\"videoDetails\":{\"videoId\":\"vid123\"},"
+        "\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\","
+        "\"reason\":\"confirm your age\"},\"streamingData\":{}}");
+    age.record_response("android_vr", age_pr, false, false,
+                        std::nullopt, 0);
+    auto age_follow = age.apply_followups(
+        "android_vr", "android", std::string("vr"), age_pr,
+        std::nullopt, false, false, false, "HINT");
+    CHECK_EQ(age_follow.appended.size(), 1u);
+    CHECK_EQ(age_follow.appended[0],
+             std::string("web_embedded.android"));
+    CHECK_EQ(age_follow.warnings.size(), 1u);
+    CHECK_EQ(age.next_client().value_or(""),
+             std::string("web_embedded.android"));
+    // Already-used / unknown append candidates are skipped.
+    YoutubePlayerResponsesState used({"web"}, "vid123",
+                                     std::nullopt, {});
+    CHECK(!used.append_client({"web", "bogus_client"}));
+    CHECK(used.append_client({"ios"}).has_value());
+    CHECK(!used.append_client({"ios"}));
   }
   return test_finish("youtube_video");
 

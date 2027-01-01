@@ -626,6 +626,20 @@ std::string redact_url_password(std::string a) {
 // One argv element, redacted for debug logging.  prev is argv[i-1].
 std::string redact_arg(const std::string& prev, const std::string& a) {
     if (prev == "-cookies" || prev == "-headers") return "***";
+    // RTMP input options carry stream addressing that routinely
+    // embeds tokens (playpath/tcUrl) or tickets (conn, refused
+    // at build time but user configuration_args can still add
+    // it): never log their values.
+    if (prev == "-rtmp_conn" || prev == "-rtmp_tcurl" ||
+        prev == "-rtmp_playpath" || prev == "-rtmp_swfverify" ||
+        prev == "-rtmp_pageurl" || prev == "-rtmp_app")
+        return "***";
+    for (const char* opt : {"-rtmp_conn=", "-rtmp_tcurl=",
+                            "-rtmp_playpath=", "-rtmp_swfverify=",
+                            "-rtmp_pageurl=", "-rtmp_app="}) {
+        std::string o = opt;
+        if (a.rfind(o, 0) == 0) return o + "***";
+    }
     if (prev == "--header" || prev == "-H") {
         size_t colon = a.find(':');
         if (colon != std::string::npos && sensitive_header_name(a.substr(0, colon)))
@@ -2848,9 +2862,39 @@ std::string safe_muxer_for_ext(const std::string& ext_in) {
 
 }  // namespace
 
+namespace {
+
+// Format protocols that route to the RTMP input handling, and
+// the URL schemes ffmpeg's RTMP protocol implements (rtmpdump
+// --protocol 0..5 in the same order).
+bool is_rtmp_format_protocol(const std::string& p) {
+    return p == "rtmp" || p == "rtmpe" || p == "rtmp_ffmpeg";
+}
+bool is_rtmp_scheme(const std::string& s) {
+    return s == "rtmp" || s == "rtmpe" || s == "rtmps" ||
+           s == "rtmpt" || s == "rtmpte" || s == "rtmpts";
+}
+// scheme://user[:pass]@host -- a credential that would ride in
+// ffmpeg argv (no file/stdin channel exists for input URLs or
+// RTMP options), visible to other local users via ps /
+// /proc/<pid>/cmdline.  Detected structurally, never echoed.
+bool url_has_userinfo(const std::string& url) {
+    size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return false;
+    size_t begin = scheme + 3;
+    size_t end = url.find_first_of("/?#", begin);
+    size_t at = url.rfind('@', end == std::string::npos ? url.size() : end);
+    return at != std::string::npos && at > begin;
+}
+
+}  // namespace
+
 std::vector<std::string> FFmpegFD::supported_protocols() const {
-    return {"http", "https", "m3u8", "m3u8_native", "rtmp", "rtmp_ffmpeg",
-            "http_dash_segments"};
+    // "rtmpe" is not in upstream FFmpegFD.SUPPORTED_PROTOCOLS
+    // (rtmpdump owns it there); here RtmpFD delegates to ffmpeg,
+    // so the ffmpeg path must accept it too.
+    return {"http", "https", "m3u8", "m3u8_native", "rtmp", "rtmpe",
+            "rtmp_ffmpeg", "http_dash_segments"};
 }
 
 bool FFmpegFD::available() const {
@@ -2929,6 +2973,7 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
     }
 
     bool argv_credentials = false;
+    bool saw_rtmp = false;
     for (size_t i = 0; i < selected_formats.size(); ++i) {
         const Value& fmt = selected_formats[i];
         std::string url = fmt.get_string("url");
@@ -2940,12 +2985,21 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         // is rejected before a command line is built.
         std::string fmt_protocol = fmt.get_string("protocol");
         UrlAuthority authority = parse_url_authority(url);
-        bool is_rtmp = (fmt_protocol == "rtmp" ||
-                        fmt_protocol == "rtmp_ffmpeg") &&
-                       authority.valid &&
-                       (authority.scheme == "rtmp" ||
-                        authority.scheme == "rtmpe" ||
-                        authority.scheme == "rtmps");
+        // A missing protocol field derives from the URL scheme
+        // itself (determine_protocol does the same); an explicit
+        // non-RTMP protocol with an RTMP URL stays rejected.
+        bool is_rtmp = (is_rtmp_format_protocol(fmt_protocol) ||
+                        fmt_protocol.empty()) &&
+                       authority.valid && is_rtmp_scheme(authority.scheme);
+        if (is_rtmp) saw_rtmp = true;
+        // An explicit RTMP protocol with a non-RTMP URL would
+        // otherwise be fetched as plain HTTP with the RTMP
+        // fields silently dropped.
+        if (is_rtmp_format_protocol(fmt_protocol) &&
+            !(authority.valid && is_rtmp_scheme(authority.scheme)))
+            throw DownloadError(
+                "RTMP format protocol does not match the URL "
+                "scheme; refusing to download");
         bool is_file = param_bool("enable_file_urls", false) &&
                        lower_str_local(url).rfind("file:", 0) == 0;
         bool is_pipe = url == "-" || url == "pipe:";
@@ -3027,10 +3081,68 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
         }
 
         std::string protocol = fmt.get_string("protocol");
-        if (protocol == "rtmp") {
+        if (is_rtmp) {
+            // Fail closed on everything ffmpeg delegation cannot
+            // honour without leaking or silently dropping it
+            // (upstream rtmpdump accepts all of these):
+            //  - a configured proxy: HTTP_PROXY env does not
+            //    apply to RTMP, so proceeding would connect
+            //    directly despite --proxy;
+            //  - URL userinfo / rtmp_conn: credentials with no
+            //    non-argv channel into ffmpeg;
+            //  - rtmp_protocol disagreeing with the URL scheme:
+            //    ffmpeg derives the variant from the scheme and
+            //    cannot override it.
+            if (!params_.get_string("proxy").empty())
+                throw DownloadError(
+                    "RTMP download through a proxy is not supported "
+                    "(ffmpeg does not proxy RTMP); refusing to "
+                    "connect directly despite the proxy setting");
+            if (url_has_userinfo(url))
+                throw DownloadError(
+                    "RTMP URL contains userinfo credentials, which "
+                    "would be exposed in the ffmpeg command line; "
+                    "refusing to download");
+            const Value* conn = fmt.find("rtmp_conn");
+            bool has_conn =
+                conn && ((conn->is_string() && !conn->as_string().empty()) ||
+                         (conn->is_array() && !conn->as_array().empty()));
+            if (has_conn)
+                throw DownloadError(
+                    "rtmp_conn is not supported by the ffmpeg RTMP "
+                    "downloader (connect entries may carry auth "
+                    "tickets and would be exposed in the ffmpeg "
+                    "command line); refusing to download");
+            if (const Value* rp = fmt.find("rtmp_protocol");
+                rp && !rp->is_null()) {
+                // rtmpdump --protocol numbers, in scheme order.
+                static const char* kSchemes[] = {"rtmp",  "rtmpt", "rtmpe",
+                                                 "rtmpte", "rtmps", "rtmpts"};
+                std::optional<long long> num;
+                if (rp->is_number() &&
+                    rp->as_number() == (long long)rp->as_number())
+                    num = (long long)rp->as_number();
+                else if (rp->is_string() && rp->as_string().size() == 1 &&
+                         rp->as_string()[0] >= '0' &&
+                         rp->as_string()[0] <= '9')
+                    num = rp->as_string()[0] - '0';
+                if (!num || *num < 0 || *num > 5 ||
+                    authority.scheme != kSchemes[*num])
+                    throw DownloadError(
+                        "rtmp_protocol does not match the RTMP URL "
+                        "scheme and ffmpeg cannot override it; "
+                        "refusing to download");
+            }
             auto add_opt = [&](const std::string& flag, const std::string& key) {
                 std::string v = fmt.get_string(key);
-                if (!v.empty()) args += {flag, v};
+                if (v.empty()) return;
+                if (url_has_userinfo(v))
+                    throw DownloadError(
+                        "RTMP option " + key +
+                        " contains userinfo credentials, which would "
+                        "be exposed in the ffmpeg command line; "
+                        "refusing to download");
+                args += {flag, v};
             };
             add_opt("-rtmp_swfverify", "player_url");
             add_opt("-rtmp_pageurl", "page_url");
@@ -3039,16 +3151,10 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             add_opt("-rtmp_tcurl", "tc_url");
             add_opt("-rtmp_flashver", "flash_version");
             if (fmt.get_bool("rtmp_live")) args += {"-rtmp_live", "live"};
-            const Value* conn = fmt.find("rtmp_conn");
-            if (conn) {
-                if (conn->is_array()) {
-                    for (const auto& e : conn->as_array()) {
-                        if (e.is_string()) args += {"-rtmp_conn", e.as_string()};
-                    }
-                } else if (conn->is_string()) {
-                    args += {"-rtmp_conn", conn->as_string()};
-                }
-            }
+            // rtmpdump --realtime (no BUFX hack, ~realtime
+            // download): ffmpeg -re reads the input at native
+            // frame rate.
+            if (fmt.get_bool("rtmp_real_time")) args += {"-re"};
         } else if (protocol == "http_dash_segments" && info_dict.get_bool("is_live")) {
             args += {"-re"};
         }
@@ -3086,7 +3192,7 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
             whitelist = "pipe";
         } else if (file_url && param_bool("enable_file_urls", false)) {
             whitelist = "file,crypto,data,http,https,tcp,tls";
-        } else if (url.rfind("rtmp", 0) == 0) {
+        } else if (is_rtmp) {
             whitelist = "rtmp,rtmpe,rtmps,rtmpt,rtmpte,rtmpts,tcp,tls";
         } else if (https_only_input) {
             // Secure cookies ride in the unscoped form: plain
@@ -3199,7 +3305,9 @@ std::vector<std::string> FFmpegFD::ffmpeg_args(const std::string& tmpfilename,
                 args += {"-bsf:a", "aac_adtstoasc"};
             }
         }
-    } else if (protocol == "rtmp") {
+    } else if (is_rtmp_format_protocol(protocol) ||
+               (protocol.empty() && saw_rtmp &&
+                selected_formats.size() == 1)) {
         args += {"-f", "flv"};
     } else if (ext == "mp4" && tmpfilename == "-") {
         args += {"-f", "mpegts"};
@@ -3348,6 +3456,37 @@ int FFmpegFD::call_downloader(const std::string& tmpfilename, const Value& info_
     }
     budget_guard.ok = r.returncode == 0;
     return r.returncode;
+}
+
+bool RtmpFD::real_download(const std::string& filename,
+                           const Value& info_dict) {
+    // ffmpeg cannot resume an RTMP stream (rtmpdump --resume
+    // has no equivalent): restarting over a non-empty .part
+    // would silently discard the partial download the user
+    // asked to continue.  Refuse explicitly instead; live
+    // streams and no_resume formats never resume upstream
+    // either, and --no-continue (continuedl=false) is the
+    // user's explicit restart.
+    std::string tmpfilename = temp_name(filename);
+    bool resume_expected = param_bool("continuedl", true) &&
+                           !info_dict.get_bool("no_resume", false) &&
+                           !info_dict.get_bool("rtmp_live", false) &&
+                           !info_dict.get_bool("is_live", false);
+    if (resume_expected && tmpfilename != filename &&
+        tmpfilename != "-") {
+        std::error_code ec;
+        auto size = fs::file_size(tmpfilename, ec);
+        if (!ec && size > 0) {
+            report_error(
+                "RTMP downloads cannot be resumed by the ffmpeg "
+                "downloader and a partial file already exists: " +
+                tmpfilename +
+                " (delete it or use --no-continue to restart "
+                "from scratch)");
+            return false;
+        }
+    }
+    return FFmpegFD::real_download(filename, info_dict);
 }
 
 // ---- free functions ----

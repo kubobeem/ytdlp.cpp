@@ -181,6 +181,16 @@ std::string make_temp_file(const char* name);
 int file_seek64(std::FILE* fp, std::int64_t off, int whence);
 std::int64_t file_tell64(std::FILE* fp);
 bool starts_with_ci(const std::string& s, const std::string& prefix);
+// Defined in http_fetcher.cpp (--enable-file-urls native read).
+// path empty = deliver to sink instead of a file.  Honours a
+// single Range header, max_bytes (sets *max_bytes_exceeded),
+// and progress(downloaded, total); nullopt on any refusal.
+std::optional<std::int64_t> file_url_download(
+    const std::string& url,
+    const std::map<std::string, std::string>& headers,
+    const std::string& path, const DownloadSink& sink,
+    const DownloadProgress& progress, std::int64_t max_bytes,
+    bool* max_bytes_exceeded);
 std::optional<PreparedRequest> prepare(const FetchRequest& req,
                                        const HttpOptions& opts,
                                        SessionJar* jar);

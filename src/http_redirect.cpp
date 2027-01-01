@@ -574,10 +574,19 @@ std::optional<PreparedRequest> prepare(const FetchRequest& req,
     // across redirect hops and sensitive ones are stripped on
     // origin change exactly like extractor-supplied headers.
     for (const auto& [k, v] : opts.default_headers) {
+        // Same wire-safety filters as the first pass: without
+        // them this loop re-added the Cookie / hop-by-hop /
+        // internal-control defaults dropped above.
+        std::string lk = lower(k);
+        if (lk == "cookie" || lk == "ytdl-request-proxy" ||
+            lk == "ytdl-socks-proxy" ||
+            lk == "youtubedl-no-compression" ||
+            is_hop_by_hop_header_name(k))
+            continue;
         bool present = false;
         for (const auto& [bk, bv] : base) {
             (void)bv;
-            if (lower(bk) == lower(k)) { present = true; break; }
+            if (lower(bk) == lk) { present = true; break; }
         }
         if (!present) base[k] = v;
     }

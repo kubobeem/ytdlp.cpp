@@ -14,6 +14,20 @@ int main() {
         [](const FetchRequest&) -> std::optional<FetchResult> {
             return std::nullopt;
         });
+    // Favourites/Subscriptions/History are _LOGIN_REQUIRED
+    // upstream; give the context placeholder account cookies.
+    // (Anonymous refusal is covered in test_youtube_auth.)
+    ctx.cookie_jar = std::make_shared<YoutubeDLCookieJar>();
+    for (const char* name : {"LOGIN_INFO", "SAPISID"}) {
+        Cookie c;
+        c.name = name;
+        c.value = "placeholder";
+        c.domain = ".youtube.com";
+        c.domain_specified = true;
+        c.domain_initial_dot = true;
+        c.secure = true;
+        ctx.cookie_jar->set_cookie(c);
+    }
     auto check = [&](const char* in, const char* out_url,
                      const char* ie, const char* id) {
         auto info = extract_url(in, ctx);

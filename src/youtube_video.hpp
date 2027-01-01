@@ -18,6 +18,7 @@
 #include <tuple>
 #include <vector>
 #include <functional>
+#include "cache.hpp"
 #include "extractor_common.hpp"
 namespace ytdlp {
 
@@ -146,8 +147,10 @@ std::optional<std::string> youtube_manifest_n_challenge(
 
 // Stateful format processing shared across player responses
 // (language_map / itag_qualities / res_qualities / itags in upstream).
-// Warnings (DRM/damaged/missing-pot) are dropped; config values that
-// upstream reads from extractor args / params are injected.
+// DRM/damaged warnings are dropped; missing-POT reports go
+// through the pot_report sink (see YoutubePotReport). Config
+// values that upstream reads from extractor args / params are
+// injected.
 
 // GVS PO-token policy for one client/protocol (injected; upstream reads
 // it from the client ytcfg). Callbacks replace network/cache access:
@@ -160,6 +163,33 @@ struct YoutubePotPolicy {
   bool not_required_for_premium = false;
   bool recommended = false;
 };
+// _report_pot_format_skipped / _report_pot_subtitles_skipped
+// outcome as data: is_warning selects report_warning over
+// write_debug upstream; only_once is always true upstream.
+// Messages carry only the XXX placeholder, never a token value.
+struct YoutubePotReport {
+  bool is_warning = false;
+  bool only_once = true;
+  std::string message;
+};
+YoutubePotReport youtube_report_pot_format_skipped(
+    const std::string& video_id, const std::string& client_name,
+    const std::string& proto);
+// custom_message replaces the default text (upstream msg=);
+// severity still follows subs_wanted / default-client rules.
+YoutubePotReport youtube_report_pot_subtitles_skipped(
+    const std::string& video_id, const std::string& client_name,
+    bool subs_wanted,
+    const std::optional<std::string>& custom_message = std::nullopt);
+// Tail report when some subtitle languages stayed missing
+// because a client was skipped for want of a PO token
+// (upstream passes client_name=True, i.e. never a default
+// client, so severity is warning iff subs_wanted). Language
+// lists are sorted here; upstream joins a set (order free).
+YoutubePotReport youtube_report_pot_subtitles_missing_languages(
+    const std::string& video_id,
+    const std::set<std::string>& need_subs_langs,
+    const std::set<std::string>& need_caps_langs, bool subs_wanted);
 struct YoutubeFormatCallbacks {
   std::function<std::optional<std::string>(bool)> fetch_pot;
   std::function<std::optional<std::vector<int>>(
@@ -189,6 +219,19 @@ struct YoutubeFormatProcessor {
   bool live_from_start = false;      // --live-from-start param
   std::string live_status;           // e.g. "is_live"/"post_live"/other
   std::optional<long long> available_at;
+  // PO-token reporting / fetch gate. video_id prefixes the
+  // _report_pot_* messages; pot_report receives each report
+  // once per distinct message (upstream only_once), routed by
+  // the caller to report_warning / write_debug. Empty sink
+  // drops reports (pure-helper default). fetch_pot_arg is the
+  // raw fetch_pot extractor-arg ("" = auto) gating the
+  // external fetch_pot callback via _fetch_po_token policy;
+  // a cached token bypasses the gate, as upstream.
+  std::string video_id;
+  std::string fetch_pot_arg;
+  std::function<void(const YoutubePotReport&)> pot_report;
+  std::set<std::string> pot_reports_sent;
+  void emit_pot_report(const YoutubePotReport& report);
 
   std::optional<std::string> original_language;  // language_map[10]
   std::optional<std::string> default_language;   // language_map[5]
@@ -270,16 +313,28 @@ double youtube_available_at_timestamp(const Value& player_response,
                                       double now);
 
 // _real_extract subtitle/automatic-caption construction (pure part).
-// POT policy per client and the subs POT fetch are injected; warnings
-// are dropped and the missing-languages report is returned as data
+// POT policy per client and the subs POT fetch are injected;
+// missing-POT reports go through the pot_report sink and the
+// missing-languages state is also returned as data
 // (skipped_clients + remaining need_* sets). automatic_captions is the
 // HLS/DASH-merged starting dict; formats get audio language filled in.
 struct YoutubeSubsOptions {
   bool get_translated_subs = false;
   bool is_premium_subscriber = false;
   std::map<std::string, YoutubePotPolicy> pot_policy_by_client;
-  std::function<std::optional<std::string>(const std::string& client_name)>
+  // External subs PO-token provider boundary:
+  // fetch_subs_pot(client_name, required) where required is
+  // requires_pot || policy.recommended (upstream). The call
+  // is gated by fetch_pot_arg (_fetch_po_token policy);
+  // empty callback = no provider, token absent.
+  std::function<std::optional<std::string>(const std::string& client_name,
+                                           bool required)>
       fetch_subs_pot;
+  std::string video_id;
+  std::string fetch_pot_arg;
+  // writesubtitles || writeautomaticsub || listsubtitles.
+  bool subs_wanted = false;
+  std::function<void(const YoutubePotReport&)> pot_report;
 };
 struct YoutubeSubsResult {
   Value subtitles = Value::object({});
@@ -513,4 +568,243 @@ bool youtube_live_adaptive_should_stop(int no_fragment_score);
 std::pair<std::string, std::string> youtube_player_data_cache_id(
     const std::string& name, const std::string& player_url,
     const std::vector<std::optional<std::string>>& cache_keys);
+
+// ---- Player JS / player-data cache (_load_player,
+// _load_player_data_from_cache, _store_player_data_to_cache,
+// _extract_signature_timestamp) ----
+// Per-extraction state, mirroring upstream self._code_cache /
+// self._player_cache. The disk side is the existing Cache class:
+// this layer never builds a filesystem path itself, so section
+// validation, key quoting (a challenge containing '/' or '..'
+// becomes one quoted filename component), the symlinked-section
+// refusal and the atomic O_EXCL temp write in cache.cpp are the
+// only path boundary. A name that would make an invalid section
+// (e.g. "../evil") fails closed with error set when disk access
+// is requested; memory-only use keeps upstream semantics (the
+// name is just part of a dict key there). Requesting disk access
+// without a configured Cache is an explicit error, never a
+// silent memory-only fallback. Values are deep-copied in and
+// out (upstream shares the Python object; Value containers are
+// shared_ptr-backed, so aliasing would let a caller mutate the
+// cached entry). optional<Value> present with a null Value is
+// upstream returning None as data, distinct from a cache miss.
+struct YoutubePlayerLoadResult {
+  std::optional<std::string> code;
+  std::optional<std::string> error;
+  bool from_cache = false;
+  std::string cache_key;
+  std::string note;
+  std::string errnote;
+};
+struct YoutubePlayerDataResult {
+  std::optional<Value> data;
+  std::optional<std::string> error;
+  bool from_memory = false;
+  bool from_disk = false;
+  std::string section;
+  std::string key;
+};
+struct YoutubePlayerDataStoreResult {
+  bool stored_memory = false;
+  // Handed to Cache::store without an exception. Cache itself is
+  // best-effort (upstream warns and continues on write failure),
+  // and a disabled cache (--no-cache-dir) stores nothing: both
+  // leave stored_disk false with no error.
+  bool stored_disk = false;
+  std::optional<std::string> error;
+  std::string section;
+  std::string key;
+};
+struct YoutubeStsResult {
+  std::optional<long long> sts;
+  std::optional<std::string> error;
+  std::vector<std::string> warnings;
+  bool from_cache = false;
+};
+
+class YoutubePlayerCache {
+ public:
+  // _download_webpage(player_url, video_id, fatal, note, errnote).
+  // Return nullopt on failure; exceptions propagate, like
+  // upstream ExtractorError with fatal=True.
+  using Downloader = std::function<std::optional<std::string>(
+      const std::string& player_url, const std::string& video_id,
+      bool fatal, const std::string& note, const std::string& errnote)>;
+  explicit YoutubePlayerCache(Cache* disk_cache = nullptr)
+      : disk_cache_(disk_cache) {}
+  void set_disk_cache(Cache* disk_cache) { disk_cache_ = disk_cache; }
+
+  // _load_player: memory hit never downloads; a falsy download
+  // is not cached (the next call retries). An unidentifiable
+  // player URL is an error before any download, where upstream
+  // raises ExtractorError.
+  YoutubePlayerLoadResult load_player(const std::string& video_id,
+                                      const std::string& player_url,
+                                      bool fatal,
+                                      const Downloader& download);
+  // _load_player_data_from_cache: memory first (a falsy stored
+  // value is still a hit), disk only when use_disk_cache, with
+  // upstream min_ver='2025.07.21'. A truthy disk value is
+  // memorized; a falsy one is returned but not memorized.
+  YoutubePlayerDataResult load_player_data(
+      const std::string& name, const std::string& player_url,
+      const std::vector<std::optional<std::string>>& cache_keys,
+      bool use_disk_cache = false);
+  // _store_player_data_to_cache: first write wins. An existing
+  // memory entry is neither overwritten nor written to disk.
+  YoutubePlayerDataStoreResult store_player_data(
+      const Value& data, const std::string& name,
+      const std::string& player_url,
+      const std::vector<std::optional<std::string>>& cache_keys,
+      bool use_disk_cache = false);
+  // _extract_signature_timestamp: player_js_version override,
+  // then ytcfg STS, then the memory 'sts' entry, then the
+  // player code regex. version_config is the extractor-arg
+  // value ("actual" when unset).
+  YoutubeStsResult extract_signature_timestamp(
+      const std::string& video_id,
+      const std::optional<std::string>& player_url, const Value& ytcfg,
+      bool fatal, const std::string& version_config,
+      const Downloader& download);
+
+  size_t code_cache_size() const { return code_cache_.size(); }
+  size_t player_cache_size() const { return player_cache_.size(); }
+
+ private:
+  Cache* disk_cache_;
+  std::map<std::string, std::string> code_cache_;
+  std::map<std::string, Value> player_cache_;
+};
+
+// ---- _extract_player_response (pure request construction) ----
+// Builds exactly the headers/query/note upstream passes to
+// _extract_response(ep='player', fatal=True); the Innertube call
+// itself stays with the caller. po_token is caller-supplied and
+// is only placed in the query, never in warnings. STS comes
+// from options.sts when set, else from the player cache (which
+// may download the player JS through download) when player_url
+// is present; with neither, the query omits signatureTimestamp
+// and warnings says so instead of failing silently.
+struct YoutubePlayerResponseOptions {
+  Value params = Value::object({});  // extractor_args live here
+  std::optional<std::string> po_token;
+  std::optional<long long> sts;
+  std::map<std::string, std::string> sid_cookies;
+  long long timestamp = 0;
+};
+struct YoutubePlayerResponseRequest {
+  std::string client;
+  std::string video_id;
+  std::string endpoint = "player";
+  bool fatal = true;
+  std::map<std::string, std::string> headers;
+  Value query = Value::object({});
+  std::string note;
+  std::optional<long long> sts;
+  bool use_ad_playback_context = false;
+  std::vector<std::string> warnings;
+};
+YoutubePlayerResponseRequest youtube_build_player_response_request(
+    const std::string& client, const std::string& video_id,
+    const Value& webpage_ytcfg, const Value& player_ytcfg,
+    const std::optional<std::string>& player_url,
+    const std::optional<Value>& initial_pr,
+    const std::optional<std::string>& visitor_data,
+    const std::optional<std::string>& data_sync_id,
+    const YoutubePlayerResponseOptions& options,
+    YoutubePlayerCache* player_cache = nullptr,
+    const YoutubePlayerCache::Downloader& download = nullptr);
+
+// ---- _extract_player_responses (pure loop decisions) ----
+// Per-client plan: ytcfg selection (webpage client reuses the
+// webpage ytcfg, player_skip=configs fetches nothing, otherwise
+// the caller-fetched ytcfg is required), REQUIRE_JS_PLAYER /
+// player_skip=js, forced-STS-suffix player URL construction,
+// DISCARD_FETCHED_CONFIG, and initial-pr reuse. A missing
+// fetched ytcfg or an unidentifiable forced-STS player is an
+// explicit error, not a silent empty config.
+struct YoutubePlayerClientPlan {
+  std::string client;       // split first part (loop variable)
+  std::string base_client;
+  std::optional<std::string> variant;
+  Value player_ytcfg = Value::object({});
+  bool require_js_player = false;
+  std::optional<std::string> player_url;
+  bool use_initial_pr = false;
+  std::optional<std::string> error;
+};
+YoutubePlayerClientPlan youtube_plan_player_client(
+    const Value& params, const std::string& client,
+    const std::string& webpage_client, const Value& webpage_ytcfg,
+    const std::optional<Value>& fetched_ytcfg,
+    const std::set<std::string>& skipped_webpage_data,
+    const std::string& variant_config = "",
+    const std::string& version_config = "actual");
+
+// Loop state: client stack (input order is preserved, appended
+// follow-up clients run next), initial-pr seeding with
+// streamingData stripped, invalid-response skipping,
+// streamingData annotation, follow-up client appends
+// (live/made-for-kids/gated/age-gated/auth) and the final
+// skipped/all-invalid/failed decision. PO-token fetch
+// callbacks cannot live in a Value, so annotation stamps the
+// __yt_dlp_* data keys the format/subtitle helpers read and the
+// caller keeps its fetch callbacks separately.
+struct YoutubePlayerResponsesFinish {
+  std::vector<Value> player_responses;
+  std::map<std::string, std::string> player_url_map;
+  std::vector<std::string> warnings;
+  std::optional<std::string> error;
+};
+struct YoutubePlayerFollowups {
+  std::vector<std::string> appended;
+  std::vector<std::string> warnings;
+  std::vector<std::string> debug;
+};
+class YoutubePlayerResponsesState {
+ public:
+  // excluded_clients are the '-client' player_client values.
+  YoutubePlayerResponsesState(
+      const std::vector<std::string>& clients,
+      const std::string& video_id,
+      const std::optional<Value>& initial_pr,
+      const std::set<std::string>& excluded_clients);
+  bool has_next() const { return !stack_.empty(); }
+  // Next full client name to process, or nullopt when done.
+  std::optional<std::string> next_client();
+  void note_player_url(const std::string& client,
+                       const std::string& player_url);
+  // append_client: first candidate whose actual client exists,
+  // is not excluded and is not already used. Returns the
+  // appended full name.
+  std::optional<std::string> append_client(
+      const std::vector<std::string>& candidates);
+  enum class Record { Valid, Invalid, Empty };
+  Record record_response(
+      const std::string& client, const std::optional<Value>& pr,
+      bool is_premium_subscriber, bool player_token_provided,
+      const std::optional<Value>& innertube_context, double now);
+  // Follow-up appends/warnings after one client, in upstream
+  // order. login_hint is upstream _youtube_login_hint text.
+  YoutubePlayerFollowups apply_followups(
+      const std::string& client, const std::string& base_client,
+      const std::optional<std::string>& variant,
+      const std::optional<Value>& pr,
+      const std::optional<std::string>& webpage,
+      bool is_authenticated, bool jsc_enabled, bool require_auth,
+      const std::string& login_hint);
+  YoutubePlayerResponsesFinish finish();
+
+ private:
+  std::string video_id_;
+  std::vector<std::string> stack_;
+  std::set<std::string> all_clients_;
+  std::set<std::string> excluded_clients_;
+  std::vector<Value> prs_;
+  std::vector<Value> deprioritized_prs_;
+  std::map<std::string, std::string> player_url_map_;
+  std::vector<std::pair<std::string, std::string>> skipped_clients_;
+  std::set<std::string> warned_;
+  bool finished_ = false;
+};
 }  // namespace ytdlp

@@ -439,6 +439,29 @@ int main() {
     CHECK(youtube_fetch_pot_allowed("always", false));
     CHECK(!youtube_fetch_pot_allowed("", false));
     CHECK(youtube_fetch_pot_allowed("bogus", true));
+    // _fetch_po_token policy decision (oracle 2026.12.12:
+    // never/auto/always/empty/bogus x required).
+    using D = YoutubeFetchPotDecision;
+    CHECK(youtube_fetch_po_token_policy("never", true).decision ==
+          D::SkipNever);
+    CHECK(youtube_fetch_po_token_policy("never", false).decision ==
+          D::SkipNever);
+    CHECK(youtube_fetch_po_token_policy("auto", true).decision ==
+          D::Fetch);
+    CHECK(youtube_fetch_po_token_policy("auto", false).decision ==
+          D::SkipNotRequired);
+    CHECK(youtube_fetch_po_token_policy("always", false).decision ==
+          D::Fetch);
+    CHECK_EQ(youtube_fetch_po_token_policy("", true).normalized,
+             std::string("auto"));
+    CHECK_EQ(youtube_fetch_po_token_policy("bogus", false).normalized,
+             std::string("auto"));
+    CHECK(youtube_fetch_po_token_policy("bogus", false).decision ==
+          D::SkipNotRequired);
+    // Case-sensitive like upstream gate (configuration_arg
+    // lowercases before this point).
+    CHECK_EQ(youtube_fetch_po_token_policy("NEVER", true).normalized,
+             std::string("auto"));
     // Embedded in built client ytcfg.
     Value built = youtube_build_innertube_client(
         "android", parse_json("{}"));

@@ -122,7 +122,28 @@ struct HttpOptions {
     // --http-chunk-size: parallel Range chunk size override
     // (0 = auto plan / env).  Validated <= 64 MiB by the CLI.
     std::int64_t http_chunk_size = 0;
+    // --enable-file-urls: the native session may read file://
+    // URLs from the local filesystem (fetcher / get_bytes /
+    // download_file / download_stream).  Off by default, like
+    // upstream: a file:// URL then fails instead of reading a
+    // local path a remote page/extractor named.  Even when on,
+    // only file:///abs/path and file://localhost/abs/path are
+    // accepted (see file_url_to_path), redirects from http(s)
+    // to file:// stay rejected, and no headers/cookies/proxy
+    // are involved in the local read.
+    bool enable_file_urls = false;
 };
+
+// True when the URL scheme is file: (case-insensitive).
+bool is_file_url(const std::string& url);
+// file:// URL -> local filesystem path, or nullopt when the
+// URL crosses the file-URL boundary rules: a non-localhost
+// authority, userinfo/port, a query, a relative path, invalid
+// percent-encoding, or a decoded NUL/control/backslash byte.
+// The fragment is dropped (never part of the path).  The
+// returned path is absolute; dot segments are left for the OS
+// to resolve, exactly like upstream's urllib FileHandler.
+std::optional<std::string> file_url_to_path(const std::string& url);
 
 // Proxy for one URL under opts: nullopt = proxies_set is false
 // (backend default), "" = direct, otherwise the cleaned proxy URL
@@ -303,6 +324,16 @@ public:
         const std::map<std::string, std::string>& headers,
         std::int64_t max_bytes = -1,
         std::int64_t* downloaded_bytes = nullptr);
+    // Reachability probe (--check-formats): one request through
+    // the same session (proxy/cookies/headers/redirect stripping
+    // as a download of this URL), transfer aborted once max_bytes
+    // of body arrived. True when the final status is < 400 (or
+    // 416: exists but smaller than the probe Range); a body that
+    // overflows the cap is reachable, not a failure. The bytes
+    // are discarded and never charged to any download budget.
+    bool probe(const std::string& url,
+               const std::map<std::string, std::string>& headers,
+               std::int64_t max_bytes = 10241);
     // The session cookie jar (initial cookies + Set-Cookie updates).
     std::shared_ptr<YoutubeDLCookieJar> cookie_jar();
 

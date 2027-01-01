@@ -113,10 +113,67 @@ int main(){
     threw=std::string(e.what()).find("Unable to download API page")!=std::string::npos;
   }
   CHECK(threw);
-  info=extract_url(":ytnotif",dead_ctx);
-  CHECK_EQ(info.get_string("id"),std::string("notifications"));
-  info=extract_url(":ytnotifications",dead_ctx);
-  CHECK_EQ(info.get_string("title"),std::string("notifications"));
+  // Notifications are _LOGIN_REQUIRED upstream (16): anonymous
+  // is refused before any fetch; placeholder account cookies
+  // pass the gate (values are not credentials).
+  threw=false;
+  try{ extract_url(":ytnotif",dead_ctx); }
+  catch(const std::exception&){ threw=true; }
+  CHECK(threw);
+  auto add_account_cookies=[](ExtractContext& c){
+    c.cookie_jar=std::make_shared<YoutubeDLCookieJar>();
+    for(const char* name:{"LOGIN_INFO","SAPISID"}){
+      Cookie ck;ck.name=name;ck.value="placeholder";
+      ck.domain=".youtube.com";ck.domain_specified=true;
+      ck.domain_initial_dot=true;ck.secure=true;
+      c.cookie_jar->set_cookie(ck);
+    }
+  };
+  add_account_cookies(dead_ctx);
+  // Notifications are wired to notification/get_notification_menu:
+  // a dead fetcher is an explicit error, not an empty playlist.
+  threw=false;
+  try{ extract_url(":ytnotif",dead_ctx); }
+  catch(const std::exception& e){
+    threw=std::string(e.what()).find("Unable to download API page")!=std::string::npos;
+  }
+  CHECK(threw);
+  {
+    std::vector<FetchRequest> nreq;
+    auto notif_page=[](const std::string& vid,const std::string& ctoken){
+      std::string items=R"({"notificationRenderer":{)"
+        R"("navigationEndpoint":{"watchEndpoint":{"videoId":")" + vid + R"("}},)"
+        R"("shortMessage":{"simpleText":"Chan uploaded: T"},)"
+        R"("contextualMenu":{"menuRenderer":{"items":[{},)"
+        R"({"menuServiceItemRenderer":{"text":{"runs":)"
+        R"([{"text":"Turn off"},{"text":"Chan"}]}}}]}}}})";
+      if(!ctoken.empty())
+        items+=R"(,{"continuationItemRenderer":{"continuationEndpoint":)"
+               R"({"getNotificationMenuEndpoint":{"ctoken":")" + ctoken + R"("}}}})";
+      return R"({"actions":[{"openPopupAction":{"popup":)"
+             R"({"multiPageMenuRenderer":{"sections":)"
+             R"([{"multiPageMenuNotificationSectionRenderer":)"
+             R"({"items":[)" + items + R"(]}}]}}}}]})";
+    };
+    auto nctx=make_context([&](const FetchRequest& req)->std::optional<FetchResult>{
+      nreq.push_back(req);
+      if(req.data&&req.data->find("\"ctoken\":\"CT2\"")!=std::string::npos)
+        return FetchResult{notif_page("vid00000002",""),req.url};
+      return FetchResult{notif_page("vid00000001","CT2"),req.url};
+    });
+    add_account_cookies(nctx);
+    info=extract_url(":ytnotifications",nctx);
+    CHECK_EQ(info.get_string("id"),std::string("notifications"));
+    CHECK_EQ(info.get_string("title"),std::string("notifications"));
+    CHECK_EQ(nreq.size(),size_t(2));
+    CHECK_EQ(nreq[0].url,std::string(
+        "https://www.youtube.com/youtubei/v1/notification/get_notification_menu"));
+    CHECK_EQ(info.find("entries")->as_array().size(),size_t(2));
+    CHECK_EQ(info.find("entries")->as_array()[0].get_string("video_id"),
+             std::string("vid00000001"));
+    CHECK_EQ(info.find("entries")->as_array()[1].get_string("video_id"),
+             std::string("vid00000002"));
+  }
   // notificationRenderer: video form
   auto obj=[](std::initializer_list<std::pair<std::string,Value>> kv){return Value::object(kv);};
   Value runs=Value::array({obj({{"text",Value("Turn off")}}),obj({{"text",Value("Chan")}})});

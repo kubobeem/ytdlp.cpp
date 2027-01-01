@@ -21,9 +21,15 @@
 // keyless attempt fails at the fetch/parse level (or returns OK with
 // no formats) do we fetch the watch page and reuse the
 // INNERTUBE_API_KEY found in its ytcfg at runtime, passed via
-// FetchRequest.query; the value is never stored in source or logs.
+// youtube_call_api; the value is never stored in source or logs.
 //
 // Deviations from upstream _real_extract:
+// - extract_id/_real_initialize run on every extraction
+//   (webpage_client validation, PREF/SOCS mutations); the
+//   _initial_extract webpage+ytcfg+initial_data layer
+//   (youtube_initial.cpp) backs the comments/subtitles watch-page
+//   enrichment and the API-key fallback, honouring
+//   player_skip=webpage/initial_data and webpage_skip=initial_data.
 // - The watch page is only downloaded when comments or subtitles
 //   are requested (params get_comments / writesubtitles /
 //   writeautomaticsub / allsubtitles); then visitorData/dataSyncId
@@ -37,8 +43,8 @@
 //   (upstream's json/engagement-panel sources need initial_data).
 //   Metadata otherwise comes from the player response
 //   (videoDetails + microformat) only. The youtube_live_chat
-//   downloader loop itself is not ported (make_downloader returns
-//   nullptr, an explicit error downstream); dataSyncId is
+//   downloader loop is ported (YoutubeLiveChatFD via
+//   make_downloader / the CLI sidecar path); dataSyncId is
 //   extracted and parsed but not sent (no auth session here).
 // - Sig/n solving is wired for two extra clients merged into the
 //   ios/android_vr result: tv_samsung (every format is
@@ -59,9 +65,16 @@
 //   --rm-cache-dir deletes it). Measured 2026-12-26 on
 //   dQw4w9WgXcQ: 30 formats -> 37 (itag 18 cipher-solved, HLS
 //   91-96 n-solved), downloads verified. PO tokens are not
-//   fetched: none of these clients required one as measured; if
-//   that changes, affected formats will fail downstream instead
-//   of being dropped here.
+//   fetched and configured po_token values are not consumed
+//   (both warn explicitly when requested, never silently):
+//   none of these clients required one as measured. The
+//   _fetch_po_token fetch_pot policy gate and the
+//   _report_pot_* warning/skip behaviour are wired through
+//   the format/subtitle processors, so a client whose policy
+//   requires a token drops those formats/subtitles with the
+//   upstream message instead of failing downstream. ios /
+//   android_vr keep a measured no-token override (see
+//   gvs_pot_policy_for).
 // - ios HLS manifest formats are only fetched when no https
 //   format was usable (live streams); upstream also merges them
 //   for VOD, which would add ~17 more formats here.
@@ -70,7 +83,8 @@
 //   variants, vssId language codes, -orig entries and (when the
 //   writeautomaticsub/listsubtitles params reach the extractor)
 //   translated automatic captions. Subs PO tokens are not fetched:
-//   a track whose baseUrl carries exp=xpe/xpv is skipped, as
+//   a track whose baseUrl carries exp=xpe/xpv is skipped with
+//   the upstream _report_pot_subtitles_skipped message, as
 //   upstream does when no subs PO token is provided.
 // - _VALID_URL covers youtube.com / youtube-nocookie.com /
 //   youtubekids.com (optional single \w+ subdomain, youtube label
@@ -82,6 +96,16 @@
 //   characters anywhere reject the URL.
 // - Age-gated / login-required / private / unavailable videos raise
 //   ExtractorError with the playability reason; no bypass is tried.
+// - Auth (youtube_base): initialize() runs the _perform_login
+//   decision (OAuth username = expected error, password login =
+//   warning; no credential value is read), _initialize_pref /
+//   _initialize_consent cookie writes and cookie-auth detection
+//   over ctx.cookie_jar; mark_watched sends the videostats
+//   requests when the upstream gate (mark_watched param +
+//   cookies/username) is open, and warns explicitly when it is
+//   requested but the gate is shut. The CLI still explicit-errors
+//   --username/--password/--netrc before extraction, so the
+//   _perform_login path is reachable via library params.
 #include "extractors_youtube.hpp"
 #include "cache.hpp"
 
@@ -96,6 +120,7 @@
 #include <fstream>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <utility>
@@ -112,6 +137,8 @@
 #include "utils_parse.hpp"
 #include "utils_url.hpp"
 #include "youtube_base.hpp"
+#include "youtube_call_api.hpp"
+#include "youtube_initial.hpp"
 #include "youtube_video.hpp"
 #if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -289,7 +316,91 @@ struct InfoOptions {
     // Upstream get_translated_subs: writeautomaticsub or
     // listsubtitles, unless extractor-args skip=translated_subs.
     bool get_translated_subs = false;
+    // PO-token wiring: fetch_pot / formats extractor-args,
+    // subtitle-wanted params, and the _report_pot_* sink
+    // (warning vs debug already decided by the report).
+    std::string fetch_pot_arg;
+    std::vector<std::string> formats_arg;
+    bool subs_wanted = false;
+    std::function<void(const YoutubePotReport&)> pot_report;
 };
+
+// Fill InfoOptions' PO-token fields from downloader params /
+// extractor-args and route reports to ctx.warn (warning) or,
+// under --verbose, ctx.screen as a [debug] line (write_debug).
+void apply_pot_wiring(ExtractContext& ctx, InfoOptions& options) {
+    auto fetch_pot = configuration_arg(ctx.params, "fetch_pot",
+                                       "youtube",
+                                       std::vector<std::string>{""});
+    options.fetch_pot_arg = fetch_pot.empty() ? "" : fetch_pot[0];
+    options.formats_arg =
+        configuration_arg(ctx.params, "formats", "youtube");
+    auto truthy = [&ctx](const char* key) {
+        const Value* v = ctx.params.find(key);
+        return v && v->truthy();
+    };
+    options.subs_wanted = truthy("writesubtitles") ||
+                          truthy("writeautomaticsub") ||
+                          truthy("listsubtitles");
+    bool verbose = truthy("verbose");
+    options.pot_report = [&ctx, verbose](const YoutubePotReport& r) {
+        if (r.is_warning) {
+            if (ctx.warn) ctx.warn(r.message);
+        } else if (verbose && ctx.screen) {
+            ctx.screen("[debug] " + r.message);
+        }
+    };
+}
+
+// Explicit notices for PO-token inputs this build cannot
+// honour, so they never silently do nothing: no external
+// provider is wired (fetch_pot=always cannot fetch), and
+// configured po_token values are not consumed (the value
+// itself is never read into a message or log).
+void report_unsupported_pot_inputs(ExtractContext& ctx,
+                                   const std::string& video_id) {
+    if (!ctx.warn) return;
+    auto fetch_pot = configuration_arg(ctx.params, "fetch_pot",
+                                       "youtube",
+                                       std::vector<std::string>{""});
+    if (!fetch_pot.empty() &&
+        youtube_fetch_po_token_policy(fetch_pot[0], false)
+                .normalized == "always")
+        ctx.warn(video_id +
+                 ": fetch_pot=always requested, but no PO token "
+                 "provider is available in this build; formats "
+                 "that require a PO token will be skipped");
+    auto configured =
+        configuration_arg(ctx.params, "po_token", "youtube",
+                          std::nullopt, /*casesense=*/true);
+    if (!configured.empty())
+        ctx.warn(video_id +
+                 ": a configured po_token extractor-arg was "
+                 "provided, but configured PO tokens are not "
+                 "consumed in this build; formats that require "
+                 "a PO token will be skipped");
+}
+
+// GVS PO-token policy for the wired clients. Upstream table
+// for tv_samsung (all false) and web_safari; ios/android_vr
+// keep the measured override documented in the file header
+// (upstream requires a GVS token for them unless a player
+// token was provided, but their plain format URLs served
+// downloads without one as measured 2026-12-25/26, so
+// applying the table would drop every format but itag 18).
+YoutubePotPolicy gvs_pot_policy_for(const std::string& client_name,
+                                    YoutubeStreamingProtocol proto) {
+    if (client_name == "ios" || client_name == "android_vr")
+        return YoutubePotPolicy{};
+    auto p = youtube_gvs_po_token_policy(client_name, proto);
+    YoutubePotPolicy out;
+    out.required = p.required;
+    out.not_required_with_player_token =
+        p.not_required_with_player_token;
+    out.not_required_for_premium = p.not_required_for_premium;
+    out.recommended = p.recommended;
+    return out;
+}
 
 // get_translated_subs from downloader params (upstream:
 // 'translated_subs' not in skip and (writeautomaticsub or
@@ -368,7 +479,20 @@ Value info_from_player_response(const Value& pr,
         mf ? Value::array({*mf}) : Value::array({}), details);
     if (proc.live_status.empty())
         proc.live_status = meta.live_status.value_or("");
-    YoutubePotPolicy policy;  // measured: no PO token required
+    proc.video_id = video_id;
+    proc.fetch_pot_arg = options.fetch_pot_arg;
+    if (options.pot_report) proc.pot_report = options.pot_report;
+    auto formats_has = [&options](const char* v) {
+        return std::find(options.formats_arg.begin(),
+                         options.formats_arg.end(),
+                         v) != options.formats_arg.end();
+    };
+    proc.missing_pot_allowed = formats_has("missing_pot");
+    proc.all_formats = formats_has("duplicate");
+    proc.dashy = formats_has("dashy");
+    proc.skip_bad_formats = !formats_has("incomplete");
+    YoutubePotPolicy policy = gvs_pot_policy_for(
+        client_name, YoutubeStreamingProtocol::Https);
     std::vector<Value> formats = proc.process_https_formats(
         streams, client_name, options.player_url, duration, policy,
         /*is_premium_subscriber=*/false,
@@ -416,6 +540,19 @@ Value info_from_player_response(const Value& pr,
         }
         YoutubeSubsOptions subs_opts;
         subs_opts.get_translated_subs = options.get_translated_subs;
+        subs_opts.video_id = video_id;
+        subs_opts.fetch_pot_arg = options.fetch_pot_arg;
+        subs_opts.subs_wanted = options.subs_wanted;
+        subs_opts.pot_report = options.pot_report;
+        {
+            auto p = youtube_client_po_token_policies(client_name).subs;
+            YoutubePotPolicy subs_policy;
+            subs_policy.required = p.required;
+            subs_policy.not_required_for_premium =
+                p.not_required_for_premium;
+            subs_policy.recommended = p.recommended;
+            subs_opts.pot_policy_by_client[client_name] = subs_policy;
+        }
         auto subs = youtube_extract_subtitles(
             {pr_copy}, Value::object({}), formats, subs_opts);
         subtitles = subs.subtitles;
@@ -562,11 +699,13 @@ Value youtube_info_from_player_response(const Value& pr,
 //     granted. The harness calls that function with a fake URL,
 //     sets the n challenge on the returned object, invokes the
 //     transform method, and reads sig/n back.
-// PO token: not fetched. Measured 2026-12-26, the clients wired
-// here (ios/android_vr plain, tv_samsung cipher, web_safari HLS)
-// serve downloads without one; if that changes, their formats
-// will fail downstream rather than being silently dropped here,
-// and fetch_pot remains unwired (see header).
+// PO token: not fetched (no provider wired). Measured
+// 2026-12-26, the clients wired here (ios/android_vr plain,
+// tv_samsung cipher, web_safari HLS) serve downloads without
+// one. The fetch_pot policy gate and _report_pot_* skip
+// reporting are wired (see header); fetch_pot=always and a
+// configured po_token warn explicitly instead of silently
+// doing nothing.
 namespace {
 
 // -- minimal JS text scanner (strings/comments/regex/templates) --
@@ -1678,96 +1817,168 @@ YoutubeSolveResult YoutubePlayerSolver::solve(
     // sandboxed per js_runtime_command).
     auto choice = youtube_select_js_runtime(js_runtime_specs_);
     if (!choice) return out;
-    const std::string& script = deno_script();
-    if (script.empty()) return out;
-    Value request = Value::object({});
-    Value::Array sig_arr, n_arr;
-    for (const auto& c : sig_challenges) sig_arr.push_back(Value(c));
-    for (const auto& c : n_challenges) n_arr.push_back(Value(c));
-    request.set("sig", Value(std::move(sig_arr)));
-    request.set("n", Value(std::move(n_arr)));
-    // Indirect eval keeps the player code in sloppy mode (it
-    // assigns undeclared globals); deno's stdin module is strict.
-    std::string program =
-        "const _solve = (0, eval)(" + Value(script + ";_solve").dump() + ");\n"
-        "const _req = " + request.dump() + ";\n"
-        "const _out = {sig: {}, n: {}};\n"
-        "for (const ch of _req.sig) _out.sig[ch] = _solve({sig: ch}).sig;\n"
-        "for (const ch of _req.n) _out.n[ch] = _solve({n: ch}).n;\n"
-        "console.log(JSON.stringify(_out));\n";
-    ProcessOptions opts;
-    opts.stdin_data = program;
-    // Player code is untrusted: cap the capture and bound the
-    // run so an infinite loop in the solver cannot hang us.
-    opts.max_output_bytes = 1u << 20;
-    opts.max_stderr_bytes = 1u << 20;
-    opts.timeout = std::chrono::seconds(60);
-    std::string temp_path;
-    if (choice->name == "quickjs") {
+
+    // Run one solver program on the selected runtime; nullopt on
+    // any process failure.  Player code is untrusted: cap the
+    // capture and bound the run so an infinite loop in the solver
+    // cannot hang us.
+    auto run_program = [&](const std::string& program)
+        -> std::optional<std::string> {
+        ProcessOptions opts;
+        opts.stdin_data = program;
+        opts.max_output_bytes = 1u << 20;
+        opts.max_stderr_bytes = 1u << 20;
+        opts.timeout = std::chrono::seconds(60);
+        std::string temp_path;
+        if (choice->name == "quickjs") {
 #if defined(_WIN32)
-        return out;  // no mkstemp temp-file path on native Windows
+            return std::nullopt;  // no mkstemp path on native Windows
 #else
-        // QuickJS cannot read a script from stdin: hand it a
-        // private temp file (0600 via mkstemp), removed below.
-        std::error_code ec;
-        auto dir = std::filesystem::temp_directory_path(ec);
-        if (ec) return out;
-        std::string pattern = (dir / "ytdlp-cpp-jsc-XXXXXX").string();
-        std::vector<char> buf(pattern.begin(), pattern.end());
-        buf.push_back('\0');
-        int fd = ::mkstemp(buf.data());
-        if (fd < 0) return out;
-        temp_path = buf.data();
-        bool wrote = true;
-        size_t done = 0;
-        while (done < program.size()) {
-            ssize_t w = ::write(fd, program.data() + done,
-                                program.size() - done);
-            if (w <= 0) { wrote = false; break; }
-            done += static_cast<size_t>(w);
-        }
-        ::close(fd);
-        if (!wrote) {
-            std::filesystem::remove(temp_path, ec);
-            return out;
-        }
-        opts.stdin_data = std::nullopt;
-#endif
-    }
-    ProcessResult result =
-        run_process(js_runtime_command(*choice, temp_path), opts);
-    if (!temp_path.empty()) {
-        std::error_code ec;
-        std::filesystem::remove(temp_path, ec);
-    }
-    if (result.returncode != 0 || result.output_limit_exceeded)
-        return out;
-    try {
-        Value parsed = parse_json(result.stdout_text);
-        // Only requested challenges, each validated the upstream
-        // way; an invalid entry is dropped (its format is then
-        // skipped downstream) instead of reaching a URL.
-        auto collect = [&](const char* key,
-                           const std::vector<std::string>& challenges,
-                           bool is_n,
-                           std::map<std::string, std::string>& dest) {
-            const Value* obj = parsed.find(key);
-            if (!obj || !obj->is_object()) return;
-            for (const auto& challenge : challenges) {
-                const Value* v = obj->find(challenge);
-                if (!v || !v->is_string()) continue;
-                const std::string& solved = v->as_string();
-                bool valid = is_n
-                                 ? youtube_valid_n_result(challenge, solved)
-                                 : youtube_valid_sig_result(challenge, solved);
-                if (valid) dest[challenge] = solved;
+            // QuickJS cannot read a script from stdin: hand it a
+            // private temp file (0600 via mkstemp), removed below.
+            std::error_code ec;
+            auto dir = std::filesystem::temp_directory_path(ec);
+            if (ec) return std::nullopt;
+            std::string pattern = (dir / "ytdlp-cpp-jsc-XXXXXX").string();
+            std::vector<char> buf(pattern.begin(), pattern.end());
+            buf.push_back('\0');
+            int fd = ::mkstemp(buf.data());
+            if (fd < 0) return std::nullopt;
+            temp_path = buf.data();
+            bool wrote = true;
+            size_t done = 0;
+            while (done < program.size()) {
+                ssize_t w = ::write(fd, program.data() + done,
+                                    program.size() - done);
+                if (w <= 0) { wrote = false; break; }
+                done += static_cast<size_t>(w);
             }
-        };
-        collect("sig", sig_challenges, false, out.sig);
-        collect("n", n_challenges, true, out.n);
-        if (!out.sig.empty() || !out.n.empty()) out.engine = choice->name;
-    } catch (...) {
-        return YoutubeSolveResult{};
+            ::close(fd);
+            if (!wrote) {
+                std::filesystem::remove(temp_path, ec);
+                return std::nullopt;
+            }
+            opts.stdin_data = std::nullopt;
+#endif
+        }
+        ProcessResult result =
+            run_process(js_runtime_command(*choice, temp_path), opts);
+        if (!temp_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(temp_path, ec);
+        }
+        if (result.returncode != 0 || result.output_limit_exceeded)
+            return std::nullopt;
+        return result.stdout_text;
+    };
+
+    if (const std::string& script = deno_script(); !script.empty()) {
+        Value request = Value::object({});
+        Value::Array sig_arr, n_arr;
+        for (const auto& c : sig_challenges) sig_arr.push_back(Value(c));
+        for (const auto& c : n_challenges) n_arr.push_back(Value(c));
+        request.set("sig", Value(std::move(sig_arr)));
+        request.set("n", Value(std::move(n_arr)));
+        // Indirect eval keeps the player code in sloppy mode (it
+        // assigns undeclared globals); deno's stdin module is strict.
+        std::string program =
+            "const _solve = (0, eval)(" +
+            Value(script + ";_solve").dump() + ");\n"
+            "const _req = " + request.dump() + ";\n"
+            "const _out = {sig: {}, n: {}};\n"
+            "for (const ch of _req.sig) _out.sig[ch] = _solve({sig: ch}).sig;\n"
+            "for (const ch of _req.n) _out.n[ch] = _solve({n: ch}).n;\n"
+            "console.log(JSON.stringify(_out));\n";
+        if (auto stdout_text = run_program(program)) {
+            try {
+                Value parsed = parse_json(*stdout_text);
+                // Only requested challenges, each validated the
+                // upstream way; an invalid entry is dropped (its
+                // format is then skipped downstream) instead of
+                // reaching a URL.
+                auto collect = [&](const char* key,
+                                   const std::vector<std::string>& challenges,
+                                   bool is_n,
+                                   std::map<std::string, std::string>& dest) {
+                    const Value* obj = parsed.find(key);
+                    if (!obj || !obj->is_object()) return;
+                    for (const auto& challenge : challenges) {
+                        const Value* v = obj->find(challenge);
+                        if (!v || !v->is_string()) continue;
+                        const std::string& solved = v->as_string();
+                        bool valid = is_n
+                                         ? youtube_valid_n_result(challenge, solved)
+                                         : youtube_valid_sig_result(challenge, solved);
+                        if (valid) dest[challenge] = solved;
+                    }
+                };
+                collect("sig", sig_challenges, false, out.sig);
+                collect("n", n_challenges, true, out.n);
+                if (!out.sig.empty() || !out.n.empty())
+                    out.engine = choice->name;
+            } catch (...) {
+                // Fall through to the EJS fallback with whatever
+                // stage 1 produced (nothing, in practice).
+            }
+        }
+    }
+
+    // 3. Remote-component fallback (upstream EJS JCP): only for
+    // challenges still unsolved, only with the raw player JS
+    // (a cached harness script has none), and only with scripts
+    // verified against the pinned SHA3-512 hashes.  Fetching is
+    // gated on --remote-components ejs:github inside
+    // load_ejs_script; without the allowance and without a valid
+    // cached copy this stage is skipped silently, exactly like
+    // upstream's skipped component.  Verification/download
+    // failures after the user opted in are warned explicitly.
+    std::vector<std::string> missing_sig, missing_n;
+    for (const auto& c : sig_challenges)
+        if (!out.sig.count(c)) missing_sig.push_back(c);
+    for (const auto& c : n_challenges)
+        if (!out.n.count(c)) missing_n.push_back(c);
+    if ((!missing_sig.empty() || !missing_n.empty()) &&
+        remote_components_ && !player_js_.empty()) {
+        const RemoteComponents& rc = *remote_components_;
+        std::optional<Cache> cache;
+        if (rc.cache_enabled)
+            cache.emplace(CacheConfig{rc.cache_dir, true});
+        auto lib = load_ejs_script(EjsScriptType::Lib, rc.allowed,
+                                   rc.fetch,
+                                   cache ? &*cache : nullptr);
+        auto core = lib.code
+                        ? load_ejs_script(EjsScriptType::Core, rc.allowed,
+                                          rc.fetch,
+                                          cache ? &*cache : nullptr)
+                        : EjsScriptResult{};
+        if (lib.code && core.code) {
+            std::string program = build_ejs_stdin(
+                *lib.code, *core.code, player_js_, missing_sig, missing_n);
+            if (auto stdout_text = run_program(program)) {
+                EjsSolveOutput solved = parse_ejs_stdout(
+                    *stdout_text, missing_sig, missing_n);
+                if (!solved.error.empty() && rc.warn)
+                    rc.warn("challenge solver (ejs:github) failed: " +
+                            solved.error);
+                for (const auto& [challenge, value] : solved.sig)
+                    if (youtube_valid_sig_result(challenge, value))
+                        out.sig[challenge] = value;
+                for (const auto& [challenge, value] : solved.n)
+                    if (youtube_valid_n_result(challenge, value))
+                        out.n[challenge] = value;
+                if (out.engine.empty() &&
+                    (!out.sig.empty() || !out.n.empty()))
+                    out.engine = choice->name;
+            } else if (rc.warn) {
+                rc.warn("challenge solver (ejs:github) failed to run "
+                        "on " +
+                        choice->name);
+            }
+        } else {
+            const EjsScriptResult& failed = lib.code ? core : lib;
+            if (!failed.skipped && !failed.error.empty() && rc.warn)
+                rc.warn(failed.error);
+        }
     }
     return out;
 }
@@ -1787,6 +1998,44 @@ std::vector<std::string> js_runtime_specs_from_params(const Value& params) {
     return specs;
 }
 
+// --remote-components from params, cleaned the upstream way
+// (unsupported values warn + drop).  ejs:npm cannot be honoured
+// in this build (see remote_components.hpp); the CLI rejects it
+// up front, and a library caller passing it in params gets the
+// same explicit error as a warning here rather than silence.
+YoutubePlayerSolver::RemoteComponents remote_components_from_params(
+    ExtractContext& ctx) {
+    std::vector<std::string> requested;
+    if (const Value* v = ctx.params.find("remote_components");
+        v && v->is_array())
+        for (const Value& item : v->as_array())
+            if (item.is_string()) requested.push_back(item.as_string());
+    CleanedRemoteComponents cleaned = clean_remote_components(requested);
+    if (!cleaned.warning.empty() && ctx.warn) ctx.warn(cleaned.warning);
+    if (std::string err =
+            remote_components_unsupported_error(cleaned.kept);
+        !err.empty() && ctx.warn)
+        ctx.warn(err);
+    YoutubePlayerSolver::RemoteComponents rc;
+    rc.allowed = cleaned.kept;
+    rc.fetch = [&ctx](const std::string& url)
+        -> std::optional<std::string> {
+        return ctx.webpage(url, std::nullopt, /*fatal=*/false);
+    };
+    // params["cachedir"]: string DIR, false = --no-cache-dir,
+    // absent = default root (same reading as player_cache_path).
+    if (const Value* v = ctx.params.find("cachedir")) {
+        if (v->is_bool() && !v->as_bool())
+            rc.cache_enabled = false;
+        else if (v->is_string() && !v->as_string().empty())
+            rc.cache_dir = v->as_string();
+        else if (!v->is_bool())
+            rc.cache_enabled = false;  // malformed: never guess
+    }
+    rc.warn = ctx.warn;
+    return rc;
+}
+
 bool sig_enrichment_enabled(const Value& params) {
     if (const char* off = std::getenv("YTDLP_CPP_NO_YT_SIG"); off && *off)
         return false;
@@ -1802,16 +2051,23 @@ bool sig_enrichment_enabled(const Value& params) {
 // string DIR, false for --no-cache-dir, absent for the default
 // ${XDG_CACHE_HOME}/yt-dlp). The player harness lives under
 // <root>/ytdlp-cpp so --rm-cache-dir actually deletes it.
-std::filesystem::path player_cache_path(const ExtractContext& ctx) {
+Cache make_player_disk_cache(const ExtractContext& ctx) {
     std::optional<std::string> dir;
     if (const Value* v = ctx.params.find("cachedir")) {
-        if (v->is_bool() && !v->as_bool()) return {};  // disabled
+        if (v->is_bool() && !v->as_bool())
+            return Cache(CacheConfig{std::nullopt, false});
         if (v->is_string() && !v->as_string().empty())
             dir = v->as_string();
         else if (!v->is_bool())
-            return {};  // malformed param: no cache, never guess
+            // malformed param: no cache, never guess
+            return Cache(CacheConfig{std::nullopt, false});
     }
-    Cache cache(CacheConfig{dir, true});
+    return Cache(CacheConfig{dir, true});
+}
+
+std::filesystem::path player_cache_path(const ExtractContext& ctx) {
+    Cache cache = make_player_disk_cache(ctx);
+    if (!cache.enabled()) return {};
     return std::filesystem::path(cache.root_dir()) / "ytdlp-cpp" /
            "youtube-player.json";
 }
@@ -1913,8 +2169,14 @@ void store_cached_solver(const ExtractContext& ctx,
 // Player JS URL from the embed page (much smaller than the watch
 // page), rewritten to the es6_tcl variant the solver is measured
 // against; the embed variant is the fallback.
-std::optional<std::string> fetch_player_js(ExtractContext& ctx,
-                                           const std::string& video_id) {
+// Returns (player JS, player URL it came from). Downloads go
+// through YoutubePlayerCache::load_player (upstream _load_player
+// memory cache); the >100000 size gate stays as the downloader
+// callback's failure condition, so an error page is neither
+// used nor cached.
+std::optional<std::pair<std::string, std::string>> fetch_player_js(
+    ExtractContext& ctx, const std::string& video_id,
+    YoutubePlayerCache& player_cache) {
     auto page = ctx.webpage("https://www.youtube.com/embed/" + video_id,
                             video_id, /*fatal=*/false);
     if (!page) return std::nullopt;
@@ -1944,9 +2206,17 @@ std::optional<std::string> fetch_player_js(ExtractContext& ctx,
         candidates.push_back(*variant);
     candidates.push_back(player_url);
     for (const auto& candidate : candidates) {
-        if (auto js = ctx.webpage(candidate, video_id, /*fatal=*/false);
-            js && js->size() > 100000)
-            return js;
+        auto loaded = player_cache.load_player(
+            video_id, candidate, /*fatal=*/false,
+            [&ctx](const std::string& url, const std::string& id,
+                   bool, const std::string&, const std::string&)
+                -> std::optional<std::string> {
+                auto js = ctx.webpage(url, id, /*fatal=*/false);
+                if (js && js->size() > 100000) return js;
+                return std::nullopt;
+            });
+        if (loaded.code)
+            return std::make_pair(*loaded.code, candidate);
     }
     return std::nullopt;
 }
@@ -1970,10 +2240,6 @@ struct YoutubeSession {
         return v && !v->empty() &&
                v->find_first_of("\r\n") == std::string::npos;
     }
-    void apply_headers(std::map<std::string, std::string>& headers) const {
-        if (header_safe(visitor_data))
-            headers["X-Goog-Visitor-Id"] = *visitor_data;
-    }
     Value context_client(const Client& client) const {
         Value c = client.context_client.deep_copy();
         if (header_safe(visitor_data))
@@ -1982,38 +2248,47 @@ struct YoutubeSession {
     }
 };
 
-std::optional<Value> player_request(ExtractContext& ctx,
-                                    const std::string& video_id,
-                                    const Client& client, long long sts,
-                                    YoutubeSession& session) {
-    Value body = Value::object({});
-    body.set("context",
-             Value::object({{"client", session.context_client(client)}}));
-    body.set("videoId", Value(video_id));
-    body.set("playbackContext",
-             Value::object({{"contentPlaybackContext",
-                             Value::object({
-                                 {"html5Preference",
-                                  Value("HTML5_PREF_WANTS")},
-                                 {"signatureTimestamp", Value(sts)},
-                             })}}));
-    FetchRequest req;
-    req.url = "https://www.youtube.com/youtubei/v1/player";
-    req.video_id = video_id;
-    req.data = body.dump();
-    req.headers = {{"Content-Type", "application/json"},
-                   {"User-Agent", client.user_agent}};
-    session.apply_headers(req.headers);
-    req.query = {{"prettyPrint", "false"}};
-    try {
-        auto res = ctx.fetch(req);
-        if (!res) return std::nullopt;
-        Value pr = parse_json(res->content);
-        session.absorb(ctx.params, {pr});
-        return pr;
-    } catch (...) {
-        return std::nullopt;
+// _extract_player_response: query/headers/note/STS come from
+// the pure builder (14: player_params, PO token slot, STS from
+// player cache), transport goes through youtube_call_api
+// (13: innertube_host/key, cookie-auth, host validation).
+// Best-effort enrichment client: failure leaves the base
+// result untouched, so warnings are aggregated by the caller.
+std::optional<Value> player_request(
+    ExtractContext& ctx, const std::string& video_id,
+    const Client& client, long long sts, YoutubeSession& session,
+    YoutubePlayerCache* player_cache = nullptr,
+    const std::optional<std::string>& player_url = std::nullopt) {
+    YoutubePlayerResponseOptions options;
+    options.params = ctx.params;
+    if (!player_url) options.sts = sts;
+    auto built = youtube_build_player_response_request(
+        client.name, video_id, Value::object({}), Value::object({}),
+        player_url, std::nullopt, session.visitor_data,
+        session.data_sync_id, options, player_cache, nullptr);
+    if (!built.sts) {
+        options.sts = sts;
+        built = youtube_build_player_response_request(
+            client.name, video_id, Value::object({}),
+            Value::object({}), std::nullopt, std::nullopt,
+            session.visitor_data, session.data_sync_id, options);
     }
+    YoutubeCallApiOptions call;
+    call.ep = built.endpoint;
+    call.video_id = video_id;
+    call.fatal = false;
+    call.warn_on_failure = false;
+    call.errnote = "Unable to download player response";
+    call.context =
+        Value::object({{"client", session.context_client(client)}});
+    call.query = built.query;
+    call.headers = built.headers;
+    call.headers["User-Agent"] = client.user_agent;
+    call.default_client = client.name;
+    call.visitor_data = session.visitor_data;
+    auto pr = youtube_call_api(ctx, call);
+    if (pr) session.absorb(ctx.params, {*pr});
+    return pr;
 }
 
 std::string percent_decode(const std::string& s) {
@@ -2074,6 +2349,18 @@ std::optional<Value> enrich_with_sig_clients(
         std::fprintf(stderr, "[sig] enrich enabled=%d\n",
                      sig_enrichment_enabled(ctx.params) ? 1 : 0);
     if (!sig_enrichment_enabled(ctx.params)) return base;
+    // Upstream _code_cache/_player_cache for this extraction,
+    // with the disk side on the real Cache root (sigfuncs only,
+    // like upstream; sts/n stay memory-only). The script-cache
+    // opt-out env disables the disk side too.
+    Cache disk_cache = make_player_disk_cache(ctx);
+    const bool disk_enabled =
+        disk_cache.enabled() &&
+        !(std::getenv("YTDLP_CPP_YT_SIG_NOCACHE") &&
+          *std::getenv("YTDLP_CPP_YT_SIG_NOCACHE"));
+    YoutubePlayerCache player_cache(disk_enabled ? &disk_cache
+                                                 : nullptr);
+    std::optional<std::string> player_url;
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool used_cache = false;
         std::optional<YoutubePlayerSolver> solver;
@@ -2081,23 +2368,34 @@ std::optional<Value> enrich_with_sig_clients(
             solver = load_cached_solver(ctx);
             used_cache = solver.has_value();
         }
+        player_url = std::nullopt;
         if (!solver) {
-            auto js = fetch_player_js(ctx, video_id);
+            auto fetched = fetch_player_js(ctx, video_id, player_cache);
             if (std::getenv("YTDLP_CPP_YT_SIG_DEBUG"))
                 std::fprintf(stderr, "[sig] player js=%zu\n",
-                             js ? js->size() : 0);
-            if (!js) return base;
-            solver = YoutubePlayerSolver::from_player_js(std::move(*js));
+                             fetched ? fetched->first.size() : 0);
+            if (!fetched) return base;
+            player_url = fetched->second;
+            solver = YoutubePlayerSolver::from_player_js(
+                std::move(fetched->first));
             if (!solver || !solver->sts()) return base;
             store_cached_solver(ctx, *solver);
         }
         solver->set_js_runtime_specs(
             js_runtime_specs_from_params(ctx.params));
+        solver->set_remote_components(
+            remote_components_from_params(ctx));
         long long sts = *solver->sts();
+        if (player_url)
+            player_cache.store_player_data(Value(sts), "sts",
+                                           *player_url, {});
         Client tv = tv_samsung_client();
         Client safari = web_safari_client();
-        auto tv_pr = player_request(ctx, video_id, tv, sts, session);
-        auto safari_pr = player_request(ctx, video_id, safari, sts, session);
+        auto tv_pr = player_request(ctx, video_id, tv, sts, session,
+                                    &player_cache, player_url);
+        auto safari_pr = player_request(ctx, video_id, safari, sts,
+                                        session, &player_cache,
+                                        player_url);
         bool tv_ok = tv_pr && dig_str(*tv_pr, {"playabilityStatus", "status"}) ==
                                   std::optional<std::string>("OK");
         if (!tv_ok && used_cache) continue;  // stale sts: refetch once
@@ -2129,6 +2427,53 @@ std::optional<Value> enrich_with_sig_clients(
                 n_challenges.insert(*n);
         if (sig_lengths.empty() && n_challenges.empty()) return base;
 
+        // Upstream solve_js_challenges cache check: sigfuncs may
+        // come from disk, n results from memory. A cached spec is
+        // only trusted after range validation (disk content is
+        // not authoritative).
+        std::map<long long, std::vector<int>> specs;
+        std::map<std::string, std::string> cached_n;
+        if (player_url) {
+            for (long long len :
+                 std::vector<long long>(sig_lengths.begin(),
+                                        sig_lengths.end())) {
+                auto hit = player_cache.load_player_data(
+                    "sigfuncs", *player_url,
+                    {std::to_string(len)}, disk_enabled);
+                if (!hit.data || !hit.data->is_array() ||
+                    hit.data->as_array().empty())
+                    continue;
+                std::vector<int> spec;
+                bool ok = true;
+                for (const Value& v : hit.data->as_array()) {
+                    if (!v.is_number() || v.as_number() < 0 ||
+                        v.as_number() >= len ||
+                        v.as_number() !=
+                            static_cast<long long>(v.as_number())) {
+                        ok = false;
+                        break;
+                    }
+                    spec.push_back(
+                        static_cast<int>(v.as_number()));
+                }
+                if (ok) {
+                    specs[len] = std::move(spec);
+                    sig_lengths.erase(len);
+                }
+            }
+            for (const std::string& n :
+                 std::vector<std::string>(n_challenges.begin(),
+                                          n_challenges.end())) {
+                auto hit = player_cache.load_player_data(
+                    "n", *player_url, {n});
+                if (hit.data && hit.data->is_string() &&
+                    !hit.data->as_string().empty()) {
+                    cached_n[n] = hit.data->as_string();
+                    n_challenges.erase(n);
+                }
+            }
+        }
+
         std::vector<std::string> sig_challenges;
         std::map<std::string, long long> identity_length;
         for (long long len : sig_lengths) {
@@ -2148,11 +2493,11 @@ std::optional<Value> enrich_with_sig_clients(
         YoutubeSolveResult solved = solver->solve(
             sig_challenges,
             std::vector<std::string>(n_challenges.begin(), n_challenges.end()));
-        if (solved.sig.empty() && solved.n.empty()) {
+        if (solved.sig.empty() && solved.n.empty() &&
+            specs.empty() && cached_n.empty()) {
             if (used_cache) continue;
             return base;
         }
-        std::map<long long, std::vector<int>> specs;
         for (const auto& [identity, result] : solved.sig) {
             long long len = identity_length[identity];
             std::vector<int> spec;
@@ -2163,6 +2508,26 @@ std::optional<Value> enrich_with_sig_clients(
             }
             if (ok && !spec.empty()) specs[len] = std::move(spec);
         }
+        // Store results back through the player cache: sigfuncs
+        // to disk (upstream use_disk_cache=True), n to memory.
+        // Entries loaded from cache are already memorized, so
+        // first-write-wins makes this a no-op for them. Without a
+        // player URL (script-cache solver) there is no cache key
+        // and nothing is stored.
+        if (player_url) {
+            for (const auto& [len, spec] : specs) {
+                Value arr = Value::array({});
+                for (int i : spec) arr.as_array().push_back(Value(i));
+                player_cache.store_player_data(
+                    arr, "sigfuncs", *player_url,
+                    {std::to_string(len)}, disk_enabled);
+            }
+            for (const auto& [challenge, result] : solved.n)
+                player_cache.store_player_data(
+                    Value(result), "n", *player_url, {challenge});
+        }
+        for (const auto& [challenge, result] : cached_n)
+            solved.n.emplace(challenge, result);
         if (std::getenv("YTDLP_CPP_YT_SIG_DEBUG"))
             std::fprintf(stderr,
                          "[sig] solved engine=%s sig=%zu n=%zu specs=%zu\n",
@@ -2192,13 +2557,14 @@ std::optional<Value> enrich_with_sig_clients(
             options.processor = &proc;
             options.callbacks = callbacks;
             // The format processor drops cipher formats without a
-            // player URL; our callbacks ignore it (challenges are
-            // pre-solved), so a sentinel is enough.
-            options.player_url =
-                "https://www.youtube.com/s/player/enrichment/base.js";
+            // player URL; pass the real one when known, else a
+            // sentinel (script-cache solver, challenges pre-solved).
+            options.player_url = player_url.value_or(
+                "https://www.youtube.com/s/player/enrichment/base.js");
             options.storyboard = !info.has_value();
             options.get_translated_subs =
                 get_translated_subs_param(ctx.params);
+            apply_pot_wiring(ctx, options);
             try {
                 Value tv_info = info_from_player_response(
                     *tv_pr, video_id, tv.name, tv.user_agent, options);
@@ -2227,7 +2593,22 @@ std::optional<Value> enrich_with_sig_clients(
         }
         if (hls_manifest && info) {
             bool missing_pot = false;
-            YoutubePotPolicy hls_policy;  // HLS: PO token not required
+            // Upstream web_safari HLS policy: not required,
+            // recommended. Missing-pot manifests are reported
+            // and skipped by transform_manifest_url.
+            YoutubePotPolicy hls_policy = gvs_pot_policy_for(
+                safari.name, YoutubeStreamingProtocol::Hls);
+            proc.video_id = video_id;
+            {
+                InfoOptions wiring;
+                apply_pot_wiring(ctx, wiring);
+                proc.fetch_pot_arg = wiring.fetch_pot_arg;
+                proc.pot_report = wiring.pot_report;
+                proc.missing_pot_allowed =
+                    std::find(wiring.formats_arg.begin(),
+                              wiring.formats_arg.end(),
+                              "missing_pot") != wiring.formats_arg.end();
+            }
             auto transformed = proc.transform_manifest_url(
                 *hls_manifest, "hls", safari.name, std::nullopt, hls_policy,
                 /*is_premium_subscriber=*/false,
@@ -2279,6 +2660,7 @@ struct YoutubeCommentFetcher {
     YoutubeCommentTracker tracker;
     std::vector<Value> out;
     long long requests = 0;
+    YoutubeApiBudget budget{200};
     long long max_total = 10000;
     long long max_parents = 10000;
     long long max_replies = 10000;
@@ -2297,34 +2679,23 @@ struct YoutubeCommentFetcher {
     std::optional<Value> next_page(const Value& continuation) {
         if (capped()) return std::nullopt;
         ++requests;
-        Value body = Value::object({});
-        std::string lang =
-            youtube_preferred_lang(ctx.params).value_or("en");
-        body.set("context", youtube_extract_context(ytcfg, lang));
-        for (auto& [k, v] : continuation.as_object()) body.set(k, v);
-        FetchRequest req;
-        req.url = "https://www.youtube.com/youtubei/v1/next";
-        req.video_id = video_id;
-        req.data = body.dump();
-        req.headers = youtube_generate_api_headers(
-            ctx.params, ytcfg, session.visitor_data, "www.youtube.com");
-        req.headers["Content-Type"] = "application/json";
-        req.query = {{"prettyPrint", "false"}};
+        YoutubeCallApiOptions call;
+        call.ep = "next";
+        call.video_id = video_id;
+        call.fatal = false;
+        // enrich_with_watch_page reports the aggregate outcome
+        // (no comments / safety cap), not each page failure.
+        call.warn_on_failure = false;
+        call.errnote = "Unable to download comment page";
+        call.query = continuation;
+        call.ytcfg = ytcfg;
+        call.visitor_data = session.visitor_data;
         std::string key = ytcfg.get_string("INNERTUBE_API_KEY");
-        if (!key.empty() &&
-            key.find_first_not_of(
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-                "0123456789_-") == std::string::npos)
-            req.query["key"] = key;
-        try {
-            auto res = ctx.fetch(req);
-            if (!res) return std::nullopt;
-            Value response = parse_json(res->content);
-            session.absorb(ctx.params, {response, ytcfg});
-            return response;
-        } catch (...) {
-            return std::nullopt;
-        }
+        if (!key.empty()) call.api_key = key;
+        call.budget = &budget;
+        auto response = youtube_call_api(ctx, call);
+        if (response) session.absorb(ctx.params, {*response, ytcfg});
+        return response;
     }
     static std::vector<Value> continuation_items(const Value& response) {
         std::vector<Value> pages;
@@ -2456,23 +2827,31 @@ bool param_truthy(const Value& params, const char* key) {
 // comment paging. Failures warn explicitly, never silently.
 Value enrich_with_watch_page(ExtractContext& ctx,
                              const std::string& video_id, Value info,
-                             YoutubeSession& session) {
+                             YoutubeSession& session,
+                             YoutubeInitialState& initial_state) {
     bool want_comments = param_truthy(ctx.params, "get_comments");
     bool want_subs = param_truthy(ctx.params, "writesubtitles") ||
                      param_truthy(ctx.params, "writeautomaticsub") ||
                      param_truthy(ctx.params, "allsubtitles");
     if (!want_comments && !want_subs) return info;
-    auto page = ctx.webpage("https://www.youtube.com/watch?v=" + video_id,
-                            video_id, /*fatal=*/false);
-    if (!page) {
+    // _initial_extract: webpage (player_skip/webpage_client/pp
+    // honoured) + ytcfg + initial_data (embedded, else `next` API).
+    YoutubeInitialOptions initial_options;
+    auto initial_extract = youtube_initial_extract(
+        ctx, initial_state, initial_options,
+        "https://www.youtube.com/watch?v=" + video_id,
+        Value::object({}),
+        "https://www.youtube.com/watch?v=" + video_id,
+        initial_state.webpage_client, video_id);
+    if (!initial_extract.webpage && !initial_extract.initial_data) {
         if (ctx.warn)
             ctx.warn(video_id +
                      ": unable to download watch page; comments/"
                      "live_chat unavailable");
         return info;
     }
-    Value ytcfg = youtube_extract_ytcfg(*page);
-    auto initial = youtube_extract_yt_initial_data(*page);
+    Value ytcfg = initial_extract.webpage_ytcfg;
+    auto initial = initial_extract.initial_data;
     session.absorb(ctx.params,
                    {ytcfg, initial ? *initial : Value::object({})});
     if (initial) {
@@ -2596,14 +2975,55 @@ public:
     }
 
     Value real_extract(const std::string& url, ExtractContext& ctx) override {
-        std::string video_id = match_id(url).value_or("");
-        if (video_id.empty()) throw UnsupportedError(url);
+        // extract_id + _real_initialize (IE_NAME = "youtube").
+        std::string video_id = youtube_extract_id(url);
+        YoutubeInitialState initial_state;
+        initial_state.ie_name = youtube_ie_name(ie_key());
+        YoutubeInitialOptions initial_options;
+        youtube_real_initialize(ctx, initial_state, initial_options);
 
+        // initialize() auth sequence: _perform_login decision
+        // (OAuth error / password warning, no credential is
+        // read), PREF/SOCS cookies, cookie-auth state.
+        // _LOGIN_REQUIRED is false for YoutubeIE.
+        YoutubeAuthInit auth = youtube_initialize_auth_ctx(
+            ctx.cookie_jar, ctx.params, false, ctx.warn);
+        std::vector<Value> player_responses;
+        report_unsupported_pot_inputs(ctx, video_id);
         YoutubeSession session;
         session.absorb(ctx.params, {});
         auto finish = [&](Value info) {
-            return enrich_with_watch_page(ctx, video_id, std::move(info),
-                                          session);
+            Value out = enrich_with_watch_page(
+                ctx, video_id, std::move(info), session,
+                initial_state);
+            // mark_watched (upstream: end of _real_extract).
+            if (youtube_mark_watched_gate(ctx.params)) {
+                unsigned char bytes[16];
+                std::random_device rd;
+                for (auto& b : bytes) b = static_cast<unsigned char>(rd());
+                for (const auto& step : youtube_mark_watched_plan(
+                         player_responses,
+                         youtube_generate_cpn(bytes))) {
+                    if (step.warning) {
+                        if (ctx.warn) ctx.warn(*step.warning);
+                    } else {
+                        ctx.webpage(step.url, video_id, false,
+                                    std::string("Unable to mark "
+                                                "watched"));
+                    }
+                }
+            } else if (auto skip =
+                           youtube_mark_watched_skip_warning(
+                               ctx.params)) {
+                if (ctx.warn) ctx.warn(*skip);
+            }
+            if (ctx.cookie_jar) {
+                if (auto rotated = youtube_cookie_rotation_warning(
+                        auth.passed_auth_cookies,
+                        youtube_is_authenticated(*ctx.cookie_jar)))
+                    if (ctx.warn) ctx.warn(*rotated);
+            }
+            return out;
         };
         std::optional<std::string> playability_msg;
         bool fetch_failed = false;
@@ -2616,45 +3036,39 @@ public:
         auto attempt = [&](const Client& client,
                            const std::optional<std::string>& api_key)
             -> std::optional<AttemptResult> {
-            Value body = Value::object({});
-            body.set("context",
-                     Value::object({{"client", session.context_client(client)}}));
-            body.set("videoId", Value(video_id));
+            // Client fallback is silent per attempt; the
+            // aggregate failure is the ExtractorError below.
+            YoutubeCallApiOptions call;
+            call.ep = "player";
+            call.video_id = video_id;
+            call.fatal = false;
+            call.warn_on_failure = false;
+            call.errnote = "Unable to download player response";
+            call.context = Value::object(
+                {{"client", session.context_client(client)}});
+            call.query.set("videoId", Value(video_id));
             Value checkok = youtube_get_checkok_params();
-            for (auto& [k, v] : checkok.as_object()) body.set(k, v);
-            FetchRequest req;
-            req.url = "https://www.youtube.com/youtubei/v1/player";
-            req.video_id = video_id;
-            req.data = body.dump();
-            req.headers = {{"Content-Type", "application/json"},
-                           {"User-Agent", client.user_agent}};
-            session.apply_headers(req.headers);
-            req.query = {{"prettyPrint", "false"}};
-            if (api_key) req.query["key"] = *api_key;
-            std::optional<FetchResult> res;
-            try {
-                res = ctx.fetch(req);
-            } catch (...) {
-                res = std::nullopt;
-            }
-            if (!res) {
+            for (auto& [k, v] : checkok.as_object())
+                call.query.set(k, v);
+            call.headers = {{"User-Agent", client.user_agent}};
+            call.default_client = client.name;
+            call.visitor_data = session.visitor_data;
+            call.api_key = api_key;
+            auto pr_opt = youtube_call_api(ctx, call);
+            if (!pr_opt) {
                 fetch_failed = true;
                 return std::nullopt;
             }
-            Value pr;
-            try {
-                pr = parse_json(res->content);
-                session.absorb(ctx.params, {pr});
-            } catch (...) {
-                fetch_failed = true;
-                return std::nullopt;
-            }
+            Value pr = *pr_opt;
+            player_responses.push_back(pr.deep_copy());
+            session.absorb(ctx.params, {pr});
             try {
                 AttemptResult result;
                 InfoOptions options;
                 options.processor = &result.processor;
                 options.get_translated_subs =
                     get_translated_subs_param(ctx.params);
+                apply_pot_wiring(ctx, options);
                 Value info = info_from_player_response(
                     pr, video_id, client.name, client.user_agent, options);
                 const Value* fmts = info.find("formats");
@@ -2702,25 +3116,42 @@ public:
         // such as age gate / private / unavailable): reuse the ytcfg
         // INNERTUBE_API_KEY from the watch page, runtime only.
         if ((fetch_failed || ok_but_no_formats) && !playability_msg) {
-            if (auto page = ctx.webpage(
-                    "https://www.youtube.com/watch?v=" + video_id, video_id,
-                    /*fatal=*/false)) {
+            // Webpage-only _initial_extract (no initial_data API
+            // request spent); player_skip=webpage disables this
+            // fallback explicitly instead of silently fetching.
+            auto initial_extract = youtube_initial_extract(
+                ctx, initial_state, initial_options, url,
+                Value::object({}),
+                "https://www.youtube.com/watch?v=" + video_id,
+                initial_state.webpage_client, video_id,
+                /*fetch_initial_data=*/false);
+            std::string key =
+                initial_extract.webpage_ytcfg.get_string(
+                    "INNERTUBE_API_KEY");
+            if (key.empty() && initial_extract.webpage) {
                 const std::string marker = "\"INNERTUBE_API_KEY\":\"";
-                size_t pos = page->find(marker);
+                size_t pos = initial_extract.webpage->find(marker);
                 if (pos != std::string::npos) {
                     size_t start = pos + marker.size();
-                    size_t end = page->find('"', start);
-                    if (end != std::string::npos && end > start) {
-                        std::string key = page->substr(start, end - start);
-                        if (auto result = attempt(clients().front(), key)) {
-                            auto enriched = enrich_with_sig_clients(
-                                ctx, video_id, std::move(result->info),
-                                &result->processor, session);
-                            if (enriched)
-                                return finish(std::move(*enriched));
-                        }
-                    }
+                    size_t end =
+                        initial_extract.webpage->find('"', start);
+                    if (end != std::string::npos && end > start)
+                        key = initial_extract.webpage->substr(
+                            start, end - start);
                 }
+            }
+            if (!key.empty()) {
+                if (auto result = attempt(clients().front(), key)) {
+                    auto enriched = enrich_with_sig_clients(
+                        ctx, video_id, std::move(result->info),
+                        &result->processor, session);
+                    if (enriched) return finish(std::move(*enriched));
+                }
+            } else if (ctx.warn) {
+                ctx.warn(video_id +
+                         ": no INNERTUBE_API_KEY available from watch "
+                         "page (download failed or player_skip=webpage); "
+                         "keyed player retry skipped");
             }
         }
 

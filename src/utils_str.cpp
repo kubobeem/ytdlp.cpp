@@ -10,6 +10,15 @@
 #include <regex>
 #include <sstream>
 #include <unordered_map>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <utility>
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__ANDROID__)
+#include <iconv.h>
+#endif
+#include "process_runner.hpp"
 
 namespace ytdlp {
 namespace {
@@ -810,5 +819,282 @@ std::string js_to_json_inner(const std::string& code_in, const std::map<std::str
     return out;
 }
 }  // namespace
+
+// ---- --encoding / --bidi-workaround helpers (see utils_str.hpp) ----
+namespace {
+
+// Python codec lookup is case-insensitive and treats '-', '_'
+// and ' ' as equivalent; normalize the same way.
+std::string normalize_encoding_name(const std::string& enc) {
+    std::string out;
+    for (char c : enc) {
+        if (c == '-' || c == '_' || c == ' ') continue;
+        out += static_cast<char>(
+            std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+// Decode one UTF-8 code point at s[i]; returns its byte length,
+// or 0 for an invalid sequence (caller drops one byte, the
+// 'ignore' error handler applied to already-decoded text).
+size_t decode_utf8(const std::string& s, size_t i,
+                   std::uint32_t* cp) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) { *cp = c; return 1; }
+    size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3
+                 : (c & 0xF8) == 0xF0 ? 4 : 0;
+    if (!len || i + len > s.size()) return 0;
+    std::uint32_t v = c & (0x7F >> len);
+    for (size_t k = 1; k < len; ++k) {
+        unsigned char cc = static_cast<unsigned char>(s[i + k]);
+        if ((cc & 0xC0) != 0x80) return 0;
+        v = (v << 6) | (cc & 0x3F);
+    }
+    // Overlong forms and surrogates are not valid scalar values.
+    std::uint32_t min_v = len == 2 ? 0x80 : len == 3 ? 0x800 : 0x10000;
+    if (v < min_v || v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF))
+        return 0;
+    *cp = v;
+    return len;
+}
+
+enum class TableEncoding { kNone, kUtf8, kUtf8Sig, kAscii, kLatin1, kCp1252,
+                           kUtf16Le, kUtf16Be, kUtf32Le, kUtf32Be,
+                           kUtf16, kUtf32 };
+
+TableEncoding table_encoding(const std::string& norm) {
+    if (norm == "utf8" || norm == "utf" || norm == "u8")
+        return TableEncoding::kUtf8;
+    if (norm == "utf8sig") return TableEncoding::kUtf8Sig;
+    if (norm == "ascii" || norm == "usascii" || norm == "646" ||
+        norm == "iso646us" || norm == "ansi")
+        return TableEncoding::kAscii;
+    if (norm == "latin1" || norm == "iso88591" || norm == "8859" ||
+        norm == "cp819" || norm == "l1" || norm == "iso8859")
+        return TableEncoding::kLatin1;
+    if (norm == "cp1252" || norm == "windows1252" || norm == "1252")
+        return TableEncoding::kCp1252;
+    if (norm == "utf16le") return TableEncoding::kUtf16Le;
+    if (norm == "utf16be") return TableEncoding::kUtf16Be;
+    if (norm == "utf32le") return TableEncoding::kUtf32Le;
+    if (norm == "utf32be") return TableEncoding::kUtf32Be;
+    if (norm == "utf16") return TableEncoding::kUtf16;
+    if (norm == "utf32") return TableEncoding::kUtf32;
+    return TableEncoding::kNone;
+}
+
+// cp1252 0x80-0x9F printable mappings (undefined slots have no
+// mapping in Python either and are dropped under 'ignore').
+std::optional<unsigned char> cp1252_byte(std::uint32_t cp) {
+    if (cp < 0x80 || (cp >= 0xA0 && cp <= 0xFF))
+        return static_cast<unsigned char>(cp);
+    static const std::pair<std::uint32_t, unsigned char> kMap[] = {
+        {0x20AC,0x80},{0x201A,0x82},{0x0192,0x83},{0x201E,0x84},
+        {0x2026,0x85},{0x2020,0x86},{0x2021,0x87},{0x02C6,0x88},
+        {0x2030,0x89},{0x0160,0x8A},{0x2039,0x8B},{0x0152,0x8C},
+        {0x017D,0x8E},{0x2018,0x91},{0x2019,0x92},{0x201C,0x93},
+        {0x201D,0x94},{0x2022,0x95},{0x2013,0x96},{0x2014,0x97},
+        {0x02DC,0x98},{0x2122,0x99},{0x0161,0x9A},{0x203A,0x9B},
+        {0x0153,0x9C},{0x017E,0x9E},{0x0178,0x9F}};
+    for (auto [u, b] : kMap) if (u == cp) return b;
+    return std::nullopt;
+}
+
+void append_utf16(std::string& out, std::uint32_t cp, bool be) {
+    auto put = [&](std::uint16_t u) {
+        if (be) { out += char(u >> 8); out += char(u & 0xFF); }
+        else { out += char(u & 0xFF); out += char(u >> 8); }
+    };
+    if (cp >= 0x10000) {
+        cp -= 0x10000;
+        put(static_cast<std::uint16_t>(0xD800 + (cp >> 10)));
+        put(static_cast<std::uint16_t>(0xDC00 + (cp & 0x3FF)));
+    } else put(static_cast<std::uint16_t>(cp));
+}
+
+std::string encode_with_table(const std::string& text,
+                              TableEncoding enc) {
+    std::string out;
+    if (enc == TableEncoding::kUtf8Sig) out += "\xEF\xBB\xBF";
+    if (enc == TableEncoding::kUtf16) out += "\xFF\xFE";
+    if (enc == TableEncoding::kUtf32) out += "\xFF\xFE\x00\x00";
+    for (size_t i = 0; i < text.size();) {
+        std::uint32_t cp = 0;
+        size_t len = decode_utf8(text, i, &cp);
+        if (!len) { ++i; continue; }  // invalid byte: 'ignore'
+        switch (enc) {
+            case TableEncoding::kUtf8:
+            case TableEncoding::kUtf8Sig:
+                out.append(text, i, len); break;
+            case TableEncoding::kAscii:
+                if (cp < 0x80) out += char(cp); break;
+            case TableEncoding::kLatin1:
+                if (cp <= 0xFF) out += char(cp); break;
+            case TableEncoding::kCp1252:
+                if (auto b = cp1252_byte(cp)) out += char(*b); break;
+            case TableEncoding::kUtf16:
+            case TableEncoding::kUtf16Le:
+                append_utf16(out, cp, false); break;
+            case TableEncoding::kUtf16Be:
+                append_utf16(out, cp, true); break;
+            case TableEncoding::kUtf32:
+            case TableEncoding::kUtf32Le:
+                for (int k = 0; k < 4; ++k) out += char(cp >> (8 * k));
+                break;
+            case TableEncoding::kUtf32Be:
+                for (int k = 3; k >= 0; --k) out += char(cp >> (8 * k));
+                break;
+            case TableEncoding::kNone: break;
+        }
+        i += len;
+    }
+    return out;
+}
+
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__ANDROID__)
+// iconv name for a Python codec name: most agree once case and
+// separators are normalized away; map the common aliases whose
+// iconv spelling differs.
+std::string iconv_name(const std::string& encoding,
+                       const std::string& norm) {
+    if (norm == "latin1" || norm == "iso88591" || norm == "l1")
+        return "ISO-8859-1";
+    if (norm == "cp1252" || norm == "windows1252") return "CP1252";
+    if (norm == "shiftjis" || norm == "sjis" || norm == "cp932" ||
+        norm == "windows31j")
+        return "SHIFT_JIS";
+    if (norm == "eucjp") return "EUC-JP";
+    if (norm == "iso2022jp") return "ISO-2022-JP";
+    if (norm == "gb2312" || norm == "gbk" || norm == "cp936")
+        return "GBK";
+    if (norm == "big5" || norm == "cp950") return "BIG5";
+    if (norm == "euckr" || norm == "cp949") return "EUC-KR";
+    if (norm == "koi8r") return "KOI8-R";
+    if (norm == "koi8u") return "KOI8-U";
+    return encoding;  // iconv accepts utf-8/ascii/iso-8859-*/...
+}
+
+bool iconv_known(const std::string& encoding,
+                 const std::string& norm) {
+    iconv_t cd = iconv_open(iconv_name(encoding, norm).c_str(),
+                            "UTF-8");
+    if (cd == reinterpret_cast<iconv_t>(-1)) return false;
+    iconv_close(cd);
+    return true;
+}
+
+std::optional<std::string> encode_with_iconv(
+    const std::string& text, const std::string& encoding,
+    const std::string& norm) {
+    iconv_t cd = iconv_open(iconv_name(encoding, norm).c_str(),
+                            "UTF-8");
+    if (cd == reinterpret_cast<iconv_t>(-1)) return std::nullopt;
+    std::string out;
+    size_t i = 0;
+    while (i < text.size()) {
+        // Convert one code point at a time so an unrepresentable
+        // character is dropped ('ignore') instead of aborting
+        // the whole message.  Stateful encodings (iso-2022-jp)
+        // keep their shift state in cd across calls.
+        std::uint32_t cp = 0;
+        size_t len = decode_utf8(text, i, &cp);
+        if (!len) { ++i; continue; }
+        char inbuf[4];
+        std::memcpy(inbuf, text.data() + i, len);
+        char* inptr = inbuf;
+        size_t inleft = len;
+        char outbuf[32];
+        char* outptr = outbuf;
+        size_t outleft = sizeof(outbuf);
+        size_t rc = iconv(cd, &inptr, &inleft, &outptr, &outleft);
+        if (rc != static_cast<size_t>(-1) && inleft == 0)
+            out.append(outbuf, sizeof(outbuf) - outleft);
+        // else: unrepresentable in this encoding -> drop it.
+        i += len;
+    }
+    // Flush any shift state (iso-2022-jp escape back to ASCII).
+    char outbuf[32];
+    char* outptr = outbuf;
+    size_t outleft = sizeof(outbuf);
+    if (iconv(cd, nullptr, nullptr, &outptr, &outleft) !=
+        static_cast<size_t>(-1))
+        out.append(outbuf, sizeof(outbuf) - outleft);
+    iconv_close(cd);
+    return out;
+}
+#endif
+
+}  // namespace
+
+bool output_encoding_known(const std::string& encoding) {
+    if (encoding.empty()) return true;  // preferred (UTF-8)
+    std::string norm = normalize_encoding_name(encoding);
+    if (table_encoding(norm) != TableEncoding::kNone) return true;
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__ANDROID__)
+    return iconv_known(encoding, norm);
+#else
+    return false;
+#endif
+}
+
+std::string encode_output_text(const std::string& text,
+                               const std::string& encoding) {
+    if (encoding.empty()) return text;  // preferred (UTF-8)
+    std::string norm = normalize_encoding_name(encoding);
+    if (auto enc = table_encoding(norm); enc != TableEncoding::kNone)
+        return encode_with_table(text, enc);
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__ANDROID__)
+    if (auto out = encode_with_iconv(text, encoding, norm)) return *out;
+#endif
+    throw std::invalid_argument("unknown encoding: " + encoding);
+}
+
+bool bidi_workaround_available() {
+    // Probe by starting the tool on empty input; run_process
+    // reports returncode -1 when the binary cannot be started.
+    ProcessOptions opts;
+    opts.stdin_data = "";
+    if (run_process({"bidiv"}, opts).returncode != -1) return true;
+    return run_process({"fribidi", "-c", "UTF-8"}, opts)
+               .returncode != -1;
+}
+
+std::optional<std::string> bidi_workaround_transform(
+    const std::string& message) {
+    // Upstream passes the terminal width so lines are not
+    // wrapped early; COLUMNS is the portable hint, and a wide
+    // default keeps piped output unwrapped.
+    std::string width = "10000";
+    if (const char* cols = std::getenv("COLUMNS")) {
+        char* end = nullptr;
+        long w = std::strtol(cols, &end, 10);
+        if (end != cols && w > 0 && w <= 100000)
+            width = std::to_string(w);
+    }
+    size_t line_count =
+        static_cast<size_t>(std::count(message.begin(),
+                                       message.end(), '\n')) + 1;
+    ProcessOptions opts;
+    opts.stdin_data = message + "\n";
+    ProcessResult res = run_process({"bidiv", "-w", width}, opts);
+    if (res.returncode == -1)
+        res = run_process({"fribidi", "-c", "UTF-8", "-w", width},
+                          opts);
+    if (res.returncode == -1) return std::nullopt;
+    std::string out = res.stdout_text;
+    // Keep exactly line_count lines and strip the trailing
+    // newline we added (upstream _bidi_workaround shape).
+    size_t pos = 0;
+    for (size_t k = 0; k < line_count; ++k) {
+        size_t nl = out.find('\n', pos);
+        if (nl == std::string::npos) { pos = out.size(); break; }
+        pos = nl + 1;
+    }
+    out.resize(pos);
+    if (!out.empty() && out.back() == '\n') out.pop_back();
+    return out;
+}
+
 
 }  // namespace ytdlp

@@ -18,6 +18,7 @@
 #include "utils_html.hpp"
 #include "utils_misc.hpp"
 #include "utils_parse.hpp"
+#include "utils_str.hpp"  // encode_output_text / bidi transform
 
 namespace ytdlp {
 namespace {
@@ -276,7 +277,18 @@ YoutubeDL::YoutubeDL(Value params_in, YdlSinks sinks) : params(std::move(params_
     if (!sinks_.out) sinks_.out = [](const std::string& s) { (void)default_out(s); };
     if (!sinks_.error) sinks_.error = [](const std::string& s) { (void)default_err(s); };
     if (!sinks_.screen) sinks_.screen = sinks_.error;
-    if (!sinks_.bidi) sinks_.bidi = [](const std::string& s) { return s; };
+    // sinks_.bidi stays empty unless injected: bidi_workaround()
+    // then honours params['bidi_workaround'] itself.
+    // Upstream YoutubeDL.__init__: the list-formats compat opt
+    // forces the old format-list layout, overriding an explicit
+    // listformats_table=True.
+    if (params.is_object()) {
+        if (const Value* compat = params.find("compat_opts");
+            compat && compat->is_array())
+            for (const auto& c : compat->as_array())
+                if (c.is_string() && c.as_string() == "list-formats")
+                    params.set("listformats_table", Value(false));
+    }
     init_from_params();
 }
 
@@ -295,7 +307,23 @@ bool YoutubeDL::param_bool(const std::string& key, bool default_value) const {
 }
 
 std::string YoutubeDL::bidi_workaround(const std::string& message) const {
-    return sinks_.bidi ? sinks_.bidi(message) : message;
+    if (sinks_.bidi) return sinks_.bidi(message);
+    if (!param_bool("bidi_workaround", false)) return message;
+    if (auto out = bidi_workaround_transform(message)) return *out;
+    // Neither bidiv nor fribidi could be started: upstream
+    // warns once at startup and ignores the option.  The flag
+    // is set before reporting so report_warning -> to_stderr ->
+    // bidi_workaround cannot recurse.
+    auto* self = const_cast<YoutubeDL*>(this);
+    if (!self->bidi_warned_) {
+        self->bidi_warned_ = true;
+        self->report_warning(
+            "Could not find fribidi executable, ignoring "
+            "--bidi-workaround. Make sure that  fribidi  is an "
+            "executable file in one of the directories in your "
+            "$PATH.");
+    }
+    return message;
 }
 
 void YoutubeDL::write_string(const std::string& message,
@@ -305,7 +333,15 @@ void YoutubeDL::write_string(const std::string& message,
         if (printed_messages_.count(message)) return;
         printed_messages_.insert(message);
     }
-    if (sink) sink(message);
+    // params['encoding'] (upstream write_string): convert to
+    // the forced encoding, dropping unrepresentable chars; an
+    // unknown encoding throws, like Python's LookupError.
+    std::string enc;
+    if (const Value* v = params.find("encoding");
+        v && v->is_string())
+        enc = v->as_string();
+    if (sink) sink(enc.empty() ? message
+                               : encode_output_text(message, enc));
 }
 
 void YoutubeDL::to_stdout(const std::string& message) {
