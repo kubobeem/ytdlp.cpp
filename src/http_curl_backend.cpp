@@ -399,10 +399,10 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
     // easy_reset above clears it, so set it on every request.
     if (!ca_bundle_path().empty())
         api.easy_setopt(curl, kOptCaInfo, ca_bundle_path().c_str());
-    // Proxy is explicit-only: always pin CURLOPT_PROXY (the
-    // selected proxy, or "" = direct when none was configured /
-    // no_proxy matched) so libcurl never falls back to
-    // http_proxy & friends from the environment. NOPROXY is
+    // Always pin CURLOPT_PROXY (the proxy selected from the
+    // resolved map -- explicit --proxy or *_proxy env, resolved
+    // once by the caller -- or "" = direct / no_proxy match)
+    // so libcurl never does its own env lookup. NOPROXY is
     // likewise pinned empty: no_proxy was already applied by
     // select_proxy, env no_proxy must not reroute either.
     {
@@ -651,9 +651,9 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
         args.push_back("@-");
     }
     {
-        // Explicit-only proxy (mirrors libcurl path): always
-        // pass --proxy ("" = direct) + --noproxy "" so curl
-        // never consults http_proxy & friends from the env.
+        // Mirror the libcurl path: always pass --proxy (the
+        // resolved selection, "" = direct) + --noproxy "" so
+        // curl never does its own env lookup.
         args.push_back("--proxy");
         args.push_back(proxy_for_url(opts, p.url).value_or(""));
         args.push_back("--noproxy");

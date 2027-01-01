@@ -3816,14 +3816,19 @@ CliDeps make_default_cli_deps(
     const NetworkCliOptions& network,
     const DownloadWireOptions& download_wire) {
     HttpOptions http_opts;
-    // Explicit-only proxy (secaudit mid): unspecified --proxy is
-    // direct, NOT the environment. resolve_proxies still gives
-    // the per-scheme/no_proxy map for an explicit value; passing
-    // "" for unspecified keeps env proxies out of the CLI path.
-    // (network.proxy is not consulted: --proxy stays ours.)
+    // Upstream proxy resolution: an explicit --proxy wins (""
+    // forces direct); unspecified falls back to the *_proxy /
+    // no_proxy environment, like yt-dlp (and curl/requests).
+    // Resolved once here into the per-scheme map; the backend
+    // pins the selected value per request and never consults
+    // libcurl's own env lookup. Ignoring the environment made
+    // every request fail in proxied networks (measured
+    // 2027-01-01: YouTube player response unreachable direct,
+    // fine via the env proxy). (network.proxy is not
+    // consulted: --proxy stays ours.)
     (void)network;
     http_opts.proxies =
-        resolve_proxies(proxy.value_or(""), {});
+        resolve_proxies(proxy, current_environment());
     http_opts.proxies_set = true;
     http_opts.source_address = source_address;
     if (download_wire.buffer_size)
@@ -4458,10 +4463,13 @@ int run_cli_inner(CliOptions opts, const CliDeps& deps,
                     secs.push_back(Value(sec));
                 params.set("download_ranges", Value(Value::Array(secs)));
             }
-            // Explicit-only proxy (secaudit mid): always set,
-            // "" = direct, so the library layer cannot fall
-            // back to *_proxy environment variables either.
-            params.set("proxy", Value(opts.proxy.value_or("")));
+            // Only an explicit --proxy reaches params ("" =
+            // direct); unspecified leaves the key absent so
+            // YoutubeDL::proxies() and external downloaders
+            // fall back to the *_proxy environment, upstream
+            // style.
+            if (opts.proxy)
+                params.set("proxy", Value(*opts.proxy));
             if (opts.sleep_interval_requests > 0)
                 params.set("sleep_interval_requests",
                            Value(opts.sleep_interval_requests));

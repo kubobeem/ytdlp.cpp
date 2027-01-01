@@ -211,7 +211,19 @@ int main() {
         // URL sequence expansion into extra transfers.
         CHECK_EQ(cmd[1], "-q");
         CHECK(has_arg(cmd, "--globoff"));
-        CHECK(has_pair(cmd, "--noproxy", "*"));  // no env proxy
+        // No proxy key: curl's *_proxy env lookup stays in
+        // place (upstream); only explicit "" forces direct.
+        CHECK(!has_pair(cmd, "--noproxy", "*"));
+        {
+            Value direct_params = params;
+            direct_params.set("proxy", Value(""));
+            CurlFD fd_direct(YdlHooks(), direct_params, nullptr,
+                             fake.as_runner());
+            fd_direct.available_with_runner(fake.as_runner());
+            auto direct_cmd =
+                fd_direct.make_cmd("/tmp/out.mp4", info);
+            CHECK(has_pair(direct_cmd, "--noproxy", "*"));
+        }
         CHECK(has_arg(cmd, "--location"));
         CHECK(has_pair(cmd, "-o", "/tmp/out.mp4"));
         CHECK(has_arg(cmd, "--compressed"));

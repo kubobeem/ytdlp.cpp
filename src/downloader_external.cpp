@@ -2324,9 +2324,12 @@ std::vector<std::string> CurlFD::make_cmd(const std::string& tmpfilename,
     cmd.insert(cmd.end(), insecure.begin(), insecure.end());
     auto conf = configuration_args();
     cmd.insert(cmd.end(), conf.begin(), conf.end());
-    // Explicit-only proxy: no params proxy => --noproxy '*'
-    // so curl does not silently use http_proxy from the env.
-    if (params_.get_string("proxy").empty())
+    // An explicit empty proxy (--proxy "") forces direct:
+    // --noproxy '*' so curl does not use http_proxy from the
+    // env. No proxy key at all leaves curl's env lookup in
+    // place, matching upstream / the internal fetcher.
+    if (params_.find("proxy") &&
+        params_.get_string("proxy").empty())
         cmd += {"--noproxy", "*"};
     if (max_filesize_from_params(params_)) {
         // Internal retries rewrite the output inside one

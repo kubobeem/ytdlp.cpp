@@ -96,9 +96,9 @@ struct HttpOptions {
     // selected proxy, or direct ("") when none applies / no_proxy
     // matches. Unset is also direct: the backend always pins
     // CURLOPT_PROXY/--proxy ("" when unset), so curl's own env
-    // lookup never applies implicitly (secaudit mid). A caller
-    // that wants env proxies must resolve them explicitly into
-    // this map (library compat path, YoutubeDL::proxies()).
+    // lookup never applies. Callers resolve explicit --proxy
+    // or the *_proxy environment into this map first (CLI:
+    // make_default_cli_deps; library: YoutubeDL::proxies()).
     std::map<std::string, std::optional<std::string>> proxies;
     bool proxies_set = false;
     // --source-address / -4 (0.0.0.0) / -6 (::): the wildcard
@@ -112,8 +112,8 @@ struct HttpOptions {
     // handling drops sensitive entries cross-origin as usual.
     std::map<std::string, std::string> default_headers;
     // Raw network proxy (cli_wire_network): only for callers that
-    // never resolved proxies; the CLI path always resolves into
-    // the map above (explicit-only, env never implicit).
+    // never resolved proxies; the CLI path always resolves
+    // (explicit or env) into the map above.
     std::optional<std::string> proxy;
     int ip_resolve = 0;  // 0 = either, 4, 6 (library callers)
     // --buffer-size: curl receive buffer (0 = default 256 KiB;
