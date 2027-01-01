@@ -301,6 +301,17 @@ endif()
 # CLI executable: ytdlp-cpp [OPTIONS] URL...
 add_executable(ytdlp-cpp src/cli_main.cpp)
 target_link_libraries(ytdlp-cpp PRIVATE ytdlp_cpp)
+# PE stack reserve: recursive parsers (JSON/XML/JS, depth-capped)
+# assume more than the Windows/MSYS default main-thread stack
+# (~1-2 MiB). The CI windows job builds in the MSYS environment,
+# where CMake's MINGW is false (it is only true for a compiler
+# targeting the GNU ABI on Windows) and MSYS is only true for the
+# "MSYS Makefiles" generator (CI uses Ninja) -- so a plain
+# if(MINGW) never applied this and fuzz_parsers/perf_regression
+# segfaulted intermittently. Match the system name too.
+if(MINGW OR CYGWIN OR CMAKE_SYSTEM_NAME STREQUAL "MSYS")
+  target_link_options(ytdlp-cpp PRIVATE -Wl,--stack,16777216)
+endif()
 if(YTDLP_CPP_TERMUX)
   # Bionic's linker does not search $PREFIX/lib by default, and
   # install.sh copies the build-tree binary into $PREFIX/bin by
@@ -335,11 +346,10 @@ enable_testing()
 foreach(t generic_segfault_regression fuzz_parsers perf_regression linear_regex aes cache cookies devalue downloader_common downloader_dash downloader_external downloader_f4m downloader_fragment downloader_hls downloader_http downloader_ism downloader_mhtml downloader_registry embedthumbnail extractor_base extractor_common extractor_manifests extractor_net extractor_search extractors_group1 extractors_group2 extractors_group3 extractors_group4 extractors_group5 extractors_group6 extractors_group7 extractors_group8 extractors_group9 extractors_group10 extractors_group11 extractors_group12 extractors_group13 extractors_group14 extractors_group15 extractors_group16 extractors_group17 extractors_group18 extractors_group19 extractors_group20 extractors_group21 extractors_group22 extractors_group23 extractors_group24 extractors_group25 extractors_group26 extractors_group27 extractors_group28 extractors_group43 generic extractors_group45 extractors_group46 extractors_group47 extractors_group48 extractors_group49 extractors_group50 extractors_group51 extractors_group52 extractors_group53 extractors_group54 extractors_group55 extractors_group56 extractors_group57 extractors_group58 extractors_group59 extractors_group60 extractors_group61 extractors_group62 extractors_group63 extractors_group64 extractors_group65 extractors_group66 extractors_group67 extractors_group68 extractors_group69 extractors_group70 extractors_group71 extractors_group72 extractors_youtube_redirect extractors_youtube_search extractors_youtube youtube_base youtube_tab youtube_video extractors_batch6 extractors_douyutv_francetv_mediaset_onet_patreon_pbs_peertube_pinterest_pluralsight_radiko_redbee extractors_group30 extractors_group32 extractors_group34 extractors_group36 extractors_group38 extractors_group40 extractors_group42 extractors_lsm_mailru_mediasite_niconicochannelplus_panopto_rcs_rcti extractors_redgifs_rtvcplay_safari_weibo_wistia_abematv_archiveorg_cbs extractors_rtlnl_fourtube_linkedin_mxplayer_rokfin extractors_stageplus_thechosen_tumblr extractors_tnaflix_amazonminitv_hotstar_ign_iqiyi_iwara_lbry extractors_group29 extractors_group31 extractors_group33 extractors_group35 extractors_group37 extractors_group39 extractors_group41 extractors_final45 extractors_final47 extractors_final49 extractors_final51 extractors_final53 extractors_final55 extractors_final57 extractors_final59 extractors_final91 extractors_final111 extractors_final115 extractors_final117 format_sorter jsinterp jsruntime metadataparser minicurses modify_chapters networking options plugins postprocessor pp_ffmpeg progress socks sponsorblock traversal update utils_html utils_legacy utils_misc utils_networking utils_parse utils_url webvtt youtubedl youtubedl_extract cli cli_sidecars cli_wire_general cli_wire_network cli_wire_auth cli_wire_selection cli_wire_download cli_wire_files cli_wire_write cli_wire_post safe_parse manifest_budget cli_tui downloader_niconico downloader_fc2 downloader_websocket downloader_youtube_live_chat downloader_bunnycdn downloader_soop youtube_call_api youtube_auth youtube_initial remote_components)
   add_executable(test_${t} tests/test_${t}.cpp)
   target_link_libraries(test_${t} PRIVATE ytdlp_cpp)
-  if(MINGW)
-    # Parser depth caps are calibrated for an 8 MiB main-thread
-    # stack; the Windows default (~1-2 MiB) makes fuzz_parsers /
-    # perf_regression segfault intermittently depending on frame
-    # sizes. Give test binaries the stack the caps assume.
+  if(MINGW OR CYGWIN OR CMAKE_SYSTEM_NAME STREQUAL "MSYS")
+    # Same PE stack reserve as the CLI above. This used to be
+    # if(MINGW), which is false in the CI windows job's MSYS
+    # environment, so the option silently never applied.
     target_link_options(test_${t} PRIVATE -Wl,--stack,16777216)
   endif()
   target_include_directories(test_${t} PRIVATE tests)

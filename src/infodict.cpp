@@ -378,6 +378,103 @@ struct Parser {
     // above real info dicts / manifests (Python's json.loads gives
     // up far earlier, at its recursion limit).
     static constexpr int kMaxDepth = 512;
+    // parse_object/parse_array are separate functions, not branches
+    // of parse_value: at -O3 the combined function had a 5,424-byte
+    // stack frame (the object branch's unordered_map index plus
+    // every inlined container operation), so the 512-deep nesting
+    // cap needed ~2.8 MiB of stack and segfaulted on the
+    // Windows/MSYS default (~1-2 MiB) main-thread stack instead of
+    // throwing. Split, each recursion level is parse_value plus one
+    // small container frame. noinline keeps -O3 from folding them
+    // back into parse_value and recreating the fat frame.
+#if defined(__GNUC__) || defined(__clang__)
+#define YTDLP_NOINLINE __attribute__((noinline))
+#else
+#define YTDLP_NOINLINE
+#endif
+    YTDLP_NOINLINE Value parse_object(int depth) {
+        ++i;  // '{'
+        Value::Object obj;
+        // Key -> position index, built lazily once the object is
+        // big enough that the linear duplicate scan (O(k^2) for
+        // k keys, ~7x on 200-key objects) would dominate. Heap-held
+        // so the (usually unused) map does not inflate every
+        // recursion level's stack frame.
+        std::unique_ptr<std::unordered_map<std::string, size_t,
+                                           SeededStringHash>> index;
+        skip_ws();
+        if (i < s.size() && s[i] == '}') {
+            ++i;
+            return Value(std::move(obj));
+        }
+        while (true) {
+            skip_ws();
+            std::string key = parse_string();
+            skip_ws();
+            if (i >= s.size() || s[i] != ':') fail("expected ':'");
+            ++i;
+            Value v = parse_value(depth + 1);
+            if (!index && obj.size() >= 16) {
+                index = std::make_unique<std::unordered_map<
+                    std::string, size_t, SeededStringHash>>();
+                index->reserve(obj.size() * 2);
+                for (size_t k = 0; k < obj.size(); ++k)
+                    index->emplace(obj[k].first, k);
+            }
+            if (index) {
+                auto it = index->find(key);
+                if (it != index->end()) {
+                    obj[it->second].second = std::move(v);
+                } else {
+                    index->emplace(key, obj.size());
+                    obj.emplace_back(std::move(key), std::move(v));
+                }
+            } else {
+                bool replaced = false;
+                for (auto& kv : obj) {
+                    if (kv.first == key) {
+                        kv.second = std::move(v);
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) obj.emplace_back(std::move(key), std::move(v));
+            }
+            skip_ws();
+            if (i < s.size() && s[i] == ',') {
+                ++i;
+                continue;
+            }
+            if (i < s.size() && s[i] == '}') {
+                ++i;
+                return Value(std::move(obj));
+            }
+            fail("expected ',' or '}'");
+        }
+    }
+    YTDLP_NOINLINE Value parse_array(int depth) {
+        ++i;  // '['
+        Value::Array arr;
+        skip_ws();
+        if (i < s.size() && s[i] == ']') {
+            ++i;
+            return Value(std::move(arr));
+        }
+        while (true) {
+            arr.push_back(parse_value(depth + 1));
+            skip_ws();
+            if (i < s.size() && s[i] == ',') {
+                ++i;
+                continue;
+            }
+            if (i < s.size() && s[i] == ']') {
+                ++i;
+                return Value(std::move(arr));
+            }
+            fail("expected ',' or ']'");
+        }
+    }
+#undef YTDLP_NOINLINE
     Value parse_value(int depth = 0) {
         if (depth > kMaxDepth) fail("nesting too deep");
         charge_node();
@@ -385,85 +482,8 @@ struct Parser {
         if (i >= s.size()) fail("unexpected end");
         char c = s[i];
         if (c == '"') return Value(parse_string());
-        if (c == '{') {
-            ++i;
-            Value::Object obj;
-            // Key -> position index, built lazily once the object is
-            // big enough that the linear duplicate scan (O(k^2) for
-            // k keys, ~7x on 200-key objects) would dominate.
-            std::unordered_map<std::string, size_t,
-                               SeededStringHash> index;
-            bool indexed = false;
-            skip_ws();
-            if (i < s.size() && s[i] == '}') {
-                ++i;
-                return Value(std::move(obj));
-            }
-            while (true) {
-                skip_ws();
-                std::string key = parse_string();
-                skip_ws();
-                if (i >= s.size() || s[i] != ':') fail("expected ':'");
-                ++i;
-                Value v = parse_value(depth + 1);
-                if (!indexed && obj.size() >= 16) {
-                    index.reserve(obj.size() * 2);
-                    for (size_t k = 0; k < obj.size(); ++k) index.emplace(obj[k].first, k);
-                    indexed = true;
-                }
-                if (indexed) {
-                    auto it = index.find(key);
-                    if (it != index.end()) {
-                        obj[it->second].second = std::move(v);
-                    } else {
-                        index.emplace(key, obj.size());
-                        obj.emplace_back(std::move(key), std::move(v));
-                    }
-                } else {
-                    bool replaced = false;
-                    for (auto& kv : obj) {
-                        if (kv.first == key) {
-                            kv.second = std::move(v);
-                            replaced = true;
-                            break;
-                        }
-                    }
-                    if (!replaced) obj.emplace_back(std::move(key), std::move(v));
-                }
-                skip_ws();
-                if (i < s.size() && s[i] == ',') {
-                    ++i;
-                    continue;
-                }
-                if (i < s.size() && s[i] == '}') {
-                    ++i;
-                    return Value(std::move(obj));
-                }
-                fail("expected ',' or '}'");
-            }
-        }
-        if (c == '[') {
-            ++i;
-            Value::Array arr;
-            skip_ws();
-            if (i < s.size() && s[i] == ']') {
-                ++i;
-                return Value(std::move(arr));
-            }
-            while (true) {
-                arr.push_back(parse_value(depth + 1));
-                skip_ws();
-                if (i < s.size() && s[i] == ',') {
-                    ++i;
-                    continue;
-                }
-                if (i < s.size() && s[i] == ']') {
-                    ++i;
-                    return Value(std::move(arr));
-                }
-                fail("expected ',' or ']'");
-            }
-        }
+        if (c == '{') return parse_object(depth);
+        if (c == '[') return parse_array(depth);
         if (s.compare(i, 4, "true") == 0) {
             i += 4;
             return Value(true);
