@@ -292,6 +292,11 @@ set_target_properties(ytdlp_cpp PROPERTIES
 # http_fetcher loads libcurl at runtime via dlopen (no -dev headers or
 # link-time dependency; falls back to the curl command when absent).
 target_link_libraries(ytdlp_cpp PUBLIC ${CMAKE_DL_LIBS})
+# iconv: in libc on glibc/bionic, a separate libiconv on MSYS2.
+find_package(Iconv)
+if(Iconv_FOUND)
+  target_link_libraries(ytdlp_cpp PUBLIC Iconv::Iconv)
+endif()
 
 # CLI executable: ytdlp-cpp [OPTIONS] URL...
 add_executable(ytdlp-cpp src/cli_main.cpp)
