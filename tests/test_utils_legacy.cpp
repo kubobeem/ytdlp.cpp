@@ -80,7 +80,10 @@ int main() {
 #if defined(__linux__)
         CHECK(p.rfind("Linux-", 0) == 0);
 #endif
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__arm64__)
+        // uname machine is "arm64" on Apple Silicon.
+        CHECK(p.find("arm64") != std::string::npos);
+#elif defined(__aarch64__)
         CHECK(p.find("aarch64") != std::string::npos);
 #else
         CHECK(p.find("x86_64") != std::string::npos);

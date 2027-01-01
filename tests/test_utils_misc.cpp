@@ -510,12 +510,18 @@ static void test_detect_exe_version() {
     // Python quirk (verified): the default regex matches "version here".
     CHECK_EQ(detect_exe_version("no version here"), "here");
     CHECK_EQ(detect_exe_version("nothing to see"), "present");
-    // check_executable: /bin/true runs, a missing binary does not.
-    CHECK_EQ(check_executable("/bin/true"), "/bin/true");
+    // check_executable: true runs, a missing binary does not.
+    // (macOS: /usr/bin/true -- there is no /bin/true there.)
+#if defined(__APPLE__)
+    const char* true_bin = "/usr/bin/true";
+#else
+    const char* true_bin = "/bin/true";
+#endif
+    CHECK_EQ(check_executable(true_bin), true_bin);
     CHECK_EQ(check_executable("/nonexistent-binary-xyz"), "");
-    // /bin/true with no args prints nothing: Python returns '' (empty out).
+    // true with no args prints nothing: Python returns '' (empty out).
     // (Do not use --version: GNU true prints "version 3" in its license line.)
-    auto v = get_exe_version("/bin/true", {});
+    auto v = get_exe_version(true_bin, {});
     CHECK(v.has_value() && v->empty());
 }
 

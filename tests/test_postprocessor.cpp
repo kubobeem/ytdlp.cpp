@@ -26,6 +26,15 @@
 namespace fs = std::filesystem;
 using namespace ytdlp;
 
+// macOS has no /bin/true (it is /usr/bin/true; /bin holds only
+// the early-boot tools), so a literal "/bin/true" spawn fails
+// there with returncode -1 / no streaming child.
+#if defined(__APPLE__)
+constexpr const char* kTrueBin = "/usr/bin/true";
+#else
+constexpr const char* kTrueBin = "/bin/true";
+#endif
+
 namespace {
 
 // Fake PpYdl whose prepare_outtmpl mimics YoutubeDL for the parse_cmd cases:
@@ -353,7 +362,7 @@ int main() {
         ::dup2(pipefd[1], STDERR_FILENO);
         int ok = 0;
         for (int i = 0; i < 20; ++i)
-            ok += run_process({"/bin/true"}).returncode == 0;
+            ok += run_process({kTrueBin}).returncode == 0;
         std::fflush(stderr);
         ::dup2(saved_stderr, STDERR_FILENO);
         ::close(saved_stderr);
@@ -439,7 +448,7 @@ int main() {
         copts.cwd = "/tmp";
         ProcessResult cwd_r = run_process({"/bin/pwd"}, copts);
         CHECK(cwd_r.stdout_text == "/tmp\n" || cwd_r.stdout_text == "/private/tmp\n");
-        CHECK_EQ(run_process({"/bin/true"}, [] {
+        CHECK_EQ(run_process({kTrueBin}, [] {
                      ProcessOptions o;
                      o.cwd = "/nonexistent/ytdlp-no-such-dir";
                      return o;
@@ -450,7 +459,7 @@ int main() {
         // must yield EPIPE handling, not kill this process.
         ProcessOptions popts;
         popts.stdin_data = std::string(1 << 20, 'x');
-        CHECK_EQ(run_process({"/bin/true"}, popts).returncode, 0);
+        CHECK_EQ(run_process({kTrueBin}, popts).returncode, 0);
         // FD leaks: an unrelated open fd must not reach the child.
         // (The shell's glob itself transiently holds fd 3 for the
         // directory scan, so check a specific high fd instead.)
@@ -462,7 +471,13 @@ int main() {
             if (leak_fd < 0) break;
             held.push_back(leak_fd);
         }
+        // No /proc on macOS: /dev/fd lists the same descriptors
+        // (and "/dev/fd/0" still contains the "/fd/0" needle).
+#if defined(__APPLE__)
+        ProcessResult fds = run_process({"/bin/sh", "-c", "echo /dev/fd/*"});
+#else
         ProcessResult fds = run_process({"/bin/sh", "-c", "echo /proc/$$/fd/*"});
+#endif
         for (int held_fd : held) ::close(held_fd);
         CHECK_EQ(fds.returncode, 0);
         CHECK(fds.stdout_text.find("/fd/0") != std::string::npos);
@@ -541,7 +556,7 @@ int main() {
         }
         // Writing to a child that already exited fails cleanly
         // (EPIPE), never SIGPIPE-kills this process.
-        auto dead = spawn_streaming_child({"/bin/true"});
+        auto dead = spawn_streaming_child({kTrueBin});
         CHECK(dead.has_value());
         if (dead) {
             CHECK_EQ(dead->wait(), 0);
@@ -553,7 +568,7 @@ int main() {
             CHECK(dropped.has_value());
             if (dropped) dropped->write_stdin("x", 1);
         }
-        CHECK_EQ(run_process({"/bin/true"}).returncode, 0);
+        CHECK_EQ(run_process({kTrueBin}).returncode, 0);
     }
 
 
@@ -932,7 +947,7 @@ int main() {
         ProcessOptions clean_opts;
         clean_opts.timeout = std::chrono::milliseconds(1200);
         auto clean =
-            spawn_streaming_child({"/bin/true"}, clean_opts);
+            spawn_streaming_child({kTrueBin}, clean_opts);
         CHECK(clean.has_value());
         if (clean) {
             std::this_thread::sleep_for(

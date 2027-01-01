@@ -354,12 +354,29 @@ struct ChunkedDownload {
         // transferring 190k; plain GET below transferred
         // 900100 against the same limit).
         std::int64_t spent = 0;
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        // Sub-range resume: a connection cut mid-chunk (the
+        // Termux/googlevideo ~800KiB boundary: every fresh
+        // connection delivers a bounded burst, then stalls or
+        // drops) must not restart the chunk from its offset.
+        // With a 1MiB chunk and a sub-1MiB per-connection
+        // burst, restart-from-offset can never complete, no
+        // matter how many attempts/hedge racers run.  Keep the
+        // partial bytes a 206 response proved are the right
+        // slice and re-request only the missing tail.  Attempts
+        // that make progress may continue (bounded); three
+        // consecutive no-progress attempts fail, as before.
+        std::int64_t have = 0;       // chunk bytes already kept
+        std::string accum;           // kept bytes (mem mode)
+        int no_progress = 0;
+        bool last_progress = false;
+        constexpr int kMaxChunkAttempts = 64;
+        for (int attempt = 0; attempt < kMaxChunkAttempts; ++attempt) {
             if (abort_flag && abort_flag->load()) {
                 r.aborted = true;
+                r.written = have;
                 return r;
             }
-            if (attempt > 0) {
+            if (attempt > 0 && !last_progress) {
                 // Interruptible backoff: a hedge loser must not
                 // sit out the sleep before noticing the abort.
                 // 429/5xx backs off longer (1s/2s, as raw_fetch
@@ -368,7 +385,7 @@ struct ChunkedDownload {
                 int slices =
                     (last_status == 429 || last_status >= 500 ? 100
                                                               : 30) *
-                    attempt;
+                    (no_progress + 1);
                 for (int i = 0; i < slices; ++i) {
                     if (abort_flag && abort_flag->load()) {
                         r.aborted = true;
@@ -378,24 +395,36 @@ struct ChunkedDownload {
                         std::chrono::milliseconds(10));
                 }
             }
+            const std::int64_t have_before = have;
             if (cfp) {
                 std::fflush(cfp);
-                file_seek64(cfp, offset, SEEK_SET);
+                file_seek64(cfp, offset + have_before, SEEK_SET);
             }
             PreparedRequest pc = ctx.p;
-            pc.headers["Range"] = "bytes=" + std::to_string(offset) + "-" +
-                                  std::to_string(offset + size - 1);
+            pc.headers["Range"] =
+                "bytes=" + std::to_string(offset + have_before) + "-" +
+                std::to_string(offset + size - 1);
             pc.base_headers["Range"] = pc.headers["Range"];
             DownloadProgress wrapped;
             if (on_bytes) {
-                wrapped = [&](std::int64_t now, std::int64_t) {
-                    on_bytes(std::min(now, size));
+                wrapped = [&, have_before](std::int64_t now,
+                                           std::int64_t) {
+                    on_bytes(std::min(have_before + now, size));
                 };
             }
-            std::int64_t attempt_cap = body_cap;
+            // Never accept more than the missing tail, so a
+            // Range-ignoring 200 is stopped at the tail size
+            // instead of writing past this chunk's slot.
+            std::int64_t attempt_cap = size - have_before;
+            if (body_cap >= 0)
+                attempt_cap = std::min(attempt_cap, body_cap);
             if (cumulative_cap && body_cap >= 0) {
-                if (spent >= body_cap) return r;
-                attempt_cap = body_cap - spent;
+                if (spent >= body_cap) {
+                    r.written = have;
+                    return r;
+                }
+                attempt_cap =
+                    std::min(attempt_cap, body_cap - spent);
             }
             std::optional<RawResponse> resp;
             {
@@ -414,6 +443,7 @@ struct ChunkedDownload {
                 spent += resp->downloaded_bytes;
             if (abort_flag && abort_flag->load()) {
                 r.aborted = true;
+                r.written = have;
                 return r;
             }
             if (resp) last_status = resp->status;
@@ -422,6 +452,7 @@ struct ChunkedDownload {
                 // refused target): chunk retries would repeat
                 // the same chain and re-spend its bodies.
                 r.status = resp->status;
+                r.written = have;
                 return r;
             }
             if (resp && resp->body_overflow) {
@@ -442,71 +473,151 @@ struct ChunkedDownload {
                     }
                     return r;
                 }
-                if (resp->status >= 400) continue;  // retry w/ backoff
+                if (resp->status >= 400) {
+                    last_progress = false;
+                    if (++no_progress >= 3) {
+                        r.written = have;
+                        return r;
+                    }
+                    continue;  // retry w/ backoff
+                }
                 r.overflow = cumulative_cap;
+                r.written = have;
                 return r;  // oversize 206/3xx: retrying repeats it
             }
-            std::int64_t written = 0;
+            std::int64_t attempt_written = 0;
             if (cfp) {
                 std::fflush(cfp);
-                written = file_tell64(cfp) - offset;
+                attempt_written =
+                    file_tell64(cfp) - (offset + have_before);
             } else if (resp) {
-                written = static_cast<std::int64_t>(resp->body.size());
+                attempt_written =
+                    static_cast<std::int64_t>(resp->body.size());
             }
-            if (on_bytes && written > 0)
-                on_bytes(std::min(written, size));
+            // Content-Range: "bytes START-END/TOTAL" (TOTAL may
+            // be "*"; a 416 carries "bytes */TOTAL").  Strict
+            // digits, clamped: atoll overflow is UB and junk
+            // suffixes were accepted before.
+            std::optional<std::int64_t> cr_start;
+            if (resp) {
+                const std::string& cr = resp->content_range;
+                auto parse_num = [](const std::string& t)
+                    -> std::optional<std::int64_t> {
+                    if (t.empty() || t == "*") return std::nullopt;
+                    std::int64_t v = 0;
+                    for (char c : t) {
+                        if (c < '0' || c > '9') return std::nullopt;
+                        int digit = c - '0';
+                        if (v > ((std::numeric_limits<
+                                      std::int64_t>::max)() -
+                                 digit) /
+                                    10)
+                            v = (std::numeric_limits<
+                                 std::int64_t>::max)();
+                        else
+                            v = v * 10 + digit;
+                    }
+                    return v;
+                };
+                size_t sp = cr.rfind(' ');
+                size_t dash = cr.find('-', sp == std::string::npos
+                                              ? 0
+                                              : sp);
+                size_t slash = cr.rfind('/');
+                if (dash != std::string::npos &&
+                    sp != std::string::npos && dash > sp)
+                    cr_start = parse_num(
+                        cr.substr(sp + 1, dash - sp - 1));
+                if (slash != std::string::npos) {
+                    if (auto total =
+                            parse_num(cr.substr(slash + 1)))
+                        r.total = *total;
+                }
+            }
+            // Keep partial bytes only when a 206 proves they
+            // are the requested slice (Content-Range start
+            // matches the resume point when present).  A 200 /
+            // error body written at the resume offset is
+            // overwritten by the next attempt, never kept.
+            bool progressed = false;
+            if (resp && resp->status == 206 &&
+                attempt_written > 0 &&
+                attempt_written <= size - have_before &&
+                (!cr_start ||
+                 *cr_start == offset + have_before)) {
+                have = have_before + attempt_written;
+                if (!cfp) accum += resp->body;
+                progressed = true;
+                no_progress = 0;
+                if (on_bytes) on_bytes(have);
+            }
+            last_progress = progressed;
             if (!resp || resp->network_error ||
-                resp->status >= 400 || written < 0) {
-                if (resp && resp->status == 416 && offset > 0) {
-                    r.ok = true;
+                resp->status >= 400 || attempt_written < 0) {
+                if (resp && resp->status == 416 &&
+                    offset + have > 0) {
                     r.status = 416;
+                    r.written = have;
+                    if (have > 0) {
+                        // 416 for the resume point proves it
+                        // is at/past EOF: the kept prefix is
+                        // the whole (short) tail.
+                        r.ok = true;
+                        if (mem) *mem = accum;
+                        return r;
+                    }
+                    r.ok = true;
                     r.beyond_eof = true;
+                    return r;
+                }
+                if (!progressed && ++no_progress >= 3) {
+                    r.written = have;
                     return r;
                 }
                 continue;
             }
             r.status = resp->status;
-            r.written = written;
             if (resp->status == 200) {
                 // Range ignored: the whole file arrived (or is
-                // arriving on sibling chunks). Caller reconciles.
+                // arriving on sibling chunks). Caller
+                // reconciles.  On a resume attempt the body is
+                // not this chunk's tail, so no bytes are
+                // reported as the chunk's.
                 r.ok = true;
                 r.range_ignored = true;
-                if (offset == 0) {
-                    r.total = written;
+                if (offset == 0 && have_before == 0) {
+                    r.written = attempt_written;
+                    r.total = attempt_written;
                     if (mem) *mem = std::move(resp->body);
+                } else {
+                    r.written = 0;
+                    if (mem) {
+                        mem->clear();
+                        mem->shrink_to_fit();
+                    }
                 }
                 return r;
             }
             if (resp->status == 206) {
-                size_t slash = resp->content_range.rfind('/');
-                if (slash != std::string::npos) {
-                    std::string t = resp->content_range.substr(slash + 1);
-                    if (t != "*") {
-                        // atoll overflow is UB and junk suffixes
-                        // were accepted; strict digits, clamped.
-                        std::int64_t v = 0;
-                        bool ok = !t.empty();
-                        for (char c : t) {
-                            if (c < '0' || c > '9') { ok = false; break; }
-                            int digit = c - '0';
-                            if (v > ((std::numeric_limits<std::int64_t>::max)() - digit) / 10)
-                                v = (std::numeric_limits<std::int64_t>::max)();
-                            else
-                                v = v * 10 + digit;
-                        }
-                        if (ok) r.total = v;
-                    }
-                }
-                if (written == size ||
-                    (r.total > 0 && offset + written >= r.total) ||
-                    (r.total < 0 && written < size)) {
+                if (have == size ||
+                    (r.total > 0 && offset + have >= r.total) ||
+                    (r.total < 0 &&
+                     attempt_written < size - have_before)) {
                     r.ok = true;
-                    if (mem) *mem = std::move(resp->body);
+                    r.written = have;
+                    if (mem) *mem = accum;
                     return r;
                 }
+                // Clean but short 206 with a known total past
+                // the kept prefix: resume the tail at once.
+                if (progressed) continue;
+            }
+            if (++no_progress >= 3) {
+                r.written = have;
+                return r;
             }
         }
+        r.written = have;
         return r;
     }
 
@@ -520,7 +631,7 @@ struct ChunkedDownload {
                             const std::function<bool()>& tail_phase) {
         auto t0 = std::chrono::steady_clock::now();
         ChunkFetchCtx ctx{p, opts, jar, throttle, path};
-        // Chunk layer owns retries (3 attempts in
+        // Chunk layer owns retries (sub-range resume in
         // fetch_chunk_attempts); raw_fetch must not multiply
         // them with its own 429/5xx retry loop.
         ctx.opts.retries = 1;
@@ -1019,43 +1130,252 @@ struct ChunkedDownload {
     }
 
     // Plain single GET (Range ignored / chunking disabled).
+    // When the total is known (format metadata / a verified
+    // Content-Range) or a byte cap bounds the transfer, a
+    // connection cut mid-body resumes with Range from the
+    // partial file instead of restarting from zero: a server
+    // that cuts every connection at a fixed boundary
+    // (~800KiB on Termux/googlevideo) otherwise fails
+    // deterministically however many restarts run.  The cap
+    // on a resume attempt is the missing tail, so a
+    // Range-ignoring 200 overflows instead of appending the
+    // whole file after the partial prefix; that case (and a
+    // wrong size hint) restarts from zero once, unbounded by
+    // the hint.  max_bytes stays a cumulative transfer
+    // budget across every attempt, redirect hop and retry
+    // body included, exactly as the single-GET form charged
+    // it; the deadline in opts is honoured by the backend
+    // on every attempt.
     std::optional<std::int64_t> plain_get() {
         if (!path.empty()) {
             std::FILE* fp = open_output_file(path, false);
             if (!fp) return std::nullopt;
-            // body_cap=max_bytes: FileSink (libcurl) and the
-            // curl-CLI streaming counter both abort the moment
-            // the decompressed body grows past the cap; the
-            // partial file is removed by download_file.  A
-            // fresh abort flag, not cancel_flag: the chunked
+            // A fresh abort flag, not cancel_flag: the chunked
             // path sets that when Range is ignored, which is
             // exactly when this plain GET takes over.
             std::atomic<bool> plain_abort{false};
-            // cumulative_cap: max_bytes is a transfer budget,
-            // not a per-hop allowance. Redirect hop bodies and
-            // 429/5xx retry bodies count against it (raw_fetch
-            // accumulates across both); per-hop caps let
-            // 302x10 with 90k bodies + a 100-byte final succeed
-            // against a 100k limit after transferring 900100
-            // bytes, charged as 100. With max_bytes=-1 the
-            // cumulative flag only keeps the spent count.
-            auto resp = raw_fetch(p, opts, fp, path, progress, jar.get(),
-                                  &plain_abort, max_bytes,
-                                  /*cumulative_cap=*/true, throttle);
-            std::fclose(fp);
-            if (resp && resp->body_overflow && max_bytes >= 0)
-                over_limit = true;
-            if (!resp || resp->status >= 400 ||
-                resp->body_overflow || resp->network_error)
-                return std::nullopt;
-            std::int64_t size = -1;
-            if (std::FILE* in = std::fopen(path.c_str(), "rb")) {
-                file_seek64(in, 0, SEEK_END);
-                size = file_tell64(in);
-                std::fclose(in);
+            bool has_range = false;
+            for (const auto& [k, v] : p.headers) {
+                (void)v;
+                has_range |= lower(k) == "range";
             }
-            return size >= 0 ? std::optional<std::int64_t>(size)
-                             : std::nullopt;
+            std::int64_t total_known = verified_total->load();
+            if (total_known <= 0) total_known = expected_size;
+            const bool resume_enabled =
+                !has_range && (total_known > 0 || max_bytes >= 0);
+            if (!resume_enabled) {
+                auto resp = raw_fetch(
+                    p, opts, fp, path, progress, jar.get(),
+                    &plain_abort, max_bytes,
+                    /*cumulative_cap=*/true, throttle);
+                std::fclose(fp);
+                if (resp && resp->body_overflow && max_bytes >= 0)
+                    over_limit = true;
+                if (!resp || resp->status >= 400 ||
+                    resp->body_overflow || resp->network_error)
+                    return std::nullopt;
+                std::int64_t size = -1;
+                if (std::FILE* in = std::fopen(path.c_str(), "rb")) {
+                    file_seek64(in, 0, SEEK_END);
+                    size = file_tell64(in);
+                    std::fclose(in);
+                }
+                return size >= 0 ? std::optional<std::int64_t>(size)
+                                 : std::nullopt;
+            }
+            HttpOptions one = opts;
+            one.retries = 1;  // this loop owns resume/retries
+            std::int64_t have = 0;
+            std::int64_t spent = 0;  // cumulative transfer budget
+            int no_progress = 0;
+            int restarts = 0;
+            auto file_size_now = [&]() -> std::int64_t {
+                std::fflush(fp);
+                file_seek64(fp, 0, SEEK_END);
+                return file_tell64(fp);
+            };
+            auto truncate_to = [&](std::int64_t n) {
+                std::fflush(fp);
+                if (ftruncate(fileno(fp), static_cast<off_t>(n)) != 0)
+                    (void)ftruncate(fileno(fp), 0);
+                file_seek64(fp, n, SEEK_SET);
+            };
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                const std::int64_t have_before = have;
+                if (total_known > 0 && have_before >= total_known) {
+                    truncate_to(total_known);
+                    std::fclose(fp);
+                    return total_known;
+                }
+                const bool resume_attempt = have_before > 0;
+                PreparedRequest pc = p;
+                if (resume_attempt) {
+                    pc.headers["Range"] =
+                        "bytes=" + std::to_string(have_before) + "-";
+                    pc.base_headers["Range"] = pc.headers["Range"];
+                }
+                std::fflush(fp);
+                file_seek64(fp, have_before, SEEK_SET);
+                // Attempt cap: the missing tail, further
+                // bounded by the remaining max_bytes budget.
+                std::int64_t cap = -1;
+                if (total_known > 0) cap = total_known - have_before;
+                if (max_bytes >= 0) {
+                    std::int64_t room =
+                        std::min(max_bytes - spent,
+                                 max_bytes - have_before);
+                    cap = cap < 0 ? room : std::min(cap, room);
+                }
+                if (cap < 0 && max_bytes >= 0) {
+                    over_limit = true;
+                    std::fclose(fp);
+                    return std::nullopt;
+                }
+                DownloadProgress wrapped;
+                if (progress) {
+                    wrapped = [&, have_before](std::int64_t now,
+                                               std::int64_t) {
+                        progress(have_before + now,
+                                 total_known > 0 ? total_known
+                                                 : -1);
+                    };
+                }
+                auto resp = raw_fetch(
+                    pc, one, fp, path, wrapped, jar.get(),
+                    &plain_abort, cap,
+                    /*cumulative_cap=*/max_bytes >= 0, throttle);
+                if (resp && resp->downloaded_bytes > 0)
+                    spent += resp->downloaded_bytes;
+                std::int64_t size = file_size_now();
+                if (size < 0) size = have_before;
+                // Learn the real total from a 206/416.
+                if (resp && (resp->status == 206 ||
+                             resp->status == 416)) {
+                    size_t slash = resp->content_range.rfind('/');
+                    if (slash != std::string::npos) {
+                        std::string t =
+                            resp->content_range.substr(slash + 1);
+                        std::int64_t v = 0;
+                        bool ok = !t.empty() && t != "*";
+                        for (char c : t) {
+                            if (c < '0' || c > '9') {
+                                ok = false;
+                                break;
+                            }
+                            int digit = c - '0';
+                            if (v > ((std::numeric_limits<
+                                          std::int64_t>::max)() -
+                                     digit) /
+                                        10)
+                                v = (std::numeric_limits<
+                                     std::int64_t>::max)();
+                            else
+                                v = v * 10 + digit;
+                        }
+                        if (ok && v > 0) total_known = v;
+                    }
+                }
+                auto restart_from_zero = [&]() -> bool {
+                    // Range ignored on resume, or the size
+                    // hint was wrong: one clean restart with
+                    // no hint cap (max_bytes still bounds).
+                    if (restarts >= 1) return false;
+                    ++restarts;
+                    total_known = -1;
+                    have = 0;
+                    truncate_to(0);
+                    no_progress = 0;
+                    return true;
+                };
+                if (resp && resp->body_overflow) {
+                    if (max_bytes >= 0 && spent > max_bytes) {
+                        over_limit = true;
+                        std::fclose(fp);
+                        return std::nullopt;
+                    }
+                    // Overflow against the hint tail cap: the
+                    // body is larger than the hint (or Range
+                    // was ignored on resume).
+                    truncate_to(have_before);
+                    if (restart_from_zero()) continue;
+                    if (max_bytes >= 0) over_limit = true;
+                    std::fclose(fp);
+                    return std::nullopt;
+                }
+                if (resp && !resp->network_error &&
+                    resp->status < 400) {
+                    if (resume_attempt && resp->status != 206) {
+                        // Whole file appended after the prefix.
+                        truncate_to(have_before);
+                        if (restart_from_zero()) continue;
+                        std::fclose(fp);
+                        return std::nullopt;
+                    }
+                    if (total_known > 0 && size < total_known &&
+                        size > have_before) {
+                        // Clean EOF short of the known total:
+                        // resume the tail.
+                        have = size;
+                        no_progress = 0;
+                        continue;
+                    }
+                    std::fclose(fp);
+                    return size;
+                }
+                if (resp && resp->status == 416 &&
+                    have_before > 0) {
+                    // Resume point at/past EOF.
+                    truncate_to(have_before);
+                    std::fclose(fp);
+                    return have_before;
+                }
+                // Failure: keep a proven prefix, drop anything
+                // else appended this attempt (error page, or a
+                // Range-ignoring 200 prefix on resume).
+                bool keep = resp && size > have_before &&
+                            ((resume_attempt &&
+                              resp->status == 206) ||
+                             (!resume_attempt &&
+                              (resp->status == 200 ||
+                               resp->status == 206)));
+                if (keep) {
+                    have = size;
+                    no_progress = 0;
+                    continue;
+                }
+                truncate_to(have_before);
+                if (resp && resp->status >= 300 &&
+                    resp->status < 400) {
+                    // Redirect limit exhausted (raw_fetch already
+                    // followed the chain): retrying repeats the
+                    // whole chain and re-spends its bodies.
+                    std::fclose(fp);
+                    return std::nullopt;
+                }
+                if (resume_attempt && resp &&
+                    resp->status == 200) {
+                    if (restart_from_zero()) continue;
+                    std::fclose(fp);
+                    return std::nullopt;
+                }
+                if (++no_progress >= 3) {
+                    std::fclose(fp);
+                    return std::nullopt;
+                }
+                // Backoff before re-asking (429/5xx longer,
+                // mirroring raw_fetch).
+                int slices =
+                    (resp && (resp->status == 429 ||
+                              resp->status >= 500)
+                         ? 100
+                         : 30) *
+                    no_progress;
+                for (int i = 0; i < slices; ++i)
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(10));
+            }
+            std::fclose(fp);
+            return std::nullopt;
         }
 #ifdef YTDLP_POSIX
         // Stream: go through a temp file so redirects/retries keep

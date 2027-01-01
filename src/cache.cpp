@@ -881,12 +881,21 @@ void Cache::remove() {
         if (!c.empty() && c != "/") comps.push_back(c);
     }
     if (comps.size() < 2) refuse();
-    static const char* kSystemDirs[] = {"/tmp",     "/var/tmp", "/var/cache",
-                                        "/private/tmp", "/home", "/root",
-                                        "/etc",     "/usr",     "/var",
-                                        "/private", "/opt",     "/srv"};
+    // Both spellings: on macOS /tmp, /var and /etc are symlinks
+    // into /private, so weakly_canonical judges "/var/cache" as
+    // "/private/var/cache" -- which the old list ("/var/cache",
+    // "/private/tmp" only) missed, and the "cache" component
+    // then made the system cache dir look deletable. Judge the
+    // lexical path as well as the canonical one, and list the
+    // /private forms for a root spelled that way directly.
+    static const char* kSystemDirs[] = {
+        "/tmp",     "/var/tmp",     "/var/cache", "/etc",
+        "/private/tmp", "/private/var/tmp", "/private/var/cache",
+        "/private/etc", "/home",    "/root",      "/usr",
+        "/var",     "/private",     "/private/var", "/opt",
+        "/srv"};
     for (const char* sys : kSystemDirs) {
-        if (abs == fs::path(sys)) refuse();
+        if (abs == fs::path(sys) || lexical == fs::path(sys)) refuse();
     }
     if (!comps.empty() && comps.back() == ".cache") refuse();
     if (const char* home_env = std::getenv("HOME"); home_env && *home_env) {

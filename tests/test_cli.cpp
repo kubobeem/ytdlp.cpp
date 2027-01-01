@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -14,9 +15,13 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <thread>
 
+#if defined(_WIN32)
+#include <process.h>
+#endif
 #if defined(__unix__) || defined(__APPLE__)
 #include <arpa/inet.h>
 #include <csignal>
@@ -34,6 +39,44 @@
 #include "test_common.hpp"
 
 using namespace ytdlp;
+
+namespace {
+// Best-effort recursive cleanup that never throws: libstdc++
+// remove_all(p, ec) can still throw from its internal directory
+// iterator (and is noexcept there, so it aborts); libc++ has the
+// same hole. Walk with error_code overloads only, retry briefly
+// (a just-exited child may still hold a handle on Windows/macOS),
+// and swallow everything -- leftovers in a unique tmp dir are
+// harmless, an abort is not.
+void cleanup_tree(const std::filesystem::path& root) {
+    namespace fs = std::filesystem;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        try {
+            std::error_code ec;
+            if (!fs::exists(root, ec)) return;
+            // Collect deepest-first, then remove leaves up.
+            std::vector<fs::path> paths;
+            for (fs::recursive_directory_iterator it(root, ec), end;
+                 !ec && it != end; it.increment(ec)) {
+                paths.push_back(it->path());
+            }
+            std::sort(paths.begin(), paths.end(),
+                      [](const fs::path& a, const fs::path& b) {
+                          return a.string().size() > b.string().size();
+                      });
+            for (const auto& q : paths) {
+                std::error_code rec;
+                fs::remove(q, rec);
+            }
+            std::error_code rec;
+            fs::remove(root, rec);
+            if (!fs::exists(root, ec)) return;
+        } catch (...) {
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+}  // namespace
 
 namespace {
 
@@ -121,8 +164,8 @@ int main() {
         namespace fs = std::filesystem;
         fs::path dir = fs::temp_directory_path() / "ytdlp_fake_curl_test";
         std::error_code ec;
-        fs::remove_all(dir, ec);
-        fs::create_directories(dir);
+        cleanup_tree(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         {
             std::ofstream script(dir / "curl");
             script << "#!/bin/sh\n"
@@ -186,7 +229,7 @@ int main() {
         unsetenv("YTDLP_CPP_FORCE_CURL_CLI");
         unsetenv("FAKE_CURL_STDIN");
         setenv("PATH", saved_path.c_str(), 1);
-        fs::remove_all(dir, ec);
+        cleanup_tree(dir);
     }
 #endif
     // ---- argument parsing ----
@@ -1447,7 +1490,22 @@ int main() {
 
     // ---- run_cli end to end (fixtures) ----
     namespace fs = std::filesystem;
-    fs::path tmp = fs::temp_directory_path() / "ytdlp-cpp-test-cli";
+    // Unique per process: a fixed name collides with leftovers
+    // from a crashed/parallel run, and deleting another run's
+    // tree is what made cleanup fail on macOS/Windows CI.
+    fs::path tmp;
+    {
+        long pid =
+#if defined(_WIN32)
+            static_cast<long>(_getpid());
+#else
+            static_cast<long>(::getpid());
+#endif
+        std::random_device rd;
+        tmp = fs::temp_directory_path() /
+              ("ytdlp-cpp-test-cli-" + std::to_string(pid) + "-" +
+               std::to_string(rd()));
+    }
 
     // ---- stream backpressure: slow head chunk ----
 #if defined(__unix__) || defined(__APPLE__)
@@ -1827,8 +1885,175 @@ int main() {
     }
 #endif
 
-    { std::error_code ec; fs::remove_all(tmp, ec); }
-    fs::create_directories(tmp);
+    // ---- per-connection burst cut: sub-range / plain resume ----
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        // Every connection delivers a bounded burst, then
+        // drops mid-body (Content-Length promises more): the
+        // Termux/googlevideo ~800KiB boundary shape.  A chunk
+        // larger than the burst can never complete if retries
+        // restart it from its offset; resume must re-request
+        // only the missing tail.  /chunk bursts 100KiB against
+        // 512KiB chunks, /plain bursts 800KiB against a plain
+        // GET (chunking disabled).
+        struct BurstServer {
+            std::atomic<bool> stop{false};
+            int listen_fd = -1;
+            int port = 0;
+            std::mutex mu;
+            std::vector<std::int64_t> begins;
+        };
+        auto srv = std::make_shared<BurstServer>();
+        const std::int64_t total = 2 << 20;
+        srv->listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(srv->listen_fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        CHECK(::bind(srv->listen_fd,
+                     reinterpret_cast<sockaddr*>(&addr),
+                     sizeof(addr)) == 0);
+        CHECK(::listen(srv->listen_fd, 32) == 0);
+        socklen_t alen = sizeof(addr);
+        ::getsockname(srv->listen_fd,
+                      reinterpret_cast<sockaddr*>(&addr), &alen);
+        srv->port = ntohs(addr.sin_port);
+        std::signal(SIGPIPE, SIG_IGN);
+        std::thread accept_thread([srv, total]() {
+            while (!srv->stop.load()) {
+                fd_set rf;
+                FD_ZERO(&rf);
+                FD_SET(srv->listen_fd, &rf);
+                timeval tv{0, 100000};
+                if (::select(srv->listen_fd + 1, &rf, nullptr,
+                             nullptr, &tv) <= 0)
+                    continue;
+                int fd = ::accept(srv->listen_fd, nullptr, nullptr);
+                if (fd < 0) continue;
+                std::thread([srv, fd, total]() {
+                    std::string req;
+                    char buf[4096];
+                    while (req.find("\r\n\r\n") ==
+                           std::string::npos) {
+                        ssize_t n =
+                            ::recv(fd, buf, sizeof(buf), 0);
+                        if (n <= 0) {
+                            ::close(fd);
+                            return;
+                        }
+                        req.append(buf, static_cast<size_t>(n));
+                    }
+                    std::int64_t begin = 0;
+                    std::int64_t end = total - 1;
+                    bool ranged = false;
+                    size_t rp = req.find("bytes=");
+                    if (rp != std::string::npos) {
+                        ranged = true;
+                        begin = std::atoll(req.c_str() + rp + 6);
+                        size_t dash = req.find('-', rp);
+                        if (dash != std::string::npos &&
+                            dash + 1 < req.size() &&
+                            std::isdigit(static_cast<unsigned char>(
+                                req[dash + 1])))
+                            end = std::atoll(req.c_str() + dash + 1);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(srv->mu);
+                        srv->begins.push_back(begin);
+                    }
+                    if (end >= total) end = total - 1;
+                    std::int64_t len = end - begin + 1;
+                    std::int64_t burst =
+                        req.find("/plain") != std::string::npos
+                            ? 800 * 1024
+                            : 100 * 1024;
+                    std::int64_t send_len = std::min(len, burst);
+                    std::string body(
+                        static_cast<size_t>(send_len), '\0');
+                    for (std::int64_t i = 0; i < send_len; ++i)
+                        body[static_cast<size_t>(i)] =
+                            static_cast<char>(
+                                ((begin + i) * 31 + 7) & 0xff);
+                    std::string head =
+                        ranged
+                            ? "HTTP/1.1 206 Partial Content\r\n"
+                              "Content-Length: " +
+                                  std::to_string(len) +
+                                  "\r\nContent-Range: bytes " +
+                                  std::to_string(begin) + "-" +
+                                  std::to_string(end) + "/" +
+                                  std::to_string(total) +
+                                  "\r\nConnection: close\r\n\r\n"
+                            : "HTTP/1.1 200 OK\r\n"
+                              "Content-Length: " +
+                                  std::to_string(len) +
+                                  "\r\nConnection: close\r\n\r\n";
+                    auto send_all = [&](const std::string& s) {
+                        size_t sent = 0;
+                        while (sent < s.size()) {
+                            ssize_t n = ::send(
+                                fd, s.data() + sent,
+                                s.size() - sent, MSG_NOSIGNAL);
+                            if (n <= 0) return;
+                            sent += static_cast<size_t>(n);
+                        }
+                    };
+                    send_all(head);
+                    send_all(body);
+                    ::close(fd);  // drop mid-body when burst < len
+                }).detach();
+            }
+        });
+        std::string base =
+            "http://127.0.0.1:" + std::to_string(srv->port);
+        std::string want(static_cast<size_t>(total), '\0');
+        for (std::int64_t i = 0; i < total; ++i)
+            want[static_cast<size_t>(i)] =
+                static_cast<char>((i * 31 + 7) & 0xff);
+        fs::create_directories(tmp);
+        // Chunked: 512KiB chunks, 100KiB bursts.
+        setenv("YTDLP_CPP_CHUNK_SIZE", "524288", 1);
+        setenv("YTDLP_CPP_PARALLEL", "1", 1);
+        setenv("YTDLP_CPP_HEDGE_MS", "0", 1);
+        {
+            std::string path = (tmp / "burst-chunk.bin").string();
+            HttpSession session;
+            auto result = session.download_file(
+                base + "/chunk", {}, path, nullptr, total);
+            CHECK(result && *result == total);
+            CHECK(read_file(path) == want);
+        }
+        // Plain GET: 800KiB bursts, resume from the partial.
+        setenv("YTDLP_CPP_CHUNK_SIZE", "0", 1);
+        {
+            std::string path = (tmp / "burst-plain.bin").string();
+            HttpSession session;
+            auto result = session.download_file(
+                base + "/plain", {}, path, nullptr, total);
+            CHECK(result && *result == total);
+            CHECK(read_file(path) == want);
+        }
+        {
+            std::lock_guard<std::mutex> lock(srv->mu);
+            // Resume points prove tails were re-requested, not
+            // whole chunks/files restarted.
+            CHECK(std::find(srv->begins.begin(), srv->begins.end(),
+                            100 * 1024) != srv->begins.end());
+            CHECK(std::find(srv->begins.begin(), srv->begins.end(),
+                            800 * 1024) != srv->begins.end());
+        }
+        unsetenv("YTDLP_CPP_CHUNK_SIZE");
+        unsetenv("YTDLP_CPP_PARALLEL");
+        unsetenv("YTDLP_CPP_HEDGE_MS");
+        srv->stop = true;
+        accept_thread.join();
+        ::close(srv->listen_fd);
+    }
+#endif
+
+    cleanup_tree(tmp);
+    { std::error_code ec; fs::create_directories(tmp, ec); }
     {
         std::ostringstream out, err;
         int rc = run_cli({"--help"}, fixture_deps(), out, err);
@@ -2277,7 +2502,7 @@ int main() {
         // -N on CLI HLS: segments fetched in parallel (measured
         // in-flight), written strictly in playlist order.
         fs::path dir = tmp / "hls-concurrent";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         CliDeps deps = fixture_deps();
         std::atomic<int> cur{0}, peak{0};
         deps.get_bytes = [&cur, &peak](
@@ -2334,7 +2559,7 @@ int main() {
         // bytes; a 10-byte limit fails and leaves no output file,
         // an 11-byte limit succeeds.
         fs::path dir = tmp / "maxfs";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         std::string tmpl = (dir / "%(id)s.%(ext)s").string();
         std::ostringstream out, err;
         int rc = run_cli({"--max-filesize", "10", "-o", tmpl,
@@ -2355,7 +2580,7 @@ int main() {
         // 12-byte minimum fails and leaves no output file, an
         // 11-byte minimum succeeds (equal passes).
         fs::path dir = tmp / "minfs";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         std::string tmpl = (dir / "%(id)s.%(ext)s").string();
         std::ostringstream out, err;
         int rc = run_cli({"--min-filesize", "12", "-o", tmpl,
@@ -2392,7 +2617,7 @@ int main() {
             return std::nullopt;
         };
         fs::path dir = tmp / "agelimit";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         std::string tmpl = (dir / "%(id)s.%(ext)s").string();
         std::ostringstream out, err;
         int rc = run_cli({"--age-limit", "17", "-o", tmpl,
@@ -2548,7 +2773,7 @@ int main() {
             run_process({"ffmpeg", "-version"}).returncode == 0;
         if (have_ffmpeg) {
             fs::path dir = tmp / "maxfs-negative-budget";
-            fs::create_directories(dir);
+            { std::error_code ec2; fs::create_directories(dir, ec2); }
             std::string media = (dir / "song.m4a").string();
             CHECK_EQ(run_process({"ffmpeg", "-y", "-loglevel", "error",
                                   "-f", "lavfi", "-i",
@@ -2588,7 +2813,7 @@ int main() {
         // --max-filesize on HLS: cumulative segment bytes (4 + 4);
         // a 7-byte limit aborts, 8 succeeds.
         fs::path dir = tmp / "maxfs-hls";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         std::string tmpl = (dir / "hls.%(ext)s").string();
         std::ostringstream out, err;
         int rc = run_cli({"--max-filesize", "7", "-o", tmpl,
@@ -2610,7 +2835,7 @@ int main() {
         // --downloader-args reach it as separate argv entries.
 #if defined(__unix__) || defined(__APPLE__)
         fs::path dir = tmp / "ext-dl";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         fs::path fake = dir / "my-curl";
         {
             std::ofstream fp(fake);
@@ -2670,7 +2895,7 @@ int main() {
         // transfer (cap+1 probe), not buffered at the generic
         // in-memory cap and judged afterwards.
         fs::path dir = tmp / "maxfs-frag";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         CliDeps deps = fixture_deps();
         deps.fetch = [](const FetchRequest& req)
             -> std::optional<FetchResult> {
@@ -2967,7 +3192,7 @@ int main() {
             run_process({"ffmpeg", "-version"}).returncode == 0;
         if (have_ffmpeg) {
             fs::path dir = tmp / "ffmpeg-real";
-            fs::create_directories(dir);
+            { std::error_code ec2; fs::create_directories(dir, ec2); }
             std::string vpart = (dir / "v.mp4").string();
             std::string apart = (dir / "a.m4a").string();
             CHECK_EQ(run_process({"ffmpeg", "-y", "-loglevel", "error",
@@ -3246,7 +3471,7 @@ int main() {
                  0);
         CHECK_EQ(fetches, 1);  // cache hit, no second fetch
         CHECK(err2.str().find("outdated") != std::string::npos);
-        fs::remove(cache);
+        { std::error_code ec; fs::remove(cache, ec); }
         std::ostringstream out3, err3;
         CHECK_EQ(run_cli({"--no-update-check", "-F",
                           "https://example.com/video.mp4"},
@@ -3273,8 +3498,16 @@ int main() {
         auto parsed2 = parse_cli_args({"--update", "--no-update"});
         CHECK(parsed2.options && !parsed2.options->update_self);
 
+        // No own release asset is published for macOS (yet), so
+        // native_name is nullopt there and --update must refuse
+        // with the no-asset error instead of downloading; the
+        // download/verify flow below only runs where an asset
+        // name exists. The fixture JSON still carries a
+        // stand-in asset so the parse and up-to-date paths run
+        // on every platform.
         auto native_name = native_own_release_asset_name("v9.9.9");
-        CHECK(native_name.has_value());
+        std::string asset_name = native_name.value_or(
+            "ytdlp-cpp-v9.9.9-macos-arm64.tar.gz");
         std::string archive = "FAKE-RELEASE-ARCHIVE";
         std::string hash = sha256_hex(
             std::vector<std::uint8_t>(archive.begin(), archive.end()));
@@ -3285,7 +3518,9 @@ int main() {
                        "kubobeem/ytdlp.cpp/releases/download/" +
                        t + "/" + name + "\"}";
             };
-            std::string name = *native_own_release_asset_name(tag);
+            std::string name =
+                native_own_release_asset_name(tag).value_or(
+                    "ytdlp-cpp-" + tag + "-macos-arm64.tar.gz");
             return "{\"tag_name\":\"" + tag + "\",\"assets\":[" +
                    asset(name, tag) + "," + asset("SHA256SUMS", tag) + "]}";
         };
@@ -3300,32 +3535,40 @@ int main() {
                 const std::map<std::string, std::string>&,
                 std::int64_t) -> std::optional<std::string> {
             if (url.find("SHA256SUMS") != std::string::npos)
-                return hash + "  " + *native_name + "\n";
+                return hash + "  " + asset_name + "\n";
             return archive;
         };
-        std::ostringstream out, err;
-        CHECK_EQ(run_cli({"--update"}, deps, out, err), 0);
-        CHECK(out.str().find("Downloaded and verified") !=
-              std::string::npos);
-        CHECK(fs::exists(tmp / *native_name));
-        // Second run refuses to overwrite the saved archive.
-        std::ostringstream out2, err2;
-        CHECK_EQ(run_cli({"-U"}, deps, out2, err2), 1);
-        CHECK(err2.str().find("already exists") != std::string::npos);
-        fs::remove(tmp / *native_name);
-        // Tampered archive: hash mismatch, nothing saved.
-        deps.get_bytes_capped =
-            [&](const std::string& url,
-                const std::map<std::string, std::string>&,
-                std::int64_t) -> std::optional<std::string> {
-            if (url.find("SHA256SUMS") != std::string::npos)
-                return hash + "  " + *native_name + "\n";
-            return std::string("TAMPERED");
-        };
-        std::ostringstream out3, err3;
-        CHECK_EQ(run_cli({"--update"}, deps, out3, err3), 1);
-        CHECK(err3.str().find("SHA-256 mismatch") != std::string::npos);
-        CHECK(!fs::exists(tmp / *native_name));
+        if (native_name) {
+            std::ostringstream out, err;
+            CHECK_EQ(run_cli({"--update"}, deps, out, err), 0);
+            CHECK(out.str().find("Downloaded and verified") !=
+                  std::string::npos);
+            CHECK(fs::exists(tmp / asset_name));
+            // Second run refuses to overwrite the saved archive.
+            std::ostringstream out2, err2;
+            CHECK_EQ(run_cli({"-U"}, deps, out2, err2), 1);
+            CHECK(err2.str().find("already exists") != std::string::npos);
+            { std::error_code ec; fs::remove(tmp / asset_name, ec); }
+            // Tampered archive: hash mismatch, nothing saved.
+            deps.get_bytes_capped =
+                [&](const std::string& url,
+                    const std::map<std::string, std::string>&,
+                    std::int64_t) -> std::optional<std::string> {
+                if (url.find("SHA256SUMS") != std::string::npos)
+                    return hash + "  " + asset_name + "\n";
+                return std::string("TAMPERED");
+            };
+            std::ostringstream out3, err3;
+            CHECK_EQ(run_cli({"--update"}, deps, out3, err3), 1);
+            CHECK(err3.str().find("SHA-256 mismatch") != std::string::npos);
+            CHECK(!fs::exists(tmp / asset_name));
+        } else {
+            std::ostringstream out, err;
+            CHECK_EQ(run_cli({"--update"}, deps, out, err), 1);
+            CHECK(err.str().find("release asset for this platform") !=
+                  std::string::npos);
+            CHECK(!fs::exists(tmp / asset_name));
+        }
         // Already current: no download attempted.
         deps.fetch_latest_release = [&]() -> std::optional<std::string> {
             return release_json("v" + cli_version());
@@ -4168,7 +4411,7 @@ int main() {
     }
 #endif
 
-    { std::error_code ec; fs::remove_all(tmp, ec); }
+    cleanup_tree(tmp);
     {
         RequestThrottle throttle(2.0);
         CHECK_NEAR(throttle.delay_for_next(100.0), 0.0, 1e-9);
@@ -4258,7 +4501,7 @@ int main() {
               r.options->write_comments && r.options->write_link);
 
         fs::path dir = tmp / "metafiles";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         std::string infofn = (dir / "in.info.json").string();
         {
             std::ofstream fp(infofn);
@@ -4363,7 +4606,7 @@ int main() {
         }
         // --write-comments implies --write-info-json.
         {
-            fs::remove_all(dir / "out");
+            cleanup_tree(dir / "out");
             std::ostringstream out, err;
             int rc = run_cli({"--load-info-json", infofn,
                               "--skip-download", "--write-comments",
@@ -4436,7 +4679,7 @@ int main() {
                       R"("url":"https://cdn.example.com/18.mp4",)"
                       R"("vcodec":"avc1","acodec":"mp4a"}]}]})";
             }
-            fs::remove_all(dir / "out");
+            cleanup_tree(dir / "out");
             std::ostringstream out, err;
             int rc = run_cli({"--load-info-json", plfn,
                               "--no-clean-info-json",
@@ -4450,7 +4693,7 @@ int main() {
                              "My Playlist [pl1].description"));
             CHECK(fs::exists(dir / "out" /
                              "Oracle Title [abc123].info.json"));
-            fs::remove_all(dir / "out");
+            cleanup_tree(dir / "out");
             std::ostringstream out2, err2;
             rc = run_cli({"--load-info-json", plfn,
                           "--no-clean-info-json", "--skip-download",
@@ -4490,7 +4733,7 @@ int main() {
     {
         // Stage order with a recording runner (no real shell).
         fs::path dir = tmp / "exec-order";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         std::vector<std::string> ran;
         CliDeps deps = fixture_deps();
         deps.exec_runner = [&](const std::string& c) {
@@ -4586,7 +4829,7 @@ int main() {
             return c.rfind("echo move", 0) == 0 ? 3 : 0;
         };
         fs::path dir = tmp / "exec-fail";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         std::ostringstream out, err;
         int rc = run_cli({"--exec", "echo move", "--exec",
                           "after_video:echo after", "-o",
@@ -4630,7 +4873,7 @@ int main() {
         // Real shell, harmless command only: default after_move
         // appends the quoted filepath, `true '<path>'` exits 0.
         fs::path dir = tmp / "exec-real";
-        fs::create_directories(dir);
+        { std::error_code ec2; fs::create_directories(dir, ec2); }
         std::ostringstream out, err;
         int rc = run_cli({"--exec", "true", "-o",
                           (dir / "%(id)s.%(ext)s").string(),

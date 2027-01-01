@@ -204,7 +204,10 @@ int main() {
     // ---- system_identifier / native_exe_variant / detect_variant ----
     {
         std::string ident = system_identifier();
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(__arm64__)
+        // uname reports "arm64" on Apple Silicon, not "aarch64".
+        CHECK(contains(ident, "arm64"));
+#elif defined(__aarch64__)
         CHECK(contains(ident, "aarch64"));
 #else
         CHECK(contains(ident, "x86_64"));
@@ -217,6 +220,9 @@ int main() {
 #else
         CHECK_EQ(native_exe_variant(), "linux_exe");  // glibc x86_64 Linux
 #endif
+#elif defined(__APPLE__)
+        // One universal macOS asset: no arch suffix, arm64 included.
+        CHECK_EQ(native_exe_variant(), "darwin_exe");
 #endif
         TestYdl ty;
         UpdaterConfig cfg;
@@ -916,16 +922,26 @@ int main() {
     {
         TestYdl ty;
         UpdaterConfig cfg = linux_exe_cfg();
+        // macOS: /usr/bin/true and /usr/bin/false (no /bin ones).
+#if defined(__APPLE__)
+        cfg.argv = {"/usr/bin/true"};
+#else
         cfg.argv = {"/bin/true"};
+#endif
         Updater u(ty.ydl, [](const std::string&, const std::map<std::string, std::string>&) -> std::vector<uint8_t> {
             throw NetworkError("no net");
         }, std::nullopt, cfg);
         CHECK_EQ(u.restart(), 0);
-        CHECK(contains(ty.debugs.back(), "Restarting: /bin/true"));
+        CHECK(contains(ty.debugs.back(),
+                       std::string("Restarting: ") + cfg.argv[0]));
 
         TestYdl ty2;
         UpdaterConfig cfg2 = linux_exe_cfg();
+#if defined(__APPLE__)
+        cfg2.argv = {"/usr/bin/false"};
+#else
         cfg2.argv = {"/bin/false"};
+#endif
         Updater u2(ty2.ydl, [](const std::string&, const std::map<std::string, std::string>&) -> std::vector<uint8_t> {
             throw NetworkError("no net");
         }, std::nullopt, cfg2);

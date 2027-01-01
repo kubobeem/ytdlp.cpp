@@ -30,6 +30,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -309,7 +312,15 @@ std::string shell_quote_one(const std::string& s) {
 }
 
 std::string auto_exe_path(const UpdaterConfig& config) {
-#ifndef _WIN32
+#if defined(__APPLE__)
+    // No /proc on macOS: _NSGetExecutablePath is the exe path
+    // (may be relative / contain symlinks, like argv[0] form;
+    // callers absolutise). Without this the updater fell back
+    // to argv[0] and could target the wrong file.
+    char buf[PATH_MAX];
+    uint32_t size = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &size) == 0) return std::string(buf);
+#elif !defined(_WIN32)
     char buf[PATH_MAX];
     ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
@@ -519,8 +530,14 @@ std::string native_exe_variant() {
 #endif
     if (platform == "darwin") {
         // mac_ver() check is unavailable here; plain darwin (the
-        // '_legacy' branch needs macOS < 10.15, untestable on Linux).
-        return "darwin" + suffix + "_exe";
+        // '_legacy' branch needs macOS < 10.15, untestable on
+        // Linux). No arch suffix: upstream's macOS asset is one
+        // universal binary, and uname reports "arm64" (not
+        // "aarch64") on Apple Silicon, so the generic suffix
+        // logic produced a "darwin_arm64_exe" variant that
+        // binary_name_for_variant does not know and the updater
+        // refused as non-updateable.
+        return "darwin_exe";
     }
     return platform + suffix + "_exe";
 #else

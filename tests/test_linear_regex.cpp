@@ -698,11 +698,13 @@ int main() {
         CHECK(PyRegex(many).search_match(many_text, m));
         CHECK_EQ(m.length(), 20000L);
         // A pattern that is simply long is not amplification:
-        // PeerTube's _VALID_URL alternates ~1000 instance
-        // hostnames in 27k characters, past both engines'
-        // program cap, and must still compile on the fallback
-        // (it aborted the extractor test when the aggregate
-        // check compared against the bare program cap).
+        // PeerTube's _VALID_URL alternates ~1300 instance
+        // hostnames in 28k characters. It used to sit past
+        // both engines' program cap and compile on the
+        // std::regex fallback, whose thousand-branch compile
+        // blew the deadline under libc++ (macOS) and silently
+        // broke PeerTube dispatch there; the program cap now
+        // admits it to the linear engine instead.
         std::string hosts = "https?://(?:";
         for (int i = 0; i < 1500; ++i) {
             if (i) hosts += '|';
@@ -711,7 +713,8 @@ int main() {
         hosts += ")/w/([\\da-zA-Z]{22})";
         CHECK(hosts.size() > 20000);
         PyRegex big(hosts);
-        CHECK(big.fallback());
+        CHECK(!big.fallback());
+        CHECK(big.linear());
         CHECK(big.search_match(
             "https://tube1499.example.org/w/abcdefghijklmnopqrstuv",
             m));

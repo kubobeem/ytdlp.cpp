@@ -302,6 +302,18 @@ int main() {
             Cache c(CacheConfig{std::string(bad), true}, t.cb);
             CHECK_THROWS(c.remove());
         }
+#if defined(__APPLE__)
+        // The /private spellings of the same system dirs (what
+        // weakly_canonical makes of /tmp, /var/cache, /etc on
+        // macOS) are refused too, spelled either way.
+        for (const char* bad : {"/private/tmp", "/private/var/tmp",
+                                "/private/var/cache", "/private/etc",
+                                "/private/var", "/private"}) {
+            TestCb t;
+            Cache c(CacheConfig{std::string(bad), true}, t.cb);
+            CHECK_THROWS(c.remove());
+        }
+#endif
         // $HOME itself and a bare .cache under it are refused.
         ::setenv("HOME", "/tmp/fakehome_cacheuser", 1);
         for (const char* bad : {"/tmp/fakehome_cacheuser",

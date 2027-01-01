@@ -1007,7 +1007,12 @@ int main() {
         // --sleep-subtitles applies to a real download only.
         {
             CliOptions o; o.write_subs = true;
-            o.sleep_interval_subtitles = 0.3; o.force_overwrites = true;
+            // 0.6s sleep vs a 0.3s no-sleep bound: the old
+            // 0.3/0.25 pairing left only 50ms of scheduling
+            // slack, which a loaded parallel ctest (macOS CI
+            // runs 3 jobs on 3 CPUs) can eat on the reuse path
+            // even though no sleep happened there.
+            o.sleep_interval_subtitles = 0.6; o.force_overwrites = true;
             std::ostringstream oout, oerr;
             SidecarFiles f;
             auto t0 = std::chrono::steady_clock::now();
@@ -1016,7 +1021,7 @@ int main() {
             double secs = std::chrono::duration<double>(
                               std::chrono::steady_clock::now() - t0)
                               .count();
-            CHECK(secs >= 0.25);
+            CHECK(secs >= 0.5);
             // Already-present file: no sleep.
             o.force_overwrites = false;
             std::ostringstream oout2, oerr2;
@@ -1027,7 +1032,7 @@ int main() {
             secs = std::chrono::duration<double>(
                        std::chrono::steady_clock::now() - t0)
                        .count();
-            CHECK(secs < 0.25);
+            CHECK(secs < 0.3);
         }
     }
 #if defined(__unix__) || defined(__APPLE__)

@@ -519,6 +519,11 @@ struct Compiler {
     std::vector<Inst> prog;
     int depth = 0;
     bool backtrack = false;  // emit kRepeatChar for class repeats
+    // Pike-VM counted-repeat expansion accounting (see
+    // compile_repeat): total expanded instructions from
+    // outermost repeats, and the current repeat nesting.
+    size_t repeat_expanded = 0;
+    int repeat_depth = 0;
 
     struct Frag {
         int start;
@@ -528,7 +533,28 @@ struct Compiler {
     };
 
     int emit(Inst in) {
-        if (prog.size() > 20000) throw ParseError{};
+        // Program cap: bounds compile memory/time for expanded
+        // counted repeats (the pattern text itself is capped by
+        // callers, and single-char/counter repeats do not expand
+        // at all). 65536, not 20000: PeerTube's _VALID_URL
+        // alternates ~1300 instance hostnames (~28k pattern
+        // characters, ~30k instructions), and at the old cap it
+        // fell to the std::regex fallback, whose compile of a
+        // thousand-branch alternation is not portable -- libc++
+        // (macOS) blew the fallback compile deadline, so the
+        // extractor silently stopped dispatching there. A wide
+        // program's match work is already charged per live
+        // thread against the step budget / deadline, so the
+        // larger cap does not widen the match-time bound.
+        // Counted-repeat expansion is budgeted separately in
+        // compile_repeat: a 30k program built by expanding
+        // (?:ab){1000} ten times keeps ~30k Pike threads live
+        // per character and blows the match deadline, where
+        // the backtracking VM counter-ises the same repeats
+        // and runs in milliseconds -- widening this cap alone
+        // regressed exactly that pattern from the counter
+        // path onto the Pike VM.
+        if (prog.size() > 65536) throw ParseError{};
         prog.push_back(in);
         return static_cast<int>(prog.size()) - 1;
     }
@@ -856,6 +882,30 @@ struct Compiler {
             return {pcb, {{pcb, 1}, {pce, 1}}};
         }
         if (repeat_needs_counter(n)) return compile_repeat_counter(n);
+        if (!backtrack) {
+            // The Pike VM has no counter pair, so a counted
+            // repeat expands to one body copy per count and
+            // every copy is a live thread per character.
+            // Budget the total expansion from outermost
+            // repeats (nested repeats are already inside the
+            // outer repeat's expanded_size) at the old
+            // program cap's neighbourhood: past it, reject
+            // here so PyRegex falls to the backtracking VM,
+            // which counter-ises these repeats, instead of
+            // admitting a program whose match cannot finish
+            // inside its deadline. Wide alternations (the
+            // PeerTube host list) expand nothing and are
+            // bounded only by the emit() program cap.
+            if (repeat_depth == 0) {
+                repeat_expanded =
+                    sat_add(repeat_expanded, expanded_size(n));
+                if (repeat_expanded > 16000) throw ParseError{};
+            }
+            ++repeat_depth;
+            Frag f = compile_repeat_plain(n);
+            --repeat_depth;
+            return f;
+        }
         return compile_repeat_plain(n);
     }
 

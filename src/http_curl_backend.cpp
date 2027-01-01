@@ -519,10 +519,15 @@ std::optional<RawResponse> curl_fetch(const CurlApi& api, const PreparedRequest&
         // With a cap in play the partial body must be
         // charged, so report it instead of dropping it into
         // nullopt (a disconnect after 90k of a 100k body was
-        // free to repeat). Uncapped callers keep nullopt.
-        if (body_cap < 0) return std::nullopt;
+        // free to repeat).  The partial body itself is kept:
+        // chunk/plain resume re-requests only the missing
+        // tail of a 206, and every other caller checks
+        // network_error before using the body.  Uncapped
+        // in-memory callers keep nullopt; uncapped file
+        // downloads report the error so the partial file can
+        // be resumed instead of restarted.
+        if (body_cap < 0 && !file_out) return std::nullopt;
         resp.network_error = true;
-        resp.body.clear();
     }
     return resp;
 }
@@ -821,12 +826,56 @@ std::optional<RawResponse> curl_cli_fetch(const PreparedRequest& p,
             cleanup_temps();
             return resp;
         }
-        cleanup_temps();  // partial body discarded, target intact
-        // With a cap in play, report the partial body for
-        // charging instead of dropping it into nullopt.
-        if (body_cap >= 0) {
+        // Keep the partial body for resume/charging instead
+        // of discarding it: a 206 prefix is the proven slice
+        // a sub-range resume continues from, and a plain
+        // download resumes from the partial file.  Retry
+        // layers that restart seek/truncate the target
+        // first, so committing a partial here does not leak
+        // error bytes into a retried body.  Only a 200/206
+        // body is committed to a file target; an error page
+        // partial stays in memory for charging only.
+        if (file_out && file_start >= 0 &&
+            (resp.status == 200 || resp.status == 206)) {
+            if (std::FILE* in = std::fopen(meta_path.c_str(), "rb")) {
+                std::fflush(file_out);
+                file_seek64(file_out, file_start, SEEK_SET);
+                char block[65536];
+                size_t r;
+                while ((r = std::fread(block, 1, sizeof(block),
+                                       in)) > 0) {
+                    if (std::fwrite(block, 1, r, file_out) != r)
+                        break;
+                }
+                std::fflush(file_out);
+                std::fclose(in);
+            }
+        } else if (!file_out && body_path.empty() &&
+                   body_cap >= 0) {
+            if (capped_stream) {
+                resp.body = proc.stdout_text;
+            } else if (std::FILE* in =
+                           std::fopen(meta_path.c_str(), "rb")) {
+                char block[65536];
+                size_t r;
+                while ((r = std::fread(block, 1, sizeof(block),
+                                       in)) > 0 &&
+                       static_cast<std::int64_t>(resp.body.size()) <
+                           body_cap) {
+                    size_t room = static_cast<size_t>(
+                        body_cap -
+                        static_cast<std::int64_t>(resp.body.size()));
+                    resp.body.append(block, std::min(r, room));
+                }
+                std::fclose(in);
+            }
+        }
+        cleanup_temps();
+        // With a cap in play (or a file target), report the
+        // partial body for charging/resume instead of
+        // dropping it into nullopt.
+        if (body_cap >= 0 || file_out) {
             resp.network_error = true;
-            resp.body.clear();
             return resp;
         }
         return std::nullopt;
