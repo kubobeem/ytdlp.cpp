@@ -248,18 +248,16 @@ int main() {
                                   Value::object({}), nullptr);
         CHECK(fd != nullptr);
         CHECK_EQ(fd->fd_name(), std::string("niconico_live"));
-        // No WS transport injected: explicit failure, no download.
-        Capture cap;
-        auto fd2 = make_downloader("niconico_live", cap.hooks(),
-                                   Value::object({}), nullptr);
-        CHECK(!fd2->real_download("out.mp4", live_info()));
-        CHECK(cap.any_contains(cap.errors, "WebSocket transport"));
+        // Default connector is the real WS text client.
+        NiconicoLiveFD direct;
+        CHECK(direct.has_ws_connector());
     }
 
     // ---- no connector: segment downloader never runs ----
     {
         Capture cap;
         NiconicoLiveFD fd(cap.hooks());
+        fd.set_ws_connector(nullptr);
         bool segment_ran = false;
         fd.set_segment_downloader(
             [&](const std::string&, const Value&) { segment_ran = true; return true; });

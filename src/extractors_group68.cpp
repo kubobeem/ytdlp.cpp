@@ -17,6 +17,8 @@
 #include "utils_str.hpp"
 #include "utils_url.hpp"
 #include "cookies.hpp"  // base64_decode_str
+#include "downloader_fc2.hpp"  // fc2_ws_url / fc2_negotiate_hls
+#include "downloader_websocket.hpp"  // ws_connect_text
 
 namespace ytdlp {
 namespace {
@@ -602,7 +604,69 @@ IE_CLASS(FC2LiveIE, "fc2:live",
     if (jll(control, "status").value_or(0) != 0 &&
         !jget(control, "control_token"))
         throw ExtractorError("The channel is not currently live");
-    // WebSocket HLS discovery not ported: metadata only.
+    // WebSocket HLS discovery (upstream): connect to the control
+    // server, negotiate the playlist info, and emit fc2_live
+    // formats carrying fc2_ws_url so FC2LiveFD can reconnect for
+    // the heartbeat (a Value cannot carry the live socket).
+    // Fail-closed: no token/url or a failed negotiation is an
+    // explicit error, never a format list without the heartbeat
+    // channel.  The token URL is never logged.
+    std::vector<Value> formats;
+    {
+        auto ws_url = fc2_ws_url(jstr(control, "url").value_or(""),
+                                 jstr(control, "control_token").value_or(""));
+        if (!ws_url)
+            throw ExtractorError(
+                "Unable to extract FC2 live control server URL");
+        std::optional<Value> playlist_data;
+        try {
+            auto client = ctx.ws_connect
+                ? ctx.ws_connect(*ws_url,
+                                 {{"Origin", "https://live.fc2.com"}})
+                : ws_connect_text(*ws_url,
+                                  {{"Origin", "https://live.fc2.com"}},
+                                  ctx.params, kFc2MaxMessageBytes);
+            struct Adapter : Fc2WebSocket {
+                WsTextConnectionPtr client;
+                bool send(const std::string& t) override {
+                    return client->send_text(t);
+                }
+                std::optional<std::string> recv() override {
+                    return client->recv_text();
+                }
+            } adapter;
+            adapter.client = client;
+            playlist_data = fc2_negotiate_hls(adapter);
+            client->close();
+        } catch (const ExtractorError&) {
+            throw;
+        } catch (const std::exception&) {
+            throw ExtractorError(
+                "Unable to fetch HLS playlist info via WebSocket");
+        }
+        if (!playlist_data)
+            throw ExtractorError(
+                "Unable to fetch HLS playlist info via WebSocket");
+        for (auto& [name, pl_url] : fc2_playlist_urls(*playlist_data)) {
+            M3u8Opts o;
+            o.ext = std::string("mp4");
+            o.m3u8_id = name;
+            o.live = true;
+            o.fatal = false;
+            for (auto& f : ctx.m3u8_formats(pl_url, video_id, o)) {
+                f.set("protocol", Value("fc2_live"));
+                f.set("fc2_ws_url", Value(*ws_url));
+                Value headers = info_obj();
+                headers.set("Origin", Value("https://live.fc2.com"));
+                headers.set("Referer", Value(url));
+                f.set("http_headers", headers);
+                formats.push_back(f);
+            }
+        }
+        if (formats.empty())
+            throw ExtractorError(
+                "Unable to fetch HLS playlist info via WebSocket");
+    }
     auto title = meta_opt2({"og:title", "twitter:title"}, *webpage);
     if (!title) {
         SearchOpts o; o.fatal = false;
@@ -623,7 +687,7 @@ IE_CLASS(FC2LiveIE, "fc2:live",
     set_str(info, "title", title);
     set_str(info, "description",
             meta_opt2({"og:description", "twitter:description"}, *webpage));
-    info.set("formats", Value(Value::Array{}));
+    info.set("formats", Value(Value::Array(formats.begin(), formats.end())));
     set_str(info, "uploader", uploader);
     info.set("uploader_id", Value(video_id));
     info.set("thumbnail", Value());

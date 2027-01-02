@@ -563,5 +563,82 @@ int main() {
         CHECK(!ret); (void)downloaded;
     }
 
+    // ---- ws_connect_text (niconico_live / fc2_live transport) ----
+    {
+        auto transport = std::make_shared<FakeTransport>();
+        transport->feed(handshake_response());
+        transport->feed(server_frame(9, "hi"));            // ping
+        transport->feed(server_frame(1, "{\"type\":", false));
+        transport->feed(server_frame(0, "\"ping\"}"));    // fragmented
+        transport->feed(server_frame(1, "second"));
+        transport->feed(server_frame(8, std::string("\x03\xe8", 2)));
+        struct Borrowed : WsTransport {
+            std::shared_ptr<FakeTransport> inner;
+            void send_all(const uint8_t* d, size_t n) override {
+                inner->send_all(d, n);
+            }
+            size_t recv_some(uint8_t* b, size_t c) override {
+                return inner->recv_some(b, c);
+            }
+            void close() override { inner->close(); }
+        };
+        auto client = ws_connect_text(
+            "wss://example.com/live",
+            {{"Origin", "https://live.example.com"}}, Value::object({}),
+            1ull << 20,
+            [transport](const WsUrl&, const Value&) -> WsTransportPtr {
+                auto w = std::make_unique<Borrowed>();
+                w->inner = transport;
+                return w;
+            },
+            kClientKey);
+        CHECK(transport->sent.find("Origin: https://live.example.com") !=
+              std::string::npos);
+        CHECK(client->send_text("{\"type\":\"pong\"}"));
+        auto first = client->recv_text();  // ping answered inside
+        CHECK(first && *first == "{\"type\":\"ping\"}");
+        auto second = client->recv_text();
+        CHECK(second && *second == "second");
+        CHECK(!client->recv_text());  // close frame -> nullopt
+        // Sent frames: masked text + pong + close echo, in order.
+        std::string frames = transport->sent_frames();
+        CHECK(frames.size() > 2);
+        CHECK_EQ((int)(uint8_t)frames[0] & 0x0f, 1);
+        client->close();
+        CHECK(transport->closed);
+        CHECK(!client->send_text("after close"));
+    }
+    {
+        // Over-cap message fails closed.
+        auto transport = std::make_shared<FakeTransport>();
+        transport->feed(handshake_response());
+        transport->feed(server_frame(1, std::string(100, 'x')));
+        struct Borrowed : WsTransport {
+            std::shared_ptr<FakeTransport> inner;
+            void send_all(const uint8_t* d, size_t n) override {
+                inner->send_all(d, n);
+            }
+            size_t recv_some(uint8_t* b, size_t c) override {
+                return inner->recv_some(b, c);
+            }
+            void close() override { inner->close(); }
+        };
+        auto client = ws_connect_text(
+            "wss://example.com/live", {}, Value::object({}), 16,
+            [transport](const WsUrl&, const Value&) -> WsTransportPtr {
+                auto w = std::make_unique<Borrowed>();
+                w->inner = transport;
+                return w;
+            },
+            kClientKey);
+        bool threw = false;
+        try {
+            (void)client->recv_text();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
     return test_finish("downloader_websocket");
 }

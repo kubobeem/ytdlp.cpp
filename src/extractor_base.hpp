@@ -31,6 +31,8 @@
 namespace ytdlp {
 
 class YoutubeDLCookieJar;
+struct WsTextConnection;  // downloader_websocket.hpp
+using WsTextConnectionPtr = std::shared_ptr<WsTextConnection>;
 
 // Everything a real_extract needs, injected by the caller.
 struct ExtractContext {
@@ -59,6 +61,13 @@ struct ExtractContext {
     // m3u8 extractor (fatal=False, like Python's jwplayer path); mpd/smil
     // are wired the same way by make_context (see extractor_manifests).
     ManifestExtractors manifests;
+    // WebSocket text-client seam (fc2:live negotiation).  Null =
+    // production ws_connect_text with `params`; tests inject a
+    // scripted connection so no socket is touched.
+    std::function<WsTextConnectionPtr(
+        const std::string& url,
+        const std::vector<std::pair<std::string, std::string>>& headers)>
+        ws_connect;
     // One manifest construction budget for the whole extraction
     // (see manifest_budget.hpp): every manifest parsed for this
     // item -- through the helpers below, the JWPlayer callbacks,

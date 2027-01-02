@@ -1,4 +1,5 @@
 // Tests for src/extractors_group68.cpp. No real site is contacted.
+#include "downloader_websocket.hpp"
 #include "extractor_base.hpp"
 #include "extractors_group68.hpp"
 
@@ -77,7 +78,30 @@ static ExtractContext ctx_for() {
             return R("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nlow.m3u8\n");
         return std::nullopt;
     };
-    return make_context(fetch);
+    ExtractContext ctx = make_context(fetch);
+    // Scripted FC2 control socket: connect_complete, then the
+    // get_hls_information response.  No real socket is touched.
+    ctx.ws_connect = [](const std::string&,
+                        const std::vector<std::pair<std::string,
+                                                    std::string>>&)
+        -> WsTextConnectionPtr {
+        struct Fake : WsTextConnection {
+            int step = 0;
+            bool send_text(const std::string&) override { return true; }
+            std::optional<std::string> recv_text() override {
+                if (step++ == 0)
+                    return std::string(
+                        "{\"name\":\"connect_complete\",\"arguments\":{}}");
+                return std::string(
+                    "{\"name\":\"_response_\",\"id\":1,\"arguments\":"
+                    "{\"hls\":[{\"status\":0,\"url\":\"https://example.com/"
+                    "master_playlist.m3u8\"}]}}");
+            }
+            void close() override {}
+        };
+        return std::make_shared<Fake>();
+    };
+    return ctx;
 }
 
 int main() {
@@ -119,6 +143,12 @@ int main() {
         auto info = extract_url("https://live.fc2.com/12345/", ctx);
         CHECK_EQ(strf(info, "title"), "Live Title");
         CHECK_EQ(strf(info, "uploader"), "Uploader");
+        CHECK(arr_size(info, "formats") >= 1);
+        const Value* fmts = info.find("formats");
+        CHECK(fmts && fmts->is_array() && !fmts->as_array().empty() &&
+              fmts->as_array()[0].get_string("protocol") == "fc2_live");
+        CHECK(fmts && !fmts->as_array().empty() &&
+              !fmts->as_array()[0].get_string("fc2_ws_url").empty());
     }
     {
         auto info = extract_url("https://www.newgrounds.com/portal/view/123456", ctx);

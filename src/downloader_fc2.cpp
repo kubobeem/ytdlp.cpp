@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "downloader_external.hpp"
+#include "downloader_websocket.hpp"  // ws_connect_text
 #include "utils_url.hpp"
 
 namespace ytdlp {
@@ -124,6 +125,7 @@ Value fc2_transform_info(const Value& info_dict) {
     out.erase("fc2_ws_url");
     out.erase("ws_url");
     out.erase("control_token");
+    out.erase("control_url");
     return out;
 }
 
@@ -240,15 +242,49 @@ FC2LiveFD::FC2LiveFD(YdlHooks hooks, Value params, UrlOpener urlopen,
 bool FC2LiveFD::real_download(const std::string& filename,
                               const Value& info_dict) {
     if (!ws_) {
-        // Upstream raises KeyError on info_dict['ws']; downloading
-        // without the heartbeat would silently let the stream be
-        // stopped, so refuse explicitly instead.
-        report_error(
-            "[fc2:live] no live WebSocket connection was provided by "
-            "the extractor; refusing to download without the "
-            "heartbeat (WebSocket transport is not available in this "
-            "port yet)");
-        return false;
+        // A Value cannot carry upstream's live socket, so the
+        // extractor hands over the control-server WS URL instead
+        // (fc2_ws_url, token included) and we reconnect here with
+        // the shared RFC 6455 text client.  Without any URL,
+        // downloading without the heartbeat would silently let
+        // the stream be stopped, so refuse explicitly.
+        std::string url = info_dict.get_string("fc2_ws_url");
+        if (url.empty()) url = info_dict.get_string("ws_url");
+        if (url.empty()) {
+            auto built = fc2_ws_url(info_dict.get_string("control_url"),
+                                    info_dict.get_string("control_token"));
+            if (built) url = *built;
+        }
+        if (url.empty()) {
+            report_error(
+                "[fc2:live] no live WebSocket connection or "
+                "fc2_ws_url was provided by the extractor; refusing "
+                "to download without the heartbeat");
+            return false;
+        }
+        try {
+            auto client = ws_connect_text(
+                url, {{"Origin", "https://live.fc2.com"}}, params_,
+                kFc2MaxMessageBytes);
+            struct Adapter : Fc2WebSocket {
+                WsTextConnectionPtr client;
+                bool send(const std::string& t) override {
+                    return client->send_text(t);
+                }
+                std::optional<std::string> recv() override {
+                    return client->recv_text();
+                }
+            };
+            auto adapter = std::make_shared<Adapter>();
+            adapter->client = std::move(client);
+            ws_ = std::move(adapter);
+        } catch (const std::exception& e) {
+            // Never echo the token-bearing URL.
+            report_error(std::string("[fc2:live] WebSocket connect "
+                                     "failed: ") +
+                         e.what());
+            return false;
+        }
     }
     auto ws = ws_;
     Fc2Heartbeat heartbeat(

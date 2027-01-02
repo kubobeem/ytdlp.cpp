@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "downloader_external.hpp"  // FFmpegFD
+#include "downloader_websocket.hpp"  // ws_connect_text
 #include "utils_errors.hpp"         // DownloadError
 #include "utils_str.hpp"            // truncate_string
 
@@ -62,7 +63,37 @@ NiconicoLiveFD::NiconicoLiveFD(YdlHooks hooks, Value params, UrlOpener urlopen,
     : FileDownloader(std::move(hooks), std::move(params)),
       urlopen_(std::move(urlopen)),
       runner_(std::move(runner)),
-      cookiejar_(std::move(cookiejar)) {}
+      cookiejar_(std::move(cookiejar)) {
+    // Production transport: the shared RFC 6455 text client
+    // over the libcurl CONNECT_ONLY tunnel (websocket_frag's
+    // layer).  Tests override via set_ws_connector.
+    Value params_copy = params_;
+    connector_ = [params_copy](const std::string& ws_url,
+                               const std::string& origin)
+        -> std::shared_ptr<WsConnection> {
+        auto client = ws_connect_text(ws_url, {{"Origin", origin}},
+                                      params_copy, kMaxFrameBytes);
+        struct Adapter : WsConnection {
+            WsTextConnectionPtr client;
+            void send(const std::string& m) override {
+                if (!client->send_text(m))
+                    throw DownloadError(
+                        "niconico_live: WebSocket send failed");
+            }
+            std::string recv() override {
+                auto frame = client->recv_text();
+                if (!frame)
+                    throw DownloadError(
+                        "niconico_live: WebSocket closed");
+                return *frame;
+            }
+            void close() override { client->close(); }
+        };
+        auto adapter = std::make_shared<Adapter>();
+        adapter->client = std::move(client);
+        return adapter;
+    };
+}
 
 std::optional<NiconicoLiveFD::Options> NiconicoLiveFD::parse_options(
     const Value& info_dict, std::string* error) {
@@ -279,9 +310,9 @@ bool NiconicoLiveFD::real_download(const std::string& filename,
         // cut off by the server, so fail explicitly instead of
         // silently degrading.
         report_error(
-            "niconico_live: WebSocket transport is not available in "
-            "this build, so the live seat cannot be held "
-            "(heartbeat/keepSeat); refusing to download without it");
+            "niconico_live: no WebSocket connector configured, so "
+            "the live seat cannot be held (heartbeat/keepSeat); "
+            "refusing to download without it");
         return false;
     }
 

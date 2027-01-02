@@ -23,17 +23,14 @@
 //    already-audited external downloader.
 //
 // Deliberate deviations (fail-closed, never silently ineffective):
-//  - There is no WebSocket client transport in this port yet
-//    (networking WebsocketsRH::_send throws UnsupportedRequest;
-//    WebSocketResponse::send/recv are stubs, and the NiconicoLive
-//    extractor likewise stops before the WS negotiation).  So the
-//    default connector cannot connect: real_download() then fails
-//    with an explicit error naming the missing transport instead
+//  - The default connector is the shared RFC 6455 text client
+//    (ws_connect_text over websocket_frag's libcurl CONNECT_ONLY
+//    tunnel, Origin header as upstream).  If libcurl is absent
+//    or the handshake fails, the heartbeat loop's reconnect
+//    budget is spent and real_download fails explicitly instead
 //    of downloading without a heartbeat (which upstream's design
-//    says gets cut off) or pretending the seat is held.  Inject a
-//    connector (set_ws_connector) to run the full loop; wiring a
-//    real WS client is the remaining connection-layer work, shared
-//    with fc2_live / websocket_frag / youtube_live_chat.
+//    says gets cut off) or pretending the seat is held.  Tests
+//    inject a scripted connector via set_ws_connector.
 //  - downloader_options.ws (the extractor's live WebSocketResponse
 //    object) cannot ride in the JSON-shaped info dict, so the
 //    first connection always takes upstream's reconnect /

@@ -230,6 +230,36 @@ WsStreamResult ws_run_stream(
     const std::function<void(uint8_t mask_key[4])>& mask_key_source,
     const WsStreamLimits& limits, const WsSink& sink);
 
+// ---- Text-message client (niconico_live / fc2_live) ----
+
+// One established WebSocket connection speaking whole text
+// messages (upstream: WebSocketResponse send/recv).  send_text
+// returns false on transport failure; recv_text returns nullopt
+// on a clean close/EOF and throws DownloadError on a protocol
+// violation or an over-cap message.  Ping is answered with pong
+// inside recv_text.  close() is idempotent, thread-safe against
+// a concurrent send_text, and unblocks a parked recv_text by
+// closing the transport (best effort).
+struct WsTextConnection {
+    virtual ~WsTextConnection() = default;
+    virtual bool send_text(const std::string& message) = 0;
+    virtual std::optional<std::string> recv_text() = 0;
+    virtual void close() = 0;
+};
+using WsTextConnectionPtr = std::shared_ptr<WsTextConnection>;
+
+// Connect + handshake over the production curl tunnel (or an
+// injected transport factory in tests).  `headers` are extra
+// handshake headers (e.g. Origin); CR/LF or handshake-owned
+// names fail closed.  Messages over `max_message_bytes` are a
+// protocol error, never an unbounded allocation.
+WsTextConnectionPtr ws_connect_text(
+    const std::string& url,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const Value& params, uint64_t max_message_bytes = 1ull << 20,
+    WsTransportFactory factory = nullptr,
+    const std::string& client_key_for_test = "");
+
 // ---- Downloader ----
 
 // FFmpegSinkFD + WebSocketFragmentFD.  Inherits ExternalFD so

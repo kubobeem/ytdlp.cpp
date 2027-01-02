@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <random>
 #include <thread>
 
@@ -560,6 +561,234 @@ WsStreamResult ws_run_stream(
             ++result.messages;
         }
     }
+}
+
+// ---- text-message client ----
+
+namespace {
+
+void text_random_mask(uint8_t mask[4]) {
+    thread_local std::mt19937 rng{std::random_device{}()};
+    uint32_t v = rng();
+    std::memcpy(mask, &v, 4);
+}
+
+class WsTextClient : public WsTextConnection {
+public:
+    WsTextClient(WsTransportPtr transport, uint64_t max_message_bytes)
+        : transport_(std::move(transport)),
+          reader_(*transport_),
+          max_message_bytes_(max_message_bytes) {}
+
+    bool send_text(const std::string& message) override {
+        std::lock_guard<std::mutex> lock(send_mutex_);
+        if (closed_) return false;
+        try {
+            send_frame(*transport_, 1, (const uint8_t*)message.data(),
+                       message.size(), text_random_mask);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    std::optional<std::string> recv_text() override {
+        std::string message;
+        bool in_message = false;
+        int message_opcode = 0;
+        while (true) {
+            std::optional<WsFrameHeader> header;
+            while (!header) {
+                size_t have = reader_.fill(2);
+                if (have == 0) {
+                    if (in_message)
+                        ws_fail("connection closed mid-message");
+                    return std::nullopt;  // clean EOF
+                }
+                header = ws_parse_frame_header(
+                    reader_.buf.data() + reader_.pos, have);
+                if (!header) {
+                    if (reader_.eof)
+                        ws_fail("connection closed mid-frame-header");
+                    reader_.fill(have + 1);
+                }
+            }
+            if (header->masked)
+                ws_fail("masked frame from server (RFC 6455 5.1)");
+            reader_.consume(header->header_len);
+            uint64_t remaining = header->payload_len;
+            if (header->opcode < 8 &&
+                message.size() + remaining > max_message_bytes_)
+                ws_fail("message over " +
+                        std::to_string(max_message_bytes_) +
+                        " bytes (refusing unbounded receive)");
+            std::string payload;
+            payload.reserve((size_t)remaining);
+            while (remaining > 0) {
+                size_t have = reader_.fill(1);
+                if (have == 0)
+                    ws_fail("connection closed mid-frame");
+                size_t take =
+                    (size_t)std::min<uint64_t>(have, remaining);
+                payload.append(
+                    (const char*)reader_.buf.data() + reader_.pos, take);
+                reader_.consume(take);
+                remaining -= take;
+            }
+            if (header->opcode == 9) {  // ping -> pong
+                std::lock_guard<std::mutex> lock(send_mutex_);
+                if (!closed_) {
+                    try {
+                        send_frame(*transport_, 10,
+                                   (const uint8_t*)payload.data(),
+                                   payload.size(), text_random_mask);
+                    } catch (...) {
+                        return std::nullopt;
+                    }
+                }
+                continue;
+            }
+            if (header->opcode == 10) continue;  // pong
+            if (header->opcode == 8) {           // close
+                if (payload.size() == 1)
+                    ws_fail("close frame with 1-byte payload");
+                close();
+                if (in_message)
+                    ws_fail("server closed mid-message");
+                return std::nullopt;
+            }
+            if (header->opcode == 0) {
+                if (!in_message)
+                    ws_fail("continuation frame without a message");
+            } else {
+                if (in_message)
+                    ws_fail("new data frame before fragmented "
+                            "message ended");
+                in_message = true;
+                message_opcode = header->opcode;
+            }
+            message += payload;
+            if (header->fin) {
+                if (message_opcode == 1 &&
+                    !ws_valid_utf8((const uint8_t*)message.data(),
+                                   message.size()))
+                    ws_fail("invalid UTF-8 in text message");
+                return message;
+            }
+        }
+    }
+
+    void close() override {
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(send_mutex_);
+            if (!closed_) {
+                closed_ = true;
+                first = true;
+                try {
+                    send_frame(*transport_, 8, nullptr, 0,
+                               text_random_mask);
+                } catch (...) {
+                }
+            }
+        }
+        if (first) transport_->close();
+    }
+
+private:
+    WsTransportPtr transport_;
+    Reader reader_;
+    uint64_t max_message_bytes_;
+    std::mutex send_mutex_;
+    bool closed_ = false;
+};
+
+}  // namespace
+
+WsTextConnectionPtr ws_connect_text(
+    const std::string& url,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const Value& params, uint64_t max_message_bytes,
+    WsTransportFactory factory, const std::string& client_key_for_test) {
+    WsUrl parsed = ws_parse_url(url);
+    for (const auto& [name, value] : headers) {
+        std::string lower = lower_str(name);
+        if (name.empty() || lower == "host" || lower == "upgrade" ||
+            lower == "connection" ||
+            lower.rfind("sec-websocket-", 0) == 0 ||
+            name.find_first_of("\r\n:") != std::string::npos ||
+            value.find_first_of("\r\n") != std::string::npos)
+            ws_fail("refusing handshake header '" + name + "'");
+    }
+    WsTransportPtr transport =
+        factory ? factory(parsed, params)
+                : ws_open_curl_tunnel(parsed, params);
+    if (!transport) ws_fail("no WebSocket transport available");
+    std::random_device rd;
+    Bytes nonce(16);
+    for (auto& b : nonce) b = (uint8_t)rd();
+    std::string client_key = client_key_for_test.empty()
+                                 ? base64_encode_bytes(nonce)
+                                 : client_key_for_test;
+    // Handshake over a throwaway stream run is not possible (it
+    // would consume messages), so do it here and hand the
+    // buffered reader state to the client via a first recv:
+    // instead, run the handshake inline on the transport and
+    // keep any post-head bytes by seeding the client's reader
+    // through a prefix transport wrapper.
+    std::string request =
+        ws_build_handshake_request(parsed, client_key, headers);
+    transport->send_all((const uint8_t*)request.data(), request.size());
+    Reader reader(*transport);
+    std::string head;
+    while (true) {
+        size_t have = reader.fill(1);
+        if (have == 0) ws_fail("connection closed during handshake");
+        std::string view((const char*)reader.buf.data() + reader.pos,
+                         have);
+        size_t end = view.find("\r\n\r\n");
+        if (end != std::string::npos) {
+            head = view.substr(0, end);
+            reader.consume(end + 4);
+            break;
+        }
+        if (have > (64u << 10))
+            ws_fail("handshake response over 65536 bytes");
+        if (reader.eof)
+            ws_fail("connection closed during handshake");
+        reader.fill(have + 1);
+    }
+    ws_check_handshake_response(head, client_key);
+    std::string leftover(
+        (const char*)reader.buf.data() + reader.pos, reader.available());
+    if (!leftover.empty()) {
+        // Bytes past the head belong to the first frame(s);
+        // replay them ahead of the real transport.
+        struct PrefixTransport : WsTransport {
+            WsTransportPtr inner;
+            std::string prefix;
+            size_t pos = 0;
+            void send_all(const uint8_t* d, size_t n) override {
+                inner->send_all(d, n);
+            }
+            size_t recv_some(uint8_t* buf, size_t cap) override {
+                if (pos < prefix.size()) {
+                    size_t take = std::min(cap, prefix.size() - pos);
+                    std::memcpy(buf, prefix.data() + pos, take);
+                    pos += take;
+                    return take;
+                }
+                return inner->recv_some(buf, cap);
+            }
+            void close() override { inner->close(); }
+        };
+        auto wrapped = std::make_unique<PrefixTransport>();
+        wrapped->inner = std::move(transport);
+        wrapped->prefix = std::move(leftover);
+        transport = std::move(wrapped);
+    }
+    return std::make_shared<WsTextClient>(std::move(transport),
+                                          max_message_bytes);
 }
 
 // ---- libcurl CONNECT_ONLY tunnel ----

@@ -19,10 +19,14 @@
 //    FFmpegFD.
 //  - Connection: the Fc2WebSocket interface (send/recv of text
 //    frames) and fc2_negotiate_hls(), the bounded connect_complete ->
-//    get_hls_information -> _response_ exchange.  No concrete
-//    transport is linked in this port yet (WebsocketsRH is a stub),
-//    so production code cannot supply a socket today; FC2LiveFD
-//    without one fails closed with an explicit error instead of
+//    get_hls_information -> _response_ exchange.  Production
+//    transport is the shared RFC 6455 text client
+//    (ws_connect_text over websocket_frag's libcurl tunnel): the
+//    extractor negotiates on it and hands FC2LiveFD the
+//    token-bearing fc2_ws_url to reconnect for the heartbeat
+//    (a Value cannot carry upstream's live socket; the token URL
+//    is stripped before FFmpegFD and never logged).  With neither
+//    a socket nor a URL, FC2LiveFD fails closed instead of
 //    silently downloading without the heartbeat (which is exactly
 //    what stops an FC2 live stream upstream).
 //  - FC2LiveFD: heartbeat thread + FFmpegFD delegation, preserving
